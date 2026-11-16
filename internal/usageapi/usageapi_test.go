@@ -1,6 +1,8 @@
 package usageapi
 
 import (
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -177,4 +179,87 @@ func TestDeletedProviderNamedAndMerged(t *testing.T) {
 	if err := provider.NameDeleted("main", "x"); err == nil {
 		t.Fatal("named a provider that is not deleted")
 	}
+}
+
+func TestRemoteMagpieProviderClassification(t *testing.T) {
+	writeSharedDay := func(t *testing.T, nodeID, nodeName, day string, calls []usage.Record) {
+		t.Helper()
+		dir := filepath.Join(usage.OthersDir(), nodeID)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "name"), []byte(nodeName), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		type dayPayload struct {
+			Computer string         `json:"computer"`
+			Name     string         `json:"name"`
+			Day      string         `json:"day"`
+			Calls    []usage.Record `json:"calls"`
+		}
+		b, err := json.Marshal(dayPayload{Computer: nodeID, Name: nodeName, Day: day, Calls: calls})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, day+".json"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("local-node-unifies-remote-magpie-and-synced-vps", func(t *testing.T) {
+		home := t.TempDir()
+		cfg := filepath.Join(home, ".config")
+		testenv.SetHome(t, home)
+		t.Setenv("XDG_CONFIG_HOME", cfg)
+		t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+		if err := provider.Save(provider.Provider{ID: "remote-magpie", Name: "Remote magpie", Preset: provider.RemoteMagpiePreset, Key: "k", Chat: "http://20.48.24.132:7863/v1"}); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC().Truncate(time.Second)
+		usage.Append(usage.Record{Time: now.Add(-2 * time.Minute), Agent: "Leo", Provider: "remote-magpie", Host: "20.48.24.132:7863", Model: "antigravity-proxy/gemini-3.8-flash-high", Input: 100, Output: 20, Status: 200})
+		usage.Append(usage.Record{Time: now.Add(-time.Minute), Agent: "codex", Provider: "remote-magpie", Host: "20.48.24.132:7863", Model: "workbuddy/kimi-k3.1-pro", Input: 50, Output: 10, Status: 200})
+		writeSharedDay(t, "41458785fd8002ae", "my-vps", now.Format(time.DateOnly), []usage.Record{
+			{Time: now, Agent: "Alex", Provider: "antigravity-proxy", Host: "127.0.0.1:8318", Model: "gemini-3.8-flash-high", Input: 80, Output: 15, Status: 200},
+		})
+
+		l := LedgerPage(usage.All, usage.Filter{}, 0, 50)
+		byAgent := map[string]Row{}
+		for _, r := range l.Rows {
+			byAgent[r.Agent] = r
+		}
+		if byAgent["Leo"].Provider != "remote-magpie:antigravity-proxy" || byAgent["Leo"].ProviderName != "remote-magpie/antigravity-proxy" {
+			t.Fatalf("Leo = %+v", byAgent["Leo"])
+		}
+		if byAgent["Alex"].Provider != "remote-magpie:antigravity-proxy" || byAgent["Alex"].ProviderName != "remote-magpie/antigravity-proxy" {
+			t.Fatalf("Alex = %+v", byAgent["Alex"])
+		}
+		if byAgent["codex"].Provider != "remote-magpie:workbuddy" || byAgent["codex"].ProviderName != "remote-magpie/workbuddy" {
+			t.Fatalf("codex = %+v", byAgent["codex"])
+		}
+		filtered := LedgerPage(usage.All, usage.Filter{Provider: "remote-magpie:antigravity-proxy"}, 0, 50)
+		if filtered.Total != 2 {
+			t.Fatalf("filtered remote-magpie:antigravity-proxy = %d, want 2 (Leo + Alex)", filtered.Total)
+		}
+	})
+
+	t.Run("vps-node-unwraps-synced-remote-magpie", func(t *testing.T) {
+		home := t.TempDir()
+		cfg := filepath.Join(home, ".config")
+		testenv.SetHome(t, home)
+		t.Setenv("XDG_CONFIG_HOME", cfg)
+		t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+		if err := provider.Save(provider.Provider{ID: "antigravity-proxy", Name: "antigravity-proxy", Key: "k", Chat: "http://127.0.0.1:8318/v1"}); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC().Truncate(time.Second)
+		usage.Append(usage.Record{Time: now.Add(-time.Minute), Agent: "Alex", Provider: "antigravity-proxy", Host: "127.0.0.1:8318", Model: "gemini-3.8-flash-high", Input: 80, Output: 15, Status: 200})
+		writeSharedDay(t, "1bb6eff06364e143", "desktop", now.Format(time.DateOnly), []usage.Record{
+			{Time: now, Agent: "Leo", Provider: "remote-magpie", Host: "20.48.24.132:7863", Model: "antigravity-proxy/gemini-3.8-flash-high", Input: 100, Output: 20, Status: 200},
+		})
+
+		l := LedgerPage(usage.All, usage.Filter{Provider: "antigravity-proxy"}, 0, 50)
+		if l.Total != 2 {
+			t.Fatalf("vps antigravity-proxy total = %d, want 2 (Alex + synced Leo)", l.Total)
+		}
+	})
 }

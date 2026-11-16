@@ -2149,6 +2149,7 @@ function ledDetail(r) {
   {
     const local = r.source === "log";
     const where = local ? (r.session_account || r.session_provider || t("Local session"))
+      : r.computerName && (!r.host || r.host.startsWith("127.0.0.1") || r.host.startsWith("localhost")) ? [r.providerName && t(r.providerName), r.computerName].filter(Boolean).join(" · ")
       : [r.providerName && t(r.providerName), r.host].filter(Boolean).join(" · ");
     add("Provider", where);
   }
@@ -3688,10 +3689,11 @@ function renderLedger() {
     const where = local ? (r.session_account || r.session_provider || t("Local session"))
       : mcp ? [r.providerName && t(r.providerName), r.host].filter(Boolean).join(" · ") || "—"
       : search ? [r.providerName && t(r.providerName), r.host, r.providerKeyName].filter(Boolean).join(" · ") || "—"
+      : r.computerName && (!r.host || r.host.startsWith("127.0.0.1") || r.host.startsWith("localhost")) ? t(r.providerName) + " · " + r.computerName
       : t(r.providerName) + (r.host ? " · " + r.host : "");
     // the provider's logo before its name, as on the Routing page (Jiabubu
     // on Discord); a session file's record names none for sure
-    const face = !local && providers.find((p) => p.id === r.provider);
+    const face = !local && providers.find((p) => p.id === r.provider || (r.provider.includes(":") && p.id === r.provider.split(":")[0]));
     const line = el("div", "where-line");
     line.append(...(face ? [icon(face.icon || "generic")] : []), el("div", "where-name", where));
     const wc = td(line, "where", where);

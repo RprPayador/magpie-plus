@@ -147,6 +147,15 @@ func providerFaces(all []provider.Provider) func(id string) Named {
 		a := Named{ID: id}
 		if p, ok := set[id]; ok && p.Name != "" {
 			a.Name, a.Icon = p.Name, p.Icon
+		} else if base, sub, ok := strings.Cut(id, ":"); ok && sub != "" {
+			a.Name = base + "/" + sub
+			if _, icon := provider.KnownFace(sub); icon != "" && icon != "generic" {
+				a.Icon = icon
+			} else if bp, ok := set[base]; ok && bp.Icon != "" {
+				a.Icon = bp.Icon
+			} else {
+				_, a.Icon = provider.KnownFace(base)
+			}
 		} else if d, ok := renames.Gone(id); ok {
 			at := d.At
 			a.Name, a.Icon, a.Deleted = d.Shown(), d.Icon, &at

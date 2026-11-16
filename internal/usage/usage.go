@@ -302,6 +302,64 @@ func (r *Record) renameBy(rn provider.Renames) {
 	}
 }
 
+type remoteMapper struct {
+	remoteIDs map[string]bool
+	defaultID string
+}
+
+func newRemoteMapper() remoteMapper {
+	m := remoteMapper{remoteIDs: map[string]bool{provider.RemoteMagpiePreset: true}}
+	for _, p := range provider.All() {
+		if p.IsRemoteMagpie() || p.ID == provider.RemoteMagpiePreset {
+			m.remoteIDs[p.ID] = true
+			if m.defaultID == "" || p.ID == provider.RemoteMagpiePreset {
+				m.defaultID = p.ID
+			}
+		}
+	}
+	return m
+}
+
+func (m remoteMapper) classify(prov, model, source string, isShared bool) string {
+	if source == SourceProbe || source == "log" || prov == "" || prov == UnknownProvider || strings.Contains(prov, ":") {
+		return prov
+	}
+	if !isShared {
+		if m.remoteIDs[prov] {
+			if sub, _, ok := strings.Cut(model, "/"); ok && sub != "" {
+				return prov + ":" + sub
+			}
+		}
+		return prov
+	}
+	if m.defaultID != "" {
+		if !m.remoteIDs[prov] && !strings.Contains(prov, "/") {
+			return m.defaultID + ":" + prov
+		}
+		if m.remoteIDs[prov] {
+			if sub, _, ok := strings.Cut(model, "/"); ok && sub != "" {
+				return prov + ":" + sub
+			}
+		}
+		return prov
+	}
+	if m.remoteIDs[prov] {
+		if sub, _, ok := strings.Cut(model, "/"); ok && sub != "" {
+			return sub
+		}
+	}
+	return prov
+}
+
+func (r *Record) classifyBy(rn provider.Renames, rm remoteMapper, isShared bool) {
+	shown, own := rn.Both(r.Provider, r.Time)
+	classified := rm.classify(shown, r.Model, r.Source, isShared || r.Computer != "")
+	r.Provider, r.pricedAs = classified, ""
+	if own != classified {
+		r.pricedAs = own
+	}
+}
+
 // priceID is the provider r is priced as: its own, not one it is shown
 // under after a merge (renameBy).
 func (r Record) priceID() string {

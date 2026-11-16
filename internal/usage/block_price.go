@@ -30,6 +30,7 @@ type pricedAs struct {
 // per call: 750k calls name a few hundred.
 type blockPricer struct {
 	renames provider.Renames
+	remote  remoteMapper
 	wires   map[string]string
 	price   func(Record) *catalog.Price
 	by      map[[4]string]pricedAs
@@ -154,7 +155,7 @@ func (b *blockPricer) release() {
 }
 
 func newBlockPricer(renames provider.Renames, wires map[string]string, price func(Record) *catalog.Price) *blockPricer {
-	return &blockPricer{renames: renames, wires: wires, price: price, by: map[[4]string]pricedAs{}, agents: map[string][2]string{}}
+	return &blockPricer{renames: renames, remote: newRemoteMapper(), wires: wires, price: price, by: map[[4]string]pricedAs{}, agents: map[string][2]string{}}
 }
 
 // as is priceRow's answer for a gateway call of these names, prov the
@@ -285,23 +286,29 @@ func (b *blockPricer) priceBlock(packed *rowChunk) (*rowChunk, *[]packedRow) {
 		to, own uint32 // shown under, and priced as (Renames.Both)
 		timed   bool
 	}
-	provs := map[uint32]renamedTo{}
+	type provKey struct {
+		raw, model, source uint32
+	}
+	provs := map[provKey]renamedTo{}
 	for i := range c.Rows {
 		p := &c.Rows[i]
-		raw := c.Shapes[p.Shape][1]
-		to, ok := provs[raw]
+		sh := c.Shapes[p.Shape]
+		pk := provKey{sh[1], sh[5], sh[16]}
+		to, ok := provs[pk]
 		if !ok {
-			id := c.Strings[raw]
+			id := c.Strings[pk.raw]
 			to = renamedTo{timed: b.renames.Timed(id)}
 			if !to.timed {
 				shown, own := b.renames.Both(id, p.Time())
-				to.to, to.own = intern(shown, raw), intern(own, raw)
+				shown = b.remote.classify(shown, c.Strings[pk.model], c.Strings[pk.source], c.Computer != "")
+				to.to, to.own = intern(shown, pk.raw), intern(own, pk.raw)
 			}
-			provs[raw] = to
+			provs[pk] = to
 		}
 		if to.timed {
-			shown, own := b.renames.Both(c.Strings[raw], p.Time())
-			to.to, to.own = intern(shown, raw), intern(own, raw)
+			shown, own := b.renames.Both(c.Strings[pk.raw], p.Time())
+			shown = b.remote.classify(shown, c.Strings[pk.model], c.Strings[pk.source], c.Computer != "")
+			to.to, to.own = intern(shown, pk.raw), intern(own, pk.raw)
 		}
 		sk := [3]uint32{p.Shape, to.to, to.own}
 		got, ok := shapes[sk]

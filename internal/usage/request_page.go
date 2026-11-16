@@ -1318,6 +1318,7 @@ func readRequestBlocks(idx *requestIndex, st requestState, p Period, now, settle
 	if !since.IsZero() { // as sharedSources reads it
 		from = since.AddDate(0, 0, -2).Format(time.DateOnly)
 	}
+	rm := newRemoteMapper()
 	for _, s := range days {
 		on[s.path] = true
 		if s.day < from {
@@ -1330,7 +1331,7 @@ func readRequestBlocks(idx *requestIndex, st requestState, p Period, now, settle
 			for i, call := range d.Calls {
 				r := call.Record
 				r.Computer = ""
-				r.renameBy(renames)
+				r.classifyBy(renames, rm, true)
 				c.add(priceRow(r, call.Source), "", int64(i), false)
 			}
 			c.Bytes -= int64(32 * len(c.Strings))

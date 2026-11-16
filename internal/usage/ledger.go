@@ -476,6 +476,7 @@ func ledgerWithShared(since, until time.Time, f Filter, recs []Record, logs []se
 // gateway saw already told (matched, by their index in logs).
 func ledgerMatched(since, until time.Time, f Filter, recs []Record, logs []sessions.Call, others []SharedCall, matched map[int]bool, pairs map[int]int, actors map[int]string, compactions map[int]*bool) (rows []Row, sum Totals, agents, providers []string) {
 	renamed := provider.UsageRenames()
+	rm := newRemoteMapper()
 	// the upstream names in force now, read once for the lot: a row is
 	// judged by the names standing today, which is what Ledger says, and
 	// the rows here are what a reader compares a bill against
@@ -514,7 +515,7 @@ func ledgerMatched(since, until time.Time, f Filter, recs []Record, logs []sessi
 		if !since.IsZero() && r.Time.Before(since) || after(until, r.Time) {
 			continue
 		}
-		r.renameBy(renamed)
+		r.classifyBy(renamed, rm, false)
 		actor := ""
 		if call, ok := pairs[i]; ok && call >= 0 && call < len(logs) {
 			actor = logs[call].ThreadID
@@ -549,7 +550,7 @@ func ledgerMatched(since, until time.Time, f Filter, recs []Record, logs []sessi
 		if !since.IsZero() && r.Time.Before(since) || after(until, r.Time) {
 			continue
 		}
-		r.renameBy(renamed)
+		r.classifyBy(renamed, rm, true)
 		add(r, priceOf(r), c.Source, "")
 	}
 	// the two logs, by when each call began
@@ -715,11 +716,11 @@ func atWindow(pr *catalog.Price, ws []provider.RateWindow, at time.Time) *catalo
 // effective prices used by the ledger. Reuse it for one page of routes;
 // make it again on the next read so a changed tariff re-prices history.
 func NewPricer() func([]Record) Totals {
-	priceOf, renamed := Pricer(), provider.UsageRenames()
+	priceOf, renamed, rm := Pricer(), provider.UsageRenames(), newRemoteMapper()
 	return func(recs []Record) Totals {
 		var sum Totals
 		for _, r := range recs {
-			r.renameBy(renamed)
+			r.classifyBy(renamed, rm, false)
 			sum.add(r, priceOf(r))
 		}
 		return sum
@@ -1333,9 +1334,9 @@ func VisitSessions(since time.Time, sessions []string, fn func(Record)) {
 // ledger uses, read once: its cost in USD, and false for a call with
 // tokens but no known price.
 func NewCoster() func(Record) (float64, bool) {
-	priceOf, renamed := Pricer(), provider.UsageRenames()
+	priceOf, renamed, rm := Pricer(), provider.UsageRenames(), newRemoteMapper()
 	return func(r Record) (float64, bool) {
-		r.renameBy(renamed)
+		r.classifyBy(renamed, rm, false)
 		var t Totals
 		t.add(r, priceOf(r))
 		return t.Cost, t.Unpriced == 0

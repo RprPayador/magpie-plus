@@ -23,6 +23,7 @@ import (
 type summaryRun struct {
 	now            time.Time
 	renamed        provider.Renames
+	remote         remoteMapper
 	alias          func(string) string
 	cleared        *clearSet
 	from, until    time.Time
@@ -35,7 +36,7 @@ type summaryRun struct {
 }
 
 func newSummaryRun(p Period, now, first time.Time, historicalKeys map[string]bool) *summaryRun {
-	u := &summaryRun{now: now, renamed: provider.UsageRenames()}
+	u := &summaryRun{now: now, renamed: provider.UsageRenames(), remote: newRemoteMapper()}
 	// the names models' usage is counted under (SlouchyQuill507): a model's
 	// row sums its ids, each call priced by its own id first
 	u.alias = provider.UsageAlias()
@@ -65,7 +66,7 @@ func (u *summaryRun) read(read func(func(Record)), fn func(Record)) {
 		if r.Time.Before(u.from) || after(u.until, r.Time) {
 			return
 		}
-		r.renameBy(u.renamed)
+		r.classifyBy(u.renamed, u.remote, r.Computer != "")
 		if u.cleared.hides(&r) {
 			return
 		}
