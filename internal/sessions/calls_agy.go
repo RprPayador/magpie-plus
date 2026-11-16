@@ -258,7 +258,7 @@ func agyCall(st *callFile, s agyStep) (Call, bool) {
 	if err != nil {
 		return Call{}, false
 	}
-	c := Call{Agent: "agy", Time: t, Session: st.Session, Tokens: Tokens{Input: *s.Input, Output: *s.Output}}
+	c := Call{Agent: "agy", Time: t, Session: st.Session, File: st.str(st.Path), Tokens: Tokens{Input: *s.Input, Output: *s.Output}}
 	if s.CacheRead != nil {
 		c.CacheRead = *s.CacheRead
 	}

@@ -260,6 +260,7 @@ func TestUsageRequestContent(t *testing.T) {
 	}{
 		{"claude", "", "session", call, call},
 		{"Bob", "sess1", "agent", call, call},
+		{"antigravity", "nobody", "missing", call, call},
 		{"claude", "nobody", "missing", call, call},
 		{"claude", "sess1", "missing", call.Add(time.Hour), call.Add(2 * time.Hour)},
 	} {

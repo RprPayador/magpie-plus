@@ -69,7 +69,7 @@ func csvStamp(p usage.Period, day string, now time.Time) string {
 type contentJSON struct {
 	Found bool `json:"found"`
 	// Why not: "session" (the request named none), "agent" (magpie reads the session
-	// files of Claude Code, Claude Desktop and Codex only), "missing" (the files have no
+	// files of Claude Code, Claude Desktop, Codex and Antigravity only), "missing" (the files have no
 	// such call: deleted, moved, or not written yet) or "read" (the file wouldn't read)
 	Why   string `json:"why,omitempty"`
 	Model string `json:"model,omitempty"`
@@ -82,7 +82,7 @@ func requestContent(agent, session string, from, to, at time.Time) contentJSON {
 	switch {
 	case session == "":
 		out.Why = "session"
-	case agent != "claude" && agent != "claude-desktop" && agent != "codex":
+	case agent != "claude" && agent != "claude-desktop" && agent != "codex" && agent != "antigravity" && agent != "agy":
 		out.Why = "agent"
 	default:
 		c, ok := sessions.FindCall(session, from, to, at)

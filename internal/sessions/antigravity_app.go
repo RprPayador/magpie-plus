@@ -140,11 +140,14 @@ func antigravityCallFiles() []file { return antigravityFiles() }
 
 // agAppCall is one model call of a conversation.
 type agAppCall struct {
-	step     int64
-	at       time.Time
-	model    string
-	tokens   Tokens
-	response string
+	step      int64
+	at        time.Time
+	ttft      int64
+	ms        int64
+	reasoning int
+	model     string
+	tokens    Tokens
+	response  string
 }
 
 // errAgApp is a protobuf that can't be read.
@@ -212,11 +215,20 @@ func antigravityRead(path string) ([]agAppCall, error) {
 // a model's call with tokens and a time.
 func agAppStep(b []byte) (c agAppCall, gen int64, ok bool) {
 	var usage []byte
+	var first, end time.Time
 	err := pbWalk(b, func(num int, v uint64, d []byte) {
 		switch num {
 		case 1:
 			if d != nil {
 				c.at = pbTime(d)
+			}
+		case 6:
+			if d != nil {
+				first = pbTime(d)
+			}
+		case 7:
+			if d != nil {
+				end = pbTime(d)
 			}
 		case 9:
 			usage = d
@@ -231,6 +243,12 @@ func agAppStep(b []byte) (c agAppCall, gen int64, ok bool) {
 	if err != nil || usage == nil || c.at.IsZero() {
 		return c, 0, false
 	}
+	if !first.IsZero() && first.After(c.at) {
+		c.ttft = first.Sub(c.at).Milliseconds()
+	}
+	if !end.IsZero() && end.After(c.at) {
+		c.ms = end.Sub(c.at).Milliseconds()
+	}
 	if pbWalk(usage, func(num int, v uint64, d []byte) {
 		if d == nil {
 			switch num {
@@ -242,6 +260,8 @@ func agAppStep(b []byte) (c agAppCall, gen int64, ok bool) {
 				c.tokens.CacheWrite = int(v)
 			case 5:
 				c.tokens.CacheRead = int(v)
+			case 10:
+				c.reasoning = int(v)
 			}
 		} else if num == 11 {
 			c.response = string(d)
@@ -405,7 +425,8 @@ func readAntigravityCalls(f file) (*callFile, bool) {
 	}
 	for _, c := range calls {
 		st.Calls = append(st.Calls, Call{
-			Agent: "antigravity", Time: c.at, Session: st.Session, Model: c.model, Tokens: c.tokens,
+			Agent: "antigravity", Time: c.at, Session: st.Session, File: st.str(f.path), Model: c.model, Tokens: c.tokens,
+			Reasoning: c.reasoning, TTFT: c.ttft, Millis: c.ms,
 			Msg: st.str("antigravity:" + st.Session + ":" + strconv.FormatInt(c.step, 10)),
 		})
 	}

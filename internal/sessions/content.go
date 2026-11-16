@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -91,9 +93,12 @@ func ContentOf(c Call) (Content, error) {
 		return out, errNoPlace
 	}
 	var err error
-	if c.Agent == "codex" {
+	switch c.Agent {
+	case "codex":
 		err = codexContent(c, out.add)
-	} else {
+	case "antigravity", "agy":
+		err = antigravityContent(c, out.add)
+	default:
 		err = claudeContent(c, out.add)
 	}
 	return out, err
@@ -391,4 +396,108 @@ func codexOutput(raw json.RawMessage) string {
 		return o.Output
 	}
 	return string(raw)
+}
+
+// ---- Antigravity & agy
+
+func antigravityTranscriptFile(path string) string {
+	if strings.HasSuffix(path, ".jsonl") {
+		return path
+	}
+	if id, ok := strings.CutSuffix(filepath.Base(path), ".db"); ok && id != "" {
+		dataDir := filepath.Dir(filepath.Dir(path))
+		logsDir := filepath.Join(dataDir, "brain", id, ".system_generated", "logs")
+		full := filepath.Join(logsDir, "transcript_full.jsonl")
+		if _, err := os.Stat(full); err == nil {
+			return full
+		}
+		compact := filepath.Join(logsDir, "transcript.jsonl")
+		if _, err := os.Stat(compact); err == nil {
+			return compact
+		}
+		return full
+	}
+	return path
+}
+
+func antigravityStepNumber(msg string) (int, bool) {
+	i := strings.LastIndexByte(msg, ':')
+	if i < 0 || i+1 >= len(msg) {
+		return 0, false
+	}
+	n, err := strconv.Atoi(msg[i+1:])
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// antigravityContent reads the steps between the preceding model reply and this
+// step from the conversation's transcript_full.jsonl (or transcript.jsonl).
+func antigravityContent(c Call, add func(input bool, p Part) bool) error {
+	targetStep, ok := antigravityStepNumber(c.Msg)
+	if !ok {
+		return errNoPlace
+	}
+	path := antigravityTranscriptFile(c.File)
+	var order []int
+	steps := map[int]agyLine{}
+	_, err := scanAt(path, 0, nil, func(b []byte, _, _ int64) bool {
+		said := false
+		for _, k := range agySaid {
+			if bytes.Contains(b, k) {
+				said = true
+				break
+			}
+		}
+		if !said {
+			return true
+		}
+		var l agyLine
+		if json.Unmarshal(b, &l) != nil || l.Step == nil {
+			return true
+		}
+		if _, seen := steps[*l.Step]; !seen {
+			order = append(order, *l.Step)
+		}
+		steps[*l.Step] = l
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	targetIdx := -1
+	for i, step := range order {
+		if step == targetStep {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 {
+		return errNoPlace
+	}
+	startIdx := 0
+	for i := targetIdx - 1; i >= 0; i-- {
+		prev := steps[order[i]]
+		if prev.Source == "MODEL" && prev.Type == "PLANNER_RESPONSE" {
+			startIdx = i + 1
+			break
+		}
+	}
+	for i := startIdx; i < targetIdx; i++ {
+		for _, p := range agyParts(steps[order[i]]) {
+			if !add(true, p) {
+				return nil
+			}
+		}
+	}
+	for _, p := range agyParts(steps[targetStep]) {
+		if p.Role == "assistant" && p.Model == "" {
+			p.Model = c.Model
+		}
+		if !add(false, p) {
+			return nil
+		}
+	}
+	return nil
 }

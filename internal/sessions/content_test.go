@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -242,5 +243,39 @@ func TestFindCallToolLoop(t *testing.T) {
 		if !ok || c.Msg != want {
 			t.Errorf("gateway row %d shows the content of %s, want %s", i, c.Msg, want)
 		}
+	}
+}
+
+func TestContentOfAntigravity(t *testing.T) {
+	d := setupCalls(t)
+	home := filepath.Dir(d.claude)
+	const id = "2d30667e-53e9-4370-8e1f-985ba083063e"
+	logsDir := filepath.Join(home, ".gemini", "antigravity", "brain", id, ".system_generated", "logs")
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	transcript := filepath.Join(logsDir, "transcript_full.jsonl")
+	writeLines(t, transcript,
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>hello world</USER_REQUEST>"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"let me check","tool_calls":[{"name":"run_command","args":{"cmd":"ls"}}]}`,
+		`{"step_index":2,"source":"MODEL","type":"GENERIC","content":"Created At: 2026-11-16\nCompleted At: 2026-11-16\nfile.txt"}`,
+		`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"done thinking","content":"Here is the answer."}`,
+	)
+	dbFile := filepath.Join(home, ".gemini", "antigravity", "conversations", id+".db")
+	c1 := Call{Agent: "antigravity", Session: id, File: dbFile, Model: "claude-opus-4-6-thinking", Msg: "antigravity:" + id + ":1"}
+	got1, err := ContentOf(c1)
+	if err != nil {
+		t.Fatalf("step 1 ContentOf: %v", err)
+	}
+	if len(got1.Input) != 1 || got1.Input[0].Text != "hello world" || len(got1.Output) != 2 || got1.Output[0].Kind != "thinking" || got1.Output[1].Kind != "tool_use" || got1.Output[0].Model != "claude-opus-4-6-thinking" {
+		t.Fatalf("step 1 content unexpected: %+v", got1)
+	}
+	c3 := Call{Agent: "antigravity", Session: id, File: dbFile, Model: "claude-opus-4-6-thinking", Msg: "antigravity:" + id + ":3"}
+	got3, err := ContentOf(c3)
+	if err != nil {
+		t.Fatalf("step 3 ContentOf: %v", err)
+	}
+	if len(got3.Input) != 1 || got3.Input[0].Kind != "tool_result" || !strings.Contains(got3.Input[0].Text, "file.txt") || len(got3.Output) != 2 || got3.Output[1].Text != "Here is the answer." {
+		t.Fatalf("step 3 content unexpected: %+v", got3)
 	}
 }
