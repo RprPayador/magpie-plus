@@ -116,6 +116,20 @@ as" (#3897).
   page's Sessions tab (`/api/sessions`). Settings' Session terminal row
   (`data-feature="sessions"`) and Privacy's Agents' session history are its
   `settings.js`, loaded after app.js and drawn whether it is on or off.
+  Its `preferredWorkspaces` setting is a string, empty by default, containing
+  workspace paths in preference order, one per line (multiple paths can be
+  entered with a YAML literal block in `plugins.yml`). `workspaceOf` in
+  [client.js](../../internal/gui/assets/plugins/sessions/client.js) selects
+  the first configured path matching an actual `session.workspaces` member;
+  Windows drive and UNC paths compare case-insensitively with either slash.
+  The selected member's original spelling is kept; unmatched preferences
+  fall back to `cwd`. This changes only the Sessions page's grouping, not
+  the agent's files, resume command or usage totals. Details and search keep
+  all workspace memberships, and a configuration update regroups the page.
+  For example, `config: {preferredWorkspaces: 'D:\projects\photos'}` on the
+  `sessions` plugin selects that workspace only for sessions containing it.
+  See [Sessions grouping](gui-shell.md#sessions-workspace-and-source-grouping)
+  for source labels and folder actions, and `sessions-workspaces.test.cjs`.
 - **Library** (`plugins/library`, `Client: i18n.js, library.css,
   client.js`): the page that was `library.js`. Its code runs at `mount`
   only, where it wires its listeners (the dialog's backdrop and Escape,

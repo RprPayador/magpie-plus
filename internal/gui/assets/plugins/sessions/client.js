@@ -45,8 +45,8 @@ magpie.plugin("sessions", (ctx) => {
   let selecting = false;
   let othersOpen = false;     // the folders an app or the system made, unfolded
   const picked = new Set();   // ids picked to delete, of the agent shown
-  const opened = new Set();   // folders unfolded, by cwd
-  const folderBoxes = new Map(); // each folder's box as drawn, by cwd
+  const opened = new Set();   // folders unfolded, by source-qualified group key
+  const folderBoxes = new Map(); // each folder's box as drawn, by group key
   let openedFor = "";         // the agent the folders were first unfolded for
   let detail = "";            // the session opened to its details
   const talkOpen = new Set(); // conversations whose sheet was opened, by agent/id
@@ -91,7 +91,7 @@ magpie.plugin("sessions", (ctx) => {
   // of sessions, switching to the page or to another agent, a keystroke in
   // the filter and opening a session each drew every row again, 17,000
   // elements for 1,000 sessions, and scrolling stuttered). drawnIn is how
-  // many of each folder's sessions are drawn, by cwd; it starts again at a
+  // many of each folder's sessions are drawn, by group key; it starts again at a
   // page when the agent or the filter changes.
   const SM_PAGE = 100;
   const drawnIn = new Map();
@@ -128,15 +128,53 @@ magpie.plugin("sessions", (ctx) => {
     if (!home || s.agent !== "zcode") return false;
     return c === home + "/.zcode/workspace" || c.startsWith(home + "/.zcode/workspace/");
   };
-  const groupOf = (s) => zcodeDraft(s) ? DRAFTS : s.cwd || (s.gateway ? GW : "");
-  const groupName = (k) => k === GW ? t("Seen through the gateway")
-    : k === DRAFTS ? t("Draft sessions") : k ? baseName(k) : t("No folder");
+  // Preferences only select a workspace the agent actually recorded. Keep
+  // that spelling for display and actions; Windows paths compare case-insensitively.
+  const workspaceKey = (p) => {
+    const win = /^[a-z]:[\\/]|^[\\/]{2}/i.test(p);
+    const path = win ? p.replace(/\\/g, "/") : p;
+    return win ? path.toLowerCase() : path;
+  };
+  const workspaceOf = (s) => {
+    for (const preferred of (ctx.config.preferredWorkspaces || "").split(/\r?\n/).filter(Boolean)) {
+      const match = (s.workspaces || []).find((p) => workspaceKey(p) === workspaceKey(preferred));
+      if (match) return match;
+    }
+    return s.cwd || "";
+  };
+  // A WSL distro is part of the group identity, never part of its path.
+  const WSL_GROUP = "\x00wsl:";
+  const groupParts = (k) => k.startsWith(WSL_GROUP) ? JSON.parse(k.slice(WSL_GROUP.length)) : [k, ""];
+  const groupPath = (k) => groupParts(k)[0];
+  let sourceData, windowsSource;
+  const windowsHost = () => {
+    if (sourceData !== data) {
+      sourceData = data;
+      windowsSource = /^[a-z]:[\\/]|^[\\/]{2}/i.test(data?.home || data?.trashDir || "") || data?.sessions?.some((s) => s.wsl || s.sources?.length);
+    }
+    return windowsSource;
+  };
+  const sourceOf = (s) => s.sources?.length > 1 ? s.sources.map((distro) => distro ? "WSL " + distro : t("Windows")).join(" + ")
+    : s.wsl ? "WSL " + s.wsl : !s.gateway && windowsHost() ? t("Windows") : "";
+  const groupOf = (s) => {
+    const path = zcodeDraft(s) ? DRAFTS : workspaceOf(s) || (s.gateway ? GW : "");
+    if (s.sources?.length > 1) return WSL_GROUP + JSON.stringify([path, s.wsl || "", [...s.sources].sort()]);
+    return s.wsl ? WSL_GROUP + JSON.stringify([path, s.wsl]) : path;
+  };
+  const groupName = (k) => {
+    const [path, wsl, sources] = groupParts(k);
+    const name = path === GW ? t("Seen through the gateway")
+      : path === DRAFTS ? t("Draft sessions") : path ? baseName(path) : t("No folder");
+    const source = sourceOf({ wsl, sources, gateway: path === GW });
+    return source ? name + " · " + source : name;
+  };
 
   // A folder an app or the system made, not a project of the reader's: the
   // disk's root, a temp folder, or one under a hidden folder of a home
   // (~/.some-agent/…). They go under a fold of their own after the
   // projects (yetone: "/", "T" and folders named by UUIDs led the list).
   const scratch = (k) => {
+    k = groupPath(k);
     if (!k || k === GW || k === DRAFTS) return false;
     const p = k.replace(/\\/g, "/").replace(/\/+$/, "");
     return p === "" || /^[a-z]:$/i.test(p)
@@ -245,7 +283,7 @@ magpie.plugin("sessions", (ctx) => {
   const shown = () => {
     const q = query.trim().toLowerCase();
     const list = data?.sessions || [];
-    return q ? list.filter((s) => hitOf(s) || [s.title, s.cwd, s.id, ...(s.models || []).map((m) => m.model)].some((x) => (x || "").toLowerCase().includes(q))) : list;
+    return q ? list.filter((s) => hitOf(s) || [s.title, s.cwd, s.id, sourceOf(s), ...(s.workspaces || []), ...(s.models || []).map((m) => m.model)].some((x) => (x || "").toLowerCase().includes(q))) : list;
   };
 
   // searchSoon searches what was said for the filter's words, once typing
@@ -860,8 +898,8 @@ magpie.plugin("sessions", (ctx) => {
     return bar;
   }
 
-  // wholeFolder: the folder (a cwd, "" for none) when ids are every
-  // session of that one folder, so the dialog names it
+  // wholeFolder: the group key when ids are every
+  // session of that one folder and source, so the dialog names it
   function wholeFolder(ids) {
     const all = data?.sessions || [];
     const set = new Set(ids);
@@ -883,7 +921,7 @@ magpie.plugin("sessions", (ctx) => {
       openedFor = data.agent;
       opened.clear();
       drawnIn.clear();
-      const first = list.find((s) => !scratch(groupOf(s)) && groupOf(s) !== DRAFTS) || list[0];
+      const first = list.find((s) => !scratch(groupOf(s)) && groupPath(groupOf(s)) !== DRAFTS) || list[0];
       if (first) opened.add(groupOf(first));
     }
     nest(list);
@@ -891,8 +929,9 @@ magpie.plugin("sessions", (ctx) => {
     // session it is under are unfolded
     for (const id of [detail, focus?.agent === data.agent ? focus.id : ""]) {
       if (!id || !rootOf.has(id)) continue;
-      const byId = new Map(list.map((s) => [s.id, s]));
-      for (let p = byId.get(byId.get(id)?.parent_session), n = 0; p && n < MAX_DEPTH; p = byId.get(p.parent_session), n++) subsOpen.add(p.agent + "/" + p.id);
+      const byId = new Map(list.map((s) => [parentKey(s, s.id), s]));
+      const child = list.find((s) => s.id === id);
+      for (let p = child && byId.get(parentKey(child, child.parent_session)), n = 0; p && n < MAX_DEPTH; p = byId.get(parentKey(p, p.parent_session)), n++) subsOpen.add(p.agent + "/" + p.id);
     }
     const groups = new Map();
     for (const s of list) {
@@ -916,13 +955,13 @@ magpie.plugin("sessions", (ctx) => {
     // folded under them, and the folders agents made one session each
     // (DRAFTS) after the projects: they are no projects, but the reader
     // looks for the sessions in them, so not folded away either
-    const all = [...groups].filter(([k]) => !scratch(k) && k !== DRAFTS);
+    const all = [...groups].filter(([k]) => !scratch(k) && groupPath(k) !== DRAFTS);
     const rest = [...groups].filter(([k]) => scratch(k));
-    const temp = groups.get(DRAFTS);
-    if (all.length || temp) {
+    const temp = [...groups].filter(([k]) => groupPath(k) === DRAFTS);
+    if (all.length || temp.length) {
       const box = el("div", "list sm-folders");
       if (all.length) folderList(box, all, FOLDERS, q);
-      if (temp) box.append(folder(DRAFTS, temp, q));
+      for (const [key, items] of temp) box.append(folder(key, items, q));
       tree.append(box);
     }
     if (rest.length) tree.append(othersBox(rest, q));
@@ -965,17 +1004,18 @@ magpie.plugin("sessions", (ctx) => {
   // nest finds the sessions shown that are under another one shown: a
   // Codex thread, or a Claude branch, whose parent_session is, by a chain
   // with no loop in it
+  const parentKey = (s, id) => JSON.stringify([s.agent, s.wsl || "", id]);
   function nest(list) {
-    const byId = new Map(list.map((s) => [s.id, s]));
+    const byId = new Map(list.map((s) => [parentKey(s, s.id), s]));
     kidsOf = new Map();
     rootOf = new Map();
     for (const s of list) {
-      let p = byId.get(s.parent_session), root = null;
+      let p = byId.get(parentKey(s, s.parent_session)), root = null;
       const seen = new Set([s.id]);
       while (p && !seen.has(p.id) && seen.size <= MAX_DEPTH) {
         seen.add(p.id);
         root = p;
-        p = byId.get(p.parent_session);
+        p = byId.get(parentKey(p, p.parent_session));
       }
       // a loop, or a chain deeper than is drawn, leaves it on top
       if (!root || p) continue;
@@ -1043,7 +1083,8 @@ magpie.plugin("sessions", (ctx) => {
     const fold = el("button", "fold");
     fold.type = "button";
     fold.setAttribute("aria-expanded", String(open));
-    const path = cwd === GW || cwd === DRAFTS ? "" : cwd;
+    const folderPath = groupPath(cwd);
+    const path = folderPath === GW || folderPath === DRAFTS ? "" : folderPath;
     const line = el("span", "sm-fline");
     line.append(el("span", "name", groupName(cwd)));
     const where = path ? whereOf(path) : "";
@@ -1063,9 +1104,9 @@ magpie.plugin("sessions", (ctx) => {
     r.append(fold, when);
     const acts = [];
     const allInFolder = (data.sessions || []).filter((s) => groupOf(s) === cwd);
-    if (data.agent === "claude" && path && allInFolder.every((s) => !s.read_only && !s.gateway)
+    if (data.agent === "claude" && path && allInFolder.every((s) => !s.read_only && !s.gateway && s.cwd === path && !(s.sources?.length > 1))
       && new Set(allInFolder.map((s) => s.wsl || "")).size === 1) {
-      acts.push({ name: "Relocate project", icon: MOVE, run: () => askRelocate(cwd, allInFolder[0].wsl || "") });
+      acts.push({ name: "Relocate project", icon: MOVE, run: () => askRelocate(path, allInFolder[0].wsl || "") });
     }
     if (current()?.deletable && writable.length) {
       acts.push({ name: "Delete all sessions", icon: TRASH, sep: acts.length > 0, run: () => askDelete(writable.map((s) => s.id), wholeFolder(writable.map((s) => s.id))) });
@@ -1172,7 +1213,8 @@ magpie.plugin("sessions", (ctx) => {
       s.gateway ? (s.size ? t("{size} recorded", { size: fmtBytes(s.size) }) : "") : fmtBytes(s.size),
       s.title === s.id ? "" : s.id.slice(0, 8)].filter(Boolean).join(" · "));
     if (s.via?.length) sub.title = s.via.map(viaText).join("\n");
-    if (s.wsl) sub.prepend(wslBadge(s), " ");
+    if (s.wsl && !(s.sources?.length > 1)) sub.prepend(wslBadge(s), " ");
+    else if (sourceOf(s)) sub.prepend(el("span", "badge sm-source", sourceOf(s)), " ");
     if (otherProvider(s)) {
       const p = el("span", "sm-prov", s.provider);
       p.title = t("Made with {from}: Codex's history lists only {to}'s sessions now", { from: s.provider, to: s.uses_provider });
@@ -1362,6 +1404,7 @@ magpie.plugin("sessions", (ctx) => {
     line(t("Time"), stamp(s.start || s.last) + " – " + stamp(s.last));
     if (s.wsl) line("WSL", s.wsl);
     if (s.cwd) line(t("Folder"), s.cwd);
+    if (s.workspaces?.length) line(t("Workspaces"), el("span", "v sm-workspaces", s.workspaces.join("\n")));
     line(t("Session ID"), s.id, copyBtn(s.id, t("Session id")));
     if (s.resume) line(t("Resume"), el("code", "", s.resume), copyBtn(s.resume, t("Resume command")));
     for (const c of s.carry || []) {
@@ -1682,7 +1725,7 @@ magpie.plugin("sessions", (ctx) => {
   }
 
   // askDelete asks in magpie's dialog before the sessions go to its trash;
-  // folder (a cwd, "" for none) when they are every session of one folder
+  // folder is a group key when they are every session of one folder and source
   function askDelete(ids, folder) {
     const byID = new Map((data?.sessions || []).map((s) => [s.id, s]));
     const list = ids.map((id) => byID.get(id)).filter(Boolean);
@@ -1699,7 +1742,8 @@ magpie.plugin("sessions", (ctx) => {
       : folders ? t("Delete all {n} sessions in {k} folders?", { n: list.length, k: folders })
       : t("Delete {n} sessions?", { n: list.length })));
     ed.append(h);
-    if (folder && folder !== GW && folder !== DRAFTS) ed.append(el("p", "sub sm-ask-path", folder));
+    const path = folder === undefined ? "" : groupPath(folder);
+    if (path && path !== GW && path !== DRAFTS) ed.append(el("p", "sub sm-ask-path", path));
     const names = el("ul", "sm-ask-list");
     for (const s of list.slice(0, 5)) names.append(el("li", "", s.title || s.id));
     if (list.length > 5) names.append(el("li", "more", t("+{n} more", { n: list.length - 5 })));
@@ -2008,6 +2052,11 @@ magpie.plugin("sessions", (ctx) => {
   }
   document.addEventListener("visibilitychange", speedsOn);
 
+  ctx.onConfig(() => {
+    openedFor = "";
+    drawnIn.clear();
+    if (page && view === "sessions") redrawList();
+  });
   ctx.slots.add("page", {
     key: "sessions",
     title: "Sessions",

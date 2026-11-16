@@ -995,6 +995,27 @@ have an `insiders-` prefix in magpie, leaving stable ids unchanged and
 keeping equal UUIDs in the two stores from sharing a session or call id.
 The files themselves are not renamed. Sessions stay read-only with no
 terminal resume command; encrypted conversation text is not read.
+The summary reader retains all valid local workspace URIs as `workspaces`,
+while `cwd` remains the first local folder for existing resume semantics.
+When present, `parent_conversation_id` becomes `parent_session` and marks the
+row `role: "subagent"`; an otherwise unnamed child uses `agent_name` as its
+title. Insiders parent ids receive the same prefix as their session ids.
+These columns are optional for older summary databases. A metadata-only
+change invalidates the summary revision, including workspace or parent
+changes. Each conversation's database still contributes its own calls once;
+parent-child nesting is display metadata, not an additional usage rollup.
+The Sessions plugin can prefer a configured member of `workspaces` for
+folder grouping without rewriting the source database or the resume folder;
+see [Plugin runtime](plugin-runtime.md).
+A native session with copies in multiple environments exposes `sources`,
+with an empty string for this computer and a distro name for WSL. This field
+is omitted for a single origin; the existing `wsl` field continues to name
+the primary copy. It discloses merged Windows/WSL copies without changing
+native session ids, resume commands, management lookups or usage accounting.
+It does not make same-id copies independently addressable sessions.
+Verification: `TestAntigravityWorkspaceChildren`, `TestAgyOptionalSummaryColumns`,
+`TestAgyRowOnlyChildIdentity` and `TestWSLCopiedSessionSources` cover the
+metadata contracts and legacy summary schemas.
 Verification: `TestAntigravityInsidersSessions` covers Insiders alone,
 both stores with the same UUID, per-model tokens, call ids, summary refresh
 and turning the existing reading choice off, using #2190's real step bytes.

@@ -227,7 +227,7 @@ func TestBuiltinConfig(t *testing.T) {
 	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/boot.js", nil))
-	if !strings.Contains(rec.Body.String(), `"pluginConfig":{"gateway":{"callsPage":50}}`) {
+	if !strings.Contains(rec.Body.String(), `"pluginConfig":{"gateway":{"callsPage":50},"sessions":{"preferredWorkspaces":""}}`) {
 		t.Fatalf("boot.js: %s", rec.Body)
 	}
 }

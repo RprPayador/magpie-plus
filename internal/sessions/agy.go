@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,6 +55,9 @@ var AgyStart func() string
 // agySummary is what conversation_summaries.db says of a conversation.
 type agySummary struct {
 	Title, Preview, Cwd string
+	// Workspaces keeps every local folder; Cwd remains the first for resume.
+	Workspaces                   []string
+	Parent, AgentName, ProjectID string
 	// Last is last_modified_time: the time of a conversation that has
 	// no transcript to read it from
 	Last time.Time
@@ -115,16 +119,30 @@ func readAgySummaries(path, goos string) (map[string]agySummary, bool) {
 	return agyRowsOn(db, goos)
 }
 
-// agyRows reads the rows; a database made before preview was a column is
-// read without it.
+// agyRows reads the rows, including metadata columns only when this version
+// of Antigravity has them. A failed schema read keeps the previous snapshot.
 func agyRows(db *sql.DB) (map[string]agySummary, bool) { return agyRowsOn(db, runtime.GOOS) }
 
 // agyRowsOn is agyRows with the folders read as goos names them.
 func agyRowsOn(db *sql.DB, goos string) (map[string]agySummary, bool) {
-	rows, err := db.Query("SELECT conversation_id, title, preview, workspace_uris, last_modified_time FROM conversation_summaries")
+	schema, err := db.Query("SELECT * FROM conversation_summaries LIMIT 0")
 	if err != nil {
-		rows, err = db.Query("SELECT conversation_id, title, '', workspace_uris, last_modified_time FROM conversation_summaries")
+		return nil, false
 	}
+	columns, err := schema.Columns()
+	schema.Close()
+	if err != nil {
+		return nil, false
+	}
+	optional := func(name string) string {
+		if slices.Contains(columns, name) {
+			return name
+		}
+		return "''"
+	}
+	rows, err := db.Query("SELECT conversation_id, title, " + optional("preview") +
+		", workspace_uris, last_modified_time, " + optional("parent_conversation_id") +
+		", " + optional("agent_name") + ", " + optional("project_id") + " FROM conversation_summaries")
 	if err != nil {
 		return nil, false
 	}
@@ -132,17 +150,21 @@ func agyRowsOn(db *sql.DB, goos string) (map[string]agySummary, bool) {
 	out := map[string]agySummary{}
 	for rows.Next() {
 		var id string
-		var t, p, ws sql.NullString
+		var t, p, ws, parent, agent, project sql.NullString
 		var last any
-		if rows.Scan(&id, &t, &p, &ws, &last) != nil || id == "" {
+		if rows.Scan(&id, &t, &p, &ws, &last, &parent, &agent, &project) != nil || id == "" {
 			continue
 		}
 		var uris []string
 		json.Unmarshal([]byte(ws.String), &uris)
-		s := agySummary{Title: t.String, Preview: p.String, Last: agyTime(last)}
+		s := agySummary{Title: t.String, Preview: p.String, Last: agyTime(last),
+			Parent: parent.String, AgentName: agent.String, ProjectID: project.String}
 		for _, u := range uris {
-			if s.Cwd = agyFolder(u, goos); s.Cwd != "" {
-				break
+			if folder := agyFolder(u, goos); folder != "" && !slices.Contains(s.Workspaces, folder) {
+				s.Workspaces = append(s.Workspaces, folder)
+				if s.Cwd == "" {
+					s.Cwd = folder
+				}
 			}
 		}
 		out[id] = s
@@ -268,7 +290,9 @@ func agyFilesIn(dir, goos string) []file {
 }
 
 func agyRev(r agySummary) string {
-	return r.Title + "\x00" + r.Preview + "\x00" + r.Cwd + "\x00" + r.Last.UTC().Format(time.RFC3339Nano)
+	// JSON preserves field boundaries even when a title contains a separator.
+	b, _ := json.Marshal(r)
+	return string(b)
 }
 
 // agyRowOnly says the file is a conversation's own database, listed from

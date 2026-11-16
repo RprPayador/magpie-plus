@@ -121,10 +121,13 @@ type Session struct {
 	ReadOnly bool `json:"read_only,omitempty"`
 	// Gateway: seen only through magpie's gateway, with no file of the
 	// agent's on this computer (external.go)
-	Gateway       bool          `json:"gateway,omitempty"`
-	Agent         string        `json:"agent"` // magpie agent id: claude, codex, opencode, pi, omp, zcode, dsh, cline, qoder, qoder-cn, grok, workbuddy, workbuddy-ai, codebuddy, droid, cursor, hermes, alma, openmausbot, kimi, agy
-	ID            string        `json:"id"`
-	Cwd           string        `json:"cwd"`
+	Gateway    bool     `json:"gateway,omitempty"`
+	Agent      string   `json:"agent"` // magpie agent id: claude, codex, opencode, pi, omp, zcode, dsh, cline, qoder, qoder-cn, grok, workbuddy, workbuddy-ai, codebuddy, droid, cursor, hermes, alma, openmausbot, kimi, agy
+	ID         string   `json:"id"`
+	Cwd        string   `json:"cwd"`
+	// Workspaces are the local folders recorded by a multi-workspace agent.
+	// They do not replace Cwd, the folder used to resume the conversation.
+	Workspaces []string `json:"workspaces,omitempty"`
 	Title         string        `json:"title"` // the name it was given, else the agent's own title, else the first prompt
 	Nickname      string        `json:"nickname,omitempty"`
 	Start         time.Time     `json:"start"`
@@ -155,6 +158,10 @@ type Session struct {
 	// WSL is the WSL distro the session ran in, its files read through
 	// \\wsl.localhost (see wsl.go); "" for this computer's own
 	WSL string `json:"wsl,omitempty"`
+	// Sources lists origins when copies with the same native id were grouped.
+	// An empty entry means this computer; other entries are WSL distro names.
+	// WSL remains the origin of Path and the session's native actions.
+	Sources []string `json:"sources,omitempty"`
 	// Convs are the ids magpie's gateway keys the session's requests by
 	// when they carry no session id of their own (dshConvs)
 	Convs []string `json:"-"`
@@ -1483,7 +1490,9 @@ const cacheVersion = 29
 // database names (agyStepModels), not "agy".
 // pi 1, raft 1, cindy 1: a pi-subagents tool result's model work is its
 // subagents', counted from their own files (piSubagentsRead).
-var parseVersions = map[string]int{"codex": 3, "zcode": 1, "dsh": 3, "antigravity": 2, "agy": 1, "pi": 1, "raft": 1, "cindy": 1}
+// antigravity 3, agy 2: summary revisions include every workspace and the
+// parent and agent identity of child conversations.
+var parseVersions = map[string]int{"codex": 3, "zcode": 1, "dsh": 3, "antigravity": 3, "agy": 2, "pi": 1, "raft": 1, "cindy": 1}
 
 type cacheFile struct {
 	Version int    `json:"version"`
@@ -2197,10 +2206,17 @@ func assembleListed(fs []file, price func(string) *catalog.Price, codexTitle fun
 	s := Session{Agent: fs[0].agent, Path: fs[0].path, Models: []Model{}, WSL: fs[0].m().wsl}
 	for _, f := range fs {
 		s.ReadOnly = s.ReadOnly || f.readOnly
+		if origin := f.m().wsl; origin != s.WSL && !slices.Contains(s.Sources, origin) {
+			if len(s.Sources) == 0 {
+				s.Sources = append(s.Sources, s.WSL)
+			}
+			s.Sources = append(s.Sources, origin)
+		}
 	}
+	slices.Sort(s.Sources)
 	s.ID = sessionID(fs)
 	s.Subs = subIDs(fs, s.ID)
-	var custom, named, first string
+	var custom, named, first, agentName string
 	models := map[string]*Model{}
 	for _, f := range fs {
 		st := cache[f.path]
@@ -2208,6 +2224,19 @@ func assembleListed(fs []file, price func(string) *catalog.Price, codexTitle fun
 			continue
 		}
 		if f.main {
+			if r := f.m().agy; r != nil {
+				s.Workspaces = slices.Clone(r.Workspaces)
+				if r.Parent != "" && safeID.MatchString(r.Parent) {
+					parent := r.Parent
+					if strings.HasPrefix(f.key, "antigravity:insiders-") {
+						parent = "insiders-" + parent
+					}
+					if parent != s.ID {
+						s.Role, s.ParentSession = "subagent", parent
+						agentName = title(r.AgentName)
+					}
+				}
+			}
 			if s.Cwd == "" {
 				s.Cwd = st.Cwd
 			}
@@ -2261,7 +2290,7 @@ func assembleListed(fs []file, price func(string) *catalog.Price, codexTitle fun
 	if s.Agent == "claude-desktop" && s.WSL == "" {
 		custom = cmp.Or(DesktopTitles([]string{s.ID})[s.ID], custom)
 	}
-	s.Title = cmp.Or(custom, named, s.Title, first)
+	s.Title = cmp.Or(custom, named, s.Title, first, agentName)
 	// in the models' order: summed in the map's, the cost came out a last
 	// digit apart from read to read, and the session's row read as changed
 	for _, name := range slices.Sorted(maps.Keys(models)) {

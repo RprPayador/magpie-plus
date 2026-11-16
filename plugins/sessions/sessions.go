@@ -9,6 +9,10 @@ import (
 	"github.com/yetone/magpie/internal/settings"
 )
 
+type Settings struct {
+	PreferredWorkspaces string `json:"preferredWorkspaces" title:"Preferred workspaces" description:"Workspace paths in preference order, one per line. Use the first path recorded by the session; otherwise keep its original folder."`
+}
+
 func init() {
 	pluginrt.Register(pluginrt.Manifest{
 		ID: "sessions", API: "^1", Requires: []string{"window"},
@@ -24,7 +28,8 @@ func init() {
 			}
 			return 0, nil
 		},
-		Parts:  []pluginrt.Part{{Slot: "nav.page", Key: "sessions"}},
-		Client: []string{"i18n.js", "sessions.css", "client.js"},
+		Settings: Settings{},
+		Parts:    []pluginrt.Part{{Slot: "nav.page", Key: "sessions"}},
+		Client:   []string{"i18n.js", "sessions.css", "client.js"},
 	})
 }

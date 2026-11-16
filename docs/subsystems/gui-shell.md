@@ -1479,3 +1479,36 @@ saves, narrow layouts and all five languages in Chromium and WebKit.
 
 - The Gateway page's card opens DeepSeek's chat page (Chat page, `gw-chat` in `plugins/gateway/client.js`) at the gateway's address, or `MAGPIE_PUBLIC_URL`'s on a page other machines open, through `/api/open`, while the gateway runs and isn't paused. It sits with Restart gateway in one `.gw-acts`, so a narrow card wraps the two together. See [gateway routing](gateway-routing.md#deepseeks-chat-page) and `gateway-chat-page.test.cjs`.
 - A gateway port another program holds names that program (pluoki on X). `gateway.NoteHeld` reads the holder with `proc.PortHolder` (lsof on the Mac, /proc on Linux, Get-NetTCPConnection on Windows) and, when the daemon is root's and unreadable, falls back to `tailscale serve status --json` for the port. Tailscale's line carries `tailscale serve --https=<other> http://127.0.0.1:<port>`. The sentence (`PortHeld.Sentence`) goes to the `magpie serve` standby line and bind error, the app's log, `gatewayHeld` in `/api/state` (Gateway page) and Start's `taken` answer. A holder that can't be read says nothing, and the old wording stands. Nothing is killed or touched. See `TestWhoHolds`, `TestListenErrorNamesTheHolder`, `TestPortHolderNamesTheProgram` and `gateway-port-holder.test.cjs`.
+
+### Sessions workspace and source grouping
+
+The Sessions plugin groups each session once, using its preferred recorded
+workspace when configured (see [plugin settings](plugin-runtime.md)), otherwise
+its original `cwd`. All recorded workspaces remain visible in details and
+searchable; usage totals are not duplicated. Generic `parent_session` nesting
+only attaches a child to a parent from the same agent and WSL source.
+
+Group identity includes `wsl`, so Windows and distinct WSL distributions with
+the same folder name have separate groups, each naming its source. Session rows
+also carry source badges, and search matches those source names. Windows is
+identified from server paths or WSL discovery, not the browser's operating
+system. Gateway-only rows do not acquire a guessed Windows label. A copied
+native session ID already merged across origins stays one row; its optional
+`sources` list names every origin (`""` is Windows, other entries are WSL
+distribution names), displayed together, such as `Windows + WSL Ubuntu`.
+This does not split copied histories or change the native ID used by existing
+management APIs.
+
+Source-qualified group keys are internal identities. Folder titles and deletion
+confirmation paths remain actual paths; Claude relocation receives the original
+path and WSL distribution separately. Relocation is not offered for a group
+whose preferred workspace differs from the original `cwd`, or whose merged
+session represents multiple origins. Resume commands and session details keep
+the original `cwd` supplied by the agent.
+
+`sessions-workspaces.test.cjs` covers preference priority, exact membership,
+Windows slash/case matching, default fallback, secondary workspace search,
+subagent nesting, source badges, equal-path Windows/WSL groups and relocation
+payloads in English and Chinese on Chromium and WebKit. The neighboring
+`sessions-wsl-delete.test.cjs` verifies deletion still targets only the selected
+source's distinct session ID.
