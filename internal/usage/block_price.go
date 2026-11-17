@@ -278,39 +278,40 @@ func (b *blockPricer) priceBlock(packed *rowChunk) (*rowChunk, *[]packedRow) {
 	}
 	names := map[[6]uint32]ids{}
 	agents := map[uint32][2]uint32{}
-	shapes := map[[3]uint32]ids{}
+	shapes := map[[4]uint32]ids{}
 	// the provider each shape names, as it is now: one an id was given
 	// away from since has its calls told by when each was made, so its
 	// rows take the shape per provider they go to (Renames.Timed)
 	type renamedTo struct {
 		to, own uint32 // shown under, and priced as (Renames.Both)
+		model   uint32 // normalized model shown under
 		timed   bool
 	}
 	type provKey struct {
-		raw, model, source uint32
+		raw, model, served, upstream, source uint32
 	}
 	provs := map[provKey]renamedTo{}
 	for i := range c.Rows {
 		p := &c.Rows[i]
 		sh := c.Shapes[p.Shape]
-		pk := provKey{sh[1], sh[5], sh[16]}
+		pk := provKey{sh[1], sh[5], sh[7], sh[26], sh[16]}
 		to, ok := provs[pk]
 		if !ok {
 			id := c.Strings[pk.raw]
 			to = renamedTo{timed: b.renames.Timed(id)}
 			if !to.timed {
 				shown, own := b.renames.Both(id, p.Time())
-				shown = b.remote.classify(shown, c.Strings[pk.model], c.Strings[pk.source], c.Computer != "")
-				to.to, to.own = intern(shown, pk.raw), intern(own, pk.raw)
+				shown, normModel := b.remote.classify(shown, c.Strings[pk.model], c.Strings[pk.served], c.Strings[pk.upstream], c.Strings[pk.source], c.Computer != "")
+				to.to, to.own, to.model = intern(shown, pk.raw), intern(own, pk.raw), intern(normModel, pk.model)
 			}
 			provs[pk] = to
 		}
 		if to.timed {
 			shown, own := b.renames.Both(c.Strings[pk.raw], p.Time())
-			shown = b.remote.classify(shown, c.Strings[pk.model], c.Strings[pk.source], c.Computer != "")
-			to.to, to.own = intern(shown, pk.raw), intern(own, pk.raw)
+			shown, normModel := b.remote.classify(shown, c.Strings[pk.model], c.Strings[pk.served], c.Strings[pk.upstream], c.Strings[pk.source], c.Computer != "")
+			to.to, to.own, to.model = intern(shown, pk.raw), intern(own, pk.raw), intern(normModel, pk.model)
 		}
-		sk := [3]uint32{p.Shape, to.to, to.own}
+		sk := [4]uint32{p.Shape, to.to, to.own, to.model}
 		got, ok := shapes[sk]
 		if !ok {
 			t := c.Shapes[p.Shape]
@@ -327,7 +328,7 @@ func (b *blockPricer) priceBlock(packed *rowChunk) (*rowChunk, *[]packedRow) {
 				agent = [2]uint32{intern(a, t[0]), intern(client, t[rowClient])}
 				agents[t[0]] = agent
 			}
-			t[0], t[1], t[rowClient] = agent[0], named.id, agent[1]
+			t[0], t[1], t[5], t[rowClient] = agent[0], named.id, to.model, agent[1]
 			got = ids{c.shape(t), named.flags, named.price, named.windows}
 			shapes[sk] = got
 		}

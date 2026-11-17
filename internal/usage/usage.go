@@ -291,9 +291,8 @@ type Record struct {
 	// export with bodies on, #538) and never written to usage.jsonl.
 	BodyIn  string `json:"-"`
 	BodyOut string `json:"-"`
-	// pricedAs is the provider the call is priced as when it is shown
-	// under another: a deleted provider's merged into one on the Usage
-	// page, which costs what it did (provider.Renames.Both). Never kept.
+	// pricedAs is the provider (and "\x00"+model when remote-magpie strips a
+	// prefix) the call is priced as when shown under another. Never kept.
 	pricedAs string
 }
 
@@ -325,54 +324,63 @@ type remoteMapper struct {
 }
 
 func newRemoteMapper() remoteMapper {
-	m := remoteMapper{remoteIDs: map[string]bool{provider.RemoteMagpiePreset: true}}
-	for _, p := range provider.All() {
-		if p.IsRemoteMagpie() || p.ID == provider.RemoteMagpiePreset {
-			m.remoteIDs[p.ID] = true
-			if m.defaultID == "" || p.ID == provider.RemoteMagpiePreset {
-				m.defaultID = p.ID
-			}
-		}
-	}
-	return m
+	ids, def := provider.RemoteMagpieIDs()
+	return remoteMapper{remoteIDs: ids, defaultID: def}
 }
 
-func (m remoteMapper) classify(prov, model, source string, isShared bool) string {
+func (m remoteMapper) classify(prov, model, served, upstream, source string, isShared bool) (string, string) {
 	if source == SourceProbe || source == "log" || prov == "" || prov == UnknownProvider || strings.Contains(prov, ":") {
-		return prov
-	}
-	if !isShared {
-		if m.remoteIDs[prov] {
-			if sub, _, ok := strings.Cut(model, "/"); ok && sub != "" {
-				return prov + ":" + sub
-			}
-		}
-		return prov
-	}
-	if m.defaultID != "" {
-		if !m.remoteIDs[prov] && !strings.Contains(prov, "/") {
-			return m.defaultID + ":" + prov
-		}
-		if m.remoteIDs[prov] {
-			if sub, _, ok := strings.Cut(model, "/"); ok && sub != "" {
-				return prov + ":" + sub
-			}
-		}
-		return prov
+		return prov, model
 	}
 	if m.remoteIDs[prov] {
-		if sub, _, ok := strings.Cut(model, "/"); ok && sub != "" {
-			return sub
+		up := strings.TrimSpace(upstream)
+		if strings.Contains(up, "/") || up == prov {
+			up = ""
 		}
+		if sub, rest, ok := strings.Cut(model, "/"); ok && sub != "" && rest != "" {
+			normModel := rest
+			targetSub := sub
+			if sub == "auto" {
+				if up != "" {
+					targetSub = up
+				}
+			} else if sub == "group" {
+				if up != "" {
+					targetSub = up
+				}
+				if s := bareModel(strings.TrimSpace(served)); s != "" {
+					normModel = s
+				} else {
+					normModel = model
+				}
+			}
+			if !isShared || m.defaultID != "" {
+				return prov + ":" + targetSub, normModel
+			}
+			return targetSub, normModel
+		}
+		if up != "" {
+			if !isShared || m.defaultID != "" {
+				return prov + ":" + up, model
+			}
+			return up, model
+		}
+		return prov, model
 	}
-	return prov
+	if isShared && m.defaultID != "" && !strings.Contains(prov, "/") {
+		return m.defaultID + ":" + prov, model
+	}
+	return prov, model
 }
 
 func (r *Record) classifyBy(rn provider.Renames, rm remoteMapper, isShared bool) {
 	shown, own := rn.Both(r.Provider, r.Time)
-	classified := rm.classify(shown, r.Model, r.Source, isShared || r.Computer != "")
-	r.Provider, r.pricedAs = classified, ""
-	if own != classified {
+	origModel := r.Model
+	classified, normModel := rm.classify(shown, r.Model, r.Served, r.Upstream, r.Source, isShared || r.Computer != "")
+	r.Provider, r.Model, r.pricedAs = classified, normModel, ""
+	if origModel != normModel {
+		r.pricedAs = own + "\x00" + origModel
+	} else if own != classified {
 		r.pricedAs = own
 	}
 }
@@ -381,9 +389,21 @@ func (r *Record) classifyBy(rn provider.Renames, rm remoteMapper, isShared bool)
 // under after a merge (renameBy).
 func (r Record) priceID() string {
 	if r.pricedAs != "" {
+		if p, _, ok := strings.Cut(r.pricedAs, "\x00"); ok {
+			return p
+		}
 		return r.pricedAs
 	}
 	return r.Provider
+}
+
+// modelID is the model id r was called and priced under before remote-magpie
+// prefix stripping.
+func (r Record) modelID() string {
+	if _, m, ok := strings.Cut(r.pricedAs, "\x00"); ok {
+		return m
+	}
+	return r.Model
 }
 
 // Path is the log file: ~/.config/magpie/usage.jsonl (XDG-aware).
@@ -1279,11 +1299,13 @@ type viaAcc struct {
 // countVias counts blocks' calls into own, a session's counts begun from
 // a copy of base's: base is never written.
 func countVias(blocks []*rowChunk, since time.Time, renames provider.Renames, base, own map[string]viaAcc, keep keptStrings) {
+	rm := newRemoteMapper()
 	visitBlocks(blocks, since, func(r Record) {
 		if r.IsRejected() || r.IsReported() || r.Session == "" || r.Model == "" {
 			return
 		}
-		r.Provider, r.Model, r.Effort = keep.of(renames.Of(r.Provider, r.Time)), keep.of(r.Model), keep.of(r.Effort)
+		r.classifyBy(renames, rm, r.Computer != "" && r.Device == "")
+		r.Provider, r.Model, r.Effort = keep.of(r.Provider), keep.of(r.Model), keep.of(r.Effort)
 		k := ReportedAs(r.Agent) + "|" + r.Session
 		a, seen := own[k]
 		if !seen {

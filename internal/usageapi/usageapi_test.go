@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/testenv"
 	"github.com/yetone/magpie/internal/usage"
@@ -215,11 +216,19 @@ func TestRemoteMagpieProviderClassification(t *testing.T) {
 		if err := provider.Save(provider.Provider{ID: "remote-magpie", Name: "Remote magpie", Preset: provider.RemoteMagpiePreset, Key: "k", Chat: "http://20.48.24.132:7863/v1"}); err != nil {
 			t.Fatal(err)
 		}
+		if err := catalog.SaveLive("remote-magpie", "http://20.48.24.132:7863/v1", []catalog.Model{
+			{ID: "auto/deepseek-v4.1-flash", Price: &catalog.Price{Input: 1.0, Output: 2.0}},
+		}); err != nil {
+			t.Fatal(err)
+		}
 		now := time.Now().UTC().Truncate(time.Second)
-		usage.Append(usage.Record{Time: now.Add(-2 * time.Minute), Agent: "Leo", Provider: "remote-magpie", Host: "20.48.24.132:7863", Model: "antigravity-proxy/gemini-3.8-flash-high", Input: 100, Output: 20, Status: 200})
-		usage.Append(usage.Record{Time: now.Add(-time.Minute), Agent: "codex", Provider: "remote-magpie", Host: "20.48.24.132:7863", Model: "workbuddy/kimi-k3.1-pro", Input: 50, Output: 10, Status: 200})
+		usage.Append(usage.Record{Time: now.Add(-3 * time.Minute), Agent: "Leo", Provider: "remote-magpie", Host: "20.48.24.132:7863", Model: "antigravity-proxy/gemini-3.8-flash-high", Input: 100, Output: 20, Status: 200})
+		usage.Append(usage.Record{Time: now.Add(-2 * time.Minute), Agent: "codex", Provider: "remote-magpie", Host: "20.48.24.132:7863", Model: "workbuddy/kimi-k3.1-pro", Input: 50, Output: 10, Status: 200})
+		usage.Append(usage.Record{Time: now.Add(-90 * time.Second), Agent: "pi", Provider: "remote-magpie", Host: "20.48.24.132:7863", Model: "auto/deepseek-v4.1-flash", Served: "deepseek-v4.1-flash", Input: 1000, Output: 500, TTFT: 200, Flow: 500, Millis: 700, Status: 200})
+		usage.Append(usage.Record{Time: now.Add(-45 * time.Second), Agent: "claude", Provider: "remote-magpie", Host: "20.48.24.132:7863", Model: "auto/deepseek-v4.1-flash", Served: "deepseek-v4.1-flash", Upstream: "workbuddy", Input: 1000, Output: 500, TTFT: 180, Flow: 450, Millis: 630, Status: 200})
 		writeSharedDay(t, "41458785fd8002ae", "my-vps", now.Format(time.DateOnly), []usage.Record{
 			{Time: now, Agent: "Alex", Provider: "antigravity-proxy", Host: "127.0.0.1:8318", Model: "gemini-3.8-flash-high", Input: 80, Output: 15, Status: 200},
+			{Time: now.Add(-10 * time.Second), Agent: "Operit", Provider: "workbuddy", Host: "copilot.tencent.com", Model: "deepseek-v4.1-flash", Served: "deepseek-v4.1-flash", Input: 2000, Output: 600, TTFT: 150, Flow: 400, Millis: 550, Status: 200},
 		})
 
 		l := LedgerPage(usage.All, usage.Filter{}, 0, 50)
@@ -227,18 +236,47 @@ func TestRemoteMagpieProviderClassification(t *testing.T) {
 		for _, r := range l.Rows {
 			byAgent[r.Agent] = r
 		}
-		if byAgent["Leo"].Provider != "remote-magpie:antigravity-proxy" || byAgent["Leo"].ProviderName != "remote-magpie/antigravity-proxy" {
+		if byAgent["Leo"].Provider != "remote-magpie:antigravity-proxy" || byAgent["Leo"].ProviderName != "remote-magpie/antigravity-proxy" || byAgent["Leo"].Model != "gemini-3.8-flash-high" {
 			t.Fatalf("Leo = %+v", byAgent["Leo"])
 		}
-		if byAgent["Alex"].Provider != "remote-magpie:antigravity-proxy" || byAgent["Alex"].ProviderName != "remote-magpie/antigravity-proxy" {
+		if byAgent["Alex"].Provider != "remote-magpie:antigravity-proxy" || byAgent["Alex"].ProviderName != "remote-magpie/antigravity-proxy" || byAgent["Alex"].Model != "gemini-3.8-flash-high" {
 			t.Fatalf("Alex = %+v", byAgent["Alex"])
 		}
-		if byAgent["codex"].Provider != "remote-magpie:workbuddy" || byAgent["codex"].ProviderName != "remote-magpie/workbuddy" {
+		if byAgent["codex"].Provider != "remote-magpie:workbuddy" || byAgent["codex"].ProviderName != "remote-magpie/workbuddy" || byAgent["codex"].Model != "kimi-k3.1-pro" {
 			t.Fatalf("codex = %+v", byAgent["codex"])
+		}
+		if byAgent["pi"].Model != "deepseek-v4.1-flash" || !byAgent["pi"].Priced || byAgent["pi"].Cost <= 0 {
+			t.Fatalf("pi auto/deepseek-v4.1-flash = %+v", byAgent["pi"])
+		}
+		if byAgent["claude"].Provider != "remote-magpie:workbuddy" || byAgent["claude"].Model != "deepseek-v4.1-flash" {
+			t.Fatalf("claude upstream-classified auto/deepseek-v4.1-flash = %+v", byAgent["claude"])
+		}
+		byModel := map[string]Share{}
+		for _, s := range l.By["model"] {
+			byModel[s.ID] = s
+		}
+		if _, split := byModel["auto/deepseek-v4.1-flash"]; split {
+			t.Fatalf("auto/deepseek-v4.1-flash stayed split in By[model]: %+v", l.By["model"])
+		}
+		if ds := byModel["deepseek-v4.1-flash"]; ds.Calls != 3 || ds.Input != 4000 {
+			t.Fatalf("deepseek-v4.1-flash share = %+v, want 3 unified calls", ds)
+		}
+		if gm := byModel["gemini-3.8-flash-high"]; gm.Calls != 2 || gm.Input != 180 {
+			t.Fatalf("gemini-3.8-flash-high share = %+v, want 2 unified calls", gm)
 		}
 		filtered := LedgerPage(usage.All, usage.Filter{Provider: "remote-magpie:antigravity-proxy"}, 0, 50)
 		if filtered.Total != 2 {
 			t.Fatalf("filtered remote-magpie:antigravity-proxy = %d, want 2 (Leo + Alex)", filtered.Total)
+		}
+		filteredModel := LedgerPage(usage.All, FilterOf(map[string][]string{"model": {"deepseek-v4.1-flash"}}), 0, 50)
+		if filteredModel.Total != 3 {
+			t.Fatalf("filtered model deepseek-v4.1-flash = %d, want 3", filteredModel.Total)
+		}
+		summary := State(usage.All)
+		for _, g := range summary.Models {
+			if strings.Contains(g.Model, "antigravity-proxy/") || strings.HasPrefix(g.Model, "auto/") {
+				t.Fatalf("summary kept unnormalized remote-magpie model prefix: %+v", g)
+			}
 		}
 	})
 
@@ -260,6 +298,9 @@ func TestRemoteMagpieProviderClassification(t *testing.T) {
 		l := LedgerPage(usage.All, usage.Filter{Provider: "antigravity-proxy"}, 0, 50)
 		if l.Total != 2 {
 			t.Fatalf("vps antigravity-proxy total = %d, want 2 (Alex + synced Leo)", l.Total)
+		}
+		if len(l.By["model"]) != 1 || l.By["model"][0].ID != "gemini-3.8-flash-high" || l.By["model"][0].Calls != 2 {
+			t.Fatalf("vps model breakdown split: %+v", l.By["model"])
 		}
 	})
 }

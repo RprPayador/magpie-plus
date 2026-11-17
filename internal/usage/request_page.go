@@ -3008,16 +3008,17 @@ func sessionRowPricer(cfg settings.Settings) func(Record, string) Row {
 	price := Pricer()
 	swapped := map[[4]string]bool{}
 	return func(r Record, source string) Row {
-		sent := r.Model
+		origProv, origModel := r.priceID(), r.modelID()
+		sent := origModel
 		if source == "" {
-			sent = provider.SentNameIn(cfg.Wires(), r.priceID(), r.Model, r.Effort)
+			sent = provider.SentNameIn(cfg.Wires(), origProv, origModel, r.Effort)
 		}
 		row := Row{Record: r, Source: source, Routed: GroupRouted(sent, r.Served)}
 		if r.Served != "" {
-			k := [4]string{r.priceID(), r.Model, sent, r.Served}
+			k := [4]string{origProv, origModel, sent, r.Served}
 			s, ok := swapped[k]
 			if !ok {
-				s = Swapped(sent, r.Served) && !ListedAs(r.priceID(), r.Model, r.Served)
+				s = Swapped(sent, r.Served) && !ListedAs(origProv, origModel, r.Served)
 				swapped[k] = s
 			}
 			row.Swapped = s

@@ -100,7 +100,7 @@ func cachedVias(since time.Time) ViaIndex {
 	// a provider renamed is listed by the id it has now (Renames), so a
 	// rename is another index too
 	renames := provider.UsageRenames()
-	clients := clientAgentsKey() + "\x00" + renames.Key()
+	clients := clientAgentsKey() + "\x00" + renames.Key() + "\x00" + statKey(provider.Path())
 	viasCache.Lock()
 	defer viasCache.Unlock()
 	all := viasCache.all

@@ -28,6 +28,7 @@ func TestPlanCreditsReachTheLedger(t *testing.T) {
 	const chat = `{"model":"m1","messages":[{"role":"user","content":"hi"}]}`
 	const chatStream = `{"model":"m1","stream":true,"messages":[{"role":"user","content":"hi"}]}`
 	const messages = `{"model":"m1","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	const responses = `{"model":"m1","stream":true,"input":"hi"}`
 	none := `"usage":{"prompt_tokens":9,"completion_tokens":12}`
 	for _, c := range []struct {
 		name, ctype, reply, path, request string
@@ -36,10 +37,12 @@ func TestPlanCreditsReachTheLedger(t *testing.T) {
 		{"chat stream", "", stream(wbCreditUsage), "/v1/chat/completions", chatStream, ptr(0.01)},
 		{"whole reply", "application/json", whole(wbCreditUsage), "/v1/chat/completions", chat, ptr(0.01)},
 		{"translated for Claude Code", "", stream(wbCreditUsage), "/v1/messages", messages, ptr(0.01)},
+		{"translated for Codex", "", stream(wbCreditUsage), "/v1/responses", responses, ptr(0.01)},
 		{"a free model", "", stream(wbFreeUsage), "/v1/chat/completions", chatStream, ptr(0.0)},
 		{"translated, free", "", stream(wbFreeUsage), "/v1/messages", messages, ptr(0.0)},
 		{"no credit said", "", stream(none), "/v1/chat/completions", chatStream, nil},
 		{"translated, no credit said", "", stream(none), "/v1/messages", messages, nil},
+		{"translated for Codex, no credit said", "", stream(none), "/v1/responses", responses, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			setup(t, provider.Chat, &fake{ctype: c.ctype, reply: c.reply})

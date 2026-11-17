@@ -4550,9 +4550,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			wentAt = at.effort
 		}
 		wentTier = at.tier
-		if t, ok := hw.sentThere(); ok && c.p.IsRemoteMagpie() {
-			// the tier the remote magpie sent its vendor (stampTier)
-			wentTier = t
+		if c.p.IsRemoteMagpie() {
+			if t, ok := hw.sentThere(); ok {
+				// the tier the remote magpie sent its vendor (stampTier)
+				wentTier = t
+			}
+			if call.Usage.Upstream == "" {
+				call.Usage.Upstream = hw.answeredThere()
+			}
 		}
 		ended = time.Now()
 		try := Try{ID: c.rest, Model: c.model, Effort: wentAt, Picked: picked, Fixed: fixed, RuleEffort: ruled, MappedFrom: mappedFrom, Fast: fast, Start: began, Done: true, Status: call.Status, Millis: ended.Sub(began).Milliseconds(), Error: call.Error, Queued: queued,

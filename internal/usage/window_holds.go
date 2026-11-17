@@ -359,12 +359,13 @@ func apiPricer() func(Record) *catalog.Price {
 		return &pr
 	}
 	return func(r Record) *catalog.Price {
+		model := r.modelID()
 		served := strings.TrimSpace(r.Served)
-		if served == r.Model {
+		if served == model {
 			served = ""
 		}
 		id := r.priceID()
-		k := [4]string{id, r.Model, served, r.Effort}
+		k := [4]string{id, model, served, r.Effort}
 		if pr, ok := prices[k]; ok {
 			return pr
 		}
@@ -372,11 +373,11 @@ func apiPricer() func(Record) *catalog.Price {
 		// model that ran (#5340), the asked-for one's price standing when
 		// that one has none
 		var pr *catalog.Price
-		if servedInstead(wires, id, r.Model, r.Effort, served) {
+		if servedInstead(wires, id, model, r.Effort, served) {
 			pr = one(id, served)
 		}
 		if pr == nil {
-			pr = one(id, r.Model)
+			pr = one(id, model)
 		}
 		if pr == nil && served != "" {
 			pr = one(id, served)

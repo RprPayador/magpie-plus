@@ -4,6 +4,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
@@ -249,7 +250,13 @@ func (c *summaryCounts) add(u *summaryRun, k *summaryKeying, r Record) {
 		model = u.alias(model)
 	}
 	key, host := r.Provider+"/"+model, ""
-	if w := who(r.Host); w != "" && (k.manyHosts[r.Provider] || w != k.goesNow[r.Provider]) {
+	goes := k.goesNow[r.Provider]
+	if goes == "" {
+		if base, _, ok := strings.Cut(r.Provider, ":"); ok {
+			goes = k.goesNow[base]
+		}
+	}
+	if w := who(r.Host); w != "" && (k.manyHosts[r.Provider] || w != goes) {
 		key, host = key+" @ "+w, w
 	}
 	m := c.models.at(key, func() Group { return Group{ID: key, Provider: r.Provider, Model: model, Host: host} })

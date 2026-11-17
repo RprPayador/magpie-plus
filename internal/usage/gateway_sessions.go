@@ -454,10 +454,12 @@ func sortGatewaySessions(out []GatewaySession) {
 // from its session in base (never written), and into daily when it is
 // not nil.
 func countGateway(blocks []*rowChunk, since time.Time, nativeKeys map[string]bool, alias func(string) string, priceOf func(Record) *catalog.Price, base map[gatewayKey]GatewaySession, own map[gatewayKey]*gatewayAcc, daily map[gatewayDayKey]*GatewayDayUsage, keep keptStrings) {
+	renames, rm := provider.UsageRenames(), newRemoteMapper()
 	visitBlocks(blocks, since, func(r Record) {
 		if r.IsRejected() || r.IsReported() || r.Session == "" {
 			return
 		}
+		r.classifyBy(renames, rm, r.Computer != "" && r.Device == "")
 		a := keep.of(ReportedAs(r.Agent))
 		r.Session, r.Model = keep.of(r.Session), keep.of(r.Model)
 		k := gatewayKey{a, r.Session}

@@ -821,6 +821,43 @@ func parseProviders(b []byte) (file, error) {
 	return f, err
 }
 
+type remoteMagpieMemo struct {
+	ids       map[string]bool
+	defaultID string
+}
+
+var defaultRemoteMagpieIDs = map[string]bool{RemoteMagpiePreset: true}
+
+// RemoteMagpieIDs returns the configured Remote magpie provider IDs and the
+// default ID among them from providers.json without scanning local OAuth
+// sign-ins or cloning provider slices. Callers must not mutate the returned map.
+func RemoteMagpieIDs() (map[string]bool, string) {
+	m, err := filememo.Read("remote-magpies", Path(), func(b []byte) (remoteMagpieMemo, error) {
+		f, err := parseProviders(b)
+		if err != nil {
+			return remoteMagpieMemo{}, err
+		}
+		out := remoteMagpieMemo{ids: map[string]bool{RemoteMagpiePreset: true}}
+		for _, p := range f.Providers {
+			p = normalize(p)
+			if !hasEndpoint(p) {
+				continue
+			}
+			if p.IsRemoteMagpie() || p.ID == RemoteMagpiePreset {
+				out.ids[p.ID] = true
+				if out.defaultID == "" || p.ID == RemoteMagpiePreset {
+					out.defaultID = p.ID
+				}
+			}
+		}
+		return out, nil
+	})
+	if err != nil {
+		return defaultRemoteMagpieIDs, ""
+	}
+	return m.ids, m.defaultID
+}
+
 // ErrUnreadable is a providers.json that is there but can't be read or
 // decoded: never an empty catalog, to list as none, back up or write over.
 var ErrUnreadable = errors.New("providers.json can't be read")

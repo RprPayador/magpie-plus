@@ -493,11 +493,12 @@ func ledgerMatched(since, until time.Time, f Filter, recs []Record, logs []sessi
 		if r.Provider != "" && !slices.Contains(providers, r.Provider) {
 			providers = append(providers, r.Provider)
 		}
-		sent := r.Model
+		origProv, origModel := r.priceID(), r.modelID()
+		sent := origModel
 		if source == "" {
-			sent = provider.SentNameIn(wires, r.Provider, r.Model, r.Effort)
+			sent = provider.SentNameIn(wires, origProv, origModel, r.Effort)
 		}
-		row := codexIdentityRow(Row{Record: r, Swapped: r.Served != "" && Swapped(sent, r.Served) && !ListedAs(r.Provider, r.Model, r.Served), Routed: GroupRouted(sent, r.Served), Source: source}, actor, codexIdentities)
+		row := codexIdentityRow(Row{Record: r, Swapped: r.Served != "" && Swapped(sent, r.Served) && !ListedAs(origProv, origModel, r.Served), Routed: GroupRouted(sent, r.Served), Source: source}, actor, codexIdentities)
 		if !f.keepsRow(&row) {
 			return
 		}
@@ -605,19 +606,20 @@ func Pricer() func(Record) *catalog.Price {
 		if r.OwnCost != nil {
 			return &ownPrice // CostAt answers its own cost (#1874)
 		}
+		model := r.modelID()
 		served := strings.TrimSpace(r.Served)
-		if served == r.Model {
+		if served == model {
 			served = ""
 		}
 		id := r.priceID()
 		// a key that bills at its own rate (provider.KeyPriceRates) prices
 		// its calls apart from the provider's other keys
 		key := r.ProviderKeyID
-		k := [6]string{id, r.Model, served, r.SessionProvider, r.Effort, key}
+		k := [6]string{id, model, served, r.SessionProvider, r.Effort, key}
 		if pr, ok := prices[k]; ok {
 			return atWindow(pr, windows[id], r.Time)
 		}
-		a := priceAsk{ID: id, Model: r.Model, Served: served, SessionProvider: r.SessionProvider, Effort: r.Effort, Key: key, Unknown: r.Provider == UnknownProvider}
+		a := priceAsk{ID: id, Model: model, Served: served, SessionProvider: r.SessionProvider, Effort: r.Effort, Key: key, Unknown: r.Provider == UnknownProvider}
 		pr, ws := basePriceIn(s, wires, a)
 		noteAsk(a.ask(), priceAnswer(pr, ws))
 		if pr != nil {

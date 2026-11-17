@@ -162,7 +162,8 @@ func tierThere(p provider.Provider, got, passed http.Header) http.Header {
 		return passed
 	}
 	sent, unsaid := tierWord(got.Get(tierSentHeader)), got.Get(tierUnsaidHeader) == "1"
-	if sent == "" && !unsaid {
+	who := strings.TrimSpace(got.Get(providerHeader))
+	if sent == "" && !unsaid && who == "" {
 		return passed
 	}
 	if passed == nil {
@@ -174,7 +175,18 @@ func tierThere(p provider.Provider, got, passed http.Header) http.Header {
 	if unsaid {
 		passed.Set(tierUnsaidHeader, "1")
 	}
+	if who != "" {
+		passed.Set(answeredThereHeader, who)
+	}
 	return passed
+}
+
+// answeredThere is the upstream provider id a remote magpie's reply named
+// in X-Magpie-Provider; "" when none was reported.
+func (h *holdWriter) answeredThere() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.header.Get(answeredThereHeader)
 }
 
 // sentThere is the tier a remote magpie's reply says it sent its vendor

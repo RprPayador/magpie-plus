@@ -108,6 +108,14 @@ func TestRemoteMagpieGroupNotSwapped(t *testing.T) {
 			if row.Served != c.served || row.Swapped != c.swapped || row.Routed != c.routed {
 				t.Errorf("usage row %+v; want served %q swapped %v routed %v", *row, c.served, c.swapped, c.routed)
 			}
+			if strings.HasPrefix(c.model, id+"/") {
+				if row.Upstream != "fake" {
+					t.Errorf("usage row upstream %q, want %q", row.Upstream, "fake")
+				}
+				if row.Provider != id+":fake" {
+					t.Errorf("remote magpie provider %q, want %q", row.Provider, id+":fake")
+				}
+			}
 		})
 	}
 }
