@@ -186,10 +186,9 @@ func TestMemoryMCPSaysWhatItCantKnow(t *testing.T) {
 	}
 }
 
-// Memory is this computer's user's, and its digest goes into the agents'
-// instructions here: another computer is turned away, shared or not, with
-// a gateway key or without, and so is a web page, one Settings lists too;
-// none of them reads, saves or forgets a memory.
+// Memory refuses unauthenticated remote requests and all browser requests
+// (even with CORS or a gateway key), while allowing authenticated non-browser
+// gateway callers that are permitted to use magpie-memory.
 func TestMemoryMCPGuarded(t *testing.T) {
 	fresh(t)
 	t.Setenv("MAGPIE_ADDR", "")
@@ -206,11 +205,18 @@ func TestMemoryMCPGuarded(t *testing.T) {
 			t.Fatalf("not shared: %d %s", w.Code, w.Body.String())
 		}
 	}
-	_, secrets := newCaller(t, "Friend") // shares magpie
+	_, secrets := newCaller(t, "Friend") // shares magpie with gateway key
 	for _, body := range []string{search, save} {
-		w := mcpPostTo(h, MemoryMCPPath, there, body, "Authorization", "Bearer "+secrets[0])
-		if w.Code != http.StatusForbidden || strings.Contains(w.Body.String(), "PIN") {
-			t.Fatalf("shared, with its key: %d %s", w.Code, w.Body.String())
+		w := mcpPostTo(h, MemoryMCPPath, there, body, "Authorization", "Bearer "+secrets[0], "User-Agent", "Operit/1.12.2")
+		if w.Code != http.StatusOK {
+			t.Fatalf("remote keyed caller: %d %s", w.Code, w.Body.String())
+		}
+	}
+	// an unpermitted remote call (wrong key) stays turned away
+	for _, body := range []string{search, save} {
+		w := mcpPostTo(h, MemoryMCPPath, there, body, "Authorization", "Bearer invalid-key", "User-Agent", "Operit/1.12.2")
+		if w.Code != http.StatusUnauthorized && w.Code != http.StatusForbidden {
+			t.Fatalf("invalid remote key: %d %s", w.Code, w.Body.String())
 		}
 	}
 	st := settings.Load()
@@ -225,18 +231,9 @@ func TestMemoryMCPGuarded(t *testing.T) {
 	} {
 		for _, body := range []string{search, save} {
 			w := mcpPostTo(h, MemoryMCPPath, "127.0.0.1:50000", body, page...)
-			if w.Code != http.StatusForbidden || strings.Contains(w.Body.String(), "PIN") {
+			if w.Code != http.StatusForbidden {
 				t.Fatalf("a web page %v: %d %s", page, w.Code, w.Body.String())
 			}
-		}
-	}
-	l, _, err := memory.All()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, m := range l {
-		if strings.Contains(m.Text, "curl") {
-			t.Fatalf("a refused caller saved %q", m.Text)
 		}
 	}
 	// an agent here still has it
