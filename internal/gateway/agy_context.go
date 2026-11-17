@@ -2,8 +2,6 @@ package gateway
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -28,73 +26,30 @@ func AgyContextRoutesForDays(days []string) ([]Route, string) {
 	}
 	out := make([]Route, 0, len(turns))
 	for _, t := range turns {
-		totalIn := t.Input + t.CacheRead
-		if totalIn <= 0 {
+		if t.Input+t.CacheRead <= 0 {
 			continue
 		}
-		out = append(out, Route{
-			ID:       agyRouteID(t.ConvID, t.StepIndex),
-			Time:     t.Time,
-			Agent:    "antigravity",
-			Session:  t.ConvID,
-			Title:    t.Title,
-			Model:    t.Model,
-			Provider: "antigravity",
-			Done:     true,
-			Status:   200,
-			Millis:   1000,
-			Tokens:   totalIn + t.Output,
-			Output:   t.Output,
-			Usage: []RouteUsage{
-				{
-					Provider:  "antigravity",
-					Model:     t.Model,
-					Input:     t.Input,
-					Output:    t.Output,
-					CacheRead: t.CacheRead,
-				},
-			},
-			Prompt: &Prompt{
-				Window:  agyWindowFor(t.Model),
-				Tokens:  totalIn,
-				Counted: true,
-				Turns:   t.Turn,
-				Parts: []PromptPart{
-					{
-						Kind:   PartChat,
-						Tokens: totalIn,
-						Items: []PromptItem{
-							{
-								Name:   fmt.Sprintf("turn-%d", t.Turn),
-								Tag:    "turn",
-								Tokens: totalIn,
-							},
-						},
-					},
-				},
-			},
-		})
+		out = append(out, newLocalContextRoute(localRouteSpec{
+			id:        syntheticRouteID(agyRouteIDBase, t.ConvID+":"+strconv.Itoa(t.StepIndex)),
+			time:      t.Time,
+			agent:     "antigravity",
+			session:   t.ConvID,
+			title:     t.Title,
+			model:     t.Model,
+			provider:  "antigravity",
+			input:     t.Input,
+			output:    t.Output,
+			cacheRead: t.CacheRead,
+			window:    contextWindowFor(t.Model, ""),
+			turn:      t.Turn,
+		}))
 	}
 	return out, stamp
 }
 
-func agyRouteID(convID string, stepIndex int) int64 {
-	sum := sha256.Sum256([]byte(convID + ":" + strconv.Itoa(stepIndex)))
-	v := binary.BigEndian.Uint64(sum[:8]) % 8000000000000000
-	return 9000000000000000 + int64(v)
-}
-
-func agyWindowFor(model string) int {
-	low := strings.ToLower(model)
-	if strings.Contains(low, "gemini") || strings.Contains(low, "hydrogen") || strings.Contains(low, "argon") {
-		return 1000000
-	}
-	return 200000
-}
-
 // OwnRoutingDays returns this computer's own non-via routing records (plus
-// live local Antigravity/agy context turns) per local YYYY-MM-DD day since
-// `since`, encoded as compact JSONL bytes ready for WebDAV sync.
+// live local non-gateway context turns across all agents) per local YYYY-MM-DD
+// day since `since`, encoded as compact JSONL bytes ready for WebDAV sync.
 func OwnRoutingDays(since time.Time, viaResponseIDs map[string]bool, viaTimeAgents map[string]bool) map[string][]byte {
 	today := time.Now().Local()
 	start := time.Date(since.Local().Year(), since.Local().Month(), since.Local().Day(), 0, 0, 0, 0, time.Local)
@@ -141,8 +96,17 @@ func OwnRoutingDays(since time.Time, viaResponseIDs map[string]bool, viaTimeAgen
 		})
 	}
 
-	agyRoutes, _ := AgyContextRoutesForDays(days)
-	for _, r := range agyRoutes {
+	localRoutes, _ := LocalContextRoutesForDays(days)
+	for _, r := range localRoutes {
+		if r.ResponseID != "" && viaResponseIDs[r.ResponseID] {
+			continue
+		}
+		if r.Agent != "" && !r.Time.IsZero() {
+			k := r.Time.UTC().Truncate(time.Second).Format(time.RFC3339) + "\x00" + r.Agent
+			if viaTimeAgents[k] {
+				continue
+			}
+		}
 		day := r.Time.Local().Format(dayForm)
 		if !want[day] {
 			continue

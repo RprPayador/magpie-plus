@@ -973,12 +973,21 @@ func daysRecsLocked(r *http.Request, list []string) (out []ctxRec, stamp string)
 			}
 		}
 	}
-	agyRoutes, agyStamp := gateway.AgyContextRoutesForDays(list)
-	if agyStamp != "" {
-		fmt.Fprintf(&key, "|agy=%s", agyStamp)
+	localRoutes, localStamp := gateway.LocalContextRoutesForDays(list)
+	if localStamp != "" {
+		fmt.Fprintf(&key, "|local=%s", localStamp)
 	}
-	for _, x := range agyRoutes {
-		if x.Done && !seen[x.ID] {
+	if len(localRoutes) > 0 {
+		gwResp := map[string]bool{}
+		for _, existing := range out {
+			if existing.ResponseID != "" {
+				gwResp[existing.ResponseID] = true
+			}
+		}
+		for _, x := range localRoutes {
+			if !x.Done || seen[x.ID] || (x.ResponseID != "" && gwResp[x.ResponseID]) {
+				continue
+			}
 			seen[x.ID] = true
 			out = append(out, recOf(x, true))
 		}
