@@ -182,6 +182,7 @@ type ctxRec struct {
 	Millis                  int64 // how long it took: it ended at Time and this
 	Agent, Model, Kind, Sub string
 	Session, Parent, Conv   string
+	Title                   string
 	ResponseID              string
 	Done, Failed, Canceled  bool
 	// Unmatched is a call whose opening a fork copied too, whose reply names
@@ -199,7 +200,7 @@ type ctxRec struct {
 // recOf is r as the tab reads it, its whole prompt kept when whole.
 func recOf(r gateway.Route, whole bool) ctxRec {
 	c := ctxRec{ID: r.ID, Time: r.Time, Millis: r.Millis, Agent: r.Agent, Model: r.Model, Kind: r.Kind, Sub: r.Sub,
-		Session: r.Session, Parent: r.ParentSession, Conv: r.Conv, ResponseID: r.ResponseID, Done: r.Done,
+		Session: r.Session, Parent: r.ParentSession, Conv: r.Conv, Title: r.Title, ResponseID: r.ResponseID, Done: r.Done,
 		Failed: r.Status >= 400 || r.Error != "", Canceled: usage.CanceledBy(r.Status, r.Error),
 		Cache: cacheOf(r), CacheKnown: cacheKnown(r)}
 	if p := r.Prompt; p != nil {
@@ -547,6 +548,7 @@ func contextOfRecsFor(routes []ctxRec, days int, only string) ctxJSON {
 	}
 	agents := map[string]*agentAcc{}
 	sess := map[string]*ctxSession{}
+	recTitles := map[string]string{}
 	var listed []sessions.Session
 	list := func() []sessions.Session {
 		if listed == nil {
@@ -626,6 +628,9 @@ func contextOfRecsFor(routes []ctxRec, days int, only string) ctxJSON {
 		}
 		acc.sessions[key] = true
 		sk := r.Agent + "\x00" + key
+		if r.Title != "" {
+			recTitles[sk] = r.Title
+		}
 		s := sess[sk]
 		if s == nil {
 			s = &ctxSession{Agent: r.Agent, Key: key, First: r.Time, Points: []ctxPoint{}}
@@ -722,6 +727,13 @@ func contextOfRecsFor(routes []ctxRec, days int, only string) ctxJSON {
 	for k, name := range sessions.Titles(untitled) {
 		if i, ok := at[k]; ok {
 			out.Sessions[i].Title = name
+		}
+	}
+	for i := range out.Sessions {
+		if out.Sessions[i].Title == "" {
+			if title := recTitles[out.Sessions[i].Agent+"\x00"+out.Sessions[i].Key]; title != "" {
+				out.Sessions[i].Title = title
+			}
 		}
 	}
 	for _, acc := range agents {
