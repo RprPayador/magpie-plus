@@ -47,6 +47,7 @@ type localRouteSpec struct {
 	cacheUnknown bool
 	window       int
 	turn         int
+	breakdown    *sessions.LocalPromptBreakdown
 }
 
 func syntheticRouteID(base int64, key string) int64 {
@@ -158,26 +159,168 @@ func newLocalContextRoute(s localRouteSpec) Route {
 				CacheUnknown: s.cacheUnknown,
 			},
 		},
-		Prompt: &Prompt{
-			Window:  s.window,
+		Prompt: buildLocalPrompt(s.breakdown, totalIn, s.window, turn),
+	}
+}
+
+func addPromptItem(b *promptBuilder, kind, name, tag string, count, tokens int) {
+	if tokens <= 0 {
+		return
+	}
+	m := b.parts[kind]
+	if m == nil {
+		m = map[string]*PromptItem{}
+		b.parts[kind] = m
+	}
+	k := itemKey(tag, name)
+	it := m[k]
+	if it == nil {
+		it = &PromptItem{Name: name, Tag: tag}
+		m[k] = it
+	}
+	if count > 0 {
+		it.N += count
+	} else {
+		it.N++
+	}
+	it.Tokens += tokens
+}
+
+func buildLocalPrompt(bd *sessions.LocalPromptBreakdown, totalIn, window, fallbackTurn int) *Prompt {
+	if fallbackTurn <= 0 {
+		fallbackTurn = 1
+	}
+	if bd == nil {
+		return &Prompt{
+			Window:  window,
 			Tokens:  totalIn,
 			Counted: true,
-			Turns:   turn,
+			Turns:   fallbackTurn,
 			Parts: []PromptPart{
 				{
 					Kind:   PartChat,
 					Tokens: totalIn,
 					Items: []PromptItem{
 						{
-							Name:   fmt.Sprintf("turn-%d", turn),
+							Name:   strconv.Itoa(fallbackTurn),
 							Tag:    "turn",
 							Tokens: totalIn,
 						},
 					},
 				},
 			},
-		},
+		}
 	}
+
+	b := newPromptBuilder()
+	b.turn = max(bd.UserTurns, len(bd.Turns))
+
+	// System items + base system prompt estimate
+	for _, sys := range bd.SysItems {
+		addPromptItem(b, PartSystem, sys.Name, "", 1, sys.Tokens)
+	}
+	if bd.SysBase > 0 {
+		addPromptItem(b, PartSystem, "prompt", "", 1, bd.SysBase)
+	}
+
+	// Tools: allocate across observed MCP servers, observed built-in tools, and remainder namespace
+	toolsBudget := max(1, bd.ToolsBase)
+	usedTools := 0
+	if len(bd.MCPServers) > 0 {
+		mcpCap := max(1, toolsBudget*60/100)
+		var servers []string
+		for srv := range bd.MCPServers {
+			servers = append(servers, srv)
+		}
+		sort.Strings(servers)
+		each := min(900, max(1, mcpCap/len(servers)))
+		for _, srv := range servers {
+			calls := bd.MCPServers[srv]
+			alloc := min(each, toolsBudget-usedTools)
+			if alloc <= 0 {
+				break
+			}
+			addPromptItem(b, PartTools, srv, "mcp", max(2, calls), alloc)
+			usedTools += alloc
+		}
+	}
+	if len(bd.CalledTools) > 0 && usedTools < toolsBudget {
+		var toolNames []string
+		for tn := range bd.CalledTools {
+			toolNames = append(toolNames, tn)
+		}
+		sort.Strings(toolNames)
+		remCap := toolsBudget - usedTools
+		each := min(320, max(1, remCap/max(1, len(toolNames)+1)))
+		for _, tn := range toolNames {
+			if usedTools >= toolsBudget {
+				break
+			}
+			alloc := min(each, toolsBudget-usedTools)
+			if alloc <= 0 {
+				break
+			}
+			addPromptItem(b, PartTools, tn, "", 1, alloc)
+			usedTools += alloc
+		}
+	}
+	if rem := toolsBudget - usedTools; rem > 0 || usedTools == 0 {
+		if rem <= 0 {
+			rem = 1
+		}
+		addPromptItem(b, PartTools, "built-in", "namespace", max(2, rem/350), rem)
+	}
+
+	if bd.Skills > 0 {
+		addPromptItem(b, PartSkills, "skills", "skills", 1, bd.Skills)
+	}
+	for _, mem := range bd.Memory {
+		addPromptItem(b, PartMemory, mem.Name, mem.Tag, 1, mem.Tokens)
+	}
+	for _, f := range bd.Files {
+		addPromptItem(b, PartFiles, f.Path, f.Tag, 1, f.Tokens)
+	}
+	for _, res := range bd.Results {
+		addPromptItem(b, PartResults, res.Name, "result", max(1, res.Count), res.Tokens)
+	}
+
+	if len(bd.Turns) > 0 {
+		for _, t := range bd.Turns {
+			addPromptItem(b, PartChat, strconv.Itoa(max(1, t.Turn)), "turn", 1, max(1, t.Tokens))
+		}
+	} else {
+		addPromptItem(b, PartChat, strconv.Itoa(fallbackTurn), "turn", 1, 1)
+	}
+	if b.turn <= 0 {
+		b.turn = fallbackTurn
+	}
+
+	p := b.prompt()
+	p.calibrate(totalIn, window)
+
+	// Ensure PartTools stays non-zero after rounding calibration so withTools treats turns consistently.
+	if totalIn >= 2 {
+		hasTools := false
+		toolsIdx := -1
+		bigIdx := 0
+		for i := range p.Parts {
+			if p.Parts[i].Kind == PartTools {
+				hasTools = true
+				toolsIdx = i
+			}
+			if p.Parts[i].Tokens > p.Parts[bigIdx].Tokens {
+				bigIdx = i
+			}
+		}
+		if hasTools && toolsIdx >= 0 && p.Parts[toolsIdx].Tokens <= 0 && p.Parts[bigIdx].Tokens > 1 {
+			p.Parts[toolsIdx].Tokens = 1
+			if len(p.Parts[toolsIdx].Items) > 0 && p.Parts[toolsIdx].Items[0].Tokens <= 0 {
+				p.Parts[toolsIdx].Items[0].Tokens = 1
+			}
+			p.Parts[bigIdx].Tokens--
+		}
+	}
+	return p
 }
 
 // LocalContextRoutesForDays merges live Antigravity transcript turns with all
@@ -218,12 +361,33 @@ func LocalContextRoutesForDays(days []string) ([]Route, string) {
 	}
 	ownDays := usage.OwnDays(cutoff)
 
-	type groupKey struct {
+	callsSrc := usage.LogCalls
+	if callsSrc == nil {
+		callsSrc = sessions.Calls
+	}
+	rawCalls := callsSrc(cutoff)
+	type fileMeta struct {
+		agent string
+		file  string
+	}
+	metaBySessKey := make(map[string]fileMeta, len(rawCalls))
+	metaBySess := make(map[string]fileMeta, len(rawCalls))
+	for _, rc := range rawCalls {
+		if rc.Session == "" || rc.File == "" {
+			continue
+		}
+		fm := fileMeta{agent: rc.Agent, file: rc.File}
+		metaBySessKey[rc.Agent+"\x00"+rc.Session] = fm
+		if _, ok := metaBySess[rc.Session]; !ok {
+			metaBySess[rc.Session] = fm
+		}
+	}
+
+	type sessKey struct {
 		agent   string
 		session string
-		day     string
 	}
-	grouped := map[groupKey][]usage.SharedCall{}
+	bySess := map[sessKey][]usage.SharedCall{}
 	for _, calls := range ownDays {
 		for _, sc := range calls {
 			if sc.Source != "log" {
@@ -240,27 +404,73 @@ func LocalContextRoutesForDays(days []string) ([]Route, string) {
 			if (sc.Agent == "antigravity" || sc.Agent == "agy") && sc.Session != "" && coveredAgy[sc.Session] {
 				continue
 			}
-			k := groupKey{agent: sc.Agent, session: sc.Session, day: day}
-			grouped[k] = append(grouped[k], sc)
+			k := sessKey{agent: sc.Agent, session: sc.Session}
+			bySess[k] = append(bySess[k], sc)
 		}
 	}
 
-	if len(grouped) == 0 {
+	if len(bySess) == 0 {
 		return agyRoutes, agyStamp
 	}
 
-	localRoutes := make([]Route, 0, len(grouped)*4)
-	seqSeen := map[string]int{}
-	for k, calls := range grouped {
+	var refs []sessions.CallRef
+	type flatItem struct {
+		sk sessKey
+		sc usage.SharedCall
+	}
+	var flat []flatItem
+	for sk, calls := range bySess {
 		sort.SliceStable(calls, func(i, j int) bool {
 			if !calls[i].Time.Equal(calls[j].Time) {
 				return calls[i].Time.Before(calls[j].Time)
 			}
 			return calls[i].Input+calls[i].CacheRead+calls[i].CacheWrite <
-				calls[j].Input+calls[j].CacheRead+calls[j].CacheWrite
+				calls[j].Input+calls[i].CacheRead+calls[j].CacheWrite
 		})
-		routes := make([]Route, 0, len(calls))
-		for i, sc := range calls {
+		fm, ok := metaBySessKey[sk.agent+"\x00"+sk.session]
+		if !ok {
+			fm = metaBySess[sk.session]
+		}
+		refAgent := sk.agent
+		if fm.agent != "" {
+			refAgent = fm.agent
+		}
+		for _, sc := range calls {
+			totalIn := sc.Input + sc.CacheRead + sc.CacheWrite
+			refs = append(refs, sessions.CallRef{
+				Agent:   refAgent,
+				Session: sk.session,
+				File:    fm.file,
+				Time:    sc.Time,
+				TotalIn: totalIn,
+			})
+			flat = append(flat, flatItem{sk: sk, sc: sc})
+		}
+	}
+	breakdowns := sessions.LocalCallBreakdowns(refs)
+
+	type groupKey struct {
+		agent   string
+		session string
+		day     string
+	}
+	type itemWithBd struct {
+		sc usage.SharedCall
+		bd *sessions.LocalPromptBreakdown
+	}
+	grouped := map[groupKey][]itemWithBd{}
+	for idx, item := range flat {
+		day := item.sc.Time.Local().Format(dayForm)
+		k := groupKey{agent: item.sk.agent, session: item.sk.session, day: day}
+		grouped[k] = append(grouped[k], itemWithBd{sc: item.sc, bd: breakdowns[idx]})
+	}
+
+	localRoutes := make([]Route, 0, len(flat))
+	seqSeen := map[string]int{}
+	for k, items := range grouped {
+		routes := make([]Route, 0, len(items))
+		for i, item := range items {
+			sc := item.sc
 			model := strings.TrimSpace(sc.Model)
 			if model == "" {
 				model = strings.TrimSpace(sc.Requested)
@@ -301,6 +511,7 @@ func LocalContextRoutesForDays(days []string) ([]Route, string) {
 				cacheUnknown: sc.CacheUnknown,
 				window:       contextWindowFor(model, sc.Requested),
 				turn:         i + 1,
+				breakdown:    item.bd,
 			}))
 		}
 		if len(routes) > localMaxDaySessionPoints {
@@ -309,6 +520,7 @@ func LocalContextRoutesForDays(days []string) ([]Route, string) {
 		localRoutes = append(localRoutes, routes...)
 	}
 
+	ensureSessionToolsConsistency(localRoutes)
 	enrichLocalRouteTitles(localRoutes)
 
 	all := make([]Route, 0, len(agyRoutes)+len(localRoutes))
@@ -324,13 +536,57 @@ func LocalContextRoutesForDays(days []string) ([]Route, string) {
 	h := sha256.New()
 	h.Write([]byte(agyStamp))
 	for _, r := range localRoutes {
-		toks := 0
+		toks, nParts := 0, 0
 		if r.Prompt != nil {
 			toks = r.Prompt.Tokens
+			nParts = len(r.Prompt.Parts)
 		}
-		fmt.Fprintf(h, "\n%d|%d|%d|%s|%s", r.ID, r.Time.UnixNano(), toks, r.Model, r.Title)
+		fmt.Fprintf(h, "\n%d|%d|%d|%d|%s|%s", r.ID, r.Time.UnixNano(), toks, nParts, r.Model, r.Title)
 	}
 	return all, hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+func ensureSessionToolsConsistency(routes []Route) {
+	hasTools := map[string]bool{}
+	routeHasTools := func(r *Route) bool {
+		if r.Prompt == nil {
+			return false
+		}
+		for _, pt := range r.Prompt.Parts {
+			if pt.Kind == PartTools && pt.Tokens > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range routes {
+		if routes[i].Session != "" && routeHasTools(&routes[i]) {
+			hasTools[routes[i].Agent+"\x00"+routes[i].Session] = true
+		}
+	}
+	for i := range routes {
+		r := &routes[i]
+		if r.Session == "" || r.Prompt == nil || r.Prompt.Tokens < 2 {
+			continue
+		}
+		if !hasTools[r.Agent+"\x00"+r.Session] || routeHasTools(r) {
+			continue
+		}
+		bigIdx := -1
+		for j := range r.Prompt.Parts {
+			if bigIdx < 0 || r.Prompt.Parts[j].Tokens > r.Prompt.Parts[bigIdx].Tokens {
+				bigIdx = j
+			}
+		}
+		if bigIdx >= 0 && r.Prompt.Parts[bigIdx].Tokens > 1 {
+			r.Prompt.Parts[bigIdx].Tokens--
+			r.Prompt.Parts = append([]PromptPart{{
+				Kind:   PartTools,
+				Tokens: 1,
+				Items:  []PromptItem{{Name: "built-in", Tag: "namespace", N: 2, Tokens: 1}},
+			}}, r.Prompt.Parts...)
+		}
+	}
 }
 
 func downsampleLocalRoutes(routes []Route, limit int) []Route {

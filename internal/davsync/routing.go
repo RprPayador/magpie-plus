@@ -14,7 +14,7 @@ import (
 
 const (
 	routingExt           = ".magpie-routing"
-	routingSchemaVersion = 2
+	routingSchemaVersion = 3
 )
 
 // routingEvery keeps Context/Routing and local Antigravity transcripts in sync
@@ -135,7 +135,7 @@ func shareRoutingWith(ctx context.Context, c Config, rs *routingState, fs files)
 			continue
 		}
 		there[who+"/"+day] = true
-		if ver != "" && rs.Got[f] == ver && keptRouting(who, day) {
+		if rs.Schema == routingSchemaVersion && ver != "" && rs.Got[f] == ver && keptRouting(who, day) {
 			continue
 		}
 		plain, err := readSealed(ctx, fs, f, c.Passphrase)

@@ -42,6 +42,7 @@ func AgyContextRoutesForDays(days []string) ([]Route, string) {
 			cacheRead: t.CacheRead,
 			window:    contextWindowFor(t.Model, ""),
 			turn:      t.Turn,
+			breakdown: t.Breakdown,
 		}))
 	}
 	return out, stamp
@@ -194,19 +195,25 @@ func KeepSharedRouting(who, day string, jsonl []byte) error {
 	if err := os.WriteFile(tmp, jsonl, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	if err := os.Rename(tmp, p); err != nil {
+		return err
+	}
+	_ = os.Remove(p + ".gz")
+	return nil
 }
 
 // DropSharedRouting removes a previously synced computer's routing day file.
 func DropSharedRouting(who, day string) {
 	if p, ok := sharedRoutingPath(who, day); ok {
 		_ = os.Remove(p)
+		_ = os.Remove(p + ".gz")
 	}
 }
 
 // SharedRoutingKept lists currently cached "<who>/<day>" shared routing files.
 func SharedRoutingKept() []string {
 	entries, _ := os.ReadDir(HistoryDir())
+	seen := map[string]bool{}
 	var out []string
 	for _, e := range entries {
 		name := e.Name()
@@ -214,6 +221,7 @@ func SharedRoutingKept() []string {
 		if !ok {
 			continue
 		}
+		rest = strings.TrimSuffix(rest, ".gz")
 		who, ok := strings.CutSuffix(rest, ".jsonl")
 		if !ok || !usage.ValidComputer(who) {
 			continue
@@ -221,7 +229,11 @@ func SharedRoutingKept() []string {
 		if _, err := time.Parse(dayForm, day); err != nil {
 			continue
 		}
-		out = append(out, who+"/"+day)
+		k := who + "/" + day
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
 	}
 	return out
 }

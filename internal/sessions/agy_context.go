@@ -35,19 +35,27 @@ type AgyContextTurn struct {
 	Output        int
 	UserText      string
 	AssistantText string
+	Breakdown     *LocalPromptBreakdown
 }
 
 type agyRawStep struct {
 	Step      *int    `json:"step_index"`
+	Source    string  `json:"source"`
 	Type      string  `json:"type"`
 	CreatedAt string  `json:"created_at"`
 	Input     *int    `json:"input_tokens"`
 	CacheRead *int    `json:"cache_read_tokens"`
 	Output    *int    `json:"output_tokens"`
 	Content   string  `json:"content"`
+	Thinking  string  `json:"thinking"`
 	ToolCalls []struct {
-		Name string `json:"name"`
+		Name string          `json:"name"`
+		Args json.RawMessage `json:"args"`
 	} `json:"tool_calls"`
+	Media []struct {
+		MimeType string `json:"mime_type"`
+		URI      string `json:"uri"`
+	} `json:"media"`
 }
 
 type agyCacheKey struct {
@@ -114,10 +122,10 @@ func agyContextTurnsIn(dirs, days []string, goos string) ([]AgyContextTurn, stri
 			if !safeID.MatchString(convID) {
 				continue
 			}
-			trPath := filepath.Join(brain, convID, ".system_generated", "logs", "transcript.jsonl")
+			trPath := filepath.Join(brain, convID, ".system_generated", "logs", "transcript_full.jsonl")
 			fi, err := os.Stat(trPath)
 			if err != nil {
-				trPath = filepath.Join(brain, convID, ".system_generated", "logs", "transcript_full.jsonl")
+				trPath = filepath.Join(brain, convID, ".system_generated", "logs", "transcript.jsonl")
 				fi, err = os.Stat(trPath)
 				if err != nil {
 					continue
@@ -206,6 +214,8 @@ func parseAgyTranscriptTurns(trPath, dbPath, convID, title string, cutoff time.T
 
 	byDay := map[string][]AgyContextTurn{}
 	stepSeen := map[int]int{}
+	addedSteps := map[int]bool{}
+	acc := newLocalPromptAcc()
 	lastUser := ""
 	resolvedTitle := title
 	turn := 0
@@ -220,19 +230,54 @@ func parseAgyTranscriptTurns(trPath, dbPath, convID, title string, cutoff time.T
 				if json.Unmarshal(line, &s) == nil {
 					switch s.Type {
 					case "USER_INPUT":
-						if txt := extractAgyUserText(s.Content); txt != "" {
+						txt := extractAgyUserText(s.Content)
+						if txt != "" {
 							lastUser = txt
 							if resolvedTitle == "" {
 								firstLine := strings.SplitN(txt, "\n", 2)[0]
 								resolvedTitle = clipRunes(firstLine, 60)
 							}
+							acc.startUserTurn(estPromptTokens(txt))
+						} else if len(s.Media) > 0 {
+							acc.startUserTurn(0)
+						}
+						for _, m := range s.Media {
+							name := filepath.Base(m.URI)
+							if name == "" || name == "." {
+								name = "user-image"
+							}
+							acc.addInlineImage(name)
 						}
 						if len(stepModels) == 0 && strings.Contains(s.Content, "changed setting `Model Selection`") {
 							if m := parseAgySettingModel(s.Content); m != "" {
 								defaultModel = m
 							}
 						}
+					case "CHECKPOINT":
+						acc.onCompactionSummary(s.Content)
+					case "GENERIC":
+						toks := estPromptTokens(s.Content)
+						for _, m := range s.Media {
+							name := filepath.Base(m.URI)
+							if name == "" || name == "." {
+								name = "tool-image"
+							}
+							acc.addInlineImage(name)
+						}
+						if len(acc.pendingTools) > 0 {
+							acc.recordToolOutput("", toks)
+						} else if toks > 0 {
+							if s.Source == "SYSTEM" || strings.Contains(s.Content, "background") || strings.Contains(s.Content, "Command") {
+								acc.recordToolOutput("background_task", toks)
+							} else {
+								acc.addTurnTokens(toks)
+							}
+						}
 					case "PLANNER_RESPONSE":
+						stepIdx := turn + 1
+						if s.Step != nil {
+							stepIdx = *s.Step
+						}
 						if s.Input != nil || s.CacheRead != nil {
 							var inTok, cacheTok, outTok int
 							if s.Input != nil {
@@ -245,11 +290,8 @@ func parseAgyTranscriptTurns(trPath, dbPath, convID, title string, cutoff time.T
 								outTok = *s.Output
 							}
 							if inTok+cacheTok > 0 {
+								bd := acc.snapshot(inTok + cacheTok)
 								if dt, terr := time.Parse(time.RFC3339, s.CreatedAt); terr == nil && !dt.Before(cutoff) {
-									stepIdx := turn + 1
-									if s.Step != nil {
-										stepIdx = *s.Step
-									}
 									model := stepModels[stepIdx]
 									if model == "" {
 										model = defaultModel
@@ -274,6 +316,7 @@ func parseAgyTranscriptTurns(trPath, dbPath, convID, title string, cutoff time.T
 										t.Input, t.CacheRead, t.Output = inTok, cacheTok, outTok
 										t.Model = model
 										t.AssistantText = assistant
+										t.Breakdown = bd
 										byDay[day][idx] = t
 									} else {
 										turn++
@@ -290,9 +333,24 @@ func parseAgyTranscriptTurns(trPath, dbPath, convID, title string, cutoff time.T
 											Output:        outTok,
 											UserText:      clipRunes(lastUser, 700),
 											AssistantText: assistant,
+											Breakdown:     bd,
 										})
 									}
 								}
+							}
+						}
+						if s.Step == nil || !addedSteps[*s.Step] {
+							if s.Step != nil {
+								addedSteps[*s.Step] = true
+							}
+							if s.Thinking != "" {
+								acc.addTurnTokens(estPromptTokens(s.Thinking))
+							}
+							if s.Content != "" {
+								acc.addTurnTokens(estPromptTokens(s.Content))
+							}
+							for _, tc := range s.ToolCalls {
+								acc.recordToolCall(tc.Name, tc.Args, estPromptTokens(tc.Name)+estPromptTokens(string(tc.Args)))
 							}
 						}
 					}

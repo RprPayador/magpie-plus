@@ -119,8 +119,9 @@ type ctxJSON struct {
 // ctxSessions is how many sessions are listed, the latest; ctxPoints how
 // many requests a session's line keeps, the latest.
 const (
-	ctxSessions = 80
-	ctxPoints   = 160
+	ctxSessions   = 120
+	ctxAgentFloor = 3
+	ctxPoints     = 160
 	// ctxSessionPoints is how many a session's own line keeps, the latest
 	ctxSessionPoints = 1000
 )
@@ -667,19 +668,53 @@ func contextOfRecsFor(routes []ctxRec, days int, only string) ctxJSON {
 		if acc := agents[s.Agent]; acc != nil && s.Requests > 1 {
 			acc.fills = append(acc.fills, float64(s.Peak)/float64(s.Window))
 		}
-		if len(out.Sessions) < ctxSessions {
-			if len(s.Points) > keep {
-				s.Points = s.Points[len(s.Points)-keep:]
+	}
+	picked := make(map[string]bool, ctxSessions)
+	if only != "" {
+		if _, ok := sess[only]; ok {
+			picked[only] = true
+		}
+	} else if len(order) <= ctxSessions {
+		for _, sk := range order {
+			picked[sk] = true
+		}
+	} else {
+		perAgent := map[string]int{}
+		for _, sk := range order {
+			if len(picked) >= ctxSessions {
+				break
 			}
-			out.Sessions = append(out.Sessions, *s)
-			switch s.Agent {
-			case "codex":
-				codexIDs = append(codexIDs, s.Key)
-			case "claude-desktop":
-				desktopIDs = append(desktopIDs, s.Key)
-			case "pi-desktop", "pi":
-				piIDs = append(piIDs, s.Key)
+			a := sess[sk].Agent
+			if perAgent[a] < ctxAgentFloor {
+				picked[sk] = true
+				perAgent[a]++
 			}
+		}
+		for _, sk := range order {
+			if len(picked) >= ctxSessions {
+				break
+			}
+			if !picked[sk] {
+				picked[sk] = true
+			}
+		}
+	}
+	for _, sk := range order {
+		if !picked[sk] {
+			continue
+		}
+		s := sess[sk]
+		if len(s.Points) > keep {
+			s.Points = s.Points[len(s.Points)-keep:]
+		}
+		out.Sessions = append(out.Sessions, *s)
+		switch s.Agent {
+		case "codex":
+			codexIDs = append(codexIDs, s.Key)
+		case "claude-desktop":
+			desktopIDs = append(desktopIDs, s.Key)
+		case "pi-desktop", "pi":
+			piIDs = append(piIDs, s.Key)
 		}
 	}
 	if len(codexIDs) > 0 {
