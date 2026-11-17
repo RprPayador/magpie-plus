@@ -61,6 +61,9 @@ type logSnapshot struct {
 	// while a provider was being added, under its host, is that
 	// provider's after it is deleted too (probeChunk; cybercaius).
 	hosts map[string]string
+	// devices are client-declared device names (Record.Device) seen in
+	// direct gateway rows, keyed by DeviceComputerID.
+	devices map[string]string
 	// full is where the full blocks end, for log-v1.bin
 	full logFull
 }
@@ -98,6 +101,18 @@ func (s *logSnapshot) sawHost(r Record) {
 		s.hosts[h] = r.Provider
 	} else if to != r.Provider {
 		s.hosts[h] = ""
+	}
+}
+
+func (s *logSnapshot) sawDevice(r Record) {
+	if r.Device == "" || r.IsProbe() || r.Via != "" {
+		return
+	}
+	if id := DeviceComputerID(r.Device); id != "" {
+		if s.devices == nil {
+			s.devices = map[string]string{}
+		}
+		s.devices[id] = strings.TrimSpace(r.Device)
 	}
 }
 
@@ -145,7 +160,7 @@ func readLogSnapshot() *logSnapshot {
 		logIndex.version++
 	}
 
-	next := &logSnapshot{path: path, info: info, settled: settled, version: logIndex.version, keyProviders: map[string]bool{}, hosts: map[string]string{}}
+	next := &logSnapshot{path: path, info: info, settled: settled, version: logIndex.version, keyProviders: map[string]bool{}, hosts: map[string]string{}, devices: map[string]string{}}
 	if err != nil {
 		logIndex.snapshot = next
 		return next
@@ -164,6 +179,7 @@ func readLogSnapshot() *logSnapshot {
 		next.keyProviders = maps.Clone(old.keyProviders)
 		next.probes = slices.Clone(old.probes) // the last reopened as a copy (probeRows.add)
 		next.hosts = maps.Clone(old.hosts)
+		next.devices = maps.Clone(old.devices)
 		next.full = old.full
 	} else if old == nil {
 		// a start: the blocks kept, and the lines after them
@@ -171,7 +187,7 @@ func readLogSnapshot() *logSnapshot {
 			next.full = d.full
 			next.off, next.first, next.firstOwn = d.full.off, d.full.first, d.full.firstOwn
 			next.blocks, next.probes = d.blocks, d.probes
-			next.keyProviders, next.hosts = maps.Clone(d.full.keyProviders), maps.Clone(d.full.hosts)
+			next.keyProviders, next.hosts, next.devices = maps.Clone(d.full.keyProviders), maps.Clone(d.full.hosts), maps.Clone(d.full.devices)
 			logDiskKept(path, d.full.off)
 			if logDiskLoaded != nil {
 				logDiskLoaded(d.full.n + d.full.probes)
@@ -214,7 +230,7 @@ func readLogSnapshot() *logSnapshot {
 			n++
 		}
 		next.full = logFull{n: len(next.blocks), probes: n, off: next.off, hash: fmt.Sprintf("%x", sum.Sum(nil)), digest: marshalLogHash(sum),
-			first: next.first, firstOwn: next.firstOwn, keyProviders: maps.Clone(next.keyProviders), hosts: maps.Clone(next.hosts)}
+			first: next.first, firstOwn: next.firstOwn, keyProviders: maps.Clone(next.keyProviders), hosts: maps.Clone(next.hosts), devices: maps.Clone(next.devices)}
 	}
 	rd := bufio.NewReaderSize(io.LimitReader(f, info.Size()-next.off), 64<<10)
 	for next.off < info.Size() {
@@ -229,6 +245,7 @@ func readLogSnapshot() *logSnapshot {
 			continue
 		}
 		next.sawHost(r)
+		next.sawDevice(r)
 		if r.IsProbe() {
 			if !quietProbe(r) { // a model list answered is no row (ferock)
 				probes.add(r, next.off)

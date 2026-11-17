@@ -374,3 +374,68 @@ func TestUsageSharedThroughS3(t *testing.T) {
 		t.Fatalf("a's old day still there: %v; %d listings", still, lists)
 	}
 }
+
+func TestClientDeviceSharedBetweenComputers(t *testing.T) {
+	old := usageEvery
+	usageEvery = 0
+	t.Cleanup(func() { usageEvery = old })
+	fake := &usageDAV{fakeDAV: &fakeDAV{files: map[string][]byte{}, etags: map[string]string{}, dirs: map[string]bool{"/dav": true}}}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	ctx := context.Background()
+	cfg := Config{URL: srv.URL + "/dav/", User: "me", Password: "pw", Passphrase: "correct horse", Usage: true}
+	now := time.Date(2026, 9, 30, 12, 0, 0, 0, time.Local)
+	oldClock := usage.Clock
+	usage.Clock = func() time.Time { return now }
+	t.Cleanup(func() { usage.Clock = oldClock })
+
+	vps, pc := newComputer(t), newComputer(t)
+	vps.use(t)
+	if err := Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	usage.Append(call(now.Add(-2*time.Minute), "deepseek-chat", 100))
+	devCall := call(now.Add(-time.Minute), "deepseek-chat", 250)
+	devCall.Agent = "Operit"
+	devCall.Device = "Tab-S8U"
+	usage.Append(devCall)
+
+	devID := usage.DeviceComputerID("Tab-S8U")
+	if p := usage.QueryPage(usage.All, usage.Filter{}, 0, 100); p.Total != 2 || p.Names[devID] != "Tab-S8U" {
+		t.Fatalf("vps QueryPage names: total=%d names=%v", p.Total, p.Names)
+	}
+	if p := usage.QueryPage(usage.All, usage.Filter{Computer: devID}, 0, 100); p.Total != 1 || p.Sum.Input != 250 {
+		t.Fatalf("vps device filter: total=%d in=%d", p.Total, p.Sum.Input)
+	}
+	if err := Now(ctx); err != nil || Status().UsageError != "" {
+		t.Fatalf("vps sync: %v %q", err, Status().UsageError)
+	}
+	// Gateway must not re-download its own client device into usage-others.
+	if p := usage.QueryPage(usage.All, usage.Filter{}, 0, 100); p.Total != 2 || p.Sum.Input != 350 {
+		t.Fatalf("vps post-sync: total=%d in=%d", p.Total, p.Sum.Input)
+	}
+
+	pc.use(t)
+	if err := Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := Now(ctx); err != nil || Status().UsageError != "" {
+		t.Fatalf("pc sync: %v %q", err, Status().UsageError)
+	}
+	vpsID := ""
+	for k := range usage.QueryPage(usage.All, usage.Filter{}, 0, 100).Names {
+		if k != devID {
+			vpsID = k
+		}
+	}
+	p := usage.QueryPage(usage.All, usage.Filter{}, 0, 100)
+	if p.Total != 2 || p.Sum.Input != 350 || p.Names[devID] != "Tab-S8U" || vpsID == "" {
+		t.Fatalf("pc merged: total=%d in=%d names=%v", p.Total, p.Sum.Input, p.Names)
+	}
+	if dp := usage.QueryPage(usage.All, usage.Filter{Computer: devID}, 0, 100); dp.Total != 1 || dp.Sum.Input != 250 {
+		t.Fatalf("pc device filter: total=%d in=%d", dp.Total, dp.Sum.Input)
+	}
+	if vp := usage.QueryPage(usage.All, usage.Filter{Computer: vpsID}, 0, 100); vp.Total != 1 || vp.Sum.Input != 100 {
+		t.Fatalf("pc vps filter: total=%d in=%d", vp.Total, vp.Sum.Input)
+	}
+}

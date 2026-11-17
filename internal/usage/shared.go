@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -115,7 +116,7 @@ func OwnDays(since time.Time) map[string][]SharedCall {
 	out := map[string][]SharedCall{}
 	for i := len(rows) - 1; i >= 0; i-- { // oldest first
 		r := rows[i]
-		if r.Via != "" {
+		if r.Via != "" || r.Device != "" {
 			continue
 		}
 		r.Archive, r.Computer, r.ClientIP = "", "", "" // the address a call came from stays here
@@ -124,6 +125,64 @@ func OwnDays(since time.Time) map[string][]SharedCall {
 		}
 		day := r.Time.Local().Format(time.DateOnly)
 		out[day] = append(out[day], SharedCall{Record: r.Record, Source: r.Source})
+	}
+	return out
+}
+
+// DeviceShared groups direct gateway calls declared for a client device via X-Magpie-Computer.
+type DeviceShared struct {
+	Computer string
+	Name     string
+	Days     map[string][]SharedCall
+}
+
+// OwnDevices returns client device IDs mapped to display names from the local gateway log.
+func OwnDevices() map[string]string {
+	if LogCalls != nil {
+		out := map[string]string{}
+		for _, r := range gatewayRecords(time.Time{}) {
+			if r.Via == "" && !r.IsProbe() && r.Device != "" {
+				if id := DeviceComputerID(r.Device); id != "" {
+					out[id] = strings.TrimSpace(r.Device)
+				}
+			}
+		}
+		return out
+	}
+	return maps.Clone(readLogSnapshot().devices)
+}
+
+// OwnDeviceDays returns per-device SharedCall slices since `since`, grouped by day.
+func OwnDeviceDays(since time.Time) []DeviceShared {
+	rows, _, _, _ := ledgerWith(since, Filter{}, gatewayRecords(since.Add(-24*time.Hour)), nil)
+	byID := map[string]*DeviceShared{}
+	for i := len(rows) - 1; i >= 0; i-- { // oldest first
+		r := rows[i]
+		if r.Via != "" || r.Device == "" {
+			continue
+		}
+		devName := strings.TrimSpace(r.Device)
+		compID := DeviceComputerID(devName)
+		if compID == "" {
+			continue
+		}
+		d := byID[compID]
+		if d == nil {
+			d = &DeviceShared{Computer: compID, Name: devName, Days: map[string][]SharedCall{}}
+			byID[compID] = d
+		}
+		d.Name = devName
+		r.Archive, r.Computer, r.ClientIP, r.Device = "", "", "", ""
+		if len(r.Error) > 300 {
+			r.Error = r.Error[:300]
+		}
+		day := r.Time.Local().Format(time.DateOnly)
+		d.Days[day] = append(d.Days[day], SharedCall{Record: r.Record, Source: r.Source})
+	}
+	ids := slices.Sorted(maps.Keys(byID))
+	out := make([]DeviceShared, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, *byID[id])
 	}
 	return out
 }
@@ -175,12 +234,8 @@ func latestDay(computer string) string {
 // sharedNames are the other computers kept here, by id, and what each is called.
 func sharedNames() map[string]string {
 	out := map[string]string{}
-	kept := SharedKept()
-	if len(kept) == 0 {
-		return out
-	}
 	self, _ := Computer()
-	for _, k := range kept {
+	for _, k := range SharedKept() {
 		c, _, _ := strings.Cut(k, "/")
 		if c == self || out[c] != "" {
 			continue
@@ -189,6 +244,11 @@ func sharedNames() map[string]string {
 		out[c] = strings.TrimSpace(string(name))
 		if out[c] == "" {
 			out[c] = c
+		}
+	}
+	for c, name := range OwnDevices() {
+		if c != self && out[c] == "" {
+			out[c] = name
 		}
 	}
 	return out

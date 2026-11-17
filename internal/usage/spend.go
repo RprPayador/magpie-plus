@@ -44,7 +44,7 @@ const spendFresh = 5 * time.Minute
 // on it from this computer, not one turned away before it went out nor
 // one an agent reported.
 func spendCounts(r Record) bool {
-	return r.ProviderKeyID != "" && !r.IsRejected() && !r.IsReported() && r.Computer == ""
+	return r.ProviderKeyID != "" && !r.IsRejected() && !r.IsReported() && (r.Computer == "" || r.Device != "")
 }
 
 // KeySpent is what the calls magpie sent on the API key keyID (its

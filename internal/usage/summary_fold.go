@@ -66,7 +66,7 @@ func (u *summaryRun) read(read func(func(Record)), fn func(Record)) {
 		if r.Time.Before(u.from) || after(u.until, r.Time) {
 			return
 		}
-		r.classifyBy(u.renamed, u.remote, r.Computer != "")
+		r.classifyBy(u.renamed, u.remote, r.Computer != "" && r.Device == "")
 		if u.cleared.hides(&r) {
 			return
 		}

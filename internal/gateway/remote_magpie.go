@@ -27,8 +27,9 @@ import (
 // agent by its User-Agent as well. No vendor is ever sent them: they come
 // off every request as it arrives, and go on only to a remote magpie.
 const (
-	AgentHeader = "X-Magpie-Agent"
-	ViaHeader   = "X-Magpie-Via"
+	AgentHeader    = "X-Magpie-Agent"
+	ViaHeader      = "X-Magpie-Via"
+	ComputerHeader = "X-Magpie-Computer"
 	// HopsHeader is how many magpies a request was passed on through
 	// before it came here. Two magpies each the other's remote (cdredfox
 	// on Discord), or one that is its own (a Remote magpie provider sync
@@ -62,8 +63,8 @@ const (
 // header nativeSessionOf takes, by its name), passed on to a remote magpie
 // with the request (#672).
 type caller struct {
-	agent, via string
-	session    string
+	agent, via, device string
+	session            string
 	native     [2]string // header, value
 	// compact is DSH's compaction mark as it came, passed on with the
 	// session so the other magpie records the call as one (#2505)
@@ -108,6 +109,7 @@ func withCaller(next http.Handler) http.Handler {
 		}
 		r.Header.Del(AgentHeader)
 		r.Header.Del(ViaHeader)
+		r.Header.Del(ComputerHeader)
 		r.Header.Del(SearchingHeader)
 		r.Header.Del(KeepTurnHeader)
 		r.Header.Del(HopsHeader)
@@ -125,7 +127,7 @@ func withCaller(next http.Handler) http.Handler {
 // agent that made it there, never as "magpie" (linkaww on Discord: the
 // masking log named magpie where usage named Pi).
 func callerFrom(r *http.Request) caller {
-	c := caller{agent: agentOf(r), session: boundedSession(r.Header.Get(SessionHeader)), ua: r.Header.Get("User-Agent")}
+	c := caller{agent: agentOf(r), device: deviceLabel(r.Header.Get(ComputerHeader)), session: boundedSession(r.Header.Get(SessionHeader)), ua: r.Header.Get("User-Agent")}
 	if dshCompacts(r.Header) {
 		c.compact = boundedSession(r.Header.Get(dshCompactHeader))
 	}
@@ -211,6 +213,16 @@ func label(v string) string {
 	return v
 }
 
+// deviceLabel validates X-Magpie-Computer: printable, up to 64 bytes,
+// disallowing control characters while permitting spaces inside device names.
+func deviceLabel(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" || len(v) > 64 || strings.IndexFunc(v, func(r rune) bool { return !unicode.IsPrint(r) }) >= 0 {
+		return ""
+	}
+	return v
+}
+
 // boundedSession is a session header's value as magpie keeps it: trimmed,
 // at most 128 bytes, as sessionOf takes it.
 func boundedSession(v string) string {
@@ -248,6 +260,9 @@ func passOnCaller(ctx context.Context, req *http.Request) {
 	}
 	if c.session != "" {
 		req.Header.Set(SessionHeader, c.session)
+	}
+	if c.device != "" {
+		req.Header.Set(ComputerHeader, c.device)
 	}
 	if c.native[0] != "" {
 		req.Header.Set(c.native[0], c.native[1])

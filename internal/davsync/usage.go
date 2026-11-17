@@ -116,7 +116,8 @@ func shareWith(ctx context.Context, c Config, u *usageState, fs files) error {
 	if u.Got == nil {
 		u.Got = map[string]string{}
 	}
-	for day, calls := range usage.OwnDays(since) {
+	ownDays := usage.OwnDays(since)
+	for day, calls := range ownDays {
 		if day < from {
 			continue
 		}
@@ -141,19 +142,58 @@ func shareWith(ctx context.Context, c Config, u *usageState, fs files) error {
 		}
 		u.Sent[day] = h
 	}
+	for d := since; !d.After(today); d = d.AddDate(0, 0, 1) {
+		day := d.Format(time.DateOnly)
+		if day >= from && len(ownDays[day]) == 0 && u.Sent[day] != "" {
+			_ = fs.remove(ctx, id+"-"+day+usageExt)
+			delete(u.Sent, day)
+		}
+	}
+	for _, dev := range usage.OwnDeviceDays(since) {
+		if dev.Computer == id {
+			continue
+		}
+		for day, calls := range dev.Days {
+			if day < from {
+				continue
+			}
+			plain, err := json.Marshal(usage.SharedDay{Computer: dev.Computer, Name: dev.Name, Day: day, Calls: calls})
+			if err != nil {
+				return err
+			}
+			sentKey := dev.Computer + "/" + day
+			h := sum(plain)
+			if u.Sent[sentKey] == h {
+				continue
+			}
+			var z bytes.Buffer
+			w := gzip.NewWriter(&z)
+			w.Write(plain)
+			w.Close()
+			sealed, err := backup.SealData(z.Bytes(), c.Passphrase)
+			if err != nil {
+				return err
+			}
+			if err := fs.write(ctx, dev.Computer+"-"+day+usageExt, sealed); err != nil {
+				return err
+			}
+			u.Sent[sentKey] = h
+		}
+	}
 	u.Whole = true
 
 	listed, err := fs.list(ctx)
 	if err != nil {
 		return err
 	}
+	ownDevs := usage.OwnDevices()
 	there := map[string]bool{}
 	for f, ver := range listed {
 		who, day, ok := usageName(f)
 		if !ok {
 			continue
 		}
-		if who == id {
+		if who == id || ownDevs[who] != "" {
 			if day < from { // the window's end: its owner takes it away
 				fs.remove(ctx, f)
 			}
@@ -178,9 +218,13 @@ func shareWith(ctx context.Context, c Config, u *usageState, fs files) error {
 		}
 		u.Got[f] = ver
 	}
-	for day := range u.Sent {
+	for k := range u.Sent {
+		day := k
+		if _, rest, ok := strings.Cut(k, "/"); ok {
+			day = rest
+		}
 		if day < from {
-			delete(u.Sent, day)
+			delete(u.Sent, k)
 		}
 	}
 	// what the server no longer has goes here too

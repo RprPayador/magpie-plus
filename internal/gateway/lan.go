@@ -870,6 +870,9 @@ func appendUsage(r *http.Request, rec usage.Record) {
 	if rec.Subagent == "" {
 		rec.Subagent, rec.ParentAgent = subagentOf(r.Header)
 	}
+	if rec.Device == "" {
+		rec.Device = callerOf(r).device
+	}
 	who := access.Caller(r.Context())
 	rec.CallerKeyID, rec.CallerKeyName, rec.CallerIssuerID = who.KeyID, who.KeyName, who.IssuerID()
 	rec.Local = local(r)

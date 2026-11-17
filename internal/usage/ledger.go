@@ -515,7 +515,10 @@ func ledgerMatched(since, until time.Time, f Filter, recs []Record, logs []sessi
 		if !since.IsZero() && r.Time.Before(since) || after(until, r.Time) {
 			continue
 		}
-		r.classifyBy(renamed, rm, false)
+		if r.Computer == "" && r.Device != "" {
+			r.Computer = DeviceComputerID(r.Device)
+		}
+		r.classifyBy(renamed, rm, r.Computer != "" && r.Device == "")
 		actor := ""
 		if call, ok := pairs[i]; ok && call >= 0 && call < len(logs) {
 			actor = logs[call].ThreadID

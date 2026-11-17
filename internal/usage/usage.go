@@ -6,6 +6,8 @@ package usage
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -253,6 +255,10 @@ type Record struct {
 	// a call brought here by sync (#542); "" for one made here, as every
 	// call in usage.jsonl is
 	Computer string `json:"computer,omitempty"`
+	// Device is the client device name declared via X-Magpie-Computer
+	// (e.g. "Tab-S8U") on a direct gateway call; "" when unset or once
+	// exported into that device's own SharedDay file.
+	Device string `json:"device,omitempty"`
 	// Source is SourceReported for a call a client told magpie of through
 	// POST /v1/magpie/usage/requests (#1874), one that went straight to its
 	// vendor and that magpie never saw; "" for the gateway's own. Reported
@@ -289,6 +295,17 @@ type Record struct {
 	// under another: a deleted provider's merged into one on the Usage
 	// page, which costs what it did (provider.Renames.Both). Never kept.
 	pricedAs string
+}
+
+// DeviceComputerID is the stable validID (16 hex chars) for a client
+// device named in X-Magpie-Computer; "" when name is blank.
+func DeviceComputerID(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("magpie-device:" + strings.ToLower(name)))
+	return hex.EncodeToString(sum[:8])
 }
 
 // renameBy has r's provider the one its calls are shown under now

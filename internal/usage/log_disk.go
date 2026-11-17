@@ -43,6 +43,7 @@ type logFull struct {
 	first, firstOwn time.Time
 	keyProviders    map[string]bool
 	hosts           map[string]string
+	devices         map[string]string
 }
 
 // logDiskEvery bounds how often the file is written again: a block fills
@@ -124,7 +125,7 @@ func logDiskOf(b []byte, m *diskMapping, path string, size int64) *logDisk {
 	if text() != logDiskMagic || text() != logDiskBinary() || text() != path || header == nil {
 		return nil
 	}
-	d := &logDisk{full: logFull{keyProviders: map[string]bool{}, hosts: map[string]string{}}}
+	d := &logDisk{full: logFull{keyProviders: map[string]bool{}, hosts: map[string]string{}, devices: map[string]string{}}}
 	d.full.hash, d.full.digest = text(), []byte(text())
 	d.full.off, d.full.n, d.full.probes = int64(take()), int(take()), int(take())
 	for _, t := range []*time.Time{&d.full.first, &d.full.firstOwn} {
@@ -138,6 +139,10 @@ func logDiskOf(b []byte, m *diskMapping, path string, size int64) *logDisk {
 	for range take() {
 		k := text()
 		d.full.hosts[k] = text()
+	}
+	for range take() {
+		k := text()
+		d.full.devices[k] = text()
 	}
 	if header == nil || len(header) != 0 || d.full.off > size || d.full.hash == "" || logRecordHash(path, d.full.off) != d.full.hash {
 		return nil
@@ -235,6 +240,10 @@ func logDiskSave(s *logSnapshot) error {
 	}
 	h = binary.AppendUvarint(h, uint64(len(s.full.hosts)))
 	for k, v := range s.full.hosts {
+		h = appendDiskString(appendDiskString(h, k), v)
+	}
+	h = binary.AppendUvarint(h, uint64(len(s.full.devices)))
+	for k, v := range s.full.devices {
 		h = appendDiskString(appendDiskString(h, k), v)
 	}
 	// The full probe blocks go as entries; the probes after them, of the

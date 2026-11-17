@@ -130,3 +130,60 @@ func TestLastSeenNotVia(t *testing.T) {
 		t.Error("an agent on another computer counted as this one's")
 	}
 }
+
+func TestClientComputerHeader(t *testing.T) {
+	var mu sync.Mutex
+	var leaked []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		for k := range r.Header {
+			if strings.HasPrefix(strings.ToLower(k), "x-magpie-") {
+				leaked = append(leaked, k)
+			}
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, sse(
+			`event: message_start`+"\n"+`data: {"type":"message_start","message":{"id":"msg_1","model":"m1","usage":{"input_tokens":7}}}`,
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}`,
+			`data: {"type":"content_block_stop","index":0}`,
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}`,
+			`data: {"type":"message_stop"}`))
+	}))
+	t.Cleanup(up.Close)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	if err := provider.Save(provider.Provider{ID: "fake", Name: "Fake", Key: "k", Models: []string{"m1"}, Anthropic: up.URL}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"fake/m1","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("User-Agent", "Operit/1.12.2")
+	req.Header.Set(ComputerHeader, "Tab-S8U")
+	rec := httptest.NewRecorder()
+	New().Handler().ServeHTTP(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "hello") {
+		t.Fatalf("unexpected response: %d %s", rec.Code, rec.Body.String())
+	}
+	var got usage.Record
+	for range 100 {
+		for _, r := range usage.Load(time.Time{}) {
+			if r.Provider == "fake" {
+				got = r
+			}
+		}
+		if got.Agent != "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got.Agent != "Operit" || got.Device != "Tab-S8U" {
+		t.Fatalf("recorded agent=%q device=%q; want Operit / Tab-S8U", got.Agent, got.Device)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(leaked) > 0 {
+		t.Fatalf("upstream received internal headers: %v", leaked)
+	}
+}
