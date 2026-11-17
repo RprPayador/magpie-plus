@@ -12,18 +12,22 @@ import (
 	"github.com/yetone/magpie/internal/usage"
 )
 
-const routingExt = ".magpie-routing"
+const (
+	routingExt           = ".magpie-routing"
+	routingSchemaVersion = 2
+)
 
 // routingEvery keeps Context/Routing and local Antigravity transcripts in sync
 // on the 3-minute davsync tick even while usageEvery stays 15 minutes.
 var routingEvery = 2 * time.Minute
 
 type routingState struct {
-	At    time.Time         `json:"at,omitzero"`
-	Sent  map[string]string `json:"sent,omitempty"`
-	Got   map[string]string `json:"got,omitempty"`
-	Whole bool              `json:"whole,omitempty"`
-	Error string            `json:"error,omitempty"`
+	At     time.Time         `json:"at,omitzero"`
+	Sent   map[string]string `json:"sent,omitempty"`
+	Got    map[string]string `json:"got,omitempty"`
+	Whole  bool              `json:"whole,omitempty"`
+	Schema int               `json:"schema,omitempty"`
+	Error  string            `json:"error,omitempty"`
 }
 
 func shareRouting(ctx context.Context, c Config, st *state, force bool) {
@@ -66,7 +70,7 @@ func shareRoutingWith(ctx context.Context, c Config, rs *routingState, fs files)
 	first := today.AddDate(0, 0, 1-usage.SharedDays)
 	from := first.Format(time.DateOnly)
 	since := first
-	if rs.Whole {
+	if rs.Whole && rs.Schema == routingSchemaVersion {
 		since = today.AddDate(0, 0, -1)
 	}
 	if rs.Sent == nil {
@@ -108,6 +112,7 @@ func shareRoutingWith(ctx context.Context, c Config, rs *routingState, fs files)
 		}
 	}
 	rs.Whole = true
+	rs.Schema = routingSchemaVersion
 
 	listed, err := fs.list(ctx)
 	if err != nil {
