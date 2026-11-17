@@ -973,6 +973,16 @@ func daysRecsLocked(r *http.Request, list []string) (out []ctxRec, stamp string)
 			}
 		}
 	}
+	agyRoutes, agyStamp := gateway.AgyContextRoutesForDays(list)
+	if agyStamp != "" {
+		fmt.Fprintf(&key, "|agy=%s", agyStamp)
+	}
+	for _, x := range agyRoutes {
+		if x.Done && !seen[x.ID] {
+			seen[x.ID] = true
+			out = append(out, recOf(x, true))
+		}
+	}
 	// a group magpie found by the id agents pick it by (publicRoute)
 	pub := publicRefs()
 	for i := range out {

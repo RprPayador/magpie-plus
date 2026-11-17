@@ -246,8 +246,9 @@ type state struct {
 	// asks for the file only if it isn't still this one
 	Server version           `json:"server,omitzero"`
 	Local  map[string]string `json:"local,omitempty"`
-	Remote map[string]string `json:"remote,omitempty"`
-	Usage  *usageState       `json:"usage,omitempty"`
+	Remote  map[string]string `json:"remote,omitempty"`
+	Usage   *usageState       `json:"usage,omitempty"`
+	Routing *routingState     `json:"routing,omitempty"`
 	// Undo is the file the last Restore kept this computer's setup in, from
 	// just before it: Undo brings it back
 	Undo string `json:"undo,omitempty"`
@@ -807,6 +808,7 @@ func syncNow(ctx context.Context, force bool, expect string) error {
 	} else {
 		st.Last = time.Now()
 		shareUsage(ctx, c, &st, force)
+		shareRouting(ctx, c, &st, force)
 	}
 	saveState(st)
 	return err
