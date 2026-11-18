@@ -39,6 +39,12 @@ func splitAntigravityID(id string) (family, effort string) {
 	return id, ""
 }
 
+// SplitEffortID returns the base model family and the effort level when id
+// ends with an effort suffix, or (id, "") when it has none.
+func SplitEffortID(id string) (family, effort string) {
+	return splitAntigravityID(id)
+}
+
 // EffortFamily is the model an id with an effort word after it is a level
 // of ("gemini-3.8-flash-medium" is gemini-3.8-flash), and the id itself
 // when it has none.

@@ -226,6 +226,8 @@ func TestRemoteMagpieProviderClassification(t *testing.T) {
 		usage.Append(usage.Record{Time: now.Add(-2 * time.Minute), Agent: "codex", Provider: "remote-magpie", Host: "20.48.24.132:7863", Model: "workbuddy/kimi-k3.1-pro", Input: 50, Output: 10, Status: 200})
 		usage.Append(usage.Record{Time: now.Add(-90 * time.Second), Agent: "pi", Provider: "remote-magpie", Host: "20.48.24.132:7863", Model: "auto/deepseek-v4.1-flash", Served: "deepseek-v4.1-flash", Input: 1000, Output: 500, TTFT: 200, Flow: 500, Millis: 700, Status: 200})
 		usage.Append(usage.Record{Time: now.Add(-45 * time.Second), Agent: "claude", Provider: "remote-magpie", Host: "20.48.24.132:7863", Model: "auto/deepseek-v4.1-flash", Served: "deepseek-v4.1-flash", Upstream: "workbuddy", Input: 1000, Output: 500, TTFT: 180, Flow: 450, Millis: 630, Status: 200})
+		usage.Append(usage.Record{Time: now.Add(-30 * time.Second), Agent: "pi", Provider: "remote-magpie", Host: "20.48.24.132:7863", Model: "antigravity-proxy/gemini-4-hydrogen-xhigh", Input: 300, Output: 60, Status: 200})
+		usage.Append(usage.Record{Time: now.Add(-20 * time.Second), Agent: "antigravity", Provider: "antigravity", Host: "daily-cloudcode-pa.googleapis.com", Model: "gemini-4-hydrogen", Effort: "high", Input: 200, Output: 40, Status: 200})
 		writeSharedDay(t, "41458785fd8002ae", "my-vps", now.Format(time.DateOnly), []usage.Record{
 			{Time: now, Agent: "Alex", Provider: "antigravity-proxy", Host: "127.0.0.1:8318", Model: "gemini-3.8-flash-high", Input: 80, Output: 15, Status: 200},
 			{Time: now.Add(-10 * time.Second), Agent: "Operit", Provider: "workbuddy", Host: "copilot.tencent.com", Model: "deepseek-v4.1-flash", Served: "deepseek-v4.1-flash", Input: 2000, Output: 600, TTFT: 150, Flow: 400, Millis: 550, Status: 200},
@@ -236,10 +238,10 @@ func TestRemoteMagpieProviderClassification(t *testing.T) {
 		for _, r := range l.Rows {
 			byAgent[r.Agent] = r
 		}
-		if byAgent["Leo"].Provider != "remote-magpie:antigravity-proxy" || byAgent["Leo"].ProviderName != "remote-magpie/antigravity-proxy" || byAgent["Leo"].Model != "gemini-3.8-flash-high" {
+		if byAgent["Leo"].Provider != "remote-magpie:antigravity-proxy" || byAgent["Leo"].ProviderName != "remote-magpie/antigravity-proxy" || byAgent["Leo"].Model != "gemini-3.8-flash" || byAgent["Leo"].Effort != "high" {
 			t.Fatalf("Leo = %+v", byAgent["Leo"])
 		}
-		if byAgent["Alex"].Provider != "remote-magpie:antigravity-proxy" || byAgent["Alex"].ProviderName != "remote-magpie/antigravity-proxy" || byAgent["Alex"].Model != "gemini-3.8-flash-high" {
+		if byAgent["Alex"].Provider != "remote-magpie:antigravity-proxy" || byAgent["Alex"].ProviderName != "remote-magpie/antigravity-proxy" || byAgent["Alex"].Model != "gemini-3.8-flash" || byAgent["Alex"].Effort != "high" {
 			t.Fatalf("Alex = %+v", byAgent["Alex"])
 		}
 		if byAgent["codex"].Provider != "remote-magpie:workbuddy" || byAgent["codex"].ProviderName != "remote-magpie/workbuddy" || byAgent["codex"].Model != "kimi-k3.1-pro" {
@@ -261,12 +263,15 @@ func TestRemoteMagpieProviderClassification(t *testing.T) {
 		if ds := byModel["deepseek-v4.1-flash"]; ds.Calls != 3 || ds.Input != 4000 {
 			t.Fatalf("deepseek-v4.1-flash share = %+v, want 3 unified calls", ds)
 		}
-		if gm := byModel["gemini-3.8-flash-high"]; gm.Calls != 2 || gm.Input != 180 {
-			t.Fatalf("gemini-3.8-flash-high share = %+v, want 2 unified calls", gm)
+		if gm := byModel["gemini-3.8-flash"]; gm.Calls != 2 || gm.Input != 180 {
+			t.Fatalf("gemini-3.8-flash share = %+v, want 2 unified calls", gm)
+		}
+		if hy := byModel["gemini-4-hydrogen"]; hy.Calls != 2 || hy.Input != 500 || hy.Output != 100 {
+			t.Fatalf("gemini-4-hydrogen share = %+v, want 2 unified calls (xhigh + suffix-free)", hy)
 		}
 		filtered := LedgerPage(usage.All, usage.Filter{Provider: "remote-magpie:antigravity-proxy"}, 0, 50)
-		if filtered.Total != 2 {
-			t.Fatalf("filtered remote-magpie:antigravity-proxy = %d, want 2 (Leo + Alex)", filtered.Total)
+		if filtered.Total != 3 {
+			t.Fatalf("filtered remote-magpie:antigravity-proxy = %d, want 3 (Leo + Alex + pi hydrogen)", filtered.Total)
 		}
 		filteredModel := LedgerPage(usage.All, FilterOf(map[string][]string{"model": {"deepseek-v4.1-flash"}}), 0, 50)
 		if filteredModel.Total != 3 {
@@ -274,8 +279,8 @@ func TestRemoteMagpieProviderClassification(t *testing.T) {
 		}
 		summary := State(usage.All)
 		for _, g := range summary.Models {
-			if strings.Contains(g.Model, "antigravity-proxy/") || strings.HasPrefix(g.Model, "auto/") {
-				t.Fatalf("summary kept unnormalized remote-magpie model prefix: %+v", g)
+			if strings.Contains(g.Model, "antigravity-proxy/") || strings.HasPrefix(g.Model, "auto/") || strings.HasSuffix(g.Model, "-high") || strings.HasSuffix(g.Model, "-xhigh") {
+				t.Fatalf("summary kept unnormalized model prefix/suffix: %+v", g)
 			}
 		}
 	})
@@ -299,7 +304,7 @@ func TestRemoteMagpieProviderClassification(t *testing.T) {
 		if l.Total != 2 {
 			t.Fatalf("vps antigravity-proxy total = %d, want 2 (Alex + synced Leo)", l.Total)
 		}
-		if len(l.By["model"]) != 1 || l.By["model"][0].ID != "gemini-3.8-flash-high" || l.By["model"][0].Calls != 2 {
+		if len(l.By["model"]) != 1 || l.By["model"][0].ID != "gemini-3.8-flash" || l.By["model"][0].Calls != 2 {
 			t.Fatalf("vps model breakdown split: %+v", l.By["model"])
 		}
 	})

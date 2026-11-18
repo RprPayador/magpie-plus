@@ -373,10 +373,38 @@ func (m remoteMapper) classify(prov, model, served, upstream, source string, isS
 	return prov, model
 }
 
+// normalizeEffortModel strips trailing Antigravity/Claude/Gemini/GPT-OSS
+// effort suffixes (-extra-high, -xhigh, -high, -medium, -low, -extra-low,
+// -minimal) from a model ID so that effort-suffixed proxy calls and
+// suffix-free native/gateway calls unify under the base model ID, while
+// preserving the inferred effort level when effort is unset.
+func normalizeEffortModel(model, effort string) (string, string) {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		return model, effort
+	}
+	if strings.HasSuffix(m, "]") {
+		m = contextTail.ReplaceAllString(m, "")
+	}
+	lower := strings.ToLower(m)
+	if !strings.HasPrefix(lower, "gemini-") && !strings.HasPrefix(lower, "claude-") && !strings.HasPrefix(lower, "gpt-oss-") {
+		return model, effort
+	}
+	base, lvl := provider.SplitEffortID(m)
+	if base == m {
+		return m, effort
+	}
+	if effort == "" {
+		effort = lvl
+	}
+	return base, effort
+}
+
 func (r *Record) classifyBy(rn provider.Renames, rm remoteMapper, isShared bool) {
 	shown, own := rn.Both(r.Provider, r.Time)
 	origModel := r.Model
 	classified, normModel := rm.classify(shown, r.Model, r.Served, r.Upstream, r.Source, isShared || r.Computer != "")
+	normModel, r.Effort = normalizeEffortModel(normModel, r.Effort)
 	r.Provider, r.Model, r.pricedAs = classified, normModel, ""
 	if origModel != normModel {
 		r.pricedAs = own + "\x00" + origModel

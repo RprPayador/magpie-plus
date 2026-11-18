@@ -285,6 +285,7 @@ func (b *blockPricer) priceBlock(packed *rowChunk) (*rowChunk, *[]packedRow) {
 	type renamedTo struct {
 		to, own uint32 // shown under, and priced as (Renames.Both)
 		model   uint32 // normalized model shown under
+		effort  uint32 // inferred effort when model had an effort suffix
 		timed   bool
 	}
 	type provKey struct {
@@ -302,14 +303,16 @@ func (b *blockPricer) priceBlock(packed *rowChunk) (*rowChunk, *[]packedRow) {
 			if !to.timed {
 				shown, own := b.renames.Both(id, p.Time())
 				shown, normModel := b.remote.classify(shown, c.Strings[pk.model], c.Strings[pk.served], c.Strings[pk.upstream], c.Strings[pk.source], c.Computer != "")
-				to.to, to.own, to.model = intern(shown, pk.raw), intern(own, pk.raw), intern(normModel, pk.model)
+				normModel, normEffort := normalizeEffortModel(normModel, "")
+				to.to, to.own, to.model, to.effort = intern(shown, pk.raw), intern(own, pk.raw), intern(normModel, pk.model), intern(normEffort, 0)
 			}
 			provs[pk] = to
 		}
 		if to.timed {
 			shown, own := b.renames.Both(c.Strings[pk.raw], p.Time())
 			shown, normModel := b.remote.classify(shown, c.Strings[pk.model], c.Strings[pk.served], c.Strings[pk.upstream], c.Strings[pk.source], c.Computer != "")
-			to.to, to.own, to.model = intern(shown, pk.raw), intern(own, pk.raw), intern(normModel, pk.model)
+			normModel, normEffort := normalizeEffortModel(normModel, "")
+			to.to, to.own, to.model, to.effort = intern(shown, pk.raw), intern(own, pk.raw), intern(normModel, pk.model), intern(normEffort, 0)
 		}
 		sk := [4]uint32{p.Shape, to.to, to.own, to.model}
 		got, ok := shapes[sk]
@@ -329,6 +332,9 @@ func (b *blockPricer) priceBlock(packed *rowChunk) (*rowChunk, *[]packedRow) {
 				agents[t[0]] = agent
 			}
 			t[0], t[1], t[5], t[rowClient] = agent[0], named.id, to.model, agent[1]
+			if t[8] == 0 && to.effort != 0 {
+				t[8] = to.effort
+			}
 			got = ids{c.shape(t), named.flags, named.price, named.windows}
 			shapes[sk] = got
 		}

@@ -417,6 +417,11 @@ func logRecord(c sessions.Call) Record {
 		// sent as asked, less the size of its context Claude Code names it by
 		r.Model = contextTail.ReplaceAllString(r.Requested, "")
 	}
+	origModel := r.Model
+	r.Model, r.Effort = normalizeEffortModel(r.Model, r.Effort)
+	if origModel != r.Model {
+		r.pricedAs = r.Provider + "\x00" + origModel
+	}
 	return r
 }
 
@@ -1127,7 +1132,7 @@ type keyer struct {
 }
 
 func newKeyer() keyer {
-	return keyer{public: provider.PublicRefs(), models: map[string]string{}, at: map[[2]string]string{}}
+	return keyer{public: provider.UsageAlias(), models: map[string]string{}, at: map[[2]string]string{}}
 }
 
 func (m keyer) key(r *Row, by string) string {
