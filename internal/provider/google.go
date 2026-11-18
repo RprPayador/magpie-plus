@@ -252,11 +252,11 @@ func googleUsageLogins(agent string) []googleLogin {
 }
 
 var (
-	extAgOAuthRe = lazyre.New(`antigravityUnifiedStateSync\.oauthToken(Co[A-Za-z0-9+/=]{100,2000})`)
-	extAgInnerRe = lazyre.New(`(Co[A-Za-z0-9+/=]{80,})`)
+	extAgOAuthRe = lazyre.New(`antigravityUnifiedStateSync\.oauthToken(Co[A-Za-z0-9+/=]+)`)
+	extAgInnerRe = lazyre.New(`(Co[A-Za-z0-9+/=]{40,})`)
 	extAgRTRe    = lazyre.New(`(1//[A-Za-z0-9_-]{20,})`)
-	extAgUserRe  = lazyre.New(`antigravityUnifiedStateSync\.userStatus(Cp[A-Za-z0-9+/]{80,320})`)
-	extAgEAEaRe  = lazyre.New(`(EAEa[A-Za-z0-9+/]{32,160})`)
+	extAgUserRe  = lazyre.New(`antigravityUnifiedStateSync\.userStatus(Cp[A-Za-z0-9+/=]+)`)
+	extAgEAEaRe  = lazyre.New(`(EAEa[A-Za-z0-9+/=]{24,})`)
 	extAgEmailRe = lazyre.New(`([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})`)
 )
 
@@ -267,7 +267,10 @@ var vscdbAgCache struct {
 	rt    string
 }
 
-func decodeBase64Prefix(b []byte) []byte {
+func decodeBase64Prefix(b []byte, maxBytes int) []byte {
+	if maxBytes > 0 && len(b) > maxBytes {
+		b = b[:maxBytes]
+	}
 	n := len(b) - (len(b) % 4)
 	if n <= 0 {
 		return nil
@@ -308,18 +311,18 @@ func readAntigravityVSCDB(dbPath string) (email, rt string) {
 		}
 	}
 	if matches := extAgOAuthRe.FindAllSubmatch(data, -1); len(matches) > 0 {
-		outer := decodeBase64Prefix(matches[len(matches)-1][1])
+		outer := decodeBase64Prefix(matches[len(matches)-1][1], 2048)
 		if im := extAgInnerRe.FindSubmatch(outer); len(im) > 1 {
-			inner := decodeBase64Prefix(im[1])
+			inner := decodeBase64Prefix(im[1], 1024)
 			if rm := extAgRTRe.FindSubmatch(inner); len(rm) > 1 {
 				rt = string(rm[1])
 			}
 		}
 	}
 	if uMatches := extAgUserRe.FindAllSubmatch(data, -1); len(uMatches) > 0 {
-		outerU := decodeBase64Prefix(uMatches[len(uMatches)-1][1])
+		outerU := decodeBase64Prefix(uMatches[len(uMatches)-1][1], 320)
 		if em := extAgEAEaRe.FindSubmatch(outerU); len(em) > 1 {
-			innerU := decodeBase64Prefix(em[1])
+			innerU := decodeBase64Prefix(em[1], 160)
 			if m := extAgEmailRe.FindSubmatch(innerU); len(m) > 1 {
 				email = string(m[1])
 			}

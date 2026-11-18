@@ -438,6 +438,18 @@ func visibleQuotas(all []SubscriptionQuota) []SubscriptionQuota {
 					}
 					return id
 				}
+				ws := slices.Clone(q.Windows)
+				for i := range ws {
+					if ws[i].Model != "" && ws[i].Pool != "" && ws[i].Span == 0 {
+						for _, p := range ws {
+							if p.Model == "" && p.Pool == ws[i].Pool && sameReading(ws[i], p) {
+								ws[i].Span = p.Span
+								break
+							}
+						}
+					}
+				}
+				q.Windows = ws
 			}
 			q.Windows = chosenWindows(q.Windows, chosen[q.Provider], base)
 		}
