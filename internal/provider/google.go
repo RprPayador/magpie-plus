@@ -19,6 +19,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -41,6 +42,7 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/probelog"
 )
 
@@ -235,6 +237,188 @@ func googleLogins(agent string) []googleLogin {
 		return nil
 	}
 	return googleSavedLogins(agent)
+}
+
+// googleUsageLogins lists an app's accounts for subscription quota cards,
+// falling back to external Antigravity sign-ins (CLIProxyAPI OAuth files on
+// VPS and local Antigravity IDE state.vscdb on desktop) when the built-in
+// has none.
+func googleUsageLogins(agent string) []googleLogin {
+	ls := googleLogins(agent)
+	if agent == "antigravity" && len(ls) == 0 {
+		return externalAntigravityLogins()
+	}
+	return ls
+}
+
+var (
+	extAgOAuthRe = lazyre.New(`antigravityUnifiedStateSync\.oauthToken(Co[A-Za-z0-9+/=]{100,2000})`)
+	extAgInnerRe = lazyre.New(`(Co[A-Za-z0-9+/=]{80,})`)
+	extAgRTRe    = lazyre.New(`(1//[A-Za-z0-9_-]{20,})`)
+	extAgUserRe  = lazyre.New(`antigravityUnifiedStateSync\.userStatus(Cp[A-Za-z0-9+/]{80,320})`)
+	extAgEAEaRe  = lazyre.New(`(EAEa[A-Za-z0-9+/]{32,160})`)
+	extAgEmailRe = lazyre.New(`([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})`)
+)
+
+var vscdbAgCache struct {
+	sync.Mutex
+	key   string
+	email string
+	rt    string
+}
+
+func decodeBase64Prefix(b []byte) []byte {
+	n := len(b) - (len(b) % 4)
+	if n <= 0 {
+		return nil
+	}
+	out := make([]byte, base64.StdEncoding.DecodedLen(n))
+	m, err := base64.StdEncoding.Decode(out, b[:n])
+	if err != nil && m == 0 {
+		return nil
+	}
+	return out[:m]
+}
+
+func readAntigravityVSCDB(dbPath string) (email, rt string) {
+	st, err := os.Stat(dbPath)
+	if err != nil || st.Size() == 0 || st.Size() > 32<<20 {
+		return "", ""
+	}
+	walSt, _ := os.Stat(dbPath + "-wal")
+	cacheKey := fmt.Sprintf("%s:%d:%d", dbPath, st.ModTime().UnixNano(), st.Size())
+	if walSt != nil {
+		cacheKey += fmt.Sprintf(":%d:%d", walSt.ModTime().UnixNano(), walSt.Size())
+	}
+	vscdbAgCache.Lock()
+	if vscdbAgCache.key == cacheKey {
+		e, r := vscdbAgCache.email, vscdbAgCache.rt
+		vscdbAgCache.Unlock()
+		return e, r
+	}
+	vscdbAgCache.Unlock()
+
+	data, err := os.ReadFile(dbPath)
+	if err != nil {
+		return "", ""
+	}
+	if walSt != nil && walSt.Size() > 0 && walSt.Size() <= 32<<20 {
+		if walData, err := os.ReadFile(dbPath + "-wal"); err == nil {
+			data = append(data, walData...)
+		}
+	}
+	if matches := extAgOAuthRe.FindAllSubmatch(data, -1); len(matches) > 0 {
+		outer := decodeBase64Prefix(matches[len(matches)-1][1])
+		if im := extAgInnerRe.FindSubmatch(outer); len(im) > 1 {
+			inner := decodeBase64Prefix(im[1])
+			if rm := extAgRTRe.FindSubmatch(inner); len(rm) > 1 {
+				rt = string(rm[1])
+			}
+		}
+	}
+	if uMatches := extAgUserRe.FindAllSubmatch(data, -1); len(uMatches) > 0 {
+		outerU := decodeBase64Prefix(uMatches[len(uMatches)-1][1])
+		if em := extAgEAEaRe.FindSubmatch(outerU); len(em) > 1 {
+			innerU := decodeBase64Prefix(em[1])
+			if m := extAgEmailRe.FindSubmatch(innerU); len(m) > 1 {
+				email = string(m[1])
+			}
+		}
+	}
+	vscdbAgCache.Lock()
+	vscdbAgCache.key, vscdbAgCache.email, vscdbAgCache.rt = cacheKey, email, rt
+	vscdbAgCache.Unlock()
+	return email, rt
+}
+
+func externalAntigravityLogins() []googleLogin {
+	if googleTokenURL != "https://oauth2.googleapis.com/token" {
+		return nil
+	}
+	app, ok := googleAppOf("antigravity")
+	if !ok {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []googleLogin
+	add := func(email, access, refresh, proj string) {
+		email = strings.TrimSpace(email)
+		refresh = strings.TrimSpace(refresh)
+		if email == "" || refresh == "" {
+			return
+		}
+		k := strings.ToLower(email)
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		if proj == "" {
+			proj = "aicode-consumers"
+		}
+		acct := googleAccount{
+			app:  app,
+			user: email,
+			auth: googleAuth{AccessToken: strings.TrimSpace(access), RefreshToken: refresh, Project: proj},
+		}
+		out = append(out, googleLogin{
+			Login: Login{
+				Agent:  "antigravity",
+				User:   email,
+				Active: len(out) == 0,
+				On:     true,
+			},
+			acct: acct,
+		})
+	}
+
+	// 1. CLIProxyAPI Antigravity OAuth files (/var/lib/cliproxyapi/antigravity-*.json)
+	if files, err := filepath.Glob("/var/lib/cliproxyapi/antigravity-*.json"); err == nil {
+		sort.Strings(files)
+		for _, fp := range files {
+			var d struct {
+				Email        string `json:"email"`
+				AccessToken  string `json:"access_token"`
+				RefreshToken string `json:"refresh_token"`
+				ProjectID    string `json:"project_id"`
+				Disabled     bool   `json:"disabled"`
+				Hints        struct {
+					ProjectID string `json:"project_id"`
+				} `json:"antigravity_capability_hints"`
+			}
+			if readJSON(fp, &d) && !d.Disabled {
+				add(d.Email, d.AccessToken, d.RefreshToken, cmp.Or(d.ProjectID, d.Hints.ProjectID))
+			}
+		}
+	}
+
+	// 2. Local Antigravity IDE state.vscdb under UserHomeDir
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		var roots []string
+		switch runtime.GOOS {
+		case "windows":
+			roots = []string{
+				filepath.Join(home, "AppData", "Roaming", "Antigravity IDE"),
+				filepath.Join(home, "AppData", "Roaming", "Antigravity"),
+			}
+		case "darwin":
+			roots = []string{
+				filepath.Join(home, "Library", "Application Support", "Antigravity IDE"),
+				filepath.Join(home, "Library", "Application Support", "Antigravity"),
+			}
+		default:
+			roots = []string{
+				filepath.Join(home, ".config", "Antigravity IDE"),
+				filepath.Join(home, ".config", "Antigravity"),
+			}
+		}
+		for _, r := range roots {
+			dbPath := filepath.Join(r, "User", "globalStorage", "state.vscdb")
+			if email, rt := readAntigravityVSCDB(dbPath); email != "" && rt != "" {
+				add(email, "", rt, "aicode-consumers")
+			}
+		}
+	}
+	return out
 }
 
 // googleSavedLogins lists an app's saved accounts, the first in use first,
@@ -1446,6 +1630,17 @@ func (g googleAccount) pools(ctx context.Context, ws []QuotaWindow) []QuotaWindo
 			groups = append(groups, group{pool, strings.ToLower(gr.DisplayName + " " + gr.Description), five, all})
 		}
 	}
+	if !slices.ContainsFunc(groups, func(gr group) bool { return !versioned(gr.pool) && strings.Contains(gr.about, "gemini") }) {
+		for _, m := range ws {
+			if strings.EqualFold(m.Family, "Gemini") && m.Pool == "" {
+				w := QuotaWindow{Pool: "Gemini", Name: "5 hours", Span: modelSpan, Used: m.Used, ResetsAt: m.ResetsAt, ResetSecs: m.ResetSecs, Aside: true}
+				idx := len(out)
+				out = append(out, w)
+				groups = append(groups, group{pool: "Gemini", about: "gemini models", five: idx, all: []int{idx}})
+				break
+			}
+		}
+	}
 	own := map[string]bool{} // a model's own pool made below, by its name
 	for i := range ws {
 		if ws[i].Pool != "" || ws[i].Family == "" {
@@ -1759,7 +1954,7 @@ func googleAlsoOn(agent string) []Provider {
 
 // googleLoginQuota is one account's allowance.
 func googleLoginQuota(ctx context.Context, l Login) SubscriptionQuota {
-	for _, g := range googleLogins(l.Agent) {
+	for _, g := range googleUsageLogins(l.Agent) {
 		if strings.EqualFold(g.User, l.User) {
 			return g.acct.quota(ctx, l.Plan)
 		}

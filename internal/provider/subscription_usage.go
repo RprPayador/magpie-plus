@@ -630,7 +630,7 @@ func fetchSubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 		}
 		// read as loginQuota reads them (googleLoginQuota): one reading
 		// with LoginUsage
-		for _, l := range googleLogins(agent) {
+		for _, l := range googleUsageLogins(agent) {
 			if r, ok := refreshing(ctx); ok && r.user != "" && !strings.EqualFold(l.User, r.user) {
 				continue
 			} else if ok {

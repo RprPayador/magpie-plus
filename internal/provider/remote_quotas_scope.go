@@ -77,6 +77,9 @@ func cardWantedFor(ids []string) func(id string) bool {
 			path = path[:j]
 		}
 	}
+	if paths["antigravity-proxy"] {
+		paths["antigravity"] = true
+	}
 	return func(id string) bool { return paths[id] }
 }
 

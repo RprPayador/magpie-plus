@@ -397,7 +397,9 @@ func builtinLogins(agent string) (logins []Login, ok bool) {
 	case ChatGPTAPIID:
 		logins = siwcLoginList()
 	case "gemini", "antigravity":
-		logins = googleLoginList(agent)
+		for _, g := range googleUsageLogins(agent) {
+			logins = append(logins, g.Login)
+		}
 	default:
 		return nil, false
 	}
