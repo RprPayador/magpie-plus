@@ -1073,6 +1073,7 @@ func (s *Server) routes() *routeMux {
 	mux.HandleFunc("GET "+provider.RemoteAgentModelsPath, s.sharedAgentModels)
 	mux.HandleFunc("POST "+provider.RemoteRefreshPath, s.quotaCardsRefresh)
 	mux.HandleFunc("POST "+provider.RemoteCodexResetPath, s.codexReset)
+	mux.HandleFunc("POST "+provider.RemoteAntigravityProxyTogglePath, s.antigravityProxyToggle)
 	mux.HandleFunc("GET /v1/magpie/route", s.sessionRoute)
 	mux.HandleFunc("GET "+StatuslinePath, s.statusline)
 	mux.HandleFunc("POST "+StatuslinePath, s.statusline)
@@ -1496,6 +1497,38 @@ func (s *Server) codexReset(w http.ResponseWriter, r *http.Request) {
 		done()
 	}
 	writeJSON(w, 200, out)
+}
+
+func (s *Server) antigravityProxyToggle(w http.ResponseWriter, r *http.Request) {
+	if !local(r) && !sharedWith(r) {
+		writeError(w, provider.Chat, http.StatusForbidden, "magpie's quotas are told to another machine only when magpie is shared on the local network (Settings → Network and sharing → Share on local network) and the request carries its API key (Authorization: Bearer <key> or x-api-key: <key>)")
+		return
+	}
+	who := access.Caller(r.Context())
+	if who.KeyID == "" || who.ReadOnly {
+		writeError(w, provider.Chat, http.StatusUnauthorized, "toggling a CLIProxyAPI account requires an enabled magpie gateway key with full access")
+		return
+	}
+	if refuseHeld(w, r, "this gateway key is held to a budget, models or accounts, so it cannot toggle CLIProxyAPI accounts") {
+		return
+	}
+	q := r.URL.Query()
+	user := strings.TrimSpace(q.Get("user"))
+	enabled := strings.EqualFold(strings.TrimSpace(q.Get("enabled")), "true") || q.Get("enabled") == "1"
+	if user == "" {
+		writeError(w, provider.Chat, http.StatusBadRequest, "missing ?user=<email>")
+		return
+	}
+	log.Printf("Antigravity proxy toggle of %s -> %t asked by gateway key %q", user, enabled, who.KeyName)
+	on, err := provider.ToggleAntigravityProxyAccount(user, enabled)
+	if err != nil {
+		writeError(w, provider.Chat, http.StatusBadGateway, err.Error())
+		return
+	}
+	read, done := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+	provider.RefreshUsage(read, "antigravity", user)
+	done()
+	writeJSON(w, 200, map[string]any{"user": user, "enabled": on})
 }
 
 func modelObject(e provider.Entry) map[string]any {

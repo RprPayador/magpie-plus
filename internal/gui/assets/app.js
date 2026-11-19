@@ -16327,6 +16327,7 @@ function renderQuotas(lazy) {
         // one card folded shows its figures alone
         const auto = brief && several && autoResetBrief(sub);
         if (auto) who.append(auto);
+        if (typeof sub.proxyEnabled === "boolean") who.append(proxyToggleBtn(sub));
         if (sub.plan || sub.until) who.append(planSpan(sub));
         if (every) who.append(every);
         if (several) who.append(usageAcctFold(sub, !brief));
@@ -16527,6 +16528,39 @@ function usageAcctFold(q, open) {
   b.onclick = () => {
     setUsageAccts([q], !open);
     backToReader($("#view-usage"));
+  };
+  return b;
+}
+
+function proxyToggleBtn(sub) {
+  const on = !!sub.proxyEnabled;
+  const b = el("button", "quota-proxy-pill " + (on ? "on" : "off"));
+  b.type = "button";
+  b.setAttribute("aria-pressed", String(on));
+  b.textContent = on ? "反代已启用" : "反代未启用";
+  b.title = on ? "点击停用该账户的反代" : "点击启用该账户的反代";
+  b.onclick = async (e) => {
+    e.stopPropagation();
+    if (b.disabled) return;
+    const next = !sub.proxyEnabled;
+    b.disabled = true;
+    b.classList.add("busy");
+    b.textContent = next ? "启用中…" : "停用中…";
+    try {
+      const res = await api("usage/proxy-toggle", {
+        user: sub.user || "",
+        from: sub.proxyFrom || sub.from || "",
+        enabled: next
+      });
+      sub.proxyEnabled = !!res.enabled;
+      status(`${sub.user}: ${sub.proxyEnabled ? "反代已启用" : "反代已停用"}`, "ok");
+      renderQuotas();
+    } catch (err) {
+      b.disabled = false;
+      b.classList.remove("busy");
+      b.textContent = sub.proxyEnabled ? "反代已启用" : "反代未启用";
+      statusErr(err);
+    }
   };
   return b;
 }

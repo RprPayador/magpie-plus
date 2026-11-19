@@ -2358,6 +2358,14 @@ body.panel .profiles #save { height: 25px; } /* the field's: the line keeps its 
 .subscription-account .acct-auto-n { color: var(--muted); }
 .subscription-account .acct-auto + .plan { margin-left: 0; }
 .subscription-account .acct-auto + .quota-every { margin-left: 4px; }
+.subscription-account .quota-proxy-pill { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 500; line-height: 1.5; border: 1px solid transparent; cursor: pointer; white-space: nowrap; transition: background .15s, border-color .15s, opacity .15s; }
+.subscription-account .quota-proxy-pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.subscription-account .quota-proxy-pill.on { color: #16a34a; background: rgba(22, 163, 74, .12); border-color: rgba(22, 163, 74, .32); }
+.subscription-account .quota-proxy-pill.on:hover { background: rgba(22, 163, 74, .2); }
+.subscription-account .quota-proxy-pill.off { color: var(--muted); background: var(--pill); border-color: var(--border); }
+.subscription-account .quota-proxy-pill.off:hover { color: var(--fg-2); border-color: var(--fg-2); }
+.subscription-account .quota-proxy-pill.busy { opacity: .6; cursor: wait; }
+.subscription-account .quota-proxy-pill + .plan { margin-left: 4px; }
 /* Warm up on an account whose 5 hours haven't started (quotaWarm): at the
    line's right, before its resets' switch, plan and fold */
 .subscription-account .acct-warm { flex: none; margin: -2px 0 -2px auto; font-size: 11px; padding: 2px 7px; }

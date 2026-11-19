@@ -46,6 +46,11 @@ const RemoteRefreshPath = "/v1/magpie/quotas/refresh"
 // access, never from a page or app it lets in without one.
 const RemoteCodexResetPath = "/v1/magpie/quotas/codex-reset"
 
+// RemoteAntigravityProxyTogglePath toggles whether a CLIProxyAPI-backed
+// Antigravity account (?user=, &enabled=true|false) is active in the remote
+// magpie's CLIProxyAPI auth directory.
+const RemoteAntigravityProxyTogglePath = "/v1/magpie/quotas/antigravity-proxy-toggle"
+
 // RemoteResetWait is how long a remote magpie is waited for to spend a
 // reset: its use (20s at most) and its wait for routing to know (10s).
 const RemoteResetWait = 35 * time.Second
@@ -646,4 +651,50 @@ func UseRemoteCodexReset(ctx context.Context, id, user, credit string) (ResetOut
 	cancel()
 	toldUsage()
 	return out, nil
+}
+
+// ToggleRemoteAntigravityProxy asks the remote magpie named by from (either
+// its provider ID, display name, or a remote card ID like "vps/antigravity")
+// to enable or disable user's CLIProxyAPI Antigravity account, then refreshes
+// the remote's cards so the Usage page updates immediately.
+func ToggleRemoteAntigravityProxy(ctx context.Context, from, user string, enabled bool) (bool, error) {
+	from = strings.TrimSpace(from)
+	user = strings.TrimSpace(user)
+	if user == "" {
+		return false, errors.New("name the Antigravity account to toggle")
+	}
+	var target Provider
+	found := false
+	if strings.Contains(from, "/") {
+		if p, _, ok := remoteOf(from); ok {
+			target, found = p, true
+		}
+	}
+	if !found {
+		for _, p := range remoteMagpies() {
+			if p.ID == from || remoteName(p) == from {
+				target, found = p, true
+				break
+			}
+		}
+	}
+	if !found {
+		return false, fmt.Errorf("remote magpie %q not found", from)
+	}
+	q := url.Values{"user": {user}, "enabled": {fmt.Sprintf("%t", enabled)}}
+	b, err := remoteBody(ctx, target, http.MethodPost, RemoteAntigravityProxyTogglePath+"?"+q.Encode(), 20*time.Second)
+	if err != nil {
+		return false, err
+	}
+	var out struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		return false, err
+	}
+	read, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	remoteCards(read, target, true)
+	cancel()
+	toldUsage()
+	return out.Enabled, nil
 }

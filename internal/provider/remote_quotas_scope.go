@@ -159,9 +159,27 @@ func oneCardPerAccount(cards []SubscriptionQuota) []SubscriptionQuota {
 			continue
 		}
 		if newerCard(q, cards[j]) {
+			if q.ProxyEnabled == nil && cards[j].ProxyEnabled != nil {
+				cards[i].ProxyEnabled = cards[j].ProxyEnabled
+				if cards[i].ProxyFrom == "" {
+					cards[i].ProxyFrom = cards[j].ProxyFrom
+					if cards[i].ProxyFrom == "" {
+						cards[i].ProxyFrom = cards[j].From
+					}
+				}
+			}
 			drop[j] = true
 			best[k] = i
 		} else {
+			if cards[j].ProxyEnabled == nil && q.ProxyEnabled != nil {
+				cards[j].ProxyEnabled = q.ProxyEnabled
+				if cards[j].ProxyFrom == "" {
+					cards[j].ProxyFrom = q.ProxyFrom
+					if cards[j].ProxyFrom == "" {
+						cards[j].ProxyFrom = q.From
+					}
+				}
+			}
 			drop[i] = true
 		}
 	}

@@ -258,6 +258,13 @@ type SubscriptionQuota struct {
 	// From is the remote magpie a card is that one's (remote_quotas.go),
 	// by its name here; "" for this computer's own.
 	From string `json:"from,omitempty"`
+	// ProxyEnabled is non-nil on CLIProxyAPI-backed Antigravity cards:
+	// true when active in /var/lib/cliproxyapi, false when parked in
+	// /var/lib/cliproxyapi/disabled (or marked disabled). ProxyFrom names
+	// the remote magpie that owns the CLIProxyAPI auth file when merged
+	// onto a local card.
+	ProxyEnabled *bool  `json:"proxyEnabled,omitempty"`
+	ProxyFrom    string `json:"proxyFrom,omitempty"`
 	// Via is the magpies (catalog.Self) a card told another magpie
 	// passed through, the one that read it first, this one last
 	// (CachedCards): the receiver leaves out a card that comes back to

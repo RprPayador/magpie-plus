@@ -38,6 +38,8 @@ var readOnlyRefused = []string{
 	"POST " + ChatPagePath + "/v1/tools/tts",
 	// a Codex reset, which can't be undone (#3850)
 	"POST " + provider.RemoteCodexResetPath,
+	// toggling a CLIProxyAPI Antigravity account
+	"POST " + provider.RemoteAntigravityProxyTogglePath,
 	// an update another magpie asks for
 	"POST " + provider.RemoteUpdatePath,
 	"GET /v1/magpie/route", "GET /v1/magpie/trace",

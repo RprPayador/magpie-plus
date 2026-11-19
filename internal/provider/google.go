@@ -136,11 +136,15 @@ type googleAuth struct {
 
 // googleAccount is one signed-in Google account of an app.
 type googleAccount struct {
-	app  googleApp
-	user string
-	auth googleAuth
-	own  bool // Gemini CLI's own sign-in
+	app          googleApp
+	user         string
+	auth         googleAuth
+	own          bool // Gemini CLI's own sign-in
+	proxyManaged bool // backed by CLIProxyAPI OAuth file
+	proxyEnabled bool // true when active in cliProxyDir, false when in disabled/
 }
+
+var cliProxyDir = "/var/lib/cliproxyapi"
 
 // geminiDir is where Gemini CLI keeps its sign-in.
 func geminiDir() string {
@@ -344,7 +348,7 @@ func externalAntigravityLogins() []googleLogin {
 	}
 	seen := map[string]bool{}
 	var out []googleLogin
-	add := func(email, access, refresh, proj string) {
+	add := func(email, access, refresh, proj string, proxyManaged, proxyEnabled bool) {
 		email = strings.TrimSpace(email)
 		refresh = strings.TrimSpace(refresh)
 		if email == "" || refresh == "" {
@@ -359,23 +363,29 @@ func externalAntigravityLogins() []googleLogin {
 			proj = "aicode-consumers"
 		}
 		acct := googleAccount{
-			app:  app,
-			user: email,
-			auth: googleAuth{AccessToken: strings.TrimSpace(access), RefreshToken: refresh, Project: proj},
+			app:          app,
+			user:         email,
+			auth:         googleAuth{AccessToken: strings.TrimSpace(access), RefreshToken: refresh, Project: proj},
+			proxyManaged: proxyManaged,
+			proxyEnabled: proxyEnabled,
 		}
 		out = append(out, googleLogin{
 			Login: Login{
 				Agent:  "antigravity",
 				User:   email,
 				Active: len(out) == 0,
-				On:     true,
+				On:     !proxyManaged || proxyEnabled,
 			},
 			acct: acct,
 		})
 	}
 
-	// 1. CLIProxyAPI Antigravity OAuth files (/var/lib/cliproxyapi/antigravity-*.json)
-	if files, err := filepath.Glob("/var/lib/cliproxyapi/antigravity-*.json"); err == nil {
+	// 1. CLIProxyAPI Antigravity OAuth files (active in cliProxyDir, parked in cliProxyDir/disabled)
+	scanCLIProxy := func(dir string, activeDir bool) {
+		files, err := filepath.Glob(filepath.Join(dir, "antigravity-*.json"))
+		if err != nil {
+			return
+		}
 		sort.Strings(files)
 		for _, fp := range files {
 			var d struct {
@@ -388,11 +398,13 @@ func externalAntigravityLogins() []googleLogin {
 					ProjectID string `json:"project_id"`
 				} `json:"antigravity_capability_hints"`
 			}
-			if readJSON(fp, &d) && !d.Disabled {
-				add(d.Email, d.AccessToken, d.RefreshToken, cmp.Or(d.ProjectID, d.Hints.ProjectID))
+			if readJSON(fp, &d) {
+				add(d.Email, d.AccessToken, d.RefreshToken, cmp.Or(d.ProjectID, d.Hints.ProjectID), true, activeDir && !d.Disabled)
 			}
 		}
 	}
+	scanCLIProxy(cliProxyDir, true)
+	scanCLIProxy(filepath.Join(cliProxyDir, "disabled"), false)
 
 	// 2. Local Antigravity IDE state.vscdb under UserHomeDir
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
@@ -417,11 +429,88 @@ func externalAntigravityLogins() []googleLogin {
 		for _, r := range roots {
 			dbPath := filepath.Join(r, "User", "globalStorage", "state.vscdb")
 			if email, rt := readAntigravityVSCDB(dbPath); email != "" && rt != "" {
-				add(email, "", rt, "aicode-consumers")
+				add(email, "", rt, "aicode-consumers", false, false)
 			}
 		}
 	}
 	return out
+}
+
+// ToggleAntigravityProxyAccount moves a CLIProxyAPI Antigravity OAuth file
+// between cliProxyDir (enabled) and cliProxyDir/disabled (disabled), so
+// CLIProxyAPI hot-loads or hot-unloads it without touching other accounts.
+func ToggleAntigravityProxyAccount(user string, enabled bool) (bool, error) {
+	user = strings.TrimSpace(user)
+	if user == "" || !strings.Contains(user, "@") || strings.ContainsAny(user, `/\`) || strings.Contains(user, "..") {
+		return false, errors.New("invalid Antigravity account email")
+	}
+	activeDir := cliProxyDir
+	disabledDir := filepath.Join(cliProxyDir, "disabled")
+	findIn := func(dir string) string {
+		files, err := filepath.Glob(filepath.Join(dir, "antigravity-*.json"))
+		if err != nil {
+			return ""
+		}
+		want := strings.ToLower("antigravity-" + user + ".json")
+		for _, fp := range files {
+			if strings.ToLower(filepath.Base(fp)) == want {
+				return fp
+			}
+			var d struct {
+				Email string `json:"email"`
+			}
+			if readJSON(fp, &d) && strings.EqualFold(strings.TrimSpace(d.Email), user) {
+				return fp
+			}
+		}
+		return ""
+	}
+
+	activePath := findIn(activeDir)
+	disabledPath := findIn(disabledDir)
+	if activePath == "" && disabledPath == "" {
+		return false, fmt.Errorf("CLIProxyAPI auth file not found for %s", user)
+	}
+
+	if enabled {
+		target := activePath
+		if target == "" {
+			target = filepath.Join(activeDir, filepath.Base(disabledPath))
+			if err := os.Rename(disabledPath, target); err != nil {
+				return false, err
+			}
+		}
+		// Ensure the JSON "disabled" flag is false when enabling.
+		if raw, err := os.ReadFile(target); err == nil {
+			var obj map[string]any
+			if json.Unmarshal(raw, &obj) == nil {
+				if dis, ok := obj["disabled"].(bool); ok && dis {
+					obj["disabled"] = false
+					if b, err := json.MarshalIndent(obj, "", "  "); err == nil {
+						st, _ := os.Stat(target)
+						perm := os.FileMode(0600)
+						if st != nil {
+							perm = st.Mode().Perm()
+						}
+						_ = os.WriteFile(target, b, perm)
+					}
+				}
+			}
+		}
+	} else {
+		if activePath != "" {
+			if err := os.MkdirAll(disabledDir, 0700); err != nil {
+				return false, err
+			}
+			target := filepath.Join(disabledDir, filepath.Base(activePath))
+			if err := os.Rename(activePath, target); err != nil {
+				return false, err
+			}
+		}
+	}
+	AskUsage()
+	toldUsage()
+	return enabled, nil
 }
 
 // googleSavedLogins lists an app's saved accounts, the first in use first,
@@ -1494,6 +1583,15 @@ func (g googleAccount) fallbackModels() []catalog.Model {
 // quota is how much of each model's allowance the account has used.
 func (g googleAccount) quota(ctx context.Context, plan string) SubscriptionQuota {
 	q := SubscriptionQuota{Provider: g.app.agent, Name: g.app.name, Icon: g.app.icon, Plan: plan, User: g.user, Windows: []QuotaWindow{}}
+	if g.proxyManaged {
+		on := g.proxyEnabled
+		q.ProxyEnabled = &on
+		if !on {
+			q.ReadDeferred = true
+			q.Windows = []QuotaWindow{{Name: "Proxy", Display: "反代未启用", Text: true, noShare: true}}
+			return q
+		}
+	}
 	infos, err := g.modelInfo(ctx)
 	if err != nil {
 		q.Error = err.Error()

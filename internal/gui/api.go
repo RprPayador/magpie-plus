@@ -2791,6 +2791,39 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		writeJSON(rw, settingsState())
 	})
+	mux.HandleFunc("POST /api/usage/proxy-toggle", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			User    string `json:"user"`
+			From    string `json:"from"`
+			Enabled bool   `json:"enabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		var (
+			on  bool
+			err error
+		)
+		if strings.TrimSpace(in.From) != "" {
+			on, err = provider.ToggleRemoteAntigravityProxy(r.Context(), in.From, in.User, in.Enabled)
+		} else {
+			on, err = provider.ToggleAntigravityProxyAccount(in.User, in.Enabled)
+			if err == nil {
+				read, done := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+				provider.RefreshUsage(read, "antigravity", in.User)
+				done()
+			}
+		}
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		if onTrayUsage != nil {
+			onTrayUsage()
+		}
+		writeJSON(rw, map[string]any{"user": in.User, "enabled": on})
+	})
 	mux.HandleFunc("POST /api/settings/login", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct{ On bool }
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
