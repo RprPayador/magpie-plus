@@ -144,7 +144,10 @@ type googleAccount struct {
 	proxyEnabled bool // true when active in cliProxyDir, false when in disabled/
 }
 
-var cliProxyDir = "/var/lib/cliproxyapi"
+var (
+	cliProxyDir         = "/var/lib/cliproxyapi"
+	cliProxyDisabledDir = "/var/lib/cliproxyapi-disabled"
+)
 
 // geminiDir is where Gemini CLI keeps its sign-in.
 func geminiDir() string {
@@ -404,7 +407,7 @@ func externalAntigravityLogins() []googleLogin {
 		}
 	}
 	scanCLIProxy(cliProxyDir, true)
-	scanCLIProxy(filepath.Join(cliProxyDir, "disabled"), false)
+	scanCLIProxy(cliProxyDisabledDir, false)
 
 	// 2. Local Antigravity IDE state.vscdb under UserHomeDir
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
@@ -445,7 +448,7 @@ func ToggleAntigravityProxyAccount(user string, enabled bool) (bool, error) {
 		return false, errors.New("invalid Antigravity account email")
 	}
 	activeDir := cliProxyDir
-	disabledDir := filepath.Join(cliProxyDir, "disabled")
+	disabledDir := cliProxyDisabledDir
 	findIn := func(dir string) string {
 		files, err := filepath.Glob(filepath.Join(dir, "antigravity-*.json"))
 		if err != nil {
