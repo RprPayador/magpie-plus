@@ -629,6 +629,7 @@ func buildGroupsIn(entries []Entry) []Group {
 		}
 	}
 	same := heldSettings().ModelSameAs
+	same = modelIDsIn(heldOffEntries(), modelIDsIn(entries, same))
 	for i := range out {
 		out[i].Spelled = spelledIn(out[i], same)
 	}
@@ -846,10 +847,23 @@ func GroupSlug(name string) string {
 }
 
 // AutoGroupOf is the id of the group magpie finds for a provider's model:
-// AutoGroupID of the model the user said it is the same as (settings'
-// ModelSameAs), else of its own id.
+// AutoGroupID of the model the user said it is the same as, its
+// publisher's identified model, or its own id.
 func AutoGroupOf(pid, model string) string {
-	return "auto-" + Slug(mergeKey(pid, model, settings.Load().ModelSameAs))
+	same := heldSettings().ModelSameAs
+	if qoderModelPrefix(model) != "" && same[pid+"/"+model] == "" {
+		matches := func(e Entry) bool { return e.Provider.ID == pid && e.Model == model }
+		entries := providerEntries()
+		i := slices.IndexFunc(entries, matches)
+		if i < 0 {
+			entries = heldOffEntries()
+			i = slices.IndexFunc(entries, matches)
+		}
+		if i >= 0 {
+			same = modelIDsIn(entries[i:i+1], same)
+		}
+	}
+	return "auto-" + Slug(mergeKey(pid, model, same))
 }
 
 // MergeName is the name the groups magpie finds merge a model by, when
@@ -915,8 +929,9 @@ func AutoStandInFor(agent, id string) (string, bool) {
 		}
 	}
 	var first, kept string
+	same := modelIDsIn(entries, heldSettings().ModelSameAs)
 	for _, e := range entries {
-		if AutoGroupOf(e.Provider.ID, e.Model) != gid {
+		if "auto-"+Slug(mergeKey(e.Provider.ID, e.Model, same)) != gid {
 			continue
 		}
 		if ownAgent(*e.Provider, agent) {
@@ -1012,6 +1027,7 @@ func foundFrom(entries, idle []Entry) []Entry {
 // user said one is the same as another (same: settings' ModelSameAs) — in
 // the order the providers were added.
 func autoGroups(entries []Entry, same map[string]string) []Group {
+	same = modelIDsIn(entries, same)
 	var order []string
 	by := map[string][]Entry{}
 	for _, e := range entries {
