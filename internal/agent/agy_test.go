@@ -18,7 +18,7 @@ func TestAgy(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
-	if err := provider.Save(provider.Provider{ID: "deepseek", Name: "DeepSeek", Chat: "https://api.deepseek.com/v1", Key: "k", Models: []string{"pro", "flash"}}); err != nil {
+	if err := provider.Save(provider.Provider{ID: "deepseek", Name: "DeepSeek", Chat: "https://api.deepseek.com/v1", Key: "k", Models: []string{"deepseek-v4-pro", "deepseek-v4.1-flash"}}); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(home, ".gemini", "antigravity-cli", "settings.json")
@@ -56,7 +56,7 @@ func TestAgy(t *testing.T) {
 	if a.Launch() != "" {
 		t.Fatalf("launch while on the user's own model: %q", a.Launch())
 	}
-	if err := a.Apply("model", "magpie/deepseek/pro"); err != nil {
+	if err := a.Apply("model", "magpie/deepseek/deepseek-v4-pro"); err != nil {
 		t.Fatal(err)
 	}
 	// agy's own settings.json is the user's, untouched: with modelProvider
@@ -72,32 +72,32 @@ func TestAgy(t *testing.T) {
 	if err := json.Unmarshal([]byte(agyRead(t, over)), &m); err != nil {
 		t.Fatal(err)
 	}
-	if m["model"] != "magpie/deepseek/pro" || m["modelProvider"] != "gemini" {
+	if m["model"] != "magpie/deepseek/deepseek-v4-pro" || m["modelProvider"] != "gemini" {
 		t.Fatalf("not wired: %v", m)
 	}
 	cm := m["customModelsConfig"].(map[string]any)["customModels"].(map[string]any)
-	want := map[string]any{"apiProvider": "API_PROVIDER_GOOGLE_GEMINI", "modelName": "deepseek/pro"}
-	if got, _ := json.Marshal(cm["magpie/deepseek/pro"]); string(got) != agyJSON(want) {
+	want := map[string]any{"apiProvider": "API_PROVIDER_GOOGLE_GEMINI", "modelName": "deepseek/deepseek-v4-pro"}
+	if got, _ := json.Marshal(cm["magpie/deepseek/deepseek-v4-pro"]); string(got) != agyJSON(want) {
 		t.Fatalf("custom model: %s", got)
 	}
-	if cm["magpie/deepseek/flash"] == nil || cm["mine"] == nil {
+	if cm["magpie/deepseek/deepseek-v4.1-flash"] == nil || cm["mine"] == nil {
 		t.Fatalf("custom models: %v", cm)
 	}
 	if d := a.Drift(); d != nil {
 		t.Fatalf("drift: %+v", d)
 	}
 	l := a.Launch()
-	if want := "GEMINI_API_KEY=" + gateway.TokenFor("agy") + " GOOGLE_GEMINI_BASE_URL=" + gateway.URL() + " agy --settings '" + over + "' --model 'magpie/deepseek/pro'"; runtime.GOOS != "windows" && l != want {
+	if want := "GEMINI_API_KEY=" + gateway.TokenFor("agy") + " GOOGLE_GEMINI_BASE_URL=" + gateway.URL() + " agy --settings '" + over + "' --model 'magpie/deepseek/deepseek-v4-pro'"; runtime.GOOS != "windows" && l != want {
 		t.Fatalf("launch: %q", l)
 	}
 	if n := a.Notice(); !strings.Contains(n, l) {
 		t.Fatalf("notice: %q", n)
 	}
-	if got := a.Field("model").Get(); got != "magpie/deepseek/pro" {
+	if got := a.Field("model").Get(); got != "magpie/deepseek/deepseek-v4-pro" {
 		t.Fatalf("model: %q", got)
 	}
 	// another of magpie's
-	if err := a.Apply("model", "magpie/deepseek/flash"); err != nil {
+	if err := a.Apply("model", "magpie/deepseek/deepseek-v4.1-flash"); err != nil {
 		t.Fatal(err)
 	}
 	// something else sets modelProvider back in magpie's file: agy asks
@@ -127,7 +127,7 @@ func TestAgy(t *testing.T) {
 
 	// the user picks one of their own while on magpie's: it is theirs in
 	// settings.json, and magpie's file is gone
-	a.Apply("model", "magpie/deepseek/pro")
+	a.Apply("model", "magpie/deepseek/deepseek-v4-pro")
 	if err := a.Apply("model", "mine"); err != nil {
 		t.Fatal(err)
 	}
@@ -141,9 +141,9 @@ func TestAgy(t *testing.T) {
 	stash(map[string]string{"agy:" + path + ":model": "mine", "agy:" + path + ":modelProvider": "vertex"})
 	old := map[string]any{}
 	json.Unmarshal([]byte(orig), &old)
-	old["model"], old["modelProvider"] = "magpie/deepseek/pro", "gemini"
+	old["model"], old["modelProvider"] = "magpie/deepseek/deepseek-v4-pro", "gemini"
 	oc := old["customModelsConfig"].(map[string]any)["customModels"].(map[string]any)
-	oc["magpie/deepseek/pro"] = map[string]any{"apiProvider": "API_PROVIDER_GOOGLE_GEMINI", "modelName": "deepseek/pro"}
+	oc["magpie/deepseek/deepseek-v4-pro"] = map[string]any{"apiProvider": "API_PROVIDER_GOOGLE_GEMINI", "modelName": "deepseek/deepseek-v4-pro"}
 	b, _ := json.Marshal(old)
 	os.WriteFile(path, b, 0o644)
 	if err := a.Sync(); err != nil {
@@ -152,14 +152,14 @@ func TestAgy(t *testing.T) {
 	if agyJSON(read()) != agyJSON(was) {
 		t.Fatalf("settings.json not given back:\n%s", agyRead(t, path))
 	}
-	if !strings.Contains(a.Launch(), "--model 'magpie/deepseek/pro'") || a.Drift() != nil {
+	if !strings.Contains(a.Launch(), "--model 'magpie/deepseek/deepseek-v4-pro'") || a.Drift() != nil {
 		t.Fatalf("after the move: %q %+v", a.Launch(), a.Drift())
 	}
 	a.Apply("model", "")
 
 	// with nothing of the user's, magpie leaves nothing in settings.json
 	os.WriteFile(path, []byte("{\n  \"trustedWorkspaces\": []\n}\n"), 0o644)
-	a.Apply("model", "magpie/deepseek/pro")
+	a.Apply("model", "magpie/deepseek/deepseek-v4-pro")
 	a.Apply("model", "")
 	if got := strings.TrimSpace(agyRead(t, path)); got != "{\n  \"trustedWorkspaces\": []\n}" {
 		t.Fatalf("left behind:\n%s", got)

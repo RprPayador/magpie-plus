@@ -19,16 +19,16 @@ import (
 func TestAntigravityCatalog(t *testing.T) {
 	t.Cleanup(provider.AntigravityBuiltinForTest()) // the retired built-in route
 	setup(t, provider.Anthropic, &fake{})
-	if err := provider.Save(provider.Provider{ID: "ds", Name: "DS", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"big", "plain"}}); err != nil {
+	if err := provider.Save(provider.Provider{ID: "ds", Name: "DS", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"deepseek-v4.1-flash", "deepseek-v4-pro", "claude-sonnet-5"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := catalog.SaveLive("ds", "http://127.0.0.1:1/v1", []catalog.Model{{ID: "big", Context: 1048576, Output: 65536, Images: true, Efforts: []string{"low", "high"}}, {ID: "plain"}}); err != nil {
+	if err := catalog.SaveLive("ds", "http://127.0.0.1:1/v1", []catalog.Model{{ID: "deepseek-v4.1-flash", Context: 1048576, Output: 65536, Images: true, Efforts: []string{"low", "high"}}, {ID: "deepseek-v4-pro"}, {ID: "claude-sonnet-5"}}); err != nil {
 		t.Fatal(err)
 	}
-	get := func(path string) []byte {
+	get := func(path, agent string) []byte {
 		t.Helper()
 		req := httptest.NewRequest("GET", path, nil)
-		req.Header.Set("Authorization", "Bearer "+TokenFor("antigravity"))
+		req.Header.Set("Authorization", "Bearer "+TokenFor(agent))
 		rec := httptest.NewRecorder()
 		New().Handler().ServeHTTP(rec, req)
 		if rec.Code != 200 {
@@ -39,7 +39,7 @@ func TestAntigravityCatalog(t *testing.T) {
 	var got struct {
 		List []map[string]any `json:"list"`
 	}
-	body := get("/v1/models?format=" + AntigravityFormat)
+	body := get("/v1/models?format="+AntigravityFormat, "antigravity")
 	if err := json.Unmarshal(body, &got); err != nil || got.List == nil {
 		t.Fatalf("not the app's catalog: %s", body)
 	}
@@ -50,45 +50,48 @@ func TestAntigravityCatalog(t *testing.T) {
 		by[id] = m
 		ids = append(ids, id)
 	}
+	if by["ds/claude-sonnet-5"] != nil {
+		t.Errorf("foreign model in the app's catalog: %s", body)
+	}
 	// a model with levels is listed once a level, named as the app's
 	// picker gathers into one row with an effort menu
-	if by["ds/big"] != nil {
-		t.Errorf("ds/big listed without a level: %s", body)
+	if by["ds/deepseek-v4.1-flash"] != nil {
+		t.Errorf("ds/deepseek-v4.1-flash listed without a level: %s", body)
 	}
-	big := by["ds/big:high"]
-	if big == nil || by["ds/big:low"] == nil {
-		t.Fatalf("ds/big's levels not listed: %s", body)
+	big := by["ds/deepseek-v4.1-flash:high"]
+	if big == nil || by["ds/deepseek-v4.1-flash:low"] == nil {
+		t.Fatalf("ds/deepseek-v4.1-flash's levels not listed: %s", body)
 	}
-	low, _ := by["ds/big:low"]["displayName"].(string)
+	low, _ := by["ds/deepseek-v4.1-flash:low"]["displayName"].(string)
 	high, _ := big["displayName"].(string)
 	name, ok := strings.CutSuffix(high, " (High)")
 	if !ok || low != name+" (Low)" {
-		t.Errorf("ds/big's levels named %q and %q", low, high)
+		t.Errorf("ds/deepseek-v4.1-flash's levels named %q and %q", low, high)
 	}
 	if big["maxTokens"] != float64(1048576) || big["maxOutputTokens"] != float64(65536) {
-		t.Errorf("ds/big's window: %v", big)
+		t.Errorf("ds/deepseek-v4.1-flash's window: %v", big)
 	}
 	if big["supportsImages"] != true || big["supportsThinking"] != true {
-		t.Errorf("ds/big's abilities: %v", big)
+		t.Errorf("ds/deepseek-v4.1-flash's abilities: %v", big)
 	}
 	if n, _ := big["displayName"].(string); n == "" {
-		t.Errorf("ds/big has no name: %v", big)
+		t.Errorf("ds/deepseek-v4.1-flash has no name: %v", big)
 	}
 	// a window magpie doesn't know is left to the app's default
-	if p := by["ds/plain"]; p == nil {
-		t.Fatalf("ds/plain not listed: %s", body)
+	if p := by["ds/deepseek-v4-pro"]; p == nil {
+		t.Fatalf("ds/deepseek-v4-pro not listed: %s", body)
 	} else if _, ok := p["maxTokens"]; ok {
-		t.Errorf("ds/plain given a window: %v", p)
+		t.Errorf("ds/deepseek-v4-pro given a window: %v", p)
 	}
 	// the same models as the plain list asked with the key
 	var plain struct {
 		Data []struct{ ID string } `json:"data"`
 	}
-	json.Unmarshal(get("/v1/models"), &plain)
+	json.Unmarshal(get("/v1/models", "antigravity"), &plain)
 	var want []string
 	for _, d := range plain.Data {
-		if d.ID == "ds/big" {
-			want = append(want, "ds/big:high", "ds/big:low")
+		if d.ID == "ds/deepseek-v4.1-flash" {
+			want = append(want, "ds/deepseek-v4.1-flash:high", "ds/deepseek-v4.1-flash:low")
 			continue
 		}
 		want = append(want, d.ID)
@@ -97,6 +100,9 @@ func TestAntigravityCatalog(t *testing.T) {
 	slices.Sort(want)
 	if !slices.Equal(ids, want) {
 		t.Errorf("catalog %v, list %v", ids, want)
+	}
+	if !strings.Contains(string(get("/v1/models", "pi")), "ds/claude-sonnet-5") {
+		t.Error("another agent lost its Claude model")
 	}
 }
 
@@ -127,19 +133,19 @@ func TestAntigravityLevels(t *testing.T) {
 func TestAntigravityModelStartsOnALevel(t *testing.T) {
 	t.Cleanup(provider.AntigravityBuiltinForTest()) // the retired built-in route
 	setup(t, provider.Anthropic, &fake{})
-	if err := provider.Save(provider.Provider{ID: "ds", Name: "DS", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"three", "two", "plain"}}); err != nil {
+	if err := provider.Save(provider.Provider{ID: "ds", Name: "DS", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"glm-5.4", "glm-5.3-flash", "deepseek-v4-pro"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := catalog.SaveLive("ds", "http://127.0.0.1:1/v1", []catalog.Model{{ID: "three", Efforts: []string{"low", "medium", "high"}}, {ID: "two", Efforts: []string{"low", "high"}}, {ID: "plain"}}); err != nil {
+	if err := catalog.SaveLive("ds", "http://127.0.0.1:1/v1", []catalog.Model{{ID: "glm-5.4", Efforts: []string{"low", "medium", "high"}}, {ID: "glm-5.3-flash", Efforts: []string{"low", "high"}}, {ID: "deepseek-v4-pro"}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct{ ref, want, got string }{
-		{"ds/three", "", "ds/three:medium"},
-		{"ds/three", "high", "ds/three:high"},
-		{"ds/three", "xhigh", "ds/three:high"},
-		{"ds/two", "", "ds/two:low"},
-		{"ds/two", "medium", "ds/two:high"},
-		{"ds/plain", "high", "ds/plain"},
+		{"ds/glm-5.4", "", "ds/glm-5.4:medium"},
+		{"ds/glm-5.4", "high", "ds/glm-5.4:high"},
+		{"ds/glm-5.4", "xhigh", "ds/glm-5.4:high"},
+		{"ds/glm-5.3-flash", "", "ds/glm-5.3-flash:low"},
+		{"ds/glm-5.3-flash", "medium", "ds/glm-5.3-flash:high"},
+		{"ds/deepseek-v4-pro", "high", "ds/deepseek-v4-pro"},
 		{"ds/gone", "high", "ds/gone"},
 	} {
 		if got := AntigravityModel(c.ref, c.want); got != c.got {

@@ -29,10 +29,10 @@ func TestAgyOwnPickKeepsSettings(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
-	if err := provider.Save(provider.Provider{ID: "think", Name: "Think", Chat: "https://think.test/v1", Key: "key", Models: []string{"m1", "m2"}}); err != nil {
+	if err := provider.Save(provider.Provider{ID: "think", Name: "Think", Chat: "https://think.test/v1", Key: "key", Models: []string{"glm-5.4", "qwen3.8-flash"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := catalog.SaveLive("think", "https://think.test/v1", []catalog.Model{{ID: "m1", Efforts: []string{"low", "medium", "high", "xhigh"}}, {ID: "m2", Efforts: []string{"high"}}}); err != nil {
+	if err := catalog.SaveLive("think", "https://think.test/v1", []catalog.Model{{ID: "glm-5.4", Efforts: []string{"low", "medium", "high", "xhigh"}}, {ID: "qwen3.8-flash", Efforts: []string{"high"}}}); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(home, ".gemini", "antigravity-cli", "settings.json")
@@ -57,12 +57,12 @@ func TestAgyOwnPickKeepsSettings(t *testing.T) {
 	// level, which is no choice
 	cm := gjson.Get(agyRead(t, over), "customModelsConfig.customModels")
 	for _, l := range []string{"low", "medium", "high"} {
-		e := cm.Get(gjson.Escape("magpie/think/m1:" + l))
-		if e.Get("modelName").String() != "think/m1" || e.Get("thinkingLevel").String() != l {
+		e := cm.Get(gjson.Escape("magpie/think/glm-5.4:" + l))
+		if e.Get("modelName").String() != "think/glm-5.4" || e.Get("thinkingLevel").String() != l {
 			t.Fatalf("level %s: %s", l, e.Raw)
 		}
 	}
-	if cm.Get(gjson.Escape("magpie/think/m1:xhigh")).Exists() || cm.Get(gjson.Escape("magpie/think/m2:high")).Exists() || cm.Get(gjson.Escape("magpie/think/m1")).Get("thinkingLevel").Exists() {
+	if cm.Get(gjson.Escape("magpie/think/glm-5.4:xhigh")).Exists() || cm.Get(gjson.Escape("magpie/think/qwen3.8-flash:high")).Exists() || cm.Get(gjson.Escape("magpie/think/glm-5.4")).Get("thinkingLevel").Exists() {
 		t.Fatalf("custom models: %s", cm.Raw)
 	}
 
@@ -70,7 +70,7 @@ func TestAgyOwnPickKeepsSettings(t *testing.T) {
 	b, _ := os.ReadFile(path)
 	var s map[string]any
 	json.Unmarshal(b, &s)
-	s["model"] = "magpie/think/m1:high"
+	s["model"] = "magpie/think/glm-5.4:high"
 	b, _ = json.Marshal(s)
 	os.WriteFile(path, b, 0o644)
 	if err := a.Sync(); err != nil {
@@ -80,13 +80,13 @@ func TestAgyOwnPickKeepsSettings(t *testing.T) {
 	if gjson.Get(got, "model").String() != "mine" || gjson.Get(got, "modelProvider").String() != "vertex" || !gjson.Get(got, "trustedWorkspaces").Exists() {
 		t.Fatalf("settings.json not the user's:\n%s", got)
 	}
-	if m := gjson.Get(agyRead(t, over), "model").String(); m != "magpie/think/m1:high" {
+	if m := gjson.Get(agyRead(t, over), "model").String(); m != "magpie/think/glm-5.4:high" {
 		t.Fatalf("agy's pick not kept: %q", m)
 	}
-	if !strings.Contains(a.Launch(), "--model 'magpie/think/m1:high'") {
+	if !strings.Contains(a.Launch(), "--model 'magpie/think/glm-5.4:high'") {
 		t.Fatalf("launch: %q", a.Launch())
 	}
-	if got := a.Field("model").Get(); got != "magpie/think/m1" {
+	if got := a.Field("model").Get(); got != "magpie/think/glm-5.4" {
 		t.Fatalf("row's model: %q", got)
 	}
 	if !a.Wired() || a.Drift() != nil || a.Check() != "" {

@@ -37,7 +37,7 @@ const AntigravityFormat = "antigravity"
 // app sends the id of the one picked, which the gateway asks for that
 // level as it does any model asked at an effort (askedAt).
 func antigravityModels(w http.ResponseWriter, r *http.Request) {
-	shown := catalogFor(r)
+	shown := provider.AntigravityCatalog(catalogFor(r))
 	labels := provider.LabelsFor(agentOf(r), shown)
 	list := make([]map[string]any, 0, len(shown))
 	for i, e := range shown {
@@ -79,12 +79,13 @@ func antigravityLevels(efforts []string) []string {
 // level the picker itself starts it on, medium or its weakest; ref as it
 // is when the picker offers it none, as its catalog lists it so.
 func AntigravityModel(ref, want string) string {
-	shown, _ := provider.CatalogFor("antigravity")
-	i := slices.IndexFunc(shown, func(e provider.Entry) bool { return e.ID == ref })
-	if i < 0 {
+	available, _ := provider.CatalogFor("antigravity")
+	pick, ok := provider.AntigravityPick(ref, available, provider.AntigravityCatalog(available))
+	if !ok {
 		return ref
 	}
-	levels := antigravityLevels(shown[i].Efforts)
+	ref = pick.ID
+	levels := antigravityLevels(pick.Efforts)
 	if len(levels) == 0 {
 		return ref
 	}

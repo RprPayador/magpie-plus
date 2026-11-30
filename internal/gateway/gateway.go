@@ -1830,7 +1830,11 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 	// its chat models, unless ?kind= asks for image or video models alone
 	if chat {
 		shown := catalogFor(r)
-		if agent := agentOf(r); agent == "claude-desktop" {
+		agent := agentOf(r)
+		if provider.UsesAntigravityCatalog(agent) {
+			shown = provider.AntigravityCatalog(shown)
+		}
+		if agent == "claude-desktop" {
 			data = desktopModels(shown, desktopKnowsMythos(r.Header.Get("User-Agent")))
 			data = append(data, DesktopTierRows(shown, data)...)
 		} else if agent == ScienceID {
@@ -1874,7 +1878,7 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			// listed every model twice, and a gateway has no Agents page
 			// to pick its models on (qQianye on X)
 			rows, ids, only := slices.Clip(shown), map[int]string{}, false
-			if !magpie && provider.BareModelIDs() {
+			if !magpie && !provider.UsesAntigravityCatalog(agent) && provider.BareModelIDs() {
 				bares := provider.BareEntries(shown)
 				if only = provider.BareOnly(); only {
 					at, bare := provider.OnlyBare(shown, bares)

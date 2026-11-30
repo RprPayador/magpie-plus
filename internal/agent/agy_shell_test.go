@@ -24,7 +24,7 @@ func TestAgyShell(t *testing.T) {
 	t.Setenv("ZDOTDIR", "")
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
-	if err := provider.Save(provider.Provider{ID: "deepseek", Name: "DeepSeek", Chat: "https://api.deepseek.com/v1", Key: "k", Models: []string{"pro"}}); err != nil {
+	if err := provider.Save(provider.Provider{ID: "deepseek", Name: "DeepSeek", Chat: "https://api.deepseek.com/v1", Key: "k", Models: []string{"deepseek-v4-pro"}}); err != nil {
 		t.Fatal(err)
 	}
 	mine := "alias ll='ls -l'\n"
@@ -39,7 +39,7 @@ func TestAgyShell(t *testing.T) {
 	if s := a.Start(); s.Env != nil || s.Model != "" {
 		t.Fatalf("Start before: %+v", s)
 	}
-	if err := a.Apply("model", "magpie/deepseek/pro"); err != nil {
+	if err := a.Apply("model", "magpie/deepseek/deepseek-v4-pro"); err != nil {
 		t.Fatal(err)
 	}
 	in := update.ShellFunctionIn("agy")
@@ -58,7 +58,7 @@ func TestAgyShell(t *testing.T) {
 	if n := a.Notice(); !strings.HasPrefix(n, "Type agy in a new terminal: magpie added it to ~/") || !strings.HasSuffix(n, "(in a terminal open now: "+a.Launch()+").") {
 		t.Fatalf("notice: %q", n)
 	}
-	if s := a.Start(); s.Model != "magpie/deepseek/pro" || strings.Join(s.Env, " ") != "GEMINI_API_KEY="+gateway.TokenFor("agy")+" GOOGLE_GEMINI_BASE_URL="+gateway.URL() {
+	if s := a.Start(); s.Model != "magpie/deepseek/deepseek-v4-pro" || strings.Join(s.Env, " ") != "GEMINI_API_KEY="+gateway.TokenFor("agy")+" GOOGLE_GEMINI_BASE_URL="+gateway.URL() {
 		t.Fatalf("Start: %+v", s)
 	}
 

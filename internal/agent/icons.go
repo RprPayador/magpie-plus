@@ -16,15 +16,8 @@ var byFamily = []struct{ prefix, icon string }{
 	{"claude", "claude-color"},
 	{"gpt", "openai"}, {"o1", "openai"}, {"o3", "openai"}, {"o4", "openai"}, {"codex", "openai"},
 	{"gemini", "gemini-color"}, {"gemma", "gemini-color"},
-	{"deepseek", "deepseek-color"},
 	{"grok", "xai"},
-	{"kimi", "kimi"}, {"moonshot", "kimi"},
-	{"glm", "zhipu-color"},
-	{"qwen", "qwen-color"}, {"qwq", "qwen-color"},
 	{"mistral", "mistral-color"}, {"codestral", "mistral-color"}, {"devstral", "mistral-color"}, {"magistral", "mistral-color"},
-	{"minimax", "minimax-color"},
-	{"mimo", "mimocode"}, {"xiaomi", "mimocode"},
-	{"step", "stepfun"},
 }
 
 // providerIcon is the logo of a models.dev provider itself, which for one
@@ -45,10 +38,17 @@ func providerIcon(catalogID string) string {
 // modelIcon names the bundled logo for a model, given the models.dev
 // provider it came from (may be empty) and its id.
 func modelIcon(catalogID, modelID string) string {
+	domestic := provider.DomesticModelIcon(modelID)
+	if domestic == "zai" {
+		return domestic
+	}
 	if catalogID != "" {
 		if ic := provider.IconForCatalog(catalogID); ic != "" {
 			return ic
 		}
+	}
+	if domestic != "" {
+		return domestic
 	}
 	id := strings.ToLower(modelID)
 	if _, rest, ok := strings.Cut(id, "/"); ok { // "vendor/model" on relays

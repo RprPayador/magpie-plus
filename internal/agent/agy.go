@@ -42,6 +42,7 @@ package agent
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -241,7 +242,7 @@ func agyIn(at place) *Agent {
 	path := filepath.Join(dir, "settings.json")
 	over := filepath.Join(dir, agyOverride)
 	settingsModel, overModel := jsonGet(path, "model"), jsonGet(over, "model")
-	provider := jsonGet(over, "modelProvider")
+	modelProvider := jsonGet(over, "modelProvider")
 	// the model is magpie's while its own file names one; a settings.json
 	// still wired by an older magpie says so too, until migrate moves it.
 	// It is the custom model's key, a level's (agyLevelKey) too.
@@ -272,8 +273,22 @@ func agyIn(at place) *Agent {
 	// writeOver writes magpie's settings file: the provider, the model and
 	// every custom model, the user's own too, as agy takes the key whole
 	writeOver := func(model string) error {
+		available, _ := provider.CatalogFor("agy")
+		shown := provider.AntigravityCatalog(available)
+		base := agyLevelOf(model)
+		pick, ok := provider.AntigravityPick(strings.TrimPrefix(base, magpieID+"/"), available, shown)
+		if !ok {
+			return fmt.Errorf("Antigravity CLI has no available domestic route for %s", model)
+		}
+		if chosen := magpieID + "/" + pick.ID; chosen != base {
+			level := strings.TrimPrefix(model, base+":")
+			model = chosen
+			if slices.Contains(agyLevels(pick.Efforts), level) {
+				model = agyLevelKey(chosen, level)
+			}
+		}
 		ms := ownModels()
-		for _, m := range sharedModels("agy") {
+		for _, m := range shown {
 			ms[magpieID+"/"+m.ID] = map[string]string{"apiProvider": "API_PROVIDER_GOOGLE_GEMINI", "modelName": m.ID}
 			for _, l := range agyLevels(m.Efforts) {
 				ms[agyLevelKey(magpieID+"/"+m.ID, l)] = map[string]string{"apiProvider": "API_PROVIDER_GOOGLE_GEMINI", "modelName": m.ID, "thinkingLevel": l}
@@ -418,7 +433,7 @@ func agyIn(at place) *Agent {
 			if _, ok := agyCustom(over)[v]; !ok {
 				return "Antigravity CLI's custom model " + v + " (" + agyOverride + ") is gone, so it no longer reaches magpie"
 			}
-			if p := provider(); p != "gemini" {
+			if p := modelProvider(); p != "gemini" {
 				return "Antigravity CLI's modelProvider (" + agyOverride + ") is " + orDefault(p) + ", not gemini, so it asks Google directly"
 			}
 			// a distro's function names the gateway's address: one WSL

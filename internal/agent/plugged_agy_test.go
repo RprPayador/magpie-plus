@@ -185,14 +185,14 @@ func TestAgyPlugin(t *testing.T) {
 	for _, o := range opts {
 		direct[o.Value] = o.Direct
 	}
-	if direct["my-claude"] != "Anthropic" || direct["gemini-3-pro"] != "Google" || !containsOption(opts, "magpie/deepseek/pro") {
+	if direct["my-claude"] != "Anthropic" || direct["gemini-3-pro"] != "Google" || !containsOption(opts, "magpie/deepseek/deepseek-v4-pro") {
 		t.Fatalf("options: %+v", opts)
 	}
 	if a.Field("effort") == nil {
 		t.Fatal("no effort field")
 	}
 
-	if err := f.Set("magpie/deepseek/pro"); err != nil {
+	if err := f.Set("magpie/deepseek/deepseek-v4-pro"); err != nil {
 		t.Fatal(err)
 	}
 	// settings.json is left as it was; magpie's file has the model, the
@@ -203,16 +203,16 @@ func TestAgyPlugin(t *testing.T) {
 	over := overOf(path)
 	c := settingsOf(t, over)
 	custom, _ := c["customModelsConfig"].(map[string]any)["customModels"].(map[string]any)
-	if c["model"] != "magpie/deepseek/pro" || c["modelProvider"] != "gemini" || custom["my-claude"] == nil ||
-		!reflect.DeepEqual(custom["magpie/deepseek/pro"], map[string]any{"apiProvider": "API_PROVIDER_GOOGLE_GEMINI", "modelName": "deepseek/pro"}) ||
-		custom["magpie/deepseek/flash"] == nil {
+	if c["model"] != "magpie/deepseek/deepseek-v4-pro" || c["modelProvider"] != "gemini" || custom["my-claude"] == nil ||
+		!reflect.DeepEqual(custom["magpie/deepseek/deepseek-v4-pro"], map[string]any{"apiProvider": "API_PROVIDER_GOOGLE_GEMINI", "modelName": "deepseek/deepseek-v4-pro"}) ||
+		custom["magpie/deepseek/deepseek-v4.1-flash"] == nil {
 		t.Fatalf("wired: %v", c)
 	}
-	if f.Get() != "magpie/deepseek/pro" || a.Check() != "" {
+	if f.Get() != "magpie/deepseek/deepseek-v4-pro" || a.Check() != "" {
 		t.Fatalf("get %q, check %q", f.Get(), a.Check())
 	}
 	s := a.Start()
-	if s.Bin != "agy" || s.Flag != "--model" || s.Model != "magpie/deepseek/pro" ||
+	if s.Bin != "agy" || s.Flag != "--model" || s.Model != "magpie/deepseek/deepseek-v4-pro" ||
 		!slices.Equal(s.Env, []string{"GEMINI_API_KEY=" + gateway.TokenFor("agy"), "GOOGLE_GEMINI_BASE_URL=" + gateway.URL()}) ||
 		!slices.Equal(s.Args, []string{"--settings", over}) {
 		t.Fatalf("start: %+v", s)
@@ -248,14 +248,14 @@ func TestAgyPlugin(t *testing.T) {
 	if a.Typed() != "agy" || !strings.HasPrefix(a.Notice(), "Type agy in a new terminal: magpie added it to ~/") {
 		t.Fatalf("typed %q, notice %q", a.Typed(), a.Notice())
 	}
-	if want := "GEMINI_API_KEY=" + gateway.TokenFor("agy") + " GOOGLE_GEMINI_BASE_URL=" + gateway.URL() + " agy --settings " + posixQuote(over) + " --model 'magpie/deepseek/pro'"; a.Launch() != want {
+	if want := "GEMINI_API_KEY=" + gateway.TokenFor("agy") + " GOOGLE_GEMINI_BASE_URL=" + gateway.URL() + " agy --settings " + posixQuote(over) + " --model 'magpie/deepseek/deepseek-v4-pro'"; a.Launch() != want {
 		t.Fatalf("launch %q, want %q", a.Launch(), want)
 	}
 	// another of magpie's models
-	if err := f.Set("magpie/deepseek/flash"); err != nil {
+	if err := f.Set("magpie/deepseek/deepseek-v4.1-flash"); err != nil {
 		t.Fatal(err)
 	}
-	if a.Start().Model != "magpie/deepseek/flash" {
+	if a.Start().Model != "magpie/deepseek/deepseek-v4.1-flash" {
 		t.Fatal("flash")
 	}
 
@@ -285,7 +285,7 @@ func TestAgyPlugin(t *testing.T) {
 	os.WriteFile(path, []byte(before), 0o644)
 
 	// Disconnect: magpie's file gone, settings.json untouched
-	if err := f.Set("magpie/deepseek/pro"); err != nil {
+	if err := f.Set("magpie/deepseek/deepseek-v4-pro"); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.Unwire(); err != nil {
@@ -313,7 +313,7 @@ func TestAgyHandedToPlugin(t *testing.T) {
 	if err != nil || b.Plugin != "" {
 		t.Fatalf("built-in: %+v %v", b, err)
 	}
-	if err := b.Apply("model", "magpie/deepseek/pro"); err != nil {
+	if err := b.Apply("model", "magpie/deepseek/deepseek-v4-pro"); err != nil {
 		t.Fatal(err)
 	}
 	if len(update.ShellFunctionIn("agy")) == 0 {
@@ -326,7 +326,7 @@ func TestAgyHandedToPlugin(t *testing.T) {
 		t.Fatalf("moved: %+v %v", a, err)
 	}
 	f := a.Field("model")
-	if f.Get() != "magpie/deepseek/pro" || a.Check() != "" || a.Start().Model != "magpie/deepseek/pro" {
+	if f.Get() != "magpie/deepseek/deepseek-v4-pro" || a.Check() != "" || a.Start().Model != "magpie/deepseek/deepseek-v4-pro" {
 		t.Fatalf("handed over: get %q, check %q", f.Get(), a.Check())
 	}
 	if err := a.Sync(); err != nil {
@@ -355,7 +355,7 @@ func TestAgyHandedToPlugin(t *testing.T) {
 // magpie's custom models in it, the user's own stashed) is given back when
 // the plugin takes agy over, and magpie's model moves into magpie's file.
 func TestAgyOldWiringHandedToPlugin(t *testing.T) {
-	const old = `{"model": "magpie/deepseek/pro", "modelProvider": "gemini", "theme": "dark", "customModelsConfig": {"customModels": {"mine": {"apiProvider": "API_PROVIDER_ANTHROPIC", "modelName": "claude-sonnet-4-5"}, "magpie/deepseek/pro": {"apiProvider": "API_PROVIDER_GOOGLE_GEMINI", "modelName": "deepseek/pro"}}}}`
+	const old = `{"model": "magpie/deepseek/deepseek-v4-pro", "modelProvider": "gemini", "theme": "dark", "customModelsConfig": {"customModels": {"mine": {"apiProvider": "API_PROVIDER_ANTHROPIC", "modelName": "claude-sonnet-4-5"}, "magpie/deepseek/deepseek-v4-pro": {"apiProvider": "API_PROVIDER_GOOGLE_GEMINI", "modelName": "deepseek/deepseek-v4-pro"}}}}`
 	home, path, mine, rcs := agyPluginHome(t, old)
 	stash(map[string]string{"agy:" + path + ":model": "gemini-3-pro", "agy:" + path + ":modelProvider": "vertex"})
 	moveAgy(t, home)
@@ -364,7 +364,7 @@ func TestAgyOldWiringHandedToPlugin(t *testing.T) {
 		t.Fatal("not moved")
 	}
 	f := a.Field("model")
-	if f.Get() != "magpie/deepseek/pro" || a.Check() != "" {
+	if f.Get() != "magpie/deepseek/deepseek-v4-pro" || a.Check() != "" {
 		t.Fatalf("handed over: get %q, check %q", f.Get(), a.Check())
 	}
 	want := map[string]any{"model": "gemini-3-pro", "modelProvider": "vertex", "theme": "dark", "customModelsConfig": map[string]any{"customModels": map[string]any{"mine": map[string]any{"apiProvider": "API_PROVIDER_ANTHROPIC", "modelName": "claude-sonnet-4-5"}}}}
@@ -373,7 +373,7 @@ func TestAgyOldWiringHandedToPlugin(t *testing.T) {
 	}
 	c := settingsOf(t, overOf(path))
 	custom, _ := c["customModelsConfig"].(map[string]any)["customModels"].(map[string]any)
-	if c["model"] != "magpie/deepseek/pro" || c["modelProvider"] != "gemini" || custom["mine"] == nil {
+	if c["model"] != "magpie/deepseek/deepseek-v4-pro" || c["modelProvider"] != "gemini" || custom["mine"] == nil {
 		t.Fatalf("magpie's file: %v", c)
 	}
 	if err := a.Unwire(); err != nil {
@@ -391,7 +391,7 @@ func TestAgyOldWiringHandedToPlugin(t *testing.T) {
 func TestAgyHandedOverUnwire(t *testing.T) {
 	home, path, mine, rcs := agyPluginHome(t, "")
 	b, _ := Find("agy")
-	if err := b.Apply("model", "magpie/deepseek/pro"); err != nil {
+	if err := b.Apply("model", "magpie/deepseek/deepseek-v4-pro"); err != nil {
 		t.Fatal(err)
 	}
 	moveAgy(t, home)

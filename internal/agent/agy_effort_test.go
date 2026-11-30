@@ -21,10 +21,10 @@ func TestAgyEffort(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
-	if err := provider.Save(provider.Provider{ID: "think", Name: "Think", Chat: "https://think.test/v1", Key: "key", Models: []string{"gemini-3.8-flash"}}); err != nil {
+	if err := provider.Save(provider.Provider{ID: "think", Name: "Think", Chat: "https://think.test/v1", Key: "key", Models: []string{"glm-5.3-flash"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := catalog.SaveLive("think", "https://think.test/v1", []catalog.Model{{ID: "gemini-3.8-flash", Efforts: []string{"low", "high"}}}); err != nil {
+	if err := catalog.SaveLive("think", "https://think.test/v1", []catalog.Model{{ID: "glm-5.3-flash", Efforts: []string{"low", "high"}}}); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(home, ".gemini", "antigravity-cli", "settings.json")
@@ -48,7 +48,7 @@ func TestAgyEffort(t *testing.T) {
 	if got := values(); got != nil {
 		t.Fatalf("offered %q while on the user's own model", got)
 	}
-	if err := a.Apply("model", "magpie/think/gemini-3.8-flash"); err != nil {
+	if err := a.Apply("model", "magpie/think/glm-5.3-flash"); err != nil {
 		t.Fatal(err)
 	}
 	if got := values(); !slices.Equal(got, []string{"", "low", "high"}) {

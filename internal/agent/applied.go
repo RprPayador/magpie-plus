@@ -743,6 +743,9 @@ func (a *Agent) noModelLeft() error {
 	if len(shown) == 0 {
 		return &AllHiddenError{Agent: a.Name}
 	}
+	if provider.UsesAntigravityCatalog(a.ListsFor()) && len(provider.AntigravityCatalog(shown)) == 0 {
+		return fmt.Errorf("%s has no available domestic Magpie models", a.Name)
+	}
 	return nil
 }
 

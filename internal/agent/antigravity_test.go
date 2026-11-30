@@ -38,7 +38,7 @@ func antigravityHome(t *testing.T) string {
 	t.Helper()
 	home := syncHome(t)
 	t.Setenv("AGY_LLM_GATEWAY_URL", "")
-	if err := provider.Save(provider.Provider{ID: "anth", Name: "Anth", Key: "k", Anthropic: "http://127.0.0.1:1", Models: []string{"claude-sonnet-5"}}); err != nil {
+	if err := provider.Save(provider.Provider{ID: "anth", Name: "Anth", Key: "k", Anthropic: "http://127.0.0.1:1", Models: []string{"deepseek-v4-pro"}}); err != nil {
 		t.Fatal(err)
 	}
 	return home
@@ -80,10 +80,10 @@ func TestAntigravityGateway(t *testing.T) {
 		t.Errorf("a notice while on the user's own gateway: %q", a.Notice())
 	}
 
-	if err := f.Set("magpie/anth/claude-sonnet-5"); err != nil {
+	if err := f.Set("magpie/anth/deepseek-v4-pro"); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.Get(); got != "magpie/anth/claude-sonnet-5" {
+	if got := f.Get(); got != "magpie/anth/deepseek-v4-pro" {
 		t.Fatalf("get after set: %q", got)
 	}
 	file := antigravityFile(t, path)
@@ -96,7 +96,7 @@ func TestAntigravityGateway(t *testing.T) {
 	if !strings.HasSuffix(gw["apiKey"].(string), "-antigravity") {
 		t.Errorf("the key doesn't name the app: %v", gw["apiKey"])
 	}
-	if !sameJSON(string(file["models"]), map[string]any{"defaultModelId": "anth/claude-sonnet-5", "listSource": gateway.URL() + "/v1/models?format=antigravity"}) {
+	if !sameJSON(string(file["models"]), map[string]any{"defaultModelId": "anth/deepseek-v4-pro", "listSource": gateway.URL() + "/v1/models?format=antigravity"}) {
 		t.Errorf("models: %s (the user's list would narrow the picker, and with no catalog every model's window is 200K)", file["models"])
 	}
 	if string(file["caCertPath"]) != `"/etc/ssl/certs/cymbal-root-ca.pem"` {
@@ -122,12 +122,12 @@ func TestAntigravityGateway(t *testing.T) {
 		t.Errorf("notice with an Antigravity account in magpie: %q", got)
 	}
 	opts := f.Options(map[string]string{"model": f.Get()})
-	if !slices.ContainsFunc(opts, func(o Option) bool { return o.Value == "magpie/anth/claude-sonnet-5" }) {
+	if !slices.ContainsFunc(opts, func(o Option) bool { return o.Value == "magpie/anth/deepseek-v4-pro" }) {
 		t.Errorf("magpie's model not offered: %v", opts)
 	}
 
 	// another magpie model, then off: the user's as they were
-	if err := f.Set("magpie/anth/claude-sonnet-5"); err != nil {
+	if err := f.Set("magpie/anth/deepseek-v4-pro"); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.Set(""); err != nil {
@@ -153,10 +153,10 @@ func TestAntigravityGatewayFromNothing(t *testing.T) {
 	if f.Get() != "" {
 		t.Fatalf("get: %q", f.Get())
 	}
-	if err := f.Set("magpie/anth/claude-sonnet-5"); err != nil {
+	if err := f.Set("magpie/anth/deepseek-v4-pro"); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.Get(); got != "magpie/anth/claude-sonnet-5" {
+	if got := f.Get(); got != "magpie/anth/deepseek-v4-pro" {
 		t.Fatalf("get: %q", got)
 	}
 	if err := f.Set(""); err != nil {
@@ -175,7 +175,7 @@ func TestAntigravityOwnModelBack(t *testing.T) {
 	os.MkdirAll(filepath.Dir(path), 0o755)
 	os.WriteFile(path, []byte(antigravityUser), 0o600)
 	f := antigravity(home).Field("model")
-	if err := f.Set("magpie/anth/claude-sonnet-5"); err != nil {
+	if err := f.Set("magpie/anth/deepseek-v4-pro"); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.Set("gemini-3.1-pro-preview"); err != nil {
@@ -209,7 +209,7 @@ func TestAntigravitySync(t *testing.T) {
 	if !sameJSON(readFile(path), json.RawMessage(antigravityUser)) {
 		t.Fatalf("the user's gateway synced:\n%s", readFile(path))
 	}
-	if err := a.Field("model").Set("magpie/anth/claude-sonnet-5"); err != nil {
+	if err := a.Field("model").Set("magpie/anth/deepseek-v4-pro"); err != nil {
 		t.Fatal(err)
 	}
 	b := strings.Replace(readFile(path), gateway.URL(), "http://127.0.0.1:1", 1)
@@ -228,7 +228,7 @@ func TestAntigravitySync(t *testing.T) {
 		t.Errorf("the user's headers lost: %s", file["gateway"])
 	}
 	// set again (a moved port, Reconnect): the headers stay too
-	if err := a.Field("model").Set("magpie/anth/claude-sonnet-5"); err != nil {
+	if err := a.Field("model").Set("magpie/anth/deepseek-v4-pro"); err != nil {
 		t.Fatal(err)
 	}
 	file = antigravityFile(t, path)
@@ -244,7 +244,7 @@ func TestAntigravitySync(t *testing.T) {
 func TestAntigravityAdminWins(t *testing.T) {
 	home := antigravityHome(t)
 	a := antigravity(home)
-	if err := a.Field("model").Set("magpie/anth/claude-sonnet-5"); err != nil {
+	if err := a.Field("model").Set("magpie/anth/deepseek-v4-pro"); err != nil {
 		t.Fatal(err)
 	}
 	if c := a.Check(); c != "" {
@@ -307,10 +307,10 @@ func TestAntigravityEffort(t *testing.T) {
 	path := filepath.Join(home, ".antigravity", "settings.json")
 	os.MkdirAll(filepath.Dir(path), 0o755)
 	os.WriteFile(path, []byte(antigravityUser), 0o600)
-	if err := provider.Save(provider.Provider{ID: "think", Name: "Think", Chat: "https://think.test/v1", Key: "key", Models: []string{"gemini-3.8-flash"}}); err != nil {
+	if err := provider.Save(provider.Provider{ID: "think", Name: "Think", Chat: "https://think.test/v1", Key: "key", Models: []string{"glm-5.3-flash"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := catalog.SaveLive("think", "https://think.test/v1", []catalog.Model{{ID: "gemini-3.8-flash", Efforts: []string{"low", "high"}}}); err != nil {
+	if err := catalog.SaveLive("think", "https://think.test/v1", []catalog.Model{{ID: "glm-5.3-flash", Efforts: []string{"low", "high"}}}); err != nil {
 		t.Fatal(err)
 	}
 	a := antigravity(home)
@@ -328,7 +328,7 @@ func TestAntigravityEffort(t *testing.T) {
 	if got := values(); got != nil {
 		t.Fatalf("offered %q while on the user's own gateway", got)
 	}
-	if err := a.Field("model").Set("magpie/think/gemini-3.8-flash"); err != nil {
+	if err := a.Field("model").Set("magpie/think/glm-5.3-flash"); err != nil {
 		t.Fatal(err)
 	}
 	if got := values(); !slices.Equal(got, []string{"", "low", "high"}) {
@@ -343,8 +343,8 @@ func TestAntigravityEffort(t *testing.T) {
 		s, _ := m["defaultModelId"].(string)
 		return s
 	}
-	if got := starts(); got != "think/gemini-3.8-flash:low" {
-		t.Errorf("starts on %q, want think/gemini-3.8-flash:low", got)
+	if got := starts(); got != "think/glm-5.3-flash:low" {
+		t.Errorf("starts on %q, want think/glm-5.3-flash:low", got)
 	}
 	if err := f.Set("high"); err != nil {
 		t.Fatal(err)
@@ -352,29 +352,29 @@ func TestAntigravityEffort(t *testing.T) {
 	if got, kept := f.Get(), provider.AgentEffort("antigravity"); got != "high" || kept != "high" {
 		t.Fatalf("picked high: shown %q, kept %q", got, kept)
 	}
-	if got := starts(); got != "think/gemini-3.8-flash:high" {
-		t.Errorf("picked high: starts on %q, want think/gemini-3.8-flash:high", got)
+	if got := starts(); got != "think/glm-5.3-flash:high" {
+		t.Errorf("picked high: starts on %q, want think/glm-5.3-flash:high", got)
 	}
-	if got := a.Field("model").Get(); got != "magpie/think/gemini-3.8-flash" {
+	if got := a.Field("model").Get(); got != "magpie/think/glm-5.3-flash" {
 		t.Errorf("model shown as %q, want it without the level", got)
 	}
 	// a model picked with high kept starts at high
-	if err := a.Field("model").Set("magpie/think/gemini-3.8-flash"); err != nil {
+	if err := a.Field("model").Set("magpie/think/glm-5.3-flash"); err != nil {
 		t.Fatal(err)
 	}
-	if got := starts(); got != "think/gemini-3.8-flash:high" {
-		t.Errorf("model picked again: starts on %q, want think/gemini-3.8-flash:high", got)
+	if got := starts(); got != "think/glm-5.3-flash:high" {
+		t.Errorf("model picked again: starts on %q, want think/glm-5.3-flash:high", got)
 	}
 	// an older magpie's file, the model without a level, starts on one
 	// after a sync
-	if err := edit.SetJSON(path, edit.KV{Path: "models.defaultModelId", Value: "think/gemini-3.8-flash"}); err != nil {
+	if err := edit.SetJSON(path, edit.KV{Path: "models.defaultModelId", Value: "think/glm-5.3-flash"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	if got := starts(); got != "think/gemini-3.8-flash:high" {
-		t.Errorf("after sync: starts on %q, want think/gemini-3.8-flash:high", got)
+	if got := starts(); got != "think/glm-5.3-flash:high" {
+		t.Errorf("after sync: starts on %q, want think/glm-5.3-flash:high", got)
 	}
 	if err := f.Set("hard"); err == nil {
 		t.Fatal("a word that isn't a level was kept")
@@ -400,7 +400,7 @@ func TestAntigravityCatalogSource(t *testing.T) {
 	os.WriteFile(path, []byte(own), 0o600)
 	a := antigravity(home)
 	f := a.Field("model")
-	if err := f.Set("magpie/anth/claude-sonnet-5"); err != nil {
+	if err := f.Set("magpie/anth/deepseek-v4-pro"); err != nil {
 		t.Fatal(err)
 	}
 	src := func() string {
@@ -428,12 +428,12 @@ func TestAntigravitySyncAddsCatalog(t *testing.T) {
 	path := filepath.Join(home, ".antigravity", "settings.json")
 	a := antigravity(home)
 	f := a.Field("model")
-	if err := f.Set("magpie/anth/claude-sonnet-5"); err != nil {
+	if err := f.Set("magpie/anth/deepseek-v4-pro"); err != nil {
 		t.Fatal(err)
 	}
 	// as an older magpie left it: no listSource, and one of the user's
 	old := `{"gateway":{"enabled":true,"url":"http://127.0.0.1:1","apiKey":"` + agentKey("antigravity") + `","wireProtocol":"openai"},` +
-		`"models":{"defaultModelId":"anth/claude-sonnet-5","listSource":"https://models.cymbal.com/catalog.json"}}`
+		`"models":{"defaultModelId":"anth/deepseek-v4-pro","listSource":"https://models.cymbal.com/catalog.json"}}`
 	os.WriteFile(path, []byte(old), 0o600)
 	if err := a.Sync(); err != nil {
 		t.Fatal(err)
@@ -481,11 +481,11 @@ func TestAntigravityConfigJSON(t *testing.T) {
 	os.WriteFile(cfg, []byte(antigravityConfig), 0o600)
 	a := antigravity(home)
 	f := a.Field("model")
-	if err := f.Set("magpie/anth/claude-sonnet-5"); err != nil {
+	if err := f.Set("magpie/anth/deepseek-v4-pro"); err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]any{"enabled": true, "url": gateway.URL(), "apiKey": agentKey("antigravity"), "wireProtocol": "openai"}
-	models := map[string]any{"defaultModelId": "anth/claude-sonnet-5", "listSource": gateway.URL() + "/v1/models?format=antigravity"}
+	models := map[string]any{"defaultModelId": "anth/deepseek-v4-pro", "listSource": gateway.URL() + "/v1/models?format=antigravity"}
 	for _, p := range []string{cfg, legacy} {
 		file := antigravityFile(t, p)
 		if !sameJSON(string(file["gateway"]), want) {
@@ -502,7 +502,7 @@ func TestAntigravityConfigJSON(t *testing.T) {
 	if c := a.Check(); c != "" {
 		t.Errorf("check: %q", c)
 	}
-	if got := f.Get(); got != "magpie/anth/claude-sonnet-5" {
+	if got := f.Get(); got != "magpie/anth/deepseek-v4-pro" {
 		t.Errorf("get: %q", got)
 	}
 	if err := f.Set(""); err != nil {
@@ -525,7 +525,7 @@ func TestAntigravitySyncWiresConfigJSON(t *testing.T) {
 	cfg := filepath.Join(home, ".gemini", "config", "config.json")
 	legacy := filepath.Join(home, ".antigravity", "settings.json")
 	old := `{"caCertPath":"/etc/ssl/certs/x.pem","gateway":{"enabled":true,"url":"` + gateway.URL() + `","apiKey":"` + agentKey("antigravity") + `","wireProtocol":"openai"},` +
-		`"models":{"defaultModelId":"anth/claude-sonnet-5","listSource":"` + gateway.URL() + `/v1/models?format=antigravity"}}`
+		`"models":{"defaultModelId":"anth/deepseek-v4-pro","listSource":"` + gateway.URL() + `/v1/models?format=antigravity"}}`
 	os.MkdirAll(filepath.Dir(legacy), 0o755)
 	os.WriteFile(legacy, []byte(old), 0o600)
 	os.MkdirAll(filepath.Dir(cfg), 0o755)

@@ -171,6 +171,11 @@ func countModels(id string) modelCountJSON {
 	listed, _ := provider.ListedFor(id)
 	off := provider.ModelOff(id)
 	c := &modelCountJSON{Listed: len(listed)}
+	if provider.UsesAntigravityCatalog(id) {
+		c.Listed = len(provider.AntigravityCatalog(listed))
+		shown, _ := provider.CatalogFor(id)
+		listed = provider.AntigravityCatalog(shown)
+	}
 	at := map[string]int{}
 	for _, e := range listed {
 		if off(e.ID) {

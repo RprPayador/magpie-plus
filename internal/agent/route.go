@@ -108,6 +108,10 @@ var builtOptions stampedLists[Option]
 func buildVia(agent, prefix string) []Option {
 	var out, groups []Option
 	shown, _ := provider.CatalogFor(agent)
+	antigravity := provider.UsesAntigravityCatalog(agent)
+	if antigravity {
+		shown = provider.AntigravityCatalog(shown)
+	}
 	// own: whether a provider is the account the agent is signed in to,
 	// asked once a provider (OwnPaused reads the saved logins); a plugin's
 	// for the agent's own vendor (Grok moved onto its plugin) is when it
@@ -151,9 +155,13 @@ func buildVia(agent, prefix string) []Option {
 	set := settings.Shared()   // the prices the user set, read once for the list
 	var tiered map[string]bool // provider.UltraModels, read at the first fast model
 	for _, e := range shown {
+		icon := e.Provider.Icon
+		if antigravity {
+			icon = e.Icons[0]
+		}
 		if e.Group != "" {
 			groups = append(groups, Option{Value: prefix + e.ID, Label: e.Name, Note: "routing group · via magpie",
-				Icon: e.Provider.Icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID})
+				Icon: icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID})
 			continue
 		}
 		note := e.Provider.Name + " · via magpie"
@@ -161,7 +169,7 @@ func buildVia(agent, prefix string) []Option {
 			note = firstUser(*e.Provider) + " · via magpie"
 		}
 		o := Option{Value: prefix + e.ID, Label: e.Name, Note: note,
-			Icon: e.Provider.Icon, Group: e.Provider.Name, Ref: e.ID, Free: e.Free, Rate: e.Rate, RateWas: e.RateWas, Context: e.Context, own: own[e.Provider.ID],
+			Icon: icon, Group: e.Provider.Name, Ref: e.ID, Free: e.Free, Rate: e.Rate, RateWas: e.RateWas, Context: e.Context, own: own[e.Provider.ID],
 			sub: e.Provider.Account != nil && (e.Provider.Account.Agent != "claude" || agent == "claude")}
 		if !e.Free {
 			o.Zero = e.Provider.PricedFree(set, e.Model)

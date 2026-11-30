@@ -16,6 +16,28 @@ import (
 	"github.com/yetone/magpie/internal/settings"
 )
 
+func TestAgyModelCountUsesTheFilteredCatalog(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	p := provider.Provider{ID: "remote-magpie", Name: "Remote Magpie", Preset: provider.RemoteMagpiePreset,
+		Chat: "http://127.0.0.1:1/v1", Key: "test", Models: []string{
+			"auto/glm-5.3-flash", "workbuddy/glm-5.3-flash", "trae-cn/qwen3.8-flash", "codex/gpt-6-luna",
+		}}
+	if err := provider.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.SetHiddenModels("antigravity", []string{"remote-magpie/trae-cn/qwen3.8-flash"}); err != nil {
+		t.Fatal(err)
+	}
+	got := countModels("antigravity")
+	if got.Listed != 2 || got.Shown != 1 {
+		t.Fatalf("model count %+v, want 1 of 2", got)
+	}
+}
+
 // The Agents page's model list for an agent: every model it may be shown,
 // the one it's set to marked and never taken out.
 func TestAgentModelsAPI(t *testing.T) {
