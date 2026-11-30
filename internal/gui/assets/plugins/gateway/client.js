@@ -581,6 +581,7 @@ function gatewayModels() {
   // a group's lists may come as null (#1585): one such group mustn't take
   // every model off the list
   const out = (providers.gateway.groups || []).filter((g) => g && typeof g.id === "string").map((g) => ({ id: g.id, name: g.name || g.id, icons: g.icons || [], group: true,
+    modelKey: g.modelKey, modelName: g.name, remoteRoute: g.remoteRoute,
     provider: { name: [t("routing group"), (g.providers || []).join(", ")].filter(Boolean).join(" · ") },
     efforts: g.efforts || [], images: !!g.images, inputs: g.inputs || [], context: g.context, output: g.output, members: g.members || [] }));
   // a provider switched off is skipped: the gateway refuses its models, so
@@ -592,7 +593,14 @@ function gatewayModels() {
   // levels aren't known (given) offers only those it was given; one sent
   // no reasoning field (reasonless) offers none
   const offered = (m) => m.reasonless ? [] : m.kept?.length || m.given ? m.kept || [] : m.efforts || [];
-  for (const p of providers.providers) { if (p.off) continue; for (const m of p.models) if (m.on) out.push({ id: `${p.id}/${m.id}`, name: m.name, provider: p, context: m.context, output: m.output, efforts: offered(m), images: !!m.images, inputs: m.inputs || [] }); }
+  for (const p of providers.providers) {
+    if (p.off) continue;
+    for (const m of p.models) if (m.on) out.push({
+      id: `${p.id}/${m.id}`, name: m.name, modelKey: m.modelKey, maker: m.maker,
+      modelName: m.plain || (m.default || m.name || m.id).split(" · ")[0], by: m.by,
+      provider: p, context: m.context, output: m.output, efforts: offered(m), images: !!m.images, inputs: m.inputs || [],
+    });
+  }
   return out;
 }
 
@@ -736,15 +744,35 @@ async function setAgentsOff(ids, off) {
 // the fold is remembered.
 let modelsFolded = false;
 try { modelsFolded = localStorage.getItem("magpie.gwModelsFolded") === "1"; } catch {}
+const openGatewayModels = new Set();
+
+function gatewayModelSections(routes) {
+  const sections = new Map();
+  const byID = new Map(routes.map((m) => [m.id, m]));
+  for (const m of routes) {
+    // A found local group with just the corresponding remote auto route
+    // adds no choice to this list. Saved clients can still request its id.
+    if (m.modelKey && m.remoteRoute && byID.get(m.remoteRoute)?.modelKey === m.modelKey) continue;
+    const id = m.modelKey || m.id;
+    let section = sections.get(id);
+    if (!section) {
+      section = { id, name: m.modelName || m.name || m.id, routes: [] };
+      sections.set(id, section);
+    }
+    section.routes.push(m);
+  }
+  return [...sections.values()];
+}
 
 function renderGatewayModels() {
   const list = $("#gwModels");
   list.replaceChildren();
   const all = gatewayModels();
+  const sections = gatewayModelSections(all);
   const fold = $("#foldModels");
   fold.setAttribute("aria-expanded", String(!modelsFolded));
   fold.title = t(modelsFolded ? "Show the models" : "Fold the models away");
-  $("#modelsCount").textContent = all.length ? String(all.length) : "";
+  $("#modelsCount").textContent = sections.length ? String(sections.length) : "";
   list.hidden = modelsFolded && all.length > 0;
   // the search sits in the section head, beside Copy all ids; typing
   // redraws only the list, so it keeps its focus
@@ -760,12 +788,13 @@ function renderGatewayModels() {
   q.hidden = all.length < 5 || list.hidden;
   q.title = t("Words match a model's id, name, provider or a group's models");
   const words = modelQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const models = q.hidden ? all : all.filter((m) => {
-    const hay = `${m.id} ${m.name || ""} ${m.provider.name} ${(m.members || []).join(" ")}`.toLowerCase();
+  const shown = sections.map((s) => ({ ...s, matches: q.hidden || !words.length ? s.routes : s.routes.filter((m) => {
+    const hay = `${s.name} ${m.id} ${m.name || ""} ${m.provider.name} ${m.by || ""} ${(m.members || []).join(" ")}`.toLowerCase();
     return words.every((w) => hay.includes(w));
-  });
+  }) })).filter((s) => s.matches.length);
+  const models = shown.flatMap((s) => s.matches);
   $("#copyModels").hidden = !models.length || list.hidden;
-  $("#copyModels").onclick = () => copy(models.map((m) => m.id).join("\n"), t("Model ids"));
+  $("#copyModels").onclick = () => copy((words.length && !q.hidden ? models : all).map((m) => m.id).join("\n"), t("Model ids"));
   // a provider's models are turned off for agents, or on, several at once:
   // those the list shows (narrowed by the search), or every model in a
   // routing group, so agents see the group alone
@@ -793,38 +822,64 @@ function renderGatewayModels() {
     list.append(el("div", "none", t("No models match “{q}”", { q: modelQuery.trim() })));
     return;
   }
-  for (const m of models) {
-    const off = !m.group && offs.has(m.id);
-    const row = el("div", "row model" + (m.id === (FLAVORS[flavor]?.decide ? decideModel : exampleModel) ? " selected" : "") + (off ? " agents-off" : ""));
-    const who = el("div", "who");
-    const name = el("div", "name", m.id);
-    if (namedFree(m.id, m.name)) name.append(freeBadge(false));
-    who.append(name, el("div", "sub", m.name && m.name !== m.id.split("/")[1] ? `${m.name} · ${m.provider.name}` : m.provider.name));
-    row.append(m.group ? stackIcon(m.icons) : icon(m.provider.icon || "generic"), who, mediaInfo(m));
-    // listed for agents, or not: a group is what they keep seeing
-    if (!m.group && agentsOff) {
-      const keep = !off && keeps[m.id];
-      const sw = libSwitch("gw-agents", !off, t("Listed for agents"));
-      sw.title = keep ? t("{agent} is set to it, so it stays", { agent: keep }) : t(off ? "Off for agents · still served through routing groups and requests that name it" : "Listed for agents");
-      if (keep) sw.setAttribute("aria-disabled", "true");
-      sw.onclick = (e) => { e.stopPropagation(); if (!keep) setAgentsOff([m.id], !off); };
-      row.append(sw);
+  for (const section of shown) {
+    if (section.routes.length === 1) {
+      list.append(gatewayModelRow(section.matches[0], offs, keeps));
+      continue;
     }
-    row.append(copyBtn(m.id, t("Model id")));
-    row.title = t("Use this model in the snippets");
-    // a decision model is put in System One's snippets, any other in the
-    // other APIs'; the API follows the model clicked
-    row.onclick = () => {
-      const selection = window.getSelection();
-      if (selection && !selection.isCollapsed && row.contains(selection.anchorNode)) return;
-      const so = decideEntry(m);
-      if (so) { decideModel = m.id; localStorage.setItem("magpie.decideModel", m.id); }
-      else { exampleModel = m.id; localStorage.setItem("magpie.model", m.id); }
-      if (so !== !!FLAVORS[flavor]?.decide) { flavor = so ? "systemone" : "openai"; localStorage.setItem("magpie.flavor", flavor); }
-      renderConnect(); renderGatewayModels();
+    const fold = el("details", "gw-model-fold");
+    const search = !q.hidden && words.length > 0;
+    fold.open = search || openGatewayModels.has(section.id);
+    fold.ontoggle = () => {
+      if (!search && fold.isConnected) {
+        if (fold.open) openGatewayModels.add(section.id);
+        else openGatewayModels.delete(section.id);
+      }
     };
-    list.append(row);
+    const head = el("summary", "row gw-model-head");
+    const maker = section.routes.find((m) => m.maker)?.maker;
+    const arrow = el("span", "chev");
+    arrow.append(svg("m6 4 4 4-4 4", 12, 1.6));
+    head.append(icon(maker || "generic"), el("span", "name grow", section.name), arrow);
+    const routes = el("div", "gw-model-routes");
+    for (const m of section.matches) routes.append(gatewayModelRow(m, offs, keeps, true));
+    fold.append(head, routes);
+    list.append(fold);
   }
+}
+
+function gatewayModelRow(m, offs, keeps, nested = false) {
+  const off = !m.group && offs.has(m.id);
+  const row = el("div", "row model" + (m.id === (FLAVORS[flavor]?.decide ? decideModel : exampleModel) ? " selected" : "") + (off ? " agents-off" : ""));
+  const who = el("div", "who");
+  const name = el("div", "name", m.id);
+  if (namedFree(m.id, m.name)) name.append(freeBadge(false));
+  const by = m.by ? `${m.provider.name} · ${m.by}` : m.provider.name;
+  who.append(name, el("div", "sub", !nested && m.name && m.name !== m.id.split("/")[1] ? `${m.name} · ${by}` : by));
+  row.append(m.group ? stackIcon(m.icons) : icon(m.provider.icon || "generic"), who, mediaInfo(m));
+  // listed for agents, or not: a group is what they keep seeing
+  if (!m.group && agentsOff) {
+    const keep = !off && keeps[m.id];
+    const sw = libSwitch("gw-agents", !off, t("Listed for agents"));
+    sw.title = keep ? t("{agent} is set to it, so it stays", { agent: keep }) : t(off ? "Off for agents · still served through routing groups and requests that name it" : "Listed for agents");
+    if (keep) sw.setAttribute("aria-disabled", "true");
+    sw.onclick = (e) => { e.stopPropagation(); if (!keep) setAgentsOff([m.id], !off); };
+    row.append(sw);
+  }
+  row.append(copyBtn(m.id, t("Model id")));
+  row.title = t("Use this model in the snippets");
+  // a decision model is put in System One's snippets, any other in the
+  // other APIs'; the API follows the model clicked
+  row.onclick = () => {
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed && row.contains(selection.anchorNode)) return;
+    const so = decideEntry(m);
+    if (so) { decideModel = m.id; localStorage.setItem("magpie.decideModel", m.id); }
+    else { exampleModel = m.id; localStorage.setItem("magpie.model", m.id); }
+    if (so !== !!FLAVORS[flavor]?.decide) { flavor = so ? "systemone" : "openai"; localStorage.setItem("magpie.flavor", flavor); }
+    renderConnect(); renderGatewayModels();
+  };
+  return row;
 }
 
 // A recent call's bodies, which /api/providers leaves out: forty calls'

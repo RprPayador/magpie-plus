@@ -32,13 +32,13 @@ const providers = {
 };
 const state = { agents: [], profiles: [], settings: { lang: "en", theme: "light" } };
 
-async function serve(route) {
+async function serve(route, payload = providers) {
   const url = new URL(route.request().url());
   const json = (data) => route.fulfill({ json: data });
   if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: 'window.bootPrefs = {lang:"en",theme:"light",web:true};' });
   if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
   if (url.pathname === "/api/state") return json(state);
-  if (url.pathname === "/api/providers") return json(providers);
+  if (url.pathname === "/api/providers") return json(payload);
   if (url.pathname === "/api/groups") return json({ groups: [] });
   if (url.pathname === "/api/gateway/trace") {
     if (url.searchParams.get("wait")) await new Promise((r) => setTimeout(r, 20e3));
@@ -54,6 +54,46 @@ const rowOf = (page, id) => page.locator("#gwModels .row.model").filter({ has: p
 const ids = (page) => page.locator("#gwModels .row.model .name").allTextContents();
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  test(engine + ": the Gateway folds equivalent routes under the model name", async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 900, height: 900 }, reducedMotion: "reduce" });
+    const remote = {
+      id: "remote-magpie", name: "Remote Magpie", agents: [], models: [
+        { id: "auto/glm-5.4", modelKey: "glm-5-4", plain: "GLM-5.4", name: "GLM-5.4 · routing group", on: true },
+        { id: "qoder-cn/gmodel_latest", modelKey: "glm-5-4", plain: "GLM-5.4", name: "GLM-5.4 · Qoder CN", by: "Qoder CN", on: true },
+        { id: "qoder-cn/gfmodel", modelKey: "glm-5-3-flash", plain: "GLM-5.3-Flash", name: "GLM-5.3-Flash · Qoder CN", on: true },
+      ],
+    };
+    const route = "remote-magpie/auto/glm-5.4";
+    const qoder = "remote-magpie/qoder-cn/gmodel_latest";
+    const payload = {
+      ...providers, providers: [...providers.providers, remote],
+      gateway: { ...providers.gateway, groups: [
+        { id: "auto/glm-5.4", name: "GLM-5.4", modelKey: "glm-5-4", remoteRoute: route, members: [route] },
+        ...providers.gateway.groups,
+      ] },
+    };
+    await page.route("**/*", (r) => serve(r, payload));
+    await page.goto("http://magpie.test/?view=gateway");
+    const fold = page.locator("#gwModels .gw-model-fold").filter({ hasText: "GLM-5.4" });
+    const head = fold.locator("summary");
+    await head.waitFor();
+    assert.equal(await head.textContent(), "GLM-5.4");
+    assert.equal(await fold.locator(".row.model:visible").count(), 0);
+    await head.click();
+    assert.deepEqual(await fold.locator(".row.model:visible .name").allTextContents(), [route, qoder]);
+    await fold.getByText(qoder, { exact: true }).click();
+    assert.equal(await fold.locator(".row.model.selected .name").textContent(), qoder);
+    assert.equal(await fold.locator(".row.model:visible").count(), 2);
+    const find = page.locator("#findModel");
+    await find.fill("gmodel_latest");
+    assert.deepEqual(await page.locator("#gwModels .row.model:visible .name").allTextContents(), [qoder]);
+    assert.equal(await head.textContent(), "GLM-5.4");
+    await find.fill("");
+    assert(await rowOf(page, "remote-magpie/qoder-cn/gfmodel").isVisible(), "a different GLM version is a separate row");
+  });
+
   test(engine + ": the Gateway's models can be searched and say what they take", async (t) => {
     assert(["chromium", "webkit"].includes(engine), "BROWSER must be chromium or webkit");
     const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
@@ -63,7 +103,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     page.setDefaultNavigationTimeout(60000);
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
-    await page.route("**/*", serve);
+    await page.route("**/*", (r) => serve(r));
     t.after(async () => {
       if (process.env.ARTIFACT_DIR) {
         await fs.mkdir(process.env.ARTIFACT_DIR, { recursive: true });
