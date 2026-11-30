@@ -944,7 +944,7 @@ func GroupSlug(name string) string {
 // publisher's identified model, or its own id.
 func AutoGroupOf(pid, model string) string {
 	same := heldSettings().ModelSameAs
-	if qoderModelPrefix(model) != "" && same[pid+"/"+model] == "" {
+	if mayHavePublishedID(model) && same[pid+"/"+model] == "" {
 		matches := func(e Entry) bool { return e.Provider.ID == pid && e.Model == model }
 		entries := providerEntries()
 		i := slices.IndexFunc(entries, matches)
