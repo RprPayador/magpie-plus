@@ -1927,6 +1927,7 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 					// magpies, for one that names its models by it
 					// (provider.UpstreamNames, lcc580 on X)
 					m["magpie_by"] = e.ServedBy()
+					m["magpie_provider_icon"] = e.RouteIcon()
 				}
 				if ts := tiers[e.ID]; len(ts) > 0 {
 					m["service_tiers"] = ts
@@ -1991,6 +1992,7 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			m["native_endpoints"] = []string{"/v1/systemone"}
 			m["magpie_via"] = catalog.ViaHere(viaOf(e))
 			m["magpie_by"] = e.ServedBy()
+			m["magpie_provider_icon"] = e.RouteIcon()
 			data = append(data, m)
 		}
 	}

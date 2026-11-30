@@ -61,15 +61,16 @@ type modelJSON struct {
 	RateWas    float64 `json:"rateWas,omitempty"`   // the rate before a discount running now
 	// Load is how busy its plugin last said the model is, a percent, when
 	// that was within plugin.LoadFresh (magpie.load); nil when unknown
-	Load     *float64 `json:"load,omitempty"`
-	API      string   `json:"api,omitempty"`      // the one API the user said it is asked on
-	Auto     []string `json:"auto,omitempty"`     // the APIs its vendor's list says it is served on, what Auto asks it on
-	NoAPI    bool     `json:"noAPI,omitempty"`    // the provider has a URL for none of them: agents aren't offered it (provider.NoAPIFor, #2094)
-	Same     string   `json:"same,omitempty"`     // the model the user said it is the same as, for the groups magpie finds (#583)
-	Merge    string   `json:"merge,omitempty"`    // what those groups merge it by when the user says nothing; absent when ID
-	ModelKey string   `json:"modelKey,omitempty"` // identity for the Gateway's model list
-	Maker    string   `json:"maker,omitempty"`    // model maker's icon in the Gateway's model list
-	Kind     string   `json:"kind,omitempty"`     // what the user said it makes: image or video (#1399)
+	Load      *float64 `json:"load,omitempty"`
+	API       string   `json:"api,omitempty"`       // the one API the user said it is asked on
+	Auto      []string `json:"auto,omitempty"`      // the APIs its vendor's list says it is served on, what Auto asks it on
+	NoAPI     bool     `json:"noAPI,omitempty"`     // the provider has a URL for none of them: agents aren't offered it (provider.NoAPIFor, #2094)
+	Same      string   `json:"same,omitempty"`      // the model the user said it is the same as, for the groups magpie finds (#583)
+	Merge     string   `json:"merge,omitempty"`     // what those groups merge it by when the user says nothing; absent when ID
+	ModelKey  string   `json:"modelKey,omitempty"`  // identity for the Gateway's model list
+	RouteIcon string   `json:"routeIcon,omitempty"` // supplier's icon in the Gateway's model list
+	Maker     string   `json:"maker,omitempty"`     // model maker's icon in the Gateway's model list
+	Kind      string   `json:"kind,omitempty"`      // what the user said it makes: image or video (#1399)
 	// Inputs are the media beyond text and images its source listed it
 	// takes, video and audio (catalog.Model.InputModalities; pingqipai3 on X)
 	Inputs []string `json:"inputs,omitempty"`
@@ -776,6 +777,8 @@ type gatewayJSON struct {
 type gwGroupJSON struct {
 	ID          string   `json:"id"` // group/<id>, what a request names
 	Name        string   `json:"name"`
+	Maker       string   `json:"maker,omitempty"`
+	RouteIcon   string   `json:"routeIcon,omitempty"`
 	Icons       []string `json:"icons"`                 // its providers', one each
 	Providers   []string `json:"providers"`             // their names, in the group's order
 	ModelKey    string   `json:"modelKey,omitempty"`    // the model of a found group
@@ -1277,11 +1280,15 @@ func providerInfoWith(p provider.Provider, ls provider.Listing, agents []agentUs
 		// reply limit the vendor listed are the ones in use unless the user
 		// set their own, and most models merge by their own id
 		published := cmp.Or(m.Plain, m.Name)
+		j.RouteIcon = p.RouteIcon(m.ID, m.ByIcon)
 		j.Maker = cmp.Or(agent.ModelIcon(m.ID), agent.ModelIcon(published))
 		j.Merge = provider.ModelGroupKey(p, m.ID, published, "")
 		j.ModelKey = j.Merge
 		if j.Same != "" {
 			j.ModelKey = provider.ModelGroupKey(p, m.ID, published, j.Same)
+		}
+		if agent.ModelIcon(j.ModelKey) == "zai" {
+			j.Maker = "zai"
 		}
 		if j.Merge == m.ID {
 			j.Merge = ""
@@ -1597,6 +1604,10 @@ func providersState() providersJSON {
 			} else if model, ok := strings.CutPrefix(e.Group, "auto-"); ok {
 				g.ModelKey = model
 			}
+		}
+		if strings.HasPrefix(e.Group, "auto-") {
+			g.RouteIcon = "magpie"
+			g.Maker = agent.ModelIcon(g.ModelKey)
 		}
 		if _, ms, ok := findGroup(e.ID); ok {
 			if g.ModelKey != "" && len(ms) == 1 && ms[0].Provider.IsRemoteMagpie() {

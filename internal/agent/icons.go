@@ -50,10 +50,7 @@ func modelIcon(catalogID, modelID string) string {
 	if domestic != "" {
 		return domestic
 	}
-	id := strings.ToLower(modelID)
-	if _, rest, ok := strings.Cut(id, "/"); ok { // "vendor/model" on relays
-		id = rest
-	}
+	id := strings.ToLower(modelID[strings.LastIndexByte(modelID, '/')+1:])
 	for _, f := range byFamily {
 		if strings.HasPrefix(id, f.prefix) {
 			return f.icon

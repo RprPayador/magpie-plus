@@ -592,8 +592,11 @@ precedence, and a rolling alias is resolved from the current listing.
 An unversioned label such as `DeepSeek-Flash` gives no version to merge by.
 
 The Gateway page's Models list folds routes with the same identity under
-one model name. Expanding the row reveals each route's ID, capabilities,
-and copy or select action. If a local automatic group has only the
+one model name and opens rows with only one route by default. The model
+row shows its maker's logo. The expanded routes show supplier logos for
+their IDs, carried through Remote Magpie relays, and the Magpie logo for
+automatic routes. Each route retains its capabilities and copy or select
+action. If a local automatic group has only the
 corresponding remote automatic route available, the list shows that route
 directly. Existing callers can still request the local group ID.
 
