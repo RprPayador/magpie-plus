@@ -3758,7 +3758,7 @@ async function openAgentModels(a, anchor, ev) {
     // model, its maker's icon at it, as the Agents page's picker does: drawn
     // at its first route's group, each route under it ticked on its own. A
     // query shows matches directly.
-    const shownRows = (g) => g.models.filter((m) => (!onlyShown || !m.hidden || kept.has(m.id)) &&
+    const shownRows = (g) => g.models.filter((m) => (!onlyShown || !m.hidden || held.has(m.id)) &&
       (!words || [m.name, m.id, g.name].some((s) => s.toLowerCase().includes(words))));
     const keyCount = new Map();
     if (!words) for (const g of groups) for (const m of shownRows(g)) if (m.modelKey) keyCount.set(m.modelKey, (keyCount.get(m.modelKey) || 0) + 1);
@@ -3832,7 +3832,7 @@ async function openAgentModels(a, anchor, ev) {
             // row opens or folds them
             const tick = ev.target.closest(".ck");
             if (tick && free.length) {
-              for (const x of free) { x.hidden = full; if (full) kept.add(x.id); }
+              for (const x of free) { x.hidden = full; if (full) held.add(x.id); }
               save();
             } else amOpenKeys.has(m.modelKey) ? amOpenKeys.delete(m.modelKey) : amOpenKeys.add(m.modelKey);
             draw();
