@@ -3313,6 +3313,9 @@ let agentModels = null;
 // supersedes it — each fetch that came back drew a box of its own, and the
 // one agentModels no longer held stayed on the screen, nothing closing it
 let agentModelsLoading = null;
+// the model lists' trees opened at a click, by model key, kept from one
+// opening to the next
+let amOpenKeys = null;
 function closeAgentModels() {
   agentModelsLoading?.drop();
   const m = agentModels;
@@ -3664,11 +3667,27 @@ async function openAgentModels(a, anchor, ev) {
     list.replaceChildren();
     const words = q.value.trim().toLowerCase();
     drawRail();
+    // the same model on more than one route (a routing group and a
+    // provider's own, or two providers') folds under one row named for the
+    // model, its maker's icon at it, as the Agents page's picker does: drawn
+    // at its first route's group, each route under it ticked on its own. A
+    // query shows matches directly.
+    const shownRows = (g) => g.models.filter((m) => (!onlyShown || !m.hidden || kept.has(m.id)) &&
+      (!words || [m.name, m.id, g.name].some((s) => s.toLowerCase().includes(words))));
+    const keyCount = new Map();
+    if (!words) for (const g of groups) for (const m of shownRows(g)) if (m.modelKey) keyCount.set(m.modelKey, (keyCount.get(m.modelKey) || 0) + 1);
+    const foldedKeys = new Set([...keyCount].filter(([, n]) => n > 1).map(([k]) => k));
+    const drawn = new Set();
+    // the trees opened at a click, by model, for the list's life; one
+    // holding the model in use is open, so that row is kept
+    amOpenKeys ||= new Set();
     for (const g of groups) {
       if (pick && !words && g.name !== pick) continue;
-      const rows = g.models.filter((m) => (!onlyShown || !m.hidden || kept.has(m.id)) &&
-        (!words || [m.name, m.id, g.name].some((s) => s.toLowerCase().includes(words))));
+      const rows = shownRows(g);
       if (!rows.length) continue;
+      // every one of its routes already drawn under a tree in an earlier
+      // group: nothing is left to head
+      if (rows.every((m) => drawn.has(m.modelKey))) continue;
       const on = g.models.filter((m) => !m.hidden).length;
       const folded = !words && !pick && shut.has(g.name);
       const sec = el("section", "am-g" + (folded ? " shut" : "") + (g.name === ROUTING_GROUPS ? " routes" : ""));
@@ -3695,39 +3714,46 @@ async function openAgentModels(a, anchor, ev) {
       sec.append(gh);
       if (!folded) {
         const body = el("div", "am-rows");
+        // the same model on more than one route (a routing group and a
+        // provider's own, or two providers') folds under one row named for
+        // the model, its maker's icon at it, as the Agents page's picker
+        // does; a click opens the routes, each ticked on its own
         for (const m of rows) {
-          const r = el("button", "am-mr" + (m.hidden ? " off" : "") + (m.inUse ? " lock" : ""));
-          r.type = "button";
-          r.setAttribute("role", "menuitemcheckbox");
-          r.setAttribute("aria-checked", String(!m.hidden));
-          r.title = m.inUse ? t("{agent} is set to it, so it stays", { agent: a.name }) : m.id;
-          const n = el("span", "n", m.name);
-          if (m.inUse) n.append(el("span", "am-tag", t("Current")));
+          if (!foldedKeys.has(m.modelKey)) { body.append(modelRow(m, g.name === ROUTING_GROUPS, false)); continue; }
+          if (drawn.has(m.modelKey)) continue;
+          drawn.add(m.modelKey);
+          const routes = groups.flatMap((x) => shownRows(x)).filter((x) => x.modelKey === m.modelKey);
+          const name = routes.map((x) => x.name).sort((a, b) => a.length - b.length)[0];
+          const free = routes.filter((x) => !x.inUse);
+          const on = routes.filter((x) => !x.hidden).length;
+          const full = free.length && free.every((x) => !x.hidden);
+          const open = !!words || amOpenKeys.has(m.modelKey) || routes.some((x) => x.inUse);
+          const tr = el("button", "am-mr am-tree" + (open ? " open" : "") + (on ? "" : " off"));
+          tr.type = "button";
+          tr.setAttribute("role", "button");
+          tr.setAttribute("aria-expanded", String(open));
+          tr.title = open ? t("Fold the routes away") : t("The same model on {n} routes: click to choose one", { n: routes.length });
+          const tl = icon(m.maker || "generic");
+          tl.classList.add("lg");
+          const tw = el("span", "tw");
+          tw.append(svg(CHEV, 10, 1.7));
           const ck = el("span", "ck");
-          if (!m.hidden) ck.append(svg("m3.5 8.5 3 3 6-7", 12, 1.9));
-          // a routing group: its providers' icons stacked, as everywhere
-          // else, a lone one in a disc like them; a model: its maker's
-          // logo, or an empty slot, so the names line up
-          const route = g.name === ROUTING_GROUPS;
-          let lg;
-          if (route && m.icons?.length > 1) lg = stackIcon(m.icons);
-          else if (route && m.icons?.length) {
-            const d = el("span", "disc");
-            d.append(icon(m.icons[0] || "generic"));
-            lg = el("span", "ic-stack");
-            lg.append(d);
-          } else lg = m.logo && !route ? icon(m.logo) : el("span", "ic");
-          if (route && !m.icons?.length) lg.append(svg(FAN, 14, 1.5));
-          lg.classList.add("lg");
-          r.append(lg, n, el("span", "x", ctxShort(m.context)), ck);
-          if (m.inUse) r.setAttribute("aria-disabled", "true");
-          else r.onclick = () => {
-            m.hidden = !m.hidden;
-            if (m.hidden) kept.add(m.id);
-            save();
+          if (full) ck.append(svg("m3.5 8.5 3 3 6-7", 12, 1.9));
+          else if (on) ck.append(svg("M4 8h8", 12, 1.9));
+          tr.append(tw, tl, el("span", "n", name), el("span", "x", t("{n} routes", { n: routes.length })), ck);
+          tr.onclick = (ev) => {
+            // a click on the tick shows or hides every route; one on the
+            // row opens or folds them
+            const tick = ev.target.closest(".ck");
+            if (tick && free.length) {
+              for (const x of free) { x.hidden = full; if (full) kept.add(x.id); }
+              save();
+            } else amOpenKeys.has(m.modelKey) ? amOpenKeys.delete(m.modelKey) : amOpenKeys.add(m.modelKey);
             draw();
           };
-          body.append(r);
+          body.append(tr);
+          if (open) for (const x of routes) body.append(modelRow(x, x.group === ROUTING_GROUPS, true));
+          continue;
         }
         sec.append(body);
       }
@@ -3739,6 +3765,43 @@ async function openAgentModels(a, anchor, ev) {
     disarm();
     reset.disabled = !models.some((m) => m.hidden);
     hideAll.disabled = !models.some((m) => !m.hidden && !m.inUse);
+  };
+  // modelRow is one model's row, ticked to show it in the agent's list or
+  // unticked to take it out; in a tree, its route (the group's name) is
+  // said beside the name, as the picker's tree does
+  const modelRow = (m, isRoute, inTree) => {
+    const r = el("button", "am-mr" + (m.hidden ? " off" : "") + (m.inUse ? " lock" : "") + (inTree ? " tree-route" : ""));
+    r.type = "button";
+    r.setAttribute("role", "menuitemcheckbox");
+    r.setAttribute("aria-checked", String(!m.hidden));
+    r.title = m.inUse ? t("{agent} is set to it, so it stays", { agent: a.name }) : m.id;
+    const n = el("span", "n", m.name);
+    if (inTree) n.append(el("span", "am-via", isRoute ? t(ROUTING_GROUPS) : m.group));
+    if (m.inUse) n.append(el("span", "am-tag", t("Current")));
+    const ck = el("span", "ck");
+    if (!m.hidden) ck.append(svg("m3.5 8.5 3 3 6-7", 12, 1.9));
+    // a routing group: its providers' icons stacked, as everywhere
+    // else, a lone one in a disc like them; a model: its maker's
+    // logo, or an empty slot, so the names line up
+    let lg;
+    if (isRoute && m.icons?.length > 1) lg = stackIcon(m.icons);
+    else if (isRoute && m.icons?.length) {
+      const d = el("span", "disc");
+      d.append(icon(m.icons[0] || "generic"));
+      lg = el("span", "ic-stack");
+      lg.append(d);
+    } else lg = m.logo && !isRoute ? icon(m.logo) : el("span", "ic");
+    if (isRoute && !m.icons?.length) lg.append(svg(FAN, 14, 1.5));
+    lg.classList.add("lg");
+    r.append(lg, n, el("span", "x", ctxShort(m.context)), ck);
+    if (m.inUse) r.setAttribute("aria-disabled", "true");
+    else r.onclick = () => {
+      m.hidden = !m.hidden;
+      if (m.hidden) kept.add(m.id);
+      save();
+      draw();
+    };
+    return r;
   };
   q.oninput = () => { list.scrollTop = 0; draw(); };
   const view = (shown, order = false) => {

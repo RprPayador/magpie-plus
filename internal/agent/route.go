@@ -158,7 +158,7 @@ func buildVia(agent, prefix string) []Option {
 	var tiered map[string]bool // provider.UltraModels, read at the first fast model
 	for _, e := range shown {
 		icon := e.Provider.Icon
-		modelKey, maker := pickerIdentity(e, same)
+		modelKey, maker := PickerIdentity(e, same)
 		if antigravity {
 			icon = e.Icons[0]
 		}
@@ -198,7 +198,7 @@ func buildVia(agent, prefix string) []Option {
 // the model's identity across providers, and its maker's icon. A remote
 // automatic route and a custom group both stand for one model or none;
 // the first is folded by its model, the second by nothing.
-func pickerIdentity(e provider.Entry, same map[string]string) (key, maker string) {
+func PickerIdentity(e provider.Entry, same map[string]string) (key, maker string) {
 	if e.Provider == nil {
 		return "", ""
 	}

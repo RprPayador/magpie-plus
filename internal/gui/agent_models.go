@@ -11,6 +11,7 @@ import (
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 // Which of the catalog an agent's lists show, picked one model at a time
@@ -65,6 +66,10 @@ type agentModelJSON struct {
 	// lists, so it is off; ticked, the list sends it as widen, and its
 	// provider or group is listed (whysugarsweet on X)
 	Kept bool `json:"kept,omitempty"`
+	// ModelKey and Maker are the model's identity across providers (agent.
+	// PickerIdentity): routes of one model fold into one row of the list
+	ModelKey string `json:"modelKey,omitempty"`
+	Maker    string `json:"maker,omitempty"`
 }
 
 // takesCatalog reports whether an agent picks among magpie's catalog: some
@@ -237,6 +242,7 @@ func agentModelList(a *agent.Agent) []agentModelJSON {
 			m.Name = e.Model
 		}
 		m.Logo = agent.ModelIcon(e.Model)
+		m.ModelKey, m.Maker = agent.PickerIdentity(e, settings.Shared().ModelSameAs)
 		if e.Group != "" {
 			// a group shows its providers' icons, as it does everywhere else
 			m.Group, m.Icons, m.Logo = agent.RoutingGroups, e.Icons, ""
