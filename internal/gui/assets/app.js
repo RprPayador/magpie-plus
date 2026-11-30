@@ -4779,6 +4779,44 @@ function toggleFold() {
   filter((o) => o.fold);
 }
 
+// foldModels: routes to the one model, by ModelKey (provider.ModelGroupKey),
+// fold under one row named for the model with its maker's icon, a click
+// opening the routes of it as the Gateway's list does. Open state is kept
+// per key for the picker's life. A query or a group filter shows matches
+// directly; a tree the current value is in is open, so its row is kept.
+function foldModels(items) {
+  if (!pick.modelPicker || pick.groupFilter === "favorites" || $("#q").value.trim()) return items;
+  const byKey = new Map();
+  for (const o of items) {
+    if (!o.modelKey || o.reset || o.run || o.custom) continue;
+    if (!byKey.has(o.modelKey)) byKey.set(o.modelKey, []);
+    byKey.get(o.modelKey).push(o);
+  }
+  const folded = new Set();
+  for (const routes of byKey.values()) if (routes.length >= 2) routes.forEach((o) => folded.add(o));
+  if (!folded.size) return items;
+  pick.openTrees ||= new Map();
+  const out = [];
+  const placed = new Set();
+  for (const o of items) {
+    if (!folded.has(o)) { out.push(o); continue; }
+    if (placed.has(o.modelKey)) continue;
+    placed.add(o.modelKey);
+    const routes = byKey.get(o.modelKey);
+    const open = pick.openTrees.get(o.modelKey) ?? routes.some((r) => r.value === pick.field.value);
+    out.push({ tree: true, modelKey: o.modelKey, n: routes.length, open,
+      name: routes.map((r) => (r.label || r.value).split(" · ")[0]).sort((a, b) => a.length - b.length)[0], maker: routes.find((r) => r.maker)?.maker,
+      group: o.group }, ...(open ? routes.map((r) => ({ ...r, inTree: true })) : []));
+  }
+  return out;
+}
+
+// toggleTree opens or closes a folded model's routes
+function toggleTree(o) {
+  pick.openTrees.set(o.modelKey, !o.open);
+  filter((x) => x.tree && x.modelKey === o.modelKey);
+}
+
 // openPicker drops the option list under a field button. `only` narrows the
 // options (the providers page offers one vendor's models at a time).
 function openPicker(agent, field, anchor, ev, only) {
@@ -5135,6 +5173,7 @@ function filter(keep) {
     if (!pick.items.includes(listed)) pick.items.push(listed || { ...own, custom: true });
   }
   pick.items = foldSame(pick.items);
+  pick.items = foldModels(pick.items);
   // a model the filter finds among those kept for routing groups, which
   // aren't offered: said why, rather than missing without a word
   pick.kept = pick.modelPicker && q ? (state?.unlisted || []).filter((m) => [m.id, m.name].some((s) => s?.toLowerCase().includes(q))).slice(0, 3) : [];
@@ -5430,7 +5469,8 @@ function renderList() {
     if (!q && head && head.key !== group) list.append(head.li);
     if (!q) group = head ? head.key : o.group ?? group;
     if (o.fold) { list.append(foldRow(o, idx, hasIcons)); return; }
-    const li = el("li", (idx === pick.cursor ? "sel" : "") + (o.value === pick.field.value || pick.field.picked?.(o.value) ? " cur" : "") + (o.custom ? " custom" : "") + (o.reset ? " reset" : ""));
+    if (o.tree) { list.append(treeRow(o, idx)); return; }
+    const li = el("li", (idx === pick.cursor ? "sel" : "") + (o.value === pick.field.value || pick.field.picked?.(o.value) ? " cur" : "") + (o.custom ? " custom" : "") + (o.reset ? " reset" : "") + (o.inTree ? " tree-route" : ""));
     li.dataset.i = idx;
     if (hasIcons) li.append(optionIcon(o));
     const words = el("span", "option-words");
@@ -5573,6 +5613,28 @@ function foldRow(o, idx, hasIcons) {
   // Enter and Esc go on working
   li.onmousedown = (ev) => ev.preventDefault();
   li.onclick = (ev) => { ev.stopPropagation(); toggleFold(); };
+  return li;
+}
+
+// treeRow: one model several routes serve, folded under its name with its
+// maker's icon; opened, its routes follow, each with its supplier's icon
+function treeRow(o, idx) {
+  const li = el("li", "tree" + (o.open ? " open" : "") + (idx === pick.cursor ? " sel" : ""));
+  li.dataset.i = idx;
+  li.setAttribute("role", "button");
+  li.setAttribute("aria-expanded", String(o.open));
+  li.append(icon(o.maker || "generic"));
+  const words = el("span", "option-words");
+  words.append(el("span", "v", o.name));
+  words.append(el("span", "n", t("{n} routes", { n: o.n })));
+  li.append(words);
+  const chev = el("span", "chev");
+  chev.append(svg("m6 4 4 4-4 4", 12, 1.6));
+  li.append(chev);
+  li.title = o.open ? t("Fold the routes away") : t("The same model on {n} routes: click to choose one", { n: o.n });
+  li.onmousemove = () => { if (pick.cursor !== idx) { pick.cursor = idx; renderList(); } };
+  li.onmousedown = (ev) => ev.preventDefault();
+  li.onclick = (ev) => { ev.stopPropagation(); toggleTree(o); };
   return li;
 }
 
@@ -5822,7 +5884,7 @@ $("#q").addEventListener("input", filter);
 $("#q").addEventListener("keydown", (e) => {
   if (e.key === "ArrowDown" || (e.ctrlKey && e.key === "n")) { e.preventDefault(); move(1); }
   else if (e.key === "ArrowUp" || (e.ctrlKey && e.key === "p")) { e.preventDefault(); move(-1); }
-  else if (e.key === "Enter") { e.preventDefault(); if (pick?.items[pick.cursor]?.fold) toggleFold(); else commit(pick?.items[pick.cursor]?.value); }
+  else if (e.key === "Enter") { e.preventDefault(); const o = pick?.items[pick.cursor]; if (o?.fold) toggleFold(); else if (o?.tree) toggleTree(o); else commit(o?.value); }
   else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closePicker(); }
 });
 document.addEventListener("mousedown", (e) => {

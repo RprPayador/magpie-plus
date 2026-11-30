@@ -2661,6 +2661,14 @@ body .foot .status.lift { white-space: normal; overflow-wrap: anywhere; text-ove
 .pop li.fold .v { color: var(--muted); }
 .pop li.fold .chev { display: inline-flex; margin-left: auto; flex: none; color: var(--faint); transition: transform .18s cubic-bezier(.22, 1, .36, 1); }
 .pop li.fold.open .chev { transform: rotate(90deg); }
+/* a model several routes serve, folded under its maker's icon: its routes
+   follow indented when open, each with its supplier's icon */
+.pop li.tree .v { font-weight: 600; }
+.pop li.tree .n { flex: none; }
+.pop li.tree .chev { display: inline-flex; margin-left: auto; flex: none; color: var(--faint); transition: transform .18s cubic-bezier(.22, 1, .36, 1); }
+.pop li.tree.open .chev { transform: rotate(90deg); }
+.pop li.tree-route { padding-left: 26px; }
+@media (prefers-reduced-motion: reduce) { .pop li.tree .chev, .pop li.fold .chev { transition: none; } }
 @media (prefers-reduced-motion: reduce) { .pop li.fold .chev { transition: none; } }
 /* a model kept for routing groups, found by the filter: why it isn't
    offered, and what to do, below the choices */

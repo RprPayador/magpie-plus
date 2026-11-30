@@ -2450,10 +2450,12 @@ func codexIn(at place) *Agent {
 				},
 				Options: func(map[string]string) []Option {
 					var out, groups []Option
+					same := settings.Shared().ModelSameAs
 					for _, e := range provider.CodexSubagentModels() {
+						modelKey, maker := pickerIdentity(e, same)
 						if e.Group != "" {
 							groups = append(groups, Option{Value: e.ID, Label: e.Name, Note: "routing group · via magpie",
-								Icon: e.Provider.Icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID})
+								Icon: e.Provider.Icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID, ModelKey: modelKey, Maker: maker})
 							continue
 						}
 						note := e.Provider.Name + " · via magpie"
@@ -2461,7 +2463,7 @@ func codexIn(at place) *Agent {
 							note = a.User + " · via magpie"
 						}
 						out = append(out, Option{Value: e.ID, Label: e.Name, Note: note, Icon: e.Provider.Icon,
-							Group: e.Provider.Name, Ref: e.ID, Context: e.Context})
+							Group: e.Provider.Name, Ref: e.ID, Context: e.Context, ModelKey: modelKey, Maker: maker})
 					}
 					return append(out, groups...)
 				},
@@ -2478,10 +2480,12 @@ func codexIn(at place) *Agent {
 				Set: provider.SetCodexCompactModel,
 				Options: func(map[string]string) []Option {
 					var out, groups []Option
+					same := settings.Shared().ModelSameAs
 					for _, e := range provider.CodexSubagentModels() {
+						modelKey, maker := pickerIdentity(e, same)
 						if e.Group != "" {
 							groups = append(groups, Option{Value: e.ID, Label: e.Name, Note: "routing group · via magpie",
-								Icon: e.Provider.Icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID})
+								Icon: e.Provider.Icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID, ModelKey: modelKey, Maker: maker})
 							continue
 						}
 						note := e.Provider.Name + " · via magpie"
@@ -2489,7 +2493,7 @@ func codexIn(at place) *Agent {
 							note = a.User + " · via magpie"
 						}
 						out = append(out, Option{Value: e.ID, Label: e.Name, Note: note, Icon: e.Provider.Icon,
-							Group: e.Provider.Name, Ref: e.ID, Context: e.Context})
+							Group: e.Provider.Name, Ref: e.ID, Context: e.Context, ModelKey: modelKey, Maker: maker})
 					}
 					return append(out, groups...)
 				},
