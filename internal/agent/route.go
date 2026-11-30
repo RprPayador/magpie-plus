@@ -158,7 +158,8 @@ func buildVia(agent, prefix string) []Option {
 	same := set.ModelSameAs    // the user's own "same as", read once too
 	var tiered map[string]bool // provider.UltraModels, read at the first fast model
 	for _, e := range shown {
-		modelKey, maker := pickerIdentity(e, same)
+		modelKey, maker := PickerIdentity(e, same)
+
 		if e.Group != "" {
 			groups = append(groups, Option{Value: prefix + e.ID, Label: e.Name, Note: "routing group · via magpie",
 				Icon: e.Provider.Icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID, ModelKey: modelKey, Maker: maker})
@@ -196,7 +197,7 @@ func buildVia(agent, prefix string) []Option {
 // the model's identity across providers, and its maker's icon. A remote
 // automatic route and a custom group both stand for one model or none;
 // the first is folded by its model, the second by nothing.
-func pickerIdentity(e provider.Entry, same map[string]string) (key, maker string) {
+func PickerIdentity(e provider.Entry, same map[string]string) (key, maker string) {
 	if e.Provider == nil {
 		return "", ""
 	}

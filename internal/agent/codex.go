@@ -2562,7 +2562,7 @@ func codexIn(at place) *Agent {
 					var out, groups []Option
 					same := settings.Shared().ModelSameAs
 					for _, e := range provider.CodexSubagentPicks() {
-						modelKey, maker := pickerIdentity(e, same)
+						modelKey, maker := PickerIdentity(e, same)
 
 						if e.Group != "" {
 							groups = append(groups, Option{Value: e.ID, Label: e.Name, Note: "routing group · via magpie",
@@ -2593,7 +2593,7 @@ func codexIn(at place) *Agent {
 					var out, groups []Option
 					same := settings.Shared().ModelSameAs
 					for _, e := range provider.CodexSubagentPicks() {
-						modelKey, maker := pickerIdentity(e, same)
+						modelKey, maker := PickerIdentity(e, same)
 
 						if e.Group != "" {
 							groups = append(groups, Option{Value: e.ID, Label: e.Name, Note: "routing group · via magpie",

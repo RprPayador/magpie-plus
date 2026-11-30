@@ -5532,6 +5532,12 @@ body.window .row.agent .who.with-models { flex-wrap: wrap; row-gap: 0; }
 .am-mr.lock { cursor: default; }
 .am-mr.lock:hover { background: none; }
 .am-mr.lock .ck { opacity: .45; }
+.am-mr.am-tree .tw { flex: none; display: inline-flex; width: 10px; color: var(--faint); }
+.am-mr.am-tree .tw svg { transition: transform .12s; }
+.am-mr.am-tree:not(.open) .tw svg { transform: rotate(-90deg); }
+.am-rows .am-mr.tree-route { padding-left: 46px; }
+.am-mr .am-via { margin-left: 8px; font-size: 11px; color: var(--faint); }
+.am-mr .am-via::before { content: "· "; }
 .am-tag { margin-left: 6px; padding: 1px 6px; border-radius: 5px; background: var(--accent-soft); color: var(--accent); font-size: 10.5px; font-weight: 500; }
 .am-none { padding: 18px 12px; color: var(--muted); font-size: 12.5px; text-align: center; }
 .am-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 8px 0; padding: 10px 6px 2px; border-top: 1px solid var(--line-2); font-size: 11.5px; color: var(--muted); }
