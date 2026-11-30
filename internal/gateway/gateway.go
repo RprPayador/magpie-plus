@@ -2231,6 +2231,7 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 					// magpies, for one that names its models by it
 					// (provider.UpstreamNames, lcc580 on X)
 					m["magpie_by"] = e.ServedBy()
+					m["magpie_provider_icon"] = e.RouteIcon()
 					// the API it is best asked on here, which
 					// native_endpoints' order doesn't say: that magpie's
 					// agents are wired to it (OoopsHh on X)
@@ -2295,6 +2296,7 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			m["native_endpoints"] = []string{"/v1/systemone"}
 			m["magpie_via"] = catalog.ViaHere(viaOf(e))
 			m["magpie_by"] = e.ServedBy()
+			m["magpie_provider_icon"] = e.RouteIcon()
 			data = append(data, m)
 		}
 	}

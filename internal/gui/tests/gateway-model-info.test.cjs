@@ -60,9 +60,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const page = await browser.newPage({ viewport: { width: 900, height: 900 }, reducedMotion: "reduce" });
     const remote = {
       id: "remote-magpie", name: "Remote Magpie", agents: [], models: [
-        { id: "auto/glm-5.4", modelKey: "glm-5-4", plain: "GLM-5.4", name: "GLM-5.4 · routing group", on: true },
-        { id: "qoder-cn/gmodel_latest", modelKey: "glm-5-4", plain: "GLM-5.4", name: "GLM-5.4 · Qoder CN", by: "Qoder CN", on: true },
-        { id: "qoder-cn/gfmodel", modelKey: "glm-5-3-flash", plain: "GLM-5.3-Flash", name: "GLM-5.3-Flash · Qoder CN", on: true },
+        { id: "auto/glm-5.4", modelKey: "glm-5-4", plain: "GLM-5.4", name: "GLM-5.4 · routing group", on: true, maker: "zai", routeIcon: "magpie" },
+        { id: "qoder-cn/gmodel_latest", modelKey: "glm-5-4", plain: "GLM-5.4", name: "GLM-5.4 · Qoder CN", by: "Qoder CN", on: true, maker: "zai", routeIcon: "qoder" },
+        { id: "qoder-cn/gfmodel", modelKey: "glm-5-3-flash", plain: "GLM-5.3-Flash", name: "GLM-5.3-Flash · Qoder CN", on: true, maker: "zai", routeIcon: "qoder" },
       ],
     };
     const route = "remote-magpie/auto/glm-5.4";
@@ -80,9 +80,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const head = fold.locator("summary");
     await head.waitFor();
     assert.equal(await head.textContent(), "GLM-5.4");
+    assert.equal(await head.locator("[data-icon]").getAttribute("data-icon"), "zai");
     assert.equal(await fold.locator(".row.model:visible").count(), 0);
     await head.click();
     assert.deepEqual(await fold.locator(".row.model:visible .name").allTextContents(), [route, qoder]);
+    assert.deepEqual(await fold.locator(".row.model > [data-icon]").evaluateAll((icons) => icons.map((i) => i.dataset.icon)), ["magpie", "qoder"]);
     await fold.getByText(qoder, { exact: true }).click();
     assert.equal(await fold.locator(".row.model.selected .name").textContent(), qoder);
     assert.equal(await fold.locator(".row.model:visible").count(), 2);
@@ -91,7 +93,18 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     assert.deepEqual(await page.locator("#gwModels .row.model:visible .name").allTextContents(), [qoder]);
     assert.equal(await head.textContent(), "GLM-5.4");
     await find.fill("");
-    assert(await rowOf(page, "remote-magpie/qoder-cn/gfmodel").isVisible(), "a different GLM version is a separate row");
+    const single = page.locator("#gwModels summary").filter({ hasText: "GLM-5.3-Flash" });
+    const singleRoute = rowOf(page, "remote-magpie/qoder-cn/gfmodel");
+    assert.equal(await single.locator("[data-icon]").getAttribute("data-icon"), "zai");
+    assert(await singleRoute.isVisible(), "the only route is expanded by default");
+    await single.click();
+    assert(!(await singleRoute.isVisible()), "a single route can be folded");
+    await find.fill("gfmodel");
+    assert(await singleRoute.isVisible(), "search shows the matching route");
+    await find.fill("");
+    assert(!(await singleRoute.isVisible()), "search preserves the fold preference");
+    await single.click();
+    assert(await singleRoute.isVisible(), "a single route can be reopened");
   });
 
   test(engine + ": the Gateway's models can be searched and say what they take", async (t) => {

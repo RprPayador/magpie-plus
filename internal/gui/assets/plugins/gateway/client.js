@@ -581,7 +581,7 @@ function gatewayModels() {
   // a group's lists may come as null (#1585): one such group mustn't take
   // every model off the list
   const out = (providers.gateway.groups || []).filter((g) => g && typeof g.id === "string").map((g) => ({ id: g.id, name: g.name || g.id, icons: g.icons || [], group: true,
-    modelKey: g.modelKey, modelName: g.name, remoteRoute: g.remoteRoute,
+    modelKey: g.modelKey, modelName: g.name, remoteRoute: g.remoteRoute, maker: g.maker, routeIcon: g.routeIcon,
     provider: { name: [t("routing group"), (g.providers || []).join(", ")].filter(Boolean).join(" · ") },
     efforts: g.efforts || [], images: !!g.images, inputs: g.inputs || [], context: g.context, output: g.output, members: g.members || [] }));
   // a provider switched off is skipped: the gateway refuses its models, so
@@ -596,7 +596,7 @@ function gatewayModels() {
   for (const p of providers.providers) {
     if (p.off) continue;
     for (const m of p.models) if (m.on) out.push({
-      id: `${p.id}/${m.id}`, name: m.name, modelKey: m.modelKey, maker: m.maker,
+      id: `${p.id}/${m.id}`, name: m.name, modelKey: m.modelKey, maker: m.maker, routeIcon: m.routeIcon,
       modelName: m.plain || (m.default || m.name || m.id).split(" · ")[0], by: m.by,
       provider: p, context: m.context, output: m.output, efforts: offered(m), images: !!m.images, inputs: m.inputs || [],
     });
@@ -744,7 +744,7 @@ async function setAgentsOff(ids, off) {
 // the fold is remembered.
 let modelsFolded = false;
 try { modelsFolded = localStorage.getItem("magpie.gwModelsFolded") === "1"; } catch {}
-const openGatewayModels = new Set();
+const openGatewayModels = new Map();
 
 function gatewayModelSections(routes) {
   const sections = new Map();
@@ -823,17 +823,12 @@ function renderGatewayModels() {
     return;
   }
   for (const section of shown) {
-    if (section.routes.length === 1) {
-      list.append(gatewayModelRow(section.matches[0], offs, keeps));
-      continue;
-    }
     const fold = el("details", "gw-model-fold");
     const search = !q.hidden && words.length > 0;
-    fold.open = search || openGatewayModels.has(section.id);
+    fold.open = search || (openGatewayModels.get(section.id) ?? (section.routes.length === 1));
     fold.ontoggle = () => {
       if (!search && fold.isConnected) {
-        if (fold.open) openGatewayModels.add(section.id);
-        else openGatewayModels.delete(section.id);
+        openGatewayModels.set(section.id, fold.open);
       }
     };
     const head = el("summary", "row gw-model-head");
@@ -842,21 +837,21 @@ function renderGatewayModels() {
     arrow.append(svg("m6 4 4 4-4 4", 12, 1.6));
     head.append(icon(maker || "generic"), el("span", "name grow", section.name), arrow);
     const routes = el("div", "gw-model-routes");
-    for (const m of section.matches) routes.append(gatewayModelRow(m, offs, keeps, true));
+    for (const m of section.matches) routes.append(gatewayModelRow(m, offs, keeps));
     fold.append(head, routes);
     list.append(fold);
   }
 }
 
-function gatewayModelRow(m, offs, keeps, nested = false) {
+function gatewayModelRow(m, offs, keeps) {
   const off = !m.group && offs.has(m.id);
   const row = el("div", "row model" + (m.id === (FLAVORS[flavor]?.decide ? decideModel : exampleModel) ? " selected" : "") + (off ? " agents-off" : ""));
   const who = el("div", "who");
   const name = el("div", "name", m.id);
   if (namedFree(m.id, m.name)) name.append(freeBadge(false));
   const by = m.by ? `${m.provider.name} · ${m.by}` : m.provider.name;
-  who.append(name, el("div", "sub", !nested && m.name && m.name !== m.id.split("/")[1] ? `${m.name} · ${by}` : by));
-  row.append(m.group ? stackIcon(m.icons) : icon(m.provider.icon || "generic"), who, mediaInfo(m));
+  who.append(name, el("div", "sub", by));
+  row.append(m.routeIcon ? icon(m.routeIcon) : m.group ? stackIcon(m.icons) : icon(m.provider.icon || "generic"), who, mediaInfo(m));
   // listed for agents, or not: a group is what they keep seeing
   if (!m.group && agentsOff) {
     const keep = !off && keeps[m.id];

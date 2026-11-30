@@ -19,7 +19,6 @@ var byFamily = []struct{ prefix, icon string }{
 	{"deepseek", "deepseek-color"},
 	{"grok", "xai"},
 	{"kimi", "kimi"}, {"moonshot", "kimi"},
-	{"glm", "zhipu-color"},
 	{"qwen", "qwen-color"}, {"qwq", "qwen-color"},
 	{"mistral", "mistral-color"}, {"codestral", "mistral-color"}, {"devstral", "mistral-color"}, {"magistral", "mistral-color"},
 	{"minimax", "minimax-color"},
@@ -45,14 +44,14 @@ func providerIcon(catalogID string) string {
 // modelIcon names the bundled logo for a model, given the models.dev
 // provider it came from (may be empty) and its id.
 func modelIcon(catalogID, modelID string) string {
+	id := strings.ToLower(modelID[strings.LastIndexByte(modelID, '/')+1:])
+	if strings.HasPrefix(id, "glm") {
+		return "zai"
+	}
 	if catalogID != "" {
 		if ic := provider.IconForCatalog(catalogID); ic != "" {
 			return ic
 		}
-	}
-	id := strings.ToLower(modelID)
-	if _, rest, ok := strings.Cut(id, "/"); ok { // "vendor/model" on relays
-		id = rest
 	}
 	for _, f := range byFamily {
 		if strings.HasPrefix(id, f.prefix) {

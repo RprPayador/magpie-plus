@@ -3800,6 +3800,7 @@ type Entry struct {
 	// By is the provider a remote magpie's list names as serving the
 	// model there, the first in a chain of magpies (catalog.Model's)
 	By         string    `json:"-"`
+	ByIcon     string    `json:"-"`
 	Efforts    []string  `json:"efforts,omitempty"`
 	Provider   *Provider `json:"-"`                // a group's: its first member's; shared, read only
 	Group      string    `json:"group,omitempty"`  // set on a routing group (group.go)
@@ -4192,6 +4193,7 @@ func sharedEntry(p *Provider, m catalog.Model, s settings.Settings) Entry {
 	}
 	if p.IsRemoteMagpie() {
 		e.By = m.By
+		e.ByIcon = m.ByIcon
 	}
 	// a model that thinks still does with the levels the user kept or
 	// none at all; one its source says nothing of thinks as most of the
