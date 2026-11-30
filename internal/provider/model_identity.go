@@ -45,7 +45,7 @@ func modelIDsIn(entries []Entry, same map[string]string) map[string]string {
 	out := same
 	copied := false
 	for _, e := range entries {
-		if qoderModelPrefix(e.Model) == "" {
+		if !mayHavePublishedID(e.Model) {
 			continue
 		}
 		ref := e.Provider.ID + "/" + e.Model
@@ -70,6 +70,12 @@ func modelIDsIn(entries []Entry, same map[string]string) map[string]string {
 // it spells out the expected maker and a version. DeepSeek-Flash, Qoder's
 // Auto, and a relay merely renaming a row don't identify a versioned model.
 func publishedModelID(p Provider, id, name string) string {
+	if p.IsRemoteMagpie() {
+		source, model := upstreamModel(id)
+		if twin := editionTwins[source+"/"+model]; twin != "" {
+			return twin
+		}
+	}
 	if !isQoderModel(p, id) {
 		return ""
 	}
@@ -86,6 +92,14 @@ func publishedModelID(p Provider, id, name string) string {
 		return model
 	}
 	return ""
+}
+
+func mayHavePublishedID(id string) bool {
+	if qoderModelPrefix(id) != "" {
+		return true
+	}
+	source, model := upstreamModel(id)
+	return source != "" && editionTwins[source+"/"+model] != ""
 }
 
 func isQoderModel(p Provider, id string) bool {

@@ -64,6 +64,7 @@ func TestRemoteModelGroupKeysKeepRoutesDistinct(t *testing.T) {
 		{"qoder-cn/dfmodel", "DeepSeek-Flash", "", ""},
 		{"workbuddy/auto", "Auto", "", ""},
 		{"workbuddy/gfmodel", "GLM-5.3-Flash", "", "gfmodel"},
+		{"workbuddy-ai/deepseek-v4.1-flash-sg", "DeepSeek V4.1 Flash", "", "deepseek-v4-1-flash"},
 		{"group/glm-5-4", "GLM-5.4", "", ""},
 	} {
 		if got := ModelGroupKey(remote, c.id, c.name, c.same); got != c.want {
