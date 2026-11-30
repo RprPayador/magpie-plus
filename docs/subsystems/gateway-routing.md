@@ -581,6 +581,22 @@ the key's leaves the call as asked, with a log line (`compactRefused`).
   `TestUnroutedMaskingNotCutOff`, `TestUnroutedSlotWaitNotCutOff`,
   `TestUnroutedMostLeavesOutMasking`, `TestMaskingModelWaitNotCutOffAtMost`.
 
+## Model identity in automatic groups
+
+For Qoder and Qoder CN, an opaque route key such as `gfmodel` can
+represent a versioned model published as `GLM-5.3-Flash`.
+[Model identity](../../internal/provider/model_identity.go) checks the
+publisher, model family, and version in the provider's listing. The route
+still uses its original provider key. Explicit **Same as** settings take
+precedence, and a rolling alias is resolved from the current listing.
+An unversioned label such as `DeepSeek-Flash` gives no version to merge by.
+
+The Gateway page's Models list folds routes with the same identity under
+one model name. Expanding the row reveals each route's ID, capabilities,
+and copy or select action. If a local automatic group has only the
+corresponding remote automatic route available, the list shows that route
+directly. Existing callers can still request the local group ID.
+
 ## A route group held to chosen accounts
 
 A routing group may be held to some accounts of a provider (`Group.Accounts`,
