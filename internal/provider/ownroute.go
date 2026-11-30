@@ -145,6 +145,7 @@ func offSpreadIn(entries []Entry, all []Group, same map[string]string, agent, id
 	k := sameModel(id)
 	var out []string
 	var seen []string
+	same = modelIDsIn(entries, same)
 	for _, e := range entries {
 		if e.Group != "" || mergeKeyIn(e.Provider.Catalogs(), e.Provider.ID, e.Model, same) != k && e.Model != id {
 			continue
