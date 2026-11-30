@@ -32,8 +32,13 @@ type Option struct {
 	// GroupIcon is the group's own logo in the picker's rail, when it is
 	// not the first model's (a provider serving other vendors' models)
 	GroupIcon string `json:"groupIcon,omitempty"`
-	Ref       string `json:"ref,omitempty"`  // the catalog model, the same in every agent
-	Free      bool   `json:"free,omitempty"` // costs its subscription nothing
+	// ModelKey is the model's identity across providers (provider.
+	// ModelGroupKey): routes of one model fold into one picker row. Maker
+	// is the model maker's icon, drawn on that row
+	ModelKey string `json:"modelKey,omitempty"`
+	Maker    string `json:"maker,omitempty"`
+	Ref      string `json:"ref,omitempty"`  // the catalog model, the same in every agent
+	Free     bool   `json:"free,omitempty"` // costs its subscription nothing
 	// Zero is a model its provider lists at $0 (provider.PricedFree), where
 	// Free is the vendor's own word: the picker says free by it too
 	// (jiangguochao666 on X)

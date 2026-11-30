@@ -90,7 +90,8 @@ func sameList(a, b []Option) bool {
 func sameOption(a, b Option) bool {
 	return a.Value == b.Value && a.Label == b.Label && a.Note == b.Note && a.Icon == b.Icon &&
 		slices.Equal(a.Icons, b.Icons) && a.Group == b.Group && a.GroupIcon == b.GroupIcon &&
-		a.Ref == b.Ref && a.Free == b.Free && a.Zero == b.Zero && a.Rate == b.Rate && a.RateWas == b.RateWas && a.Tag == b.Tag &&
+		a.Ref == b.Ref && a.Free == b.Free && a.Zero == b.Zero && a.Rate == b.Rate && a.RateWas == b.RateWas && a.Tag == b.Tag && a.ModelKey == b.ModelKey && a.Maker == b.Maker &&
+
 		a.Context == b.Context && a.Takes == b.Takes && a.Direct == b.Direct && a.Via == b.Via &&
 		a.Same == b.Same && a.Served == b.Served && a.Alias == b.Alias && a.FastFor == b.FastFor &&
 		a.Fast == b.Fast && a.OwnFast == b.OwnFast && a.UltraOK == b.UltraOK && a.Ultra == b.Ultra &&
@@ -154,11 +155,14 @@ func buildVia(agent, prefix string) []Option {
 	}
 	fast, ultra := provider.FastPicks(agent), provider.UltraPicks(agent)
 	set := settings.Shared()   // the prices the user set, read once for the list
+	same := set.ModelSameAs    // the user's own "same as", read once too
 	var tiered map[string]bool // provider.UltraModels, read at the first fast model
 	for _, e := range shown {
+		modelKey, maker := pickerIdentity(e, same)
 		if e.Group != "" {
 			groups = append(groups, Option{Value: prefix + e.ID, Label: e.Name, Note: "routing group · via magpie",
-				Icon: e.Provider.Icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID})
+				Icon: e.Provider.Icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID, ModelKey: modelKey, Maker: maker})
+
 			continue
 		}
 		note := e.Provider.Name + " · via magpie"
@@ -166,7 +170,8 @@ func buildVia(agent, prefix string) []Option {
 			note = firstUser(*e.Provider) + " · via magpie"
 		}
 		o := Option{Value: prefix + e.ID, Label: e.Name, Note: note,
-			Icon: e.Provider.Icon, Group: e.Provider.Name, Ref: e.ID, Free: e.Free, Rate: e.Rate, RateWas: e.RateWas, Tag: e.Tag, Context: e.Context, own: own[e.Provider.ID],
+			Icon: e.Provider.Icon, Group: e.Provider.Name, Ref: e.ID, Free: e.Free, Rate: e.Rate, RateWas: e.RateWas, Tag: e.Tag, Context: e.Context, own: own[e.Provider.ID], ModelKey: modelKey, Maker: maker,
+
 			sub: e.Provider.Account != nil && (e.Provider.Account.Agent != "claude" || agent == "claude")}
 		if !e.Free {
 			o.Zero = e.Provider.PricedFree(set, e.Model)
@@ -185,6 +190,27 @@ func buildVia(agent, prefix string) []Option {
 		out = append(out, o)
 	}
 	return append(groups, out...)
+}
+
+// pickerIdentity is what the picker folds a catalog entry's routes by:
+// the model's identity across providers, and its maker's icon. A remote
+// automatic route and a custom group both stand for one model or none;
+// the first is folded by its model, the second by nothing.
+func pickerIdentity(e provider.Entry, same map[string]string) (key, maker string) {
+	if e.Provider == nil {
+		return "", ""
+	}
+	if e.Group != "" {
+		if model, ok := strings.CutPrefix(e.ID, provider.AutoPrefix); ok {
+			key = catalog.SameModel(model)
+		} else if model, ok := strings.CutPrefix(e.ID, provider.GroupPrefix+"auto-"); ok {
+			key = catalog.SameModel(model)
+		}
+	} else {
+		key = provider.ModelGroupKey(*e.Provider, e.Model, cmp.Or(e.Plain, e.Default, e.Name), same[e.Provider.ID+"/"+e.Model])
+	}
+	maker = ModelIcon(key)
+	return key, maker
 }
 
 // listLabels are the names the agent's own list calls the catalog's models
