@@ -88,6 +88,24 @@ func appendQuotaPoint(b []byte, p QuotaPoint) ([]byte, bool) {
 			return b, false
 		}
 	}
+	if p.CreditLimit != 0 {
+		b = append(b, `,"creditLimit":`...)
+		if b, ok = appendJSONFloat(b, p.CreditLimit); !ok {
+			return b, false
+		}
+	}
+	if p.CreditGrants != "" {
+		b = appendJSONString(append(b, `,"creditGrants":`...), p.CreditGrants)
+	}
+	if p.CreditExpiry != "" {
+		b = appendJSONString(append(b, `,"creditExpiry":`...), p.CreditExpiry)
+	}
+	if p.CreditBalance != nil {
+		b = append(b, `,"creditBalance":`...)
+		if b, ok = appendJSONFloat(b, *p.CreditBalance); !ok {
+			return b, false
+		}
+	}
 	return append(b, '}'), true
 }
 

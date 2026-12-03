@@ -873,6 +873,15 @@ func accountOf(p provider.Provider) string {
 }
 
 func appendUsage(r *http.Request, rec usage.Record) {
+	if rec.Via != "" {
+		rec.ViaComputer = callerOf(r).viaComputer
+		if rec.ForwardID == "" && rec.RouteID != 0 && rec.Kind != usage.KindAdvisor && !rec.HandedOn && !rec.IsRejected() {
+			rec.ForwardID = strconv.FormatInt(rec.RouteID, 10)
+		}
+	}
+	if path := rec.RequestPath(); path != rec.Provider {
+		rec.RoutePath = path
+	}
 	if rec.Session == "" {
 		rec.Session = sessionOf(r.Header)
 	}

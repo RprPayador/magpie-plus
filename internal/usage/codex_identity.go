@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
 )
@@ -708,6 +709,7 @@ func buildEffort(e *effortEntry, st requestState, p Period, now time.Time, done 
 // every one of them three times over (a record, a packed row and a priced
 // row) at the start's peak (#2776).
 func codexEffortRows(p Period, now time.Time, reader func(time.Time) []sessions.Call) []Row {
+	defer filememo.Hold()()
 	since := p.Since(now)
 	gatewaySince := since
 	if !since.IsZero() {
@@ -750,11 +752,13 @@ func matchingRecords(since time.Time, logs []sessions.Call) []Record {
 	delete(requests, "")
 	delete(sessionIDs, "")
 	var out []Record
-	Visit(since, func(r Record) {
-		if responses[r.ResponseID] || requests[r.RequestID] || sessionIDs[r.NativeSession] || sessionIDs[r.Session] ||
-			agy && agyGateway(ReportedAs(r.Agent)) {
-			out = append(out, r)
-		}
+	readLogSnapshot().visitMatching(since, func(c *rowChunk, p *packedRow) bool {
+		t := &c.Shapes[p.Shape]
+		return responses[c.Strings[c.text(p, rowResponseID)]] || requests[c.Strings[c.text(p, rowRequestID)]] ||
+			sessionIDs[c.Strings[t[rowNativeSession]]] || sessionIDs[c.Strings[t[rowSession]]] ||
+			agy && agyGateway(ReportedAs(c.Strings[t[0]]))
+	}, func(r Record) {
+		out = append(out, r)
 	})
 	return out
 }

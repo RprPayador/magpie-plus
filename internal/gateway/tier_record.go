@@ -12,7 +12,9 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/tidwall/gjson"
 
@@ -157,16 +159,43 @@ func stampTier(h http.Header, p provider.Provider, sent string) {
 // tierThere adds to passed, the headers of a remote magpie's reply that go
 // to the try, what it said of its tier (stampTier). Only a remote magpie's
 // are read: a vendor's X-Magpie- headers are never taken.
+const (
+	forwardIDHeader = "X-Magpie-Forward-Id"
+	supplierHeader  = "X-Magpie-Supplier"
+)
+
+func stampForward(h http.Header, p provider.Provider, route int64) {
+	if !p.IsRemoteMagpie() || h.Get(forwardIDHeader) == "" {
+		h.Set(forwardIDHeader, strconv.FormatInt(route, 10))
+	}
+	if !p.IsRemoteMagpie() || h.Get(supplierHeader) == "" {
+		h.Set(supplierHeader, p.ID)
+	}
+}
+
 func tierThere(p provider.Provider, got, passed http.Header) http.Header {
 	if !p.IsRemoteMagpie() {
 		return passed
 	}
 	sent, unsaid := tierWord(got.Get(tierSentHeader)), got.Get(tierUnsaidHeader) == "1"
-	if sent == "" && !unsaid {
+	id, supplier := got.Get(forwardIDHeader), got.Get(supplierHeader)
+	if _, err := strconv.ParseInt(id, 10, 64); err != nil {
+		id = ""
+	}
+	if len(supplier) > 128 || strings.ContainsFunc(supplier, unicode.IsControl) {
+		supplier = ""
+	}
+	if sent == "" && !unsaid && id == "" && supplier == "" {
 		return passed
 	}
 	if passed == nil {
 		passed = http.Header{}
+	}
+	if id != "" {
+		passed.Set(forwardIDHeader, id)
+	}
+	if supplier != "" {
+		passed.Set(supplierHeader, supplier)
 	}
 	if sent != "" {
 		passed.Set(tierSentHeader, sent)
@@ -175,6 +204,12 @@ func tierThere(p provider.Provider, got, passed http.Header) http.Header {
 		passed.Set(tierUnsaidHeader, "1")
 	}
 	return passed
+}
+
+func (h *holdWriter) forwardedUsage() (id, supplier string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.header.Get(forwardIDHeader), h.header.Get(supplierHeader)
 }
 
 // sentThere is the tier a remote magpie's reply says it sent its vendor

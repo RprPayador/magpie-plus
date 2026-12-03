@@ -328,6 +328,21 @@ func balanceTrend(pts []BalancePoint, now time.Time) *BalanceTrend {
 
 func round4(v float64) float64 { return math.Round(v*1e4) / 1e4 }
 
+// CreditBalanceLine identifies the absolute credit balance of an account
+// whose vendor has no quota window. Older currency readings stay separate.
+const CreditBalanceLine = "credit wallet balance"
+
+func creditBalanceWindow(q SubscriptionQuota) (QuotaWindow, bool) {
+	if q.Estimate != nil || q.From != "" || len(q.BalanceParts) > 0 || len(q.BalanceSplit) > 0 || !CreditUnit(q.Balance) {
+		return QuotaWindow{}, false
+	}
+	if _, hasWindow := CreditWindowFor(q); hasWindow {
+		return QuotaWindow{}, false
+	}
+	n, ok := BalanceNumber(q.Balance)
+	return QuotaWindow{Name: CreditBalanceLine, Unit: "credits", Balance: &n}, ok && n >= 0 && !math.IsInf(n, 0)
+}
+
 // noteCardHistory keeps what an account's cards among qs tell over time:
 // each window's share (noteQuotaHistory) and, for a card that tells a
 // balance and no window, its balance, with the trend set on that card as

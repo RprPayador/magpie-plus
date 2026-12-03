@@ -187,6 +187,7 @@ type Tool struct {
 
 // Request is a call to a model, whichever API it arrived in.
 type Request struct {
+	relayUsage bool
 	// clientCache is non-nil only for a request read with its client's
 	// marks: the Claude bridge's explicit opt-in, and a Messages ask
 	// translated to an Anthropic upstream (parseTranslated, #4571).
@@ -630,7 +631,13 @@ type Usage struct {
 	// Credits is what the reply said the request cost in its plan's own
 	// credits, nil when it said none: WorkBuddy's usage.credit, the
 	// figure its app shows on each reply as "Credits Consumed" (#2512)
-	Credits *float64 `json:"credits,omitempty"`
+	Credits                *float64 `json:"credits,omitempty"`
+	CreditCharged          *float64 `json:"creditCharged,omitempty"`
+	CreditMultiplier       float64  `json:"creditMultiplier,omitempty"`
+	CreditMultiplierSource string   `json:"creditMultiplierSource,omitempty"`
+	forwardID              string
+	wholePrompt            bool
+	relayMetadata          bool
 	// advised is what the reply says its server-side advisor's calls cost
 	// (Anthropic's usage.iterations, advisor_message entries): billed at
 	// the advisor model's rates and never in the counts above, so each is
@@ -732,13 +739,73 @@ func (p *promptCount) fit(u Usage, prompt int) Usage {
 	if u.CacheWrite > 0 {
 		p.write = u.CacheWrite
 	}
-	u.Input = max(p.prompt-p.read-p.write, 0)
 	u.CacheRead, u.CacheWrite = p.read, p.write
+	u = u.withWholePrompt(p.prompt)
+	u.wholePrompt = p.prompt > 0
+	p.read, p.write = u.CacheRead, u.CacheWrite
 	return u
 }
 
+// withWholePrompt partitions a whole-prompt count, with writes taking
+// precedence over reads. Some plugins report a conversation-wide cache count.
+func (u Usage) withWholePrompt(prompt int) Usage {
+	prompt = max(0, prompt)
+	u.CacheWrite = min(max(0, u.CacheWrite), prompt)
+	u.CacheRead = min(max(0, u.CacheRead), prompt-u.CacheWrite)
+	u.CacheWrite1h = min(max(0, u.CacheWrite1h), u.CacheWrite)
+	u.Input = prompt - u.CacheWrite - u.CacheRead
+	return u
+}
+
+type creditReceipt struct {
+	Credit     *float64 `json:"credit,omitempty"`
+	Charged    *float64 `json:"credit_charged,omitempty"`
+	Multiplier float64  `json:"credit_multiplier,omitempty"`
+	Source     string   `json:"magpie_credit_multiplier_source,omitempty"`
+}
+
+func (u *Usage) readCredit(r creditReceipt) {
+	charged := r.Charged
+	if charged == nil {
+		charged = r.Credit
+	}
+	if charged != nil && *charged >= 0 {
+		u.Credits, u.CreditCharged = charged, charged
+	}
+	if r.Multiplier > 0 {
+		u.CreditMultiplier = r.Multiplier
+		u.CreditMultiplierSource = "receipt"
+		if r.Source == "catalog" {
+			u.CreditMultiplierSource = r.Source
+		}
+	}
+}
+
+func (u Usage) creditReceipt() creditReceipt {
+	if !u.relayMetadata {
+		return creditReceipt{}
+	}
+	return creditReceipt{Credit: u.Credits, Multiplier: u.CreditMultiplier, Source: u.CreditMultiplierSource}
+}
+
+func (u Usage) putRelayUsage(out map[string]any) map[string]any {
+	if u.relayMetadata {
+		if u.cacheNotCounted() {
+			out["magpie_cache_unknown"] = true
+		}
+		if r := u.creditReceipt(); r.Credit != nil {
+			out["credit"] = *r.Credit
+		}
+		if u.CreditMultiplier > 0 {
+			out["credit_multiplier"] = u.CreditMultiplier
+			out["magpie_credit_multiplier_source"] = u.CreditMultiplierSource
+		}
+	}
+	return out
+}
+
 func (u *Usage) add(v Usage) {
-	if v.restart {
+	if v.restart || v.wholePrompt {
 		u.Input, u.CacheRead, u.CacheWrite, u.CacheWrite1h = v.Input, v.CacheRead, v.CacheWrite, v.CacheWrite1h
 	}
 	if v.Input > 0 {
@@ -793,7 +860,10 @@ func (u *Usage) add(v Usage) {
 		u.Estimated = v.Estimated
 	}
 	if v.Credits != nil {
-		u.Credits = v.Credits
+		u.Credits, u.CreditCharged = v.Credits, v.Credits
+	}
+	if v.CreditMultiplier > 0 {
+		u.CreditMultiplier, u.CreditMultiplierSource = v.CreditMultiplier, v.CreditMultiplierSource
 	}
 	// a stream's message_delta lists every iteration so far, the earlier
 	// ones again: the latest list stands for the reply's

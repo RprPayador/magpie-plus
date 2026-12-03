@@ -1296,7 +1296,7 @@ type cUsage struct {
 	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 	// Credit is what WorkBuddy says the request cost in its plan's credits
-	Credit *float64 `json:"credit"`
+	creditReceipt
 	// Quota is the quota WorkBuddy says it counted the request against;
 	// its model is Usage.Counted (quotaModel). Raw, so a quota of another
 	// shape spoils none of the counts above. It is read, never told.
@@ -1351,11 +1351,12 @@ func (u cUsage) counted() (Usage, bool) {
 		out.CacheRead, out.CacheWrite = u.CacheReadInputTokens, u.CacheCreationInputTokens
 		// Anthropic's names, and less than they come to: counted as
 		// Anthropic counts, only what was neither read nor written
-		whole = u.PromptTokens >= out.CacheRead+out.CacheWrite
+		whole = u.PromptTokens >= out.CacheRead && u.PromptTokens-out.CacheRead >= out.CacheWrite ||
+			u.MagpieCacheUnknown || u.MagpieDeferred != nil || u.Credit != nil || u.Charged != nil
 	}
 	out.Input = u.PromptTokens
 	if whole {
-		out.Input = max(u.PromptTokens-out.CacheRead-out.CacheWrite, 0)
+		out = out.withWholePrompt(u.PromptTokens)
 	}
 	if u.CompletionTokensDetails != nil {
 		out.Reasoning = u.CompletionTokensDetails.ReasoningTokens
@@ -1363,13 +1364,11 @@ func (u cUsage) counted() (Usage, bool) {
 	if out.Reasoning == 0 {
 		out.Reasoning = u.ReasoningTokens
 	}
-	if c := u.Credit; c != nil && *c >= 0 {
-		out.Credits = c
-	}
+	out.readCredit(u.creditReceipt)
 	out.Counted = quotaModel(u.Quota)
 	if d := u.MagpieDeferred; d != nil && d.PromptTokens+d.CompletionTokens > 0 {
-		out.Deferred = &Usage{Input: max(d.PromptTokens-d.CachedTokens-d.CacheWriteTokens, 0), Output: d.CompletionTokens,
-			CacheRead: d.CachedTokens, CacheWrite: d.CacheWriteTokens}
+		deferred := (Usage{Output: d.CompletionTokens, CacheRead: d.CachedTokens, CacheWrite: d.CacheWriteTokens}).withWholePrompt(d.PromptTokens)
+		out.Deferred = &deferred
 	}
 	if e := u.MagpieEstimated; e != nil && e.PromptTokens+e.CompletionTokens > 0 {
 		out.Estimated = &Usage{Input: max(e.PromptTokens, 0), Output: max(e.CompletionTokens, 0)}
@@ -1380,6 +1379,9 @@ func (u cUsage) counted() (Usage, bool) {
 // streamed is a chunk's usage as the reply's so far: a stream that counts
 // its prompt on more than one chunk tells it once (promptCount).
 func (u cUsage) streamed(p *promptCount) Usage {
+	if u.PromptTokens == 0 {
+		u.PromptTokens = p.prompt
+	}
 	out, whole := u.counted()
 	if !whole {
 		return out
@@ -1389,9 +1391,9 @@ func (u cUsage) streamed(p *promptCount) Usage {
 
 func (u Usage) chat() map[string]any {
 	in := u.prompt()
-	return map[string]any{"prompt_tokens": in, "completion_tokens": u.Output, "total_tokens": in + u.Output,
+	return u.putRelayUsage(map[string]any{"prompt_tokens": in, "completion_tokens": u.Output, "total_tokens": in + u.Output,
 		"prompt_tokens_details":     map[string]any{"cached_tokens": u.CacheRead, "cache_write_tokens": u.CacheWrite},
-		"completion_tokens_details": map[string]any{"reasoning_tokens": u.Reasoning}}
+		"completion_tokens_details": map[string]any{"reasoning_tokens": u.Reasoning}})
 }
 
 // chatDecoder turns a Chat Completions stream into events. Tool calls come

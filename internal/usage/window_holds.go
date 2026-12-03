@@ -26,6 +26,7 @@ func init() { provider.ReckonHolds = WithWindowHolds }
 // WithWindowHolds is qs with each window's Holds reckoned from the log, as
 // it stood at now. qs itself, which the caller may share, is left as it is.
 func WithWindowHolds(qs []provider.SubscriptionQuota, now time.Time) []provider.SubscriptionQuota {
+	qs = WithCreditValues(qs)
 	since, ok := holdsSince(qs, now)
 	if !ok { // none can be reckoned: each one only says why
 		return carryHolds(windowHolds(qs, now, time.Time{}, nil, provider.Renames{}, nil, nil, func(func(Record)) {}), now)

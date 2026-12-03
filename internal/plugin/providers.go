@@ -1627,20 +1627,31 @@ type UsageResets struct {
 	} `json:"each"`
 }
 
+// UsageCreditBatch is a grant the provider reports separately from its wallet.
+type UsageCreditBatch struct {
+	ID        string  `json:"id,omitempty"`
+	Left      float64 `json:"left"`
+	ExpiresAt string  `json:"expiresAt"`
+	Label     string  `json:"label"`
+	Permanent bool    `json:"permanent"`
+	Estimated bool    `json:"estimated"`
+}
+
 type UsageWindow struct {
-	Name      string   `json:"name"`
-	Used      *float64 `json:"used"`     // percent; nil when the plugin didn't say
-	ResetsAt  string   `json:"resetsAt"` // RFC 3339
-	ResetSecs int64    `json:"resetSecs"`
-	Display   string   `json:"display"`
-	Amount    float64  `json:"amount"` // of Limit, in Unit: the window's own count, used
-	Limit     float64  `json:"limit"`
-	Unit      string   `json:"unit"`
-	Span      float64  `json:"span"` // seconds
-	Model     string   `json:"model"`
-	Models    []string `json:"models"`
-	NotModels []string `json:"notModels"`
-	Aside     bool     `json:"aside"`
+	CreditBatches []UsageCreditBatch `json:"creditBatches,omitempty"`
+	Name          string             `json:"name"`
+	Used          *float64           `json:"used"`     // percent; nil when the plugin didn't say
+	ResetsAt      string             `json:"resetsAt"` // RFC 3339
+	ResetSecs     int64              `json:"resetSecs"`
+	Display       string             `json:"display"`
+	Amount        float64            `json:"amount"` // of Limit, in Unit: the window's own count, used
+	Limit         float64            `json:"limit"`
+	Unit          string             `json:"unit"`
+	Span          float64            `json:"span"` // seconds
+	Model         string             `json:"model"`
+	Models        []string           `json:"models"`
+	NotModels     []string           `json:"notModels"`
+	Aside         bool               `json:"aside"`
 	// Pool is the group of models that share one allowance, and Family the
 	// model family a per-model window belongs to, as Antigravity's quota
 	// says them (QuotaWindow.Pool, QuotaWindow.Family)

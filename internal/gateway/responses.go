@@ -1704,9 +1704,11 @@ func responsesTool(t Tool) map[string]any {
 }
 
 type rUsage struct {
-	InputTokens        int `json:"input_tokens"`
-	OutputTokens       int `json:"output_tokens"`
-	TotalTokens        int `json:"total_tokens"`
+	creditReceipt
+	CacheUnknown       bool `json:"magpie_cache_unknown,omitempty"`
+	InputTokens        int  `json:"input_tokens"`
+	OutputTokens       int  `json:"output_tokens"`
+	TotalTokens        int  `json:"total_tokens"`
 	InputTokensDetails struct {
 		CachedTokens int `json:"cached_tokens"`
 		// what was written to the cache, which Codex reads too (#589)
@@ -1723,15 +1725,23 @@ type rUsage struct {
 // what was written to it among it.
 func (u rUsage) usage() Usage {
 	d := u.InputTokensDetails
-	return Usage{Input: max(u.InputTokens-d.CachedTokens-d.CacheWriteTokens, 0), Output: u.OutputTokens,
-		CacheRead: d.CachedTokens, CacheWrite: d.CacheWriteTokens, Reasoning: u.OutputTokensDetails.ReasoningTokens, Counted: quotaModel(u.Quota)}
+	out := (Usage{Output: u.OutputTokens, cacheUnknown: u.CacheUnknown,
+		CacheRead: d.CachedTokens, CacheWrite: d.CacheWriteTokens, Reasoning: u.OutputTokensDetails.ReasoningTokens, Counted: quotaModel(u.Quota)}).withWholePrompt(u.InputTokens)
+	out.readCredit(u.creditReceipt)
+	return out
+}
+
+func (u rUsage) streamed() Usage {
+	out := u.usage()
+	out.wholePrompt = u.InputTokens > 0
+	return out
 }
 
 func (u Usage) responses() map[string]any {
 	in := u.prompt()
-	return map[string]any{"input_tokens": in, "output_tokens": u.Output, "total_tokens": in + u.Output,
+	return u.putRelayUsage(map[string]any{"input_tokens": in, "output_tokens": u.Output, "total_tokens": in + u.Output,
 		"input_tokens_details":  map[string]any{"cached_tokens": u.CacheRead, "cache_write_tokens": u.CacheWrite},
-		"output_tokens_details": map[string]any{"reasoning_tokens": u.Reasoning}}
+		"output_tokens_details": map[string]any{"reasoning_tokens": u.Reasoning}})
 }
 
 // responsesDecoder turns a Responses stream into events.
@@ -2114,7 +2124,7 @@ func (d *responsesDecoder) decode(data string, emit func(Event)) error {
 			}
 		}
 		emit(Event{Kind: KStop, Stop: stop})
-		emit(Event{Kind: KUsage, Usage: ev.Response.Usage.usage()})
+		emit(Event{Kind: KUsage, Usage: ev.Response.Usage.streamed()})
 	case "error":
 		d.endCall(emit)
 		msg := ev.Message

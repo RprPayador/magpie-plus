@@ -19,6 +19,95 @@ import (
 	"github.com/yetone/magpie/internal/sessions"
 )
 
+func TestRequestPageForwardedPairRetainsRichRowAfterFiltering(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	now := time.Now()
+	at := now.Add(-time.Minute)
+	rich := Record{Time: at, Provider: "trae-cn", Upstream: "trae-cn", ProviderAccount: "wallet", CallerKeyID: "gateway-key",
+		Via: "workstation", ViaComputer: "aabbccdd", RouteID: 4433, ForwardID: "4433", ResponseID: "msg_1", Input: 100, Status: 200,
+		CreditCharged: new(2.5), CreditMultiplier: .5, CreditMultiplierSource: "receipt"}
+	remote := Record{Time: at.Add(-time.Second), Provider: "office", RoutePath: "office:auto:trae-cn", ProviderAccount: "origin-account",
+		CallerKeyID: "origin-key", Computer: rich.ViaComputer, ForwardID: rich.ForwardID, ResponseID: "chatcmpl_1", Input: 200, Status: 200}
+	unrelated := remote
+	unrelated.Computer, unrelated.Input, unrelated.Provider, unrelated.RoutePath = "11223344", 30, "unrelated", ""
+	reported := remote
+	reported.Provider, reported.RoutePath = "imported", ""
+	reported.ForwardID = ""
+	reported.ResponseID = rich.ResponseID
+	reported.Input = 10
+	others := []SharedCall{{Record: remote}, {Record: unrelated}, {Record: reported, Source: SourceReported}}
+	load := func(r Record, source string) *rowChunk {
+		c := &rowChunk{serial: nextChunkSerial(), Computer: r.Computer}
+		c.add(Row{Record: r, Source: source}, "", 0, false)
+		return c.pack()
+	}
+	gateways := []*rowChunk{load(rich, "")}
+	shared := []*rowChunk{load(remote, ""), load(unrelated, ""), load(reported, SourceReported)}
+	for _, f := range []Filter{
+		{Provider: "office"},
+		{Provider: "trae-cn", Computer: remote.Computer, Account: "wallet", CallerKey: "origin-key"},
+		{RoutePath: remote.RoutePath, Computer: remote.Computer, Account: "origin-account", CallerKey: "gateway-key"},
+		{Computer: ThisComputer},
+	} {
+		read := func(p RequestPage) {
+			t.Helper()
+			if p.Total != 1 || p.Sum.Calls != 1 || p.Sum.Input != 100 || len(p.Rows) != 1 {
+				t.Fatalf("filter %+v returned %+v, total %d", f, p.Sum, p.Total)
+			}
+			r := p.Rows[0]
+			if r.ProviderAccount != "wallet" || r.CallerKeyID != "gateway-key" || r.Upstream != "trae-cn" ||
+				r.CreditCharged == nil || *r.CreditCharged != 2.5 || r.CreditMultiplier != .5 {
+				t.Fatalf("filter %+v lost rich data: %+v", f, r.Record)
+			}
+		}
+		p := buildRequestBlocks(All, f, 0, 10, now, gateways, nil, shared, nil)
+		read(p)
+		rows, sum, _, _ := ledgerWithShared(time.Time{}, time.Time{}, f, []Record{rich}, nil, others)
+		read(RequestPage{Rows: rows, Sum: sum, Total: len(rows)})
+	}
+	all := buildRequestBlocks(All, Filter{}, 0, 10, now, gateways, nil, shared, nil)
+	if all.Total != 3 || all.Sum.Input != 140 || all.Reported.Calls != 1 {
+		t.Fatalf("unrelated or reported copy was suppressed: %+v", all)
+	}
+	ps, memo := pairRowsMemo(All, now, gateways, nil, shared, nil, nil)
+	again, _ := pairRowsMemo(All, now, gateways, nil, shared, nil, memo)
+	if len(ps.forwarded) != 1 || len(again.forwarded) != 1 {
+		t.Fatal("cached pairing lost the synced row's filter fields")
+	}
+	buf, err := readDiskEntry(diskEntry(nil, gateways[0]))
+	if err != nil || !buf.forwarded {
+		t.Fatalf("forwarded indicator lost on disk: %v", err)
+	}
+	row := buf.unpack().row(0)
+	if row.CreditCharged == nil || *row.CreditCharged != 2.5 || row.CreditMultiplier != .5 ||
+		row.CreditMultiplierSource != "receipt" || row.ForwardID != rich.ForwardID || row.Upstream != rich.Upstream {
+		t.Fatalf("disk round trip lost metadata: %+v", row.Record)
+	}
+}
+
+func TestRequestPageForwardedLegacyIdentityIsComputerScoped(t *testing.T) {
+	at := time.Now()
+	rich := Row{Record: Record{Time: at, Via: "desk", ResponseID: "msg_1", Agent: "codex", Status: 200}}
+	remote := Row{Record: Record{Time: at, Computer: "first", ResponseID: "msg_1", Agent: "codex", Status: 200}}
+	other := remote
+	other.Computer = "second"
+	local := func(fn func(int, Row)) { fn(0, rich) }
+	shared := func(want func(string, string, string) bool, fn func(int, Row)) {
+		for i, r := range []Row{remote, other} {
+			if want(r.Computer, r.ResponseID, r.ForwardID) {
+				fn(i+1, r)
+			}
+		}
+	}
+	pairs := forwardedPairs(local, shared, map[string]string{"first": "desk", "second": "laptop"})
+	if id, ok := pairs[0]; !ok || id != 1 || len(pairs) != 1 {
+		t.Fatalf("legacy scope = %v", pairs)
+	}
+	if ambiguous := forwardedPairs(local, shared, map[string]string{"first": "desk", "second": "desk"}); len(ambiguous) != 0 {
+		t.Fatalf("ambiguous computer aliases matched: %v", ambiguous)
+	}
+}
+
 func pageHome(t *testing.T) {
 	sessionHome(t)
 	sessions.Reset()

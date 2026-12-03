@@ -28,8 +28,9 @@ import (
 // agent by its User-Agent as well. No vendor is ever sent them: they come
 // off every request as it arrives, and go on only to a remote magpie.
 const (
-	AgentHeader = "X-Magpie-Agent"
-	ViaHeader   = "X-Magpie-Via"
+	AgentHeader       = "X-Magpie-Agent"
+	ViaHeader         = "X-Magpie-Via"
+	viaComputerHeader = "X-Magpie-Via-Computer"
 	// HopsHeader is how many magpies a request was passed on through
 	// before it came here. Two magpies each the other's remote (cdredfox
 	// on Discord), or one that is its own (a Remote magpie provider sync
@@ -69,9 +70,10 @@ const (
 // header nativeSessionOf takes, by its name), passed on to a remote magpie
 // with the request (#672).
 type caller struct {
-	agent, via string
-	session    string
-	native     [2]string // header, value
+	agent, via  string
+	viaComputer string
+	session     string
+	native      [2]string // header, value
 	// compact is DSH's compaction mark as it came, passed on with the
 	// session so the other magpie records the call as one (#2505)
 	compact string
@@ -118,6 +120,7 @@ func withCaller(next http.Handler) http.Handler {
 		}
 		r.Header.Del(AgentHeader)
 		r.Header.Del(ViaHeader)
+		r.Header.Del(viaComputerHeader)
 		r.Header.Del(SearchingHeader)
 		r.Header.Del(KeepTurnHeader)
 		r.Header.Del(HopsHeader)
@@ -168,6 +171,9 @@ func callerFrom(r *http.Request) caller {
 				c.via, _, _ = net.SplitHostPort(r.RemoteAddr)
 			}
 			c.chain = chainOf(r.Header.Get(ViaChainHeader), c.via)
+			if id := r.Header.Get(viaComputerHeader); usage.ValidComputer(id) {
+				c.viaComputer = id
+			}
 		}
 	} else {
 		// Claude Code, known by its token or its User-Agent; Claude
@@ -305,6 +311,12 @@ func passOnCaller(ctx context.Context, req *http.Request) {
 	}
 	if c.via != "" {
 		req.Header.Set(ViaHeader, c.via)
+		if c.viaComputer == "" && c.hops == 0 {
+			c.viaComputer, _ = usage.Computer()
+		}
+		if c.viaComputer != "" {
+			req.Header.Set(viaComputerHeader, c.viaComputer)
+		}
 	}
 	if len(chain) > 0 {
 		req.Header.Set(ViaChainHeader, strings.Join(chain, ","))

@@ -8,6 +8,7 @@ import "github.com/yetone/magpie/internal/provider"
 type usageEncoder struct {
 	streamEncoder
 	usage *Usage
+	relay bool
 }
 
 func (e *usageEncoder) capture() {
@@ -28,6 +29,7 @@ func (e *usageEncoder) capture() {
 }
 
 func (e *usageEncoder) event(ev Event) {
+	ev.Usage.relayMetadata = e.relay
 	e.streamEncoder.event(ev)
 	e.capture()
 }

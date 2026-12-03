@@ -20,6 +20,7 @@ type pairMemo struct {
 	skip, matched map[uint64][]uint64 // refSets, by serial
 	actors        map[uint64]codexActors
 	compactions   map[uint64]map[int]*bool
+	forwarded     map[uint64]map[int]*forwardedRow
 }
 
 // pairSerials names the chunks of a pairing, or is false when two have
@@ -119,6 +120,16 @@ func memoOf(ps *pairedRows, serials []uint64, originals []*rowChunk) *pairMemo {
 		return out
 	}
 	m.skip, m.matched = refs(ps.skip), refs(ps.matched)
+	if len(ps.forwarded) > 0 {
+		m.forwarded = map[uint64]map[int]*forwardedRow{}
+		for ref, alt := range ps.forwarded {
+			id := named[ref.Chunk]
+			if m.forwarded[id] == nil {
+				m.forwarded[id] = map[int]*forwardedRow{}
+			}
+			m.forwarded[id][ref.Index] = alt
+		}
+	}
 	return m
 }
 
@@ -148,5 +159,14 @@ func (m *pairMemo) apply(serials []uint64, identities map[string]sessions.CodexI
 		}
 		return out
 	}
-	return &pairedRows{all: all, skip: refs(m.skip), matched: refs(m.matched), since: m.since, until: m.until}
+	var forwarded map[rowRef]*forwardedRow
+	if len(m.forwarded) > 0 {
+		forwarded = map[rowRef]*forwardedRow{}
+		for id, aliases := range m.forwarded {
+			for i, alt := range aliases {
+				forwarded[rowRef{by[id], i}] = alt
+			}
+		}
+	}
+	return &pairedRows{all: all, skip: refs(m.skip), matched: refs(m.matched), since: m.since, until: m.until, forwarded: forwarded}
 }

@@ -328,6 +328,10 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		_ = w.OpenFolder(dir) // saved either way; the path is in the answer
 		writeJSON(rw, map[string]any{"path": tilde(name), "rows": len(rows)})
 	})
+	mux.HandleFunc("GET /api/usage/credit-equivalence", func(rw http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		writeJSON(rw, usage.CreditEquivalences(q.Get("provider"), q.Get("account"), q.Get("reference"), usage.Clock()))
+	})
 	// The subscriptions' quotas, the plans' bought with a key, and the
 	// keys' balances come from the
 	// vendors, which can be slow or unreachable, so the page asks for them

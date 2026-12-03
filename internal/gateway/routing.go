@@ -3215,6 +3215,19 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 		wg.price = map[string]seatPrice{}
 		for i, c := range cs {
 			pr, ok := c.p.PriceAt(set, c.model, at)
+			if _, credit := c.p.CreditModelRate(c.model); credit && !c.p.CountFree {
+				var setByUser bool
+				if len(set.ModelPrices) > 0 {
+					_, setByUser, _ = provider.UserBasePriceIn(set, c.p.ID, c.model)
+				}
+				if !setByUser {
+					if scaled, fresh := usage.EffectiveCreditPrice(c.p, c.model, at); fresh {
+						pr, ok = scaled, true
+					} else if pr.Input+pr.Output+pr.CacheRead == 0 {
+						ok = false // a credit-bearing model has no USD rate yet
+					}
+				}
+			}
 			if !ok {
 				continue
 			}

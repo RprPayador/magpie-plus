@@ -1572,10 +1572,12 @@ func decodeAnthropic(data string, emit func(Event)) error {
 }
 
 type aUsage struct {
-	InputTokens              int `json:"input_tokens"`
-	OutputTokens             int `json:"output_tokens"`
-	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	creditReceipt
+	PromptTokens             *int `json:"prompt_tokens,omitempty"`
+	InputTokens              int  `json:"input_tokens"`
+	OutputTokens             int  `json:"output_tokens"`
+	CacheReadInputTokens     int  `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int  `json:"cache_creation_input_tokens"`
 	// CacheCreation splits the cache writes by how long they are kept,
 	// which Anthropic bills apart: 1.25× input for 5 minutes, 2× for an
 	// hour
@@ -1634,6 +1636,11 @@ func (u aUsage) usage() Usage {
 		out.CacheWrite = max(out.CacheWrite, c.Ephemeral5m+c.Ephemeral1h)
 		out.CacheWrite1h = c.Ephemeral1h
 	}
+	if u.PromptTokens != nil {
+		out = out.withWholePrompt(*u.PromptTokens)
+		out.wholePrompt = *u.PromptTokens > 0
+	}
+	out.readCredit(u.creditReceipt)
 	if d := u.OutputTokensDetails; d != nil {
 		out.Reasoning = d.ThinkingTokens
 	}
@@ -1661,7 +1668,7 @@ func (u aUsage) usage() Usage {
 // hour, and the thinking among the output tokens when the upstream counted
 // its reasoning.
 func (u Usage) anthropic() aUsage {
-	out := aUsage{InputTokens: u.Input, OutputTokens: u.Output, CacheReadInputTokens: u.CacheRead, CacheCreationInputTokens: u.CacheWrite}
+	out := aUsage{creditReceipt: u.creditReceipt(), CacheUnknown: u.relayMetadata && u.cacheNotCounted(), InputTokens: u.Input, OutputTokens: u.Output, CacheReadInputTokens: u.CacheRead, CacheCreationInputTokens: u.CacheWrite}
 	if h := min(u.CacheWrite1h, u.CacheWrite); u.cacheCreationReported || h > 0 {
 		out.CacheCreation = &aCacheCreation{Ephemeral5m: u.CacheWrite - h, Ephemeral1h: h}
 	}

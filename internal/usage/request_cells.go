@@ -319,6 +319,9 @@ func (ps *pairedRows) sigs(identities map[string]sessions.CodexIdentity) map[*ro
 	for ref := range ps.matched.all() {
 		out[ref.Chunk] += mix(2, uint64(ref.Index))
 	}
+	for ref, alt := range ps.forwarded {
+		out[ref.Chunk] += mix(7, uint64(ref.Index), alt.sig)
+	}
 	actors := map[string]uint64{}
 	actor := func(a string) uint64 {
 		h, ok := actors[a]
@@ -458,7 +461,11 @@ func (ps *pairedRows) newest(f Filter, parts []*chunkPart, take int) (selected n
 		k := &chunkNewest{all: n <= take, rows: make([]newestRow, len(own))}
 		open := rows.of(c) // still c's: decoded once
 		for i, ref := range own {
-			k.rows[i] = newestRow{i: int32(ref.Index), at: ref.at, order: ref.order, row: open.row(ref.Index)}
+			row := open.row(ref.Index)
+			if alt := ps.forwarded[ref.rowRef]; alt != nil {
+				row.forwarded = &alt.row
+			}
+			k.rows[i] = newestRow{i: int32(ref.Index), at: ref.at, order: ref.order, row: row}
 			ownStrings(reflect.ValueOf(&k.rows[i].row).Elem()) // lent
 			push(ref, &k.rows[i].row)
 		}

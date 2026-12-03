@@ -976,6 +976,28 @@ all-provider limits, explicit region input declarations and fetched limits.
 `TestPlanCatalogUserOverrideOffersOnlyItsModels` covers a user replacing
 the region's catalog list, including with another plan's catalog.
 
+### Calibrating credit wallets
+
+[`quota_history.go`](../../internal/provider/quota_history.go) stores a
+credit reading's limit and known grant identity and expiry with its share.
+An absolute credits balance has its own reading. Older percentages are
+usable for calibration only between readings of the same verified grant
+configuration. Expiry crossings and unpriced balance intervals are left
+out of the calibration.
+
+[`credit_value.go`](../../internal/usage/credit_value.go) compares each
+account's charged credits and official API-equivalent usage. The account
+card shows how many positive receipts it had and how many could be priced.
+A receipt rate requires at least 80% coverage by calls and charged credits.
+Accounts without their own receipt or balance sample can use the provider
+aggregate. [`credit_daily.go`](../../internal/usage/credit_daily.go) samples
+72 hours and checks a seven-day window for sparse evidence. Price-aware
+routing checks when the observations were made, with a 72-hour freshness
+limit. The Usage API exposes `dailyCreditSpend` by actual supplier and
+calendar day. `GET /api/usage/credit-equivalence` takes `provider`, `account`
+and `reference`. The reference uses its maker's API price for 95% cache
+reads, 4.5% uncached input and 0.5% output.
+
 ## Verification
 
 ```sh

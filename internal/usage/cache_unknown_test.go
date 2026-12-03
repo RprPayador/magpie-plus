@@ -1,12 +1,43 @@
 package usage
 
 import (
+	"math"
 	"testing"
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 )
+
+func TestCacheUnknownPricingSharedByOverviewRequestsAndCalibration(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	at := time.Now().Add(-time.Minute)
+	price := &catalog.Price{Input: 8, CacheRead: .5, Output: 12, CacheWrite: 10}
+	priceOf := func(Record) *catalog.Price { return price }
+	q := provider.SubscriptionQuota{Provider: "wallet", User: "one", Balance: "15 credits"}
+	var last float64
+	for _, n := range []int{4095, 4096, 4097, 4098} {
+		r := Record{Time: at, Provider: q.Provider, ProviderAccount: q.User, Input: n, Output: 1,
+			CacheUnknown: true, CreditCharged: new(1.0), Status: 200}
+		var totals Totals
+		totals.add(r, price)
+		var raw rowChunk
+		raw.add(Row{Record: r}, "", 0, false)
+		b := newBlockPricer(provider.Renames{}, nil, priceOf)
+		got := b.block(&raw).row(0)
+		b.release()
+		window := creditSampleWindow{at.Add(-time.Hour), at.Add(time.Second), 1, 1}
+		cc := calibrateCredits([]provider.SubscriptionQuota{q}, window, nil, priceOf, provider.Renames{}, func(f func(Record)) { f(r) })
+		v := cc.accounts[creditAccountOf(q.Provider, q.User)].value(window)
+		if v == nil || totals.Cost != got.Cost || totals.Cost != v.SampleUSD || !got.Priced {
+			t.Fatalf("%d: overview %v, requests %v, calibration %+v", n, totals.Cost, got.Cost, v)
+		}
+		if totals.Cost >= price.Cost(n, 1, 0, 0) || last != 0 && math.Abs(totals.Cost-last) > 1e-5 {
+			t.Fatalf("%d: cost %v after %v is not a smooth cached estimate", n, totals.Cost, last)
+		}
+		last = totals.Cost
+	}
+}
 
 // readBack is r as the ledger reads it back: from a chunk as written, priced
 // into a block, and packed to its archive and out again.

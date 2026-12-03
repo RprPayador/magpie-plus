@@ -143,6 +143,11 @@ func diskEntry(b []byte, c *rowChunk) []byte {
 	put(uint64(s.Size))
 	put(uint64(s.Modified.UnixNano()))
 	put(uint64(c.Count))
+	if c.forwarded {
+		put(1)
+	} else {
+		put(0)
+	}
 	// a chunk without calls has no Latest: the zero time's UnixNano is
 	// another time, read back as a call long ago, and such a chunk was
 	// settled after a read where it wasn't after a build (heatSplit), so a
@@ -208,6 +213,7 @@ func readDiskEntry(b []byte) (*rowChunk, error) {
 	c.Source.Size = int64(take())
 	c.Source.Modified = time.Unix(0, int64(take()))
 	c.Count = int(take())
+	c.forwarded = take() != 0
 	if latest := int64(take()); latest != 0 {
 		c.Latest = time.Unix(0, latest).In(time.Local)
 	}
@@ -516,6 +522,7 @@ func diskEntryArchive(b []byte) (size, modified int64, archive []byte, ok bool) 
 	}
 	size, modified = int64(take()), int64(take())
 	take() // count
+	take() // forwarded
 	take() // latest
 	n := take()
 	if b == nil || n > uint64(len(b)) {

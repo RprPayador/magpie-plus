@@ -53,10 +53,14 @@ const (
 // QuotaPoint is one reading of a window: at At, Left percent was left;
 // the window began at Start and starts again at ResetsAt, when told.
 type QuotaPoint struct {
-	At       time.Time  `json:"at"`
-	Left     float64    `json:"left"`
-	Start    *time.Time `json:"start,omitempty"`
-	ResetsAt *time.Time `json:"resetsAt,omitempty"`
+	At            time.Time  `json:"at"`
+	Left          float64    `json:"left"`
+	Start         *time.Time `json:"start,omitempty"`
+	ResetsAt      *time.Time `json:"resetsAt,omitempty"`
+	CreditLimit   float64    `json:"creditLimit,omitempty"`
+	CreditGrants  string     `json:"creditGrants,omitempty"`
+	CreditExpiry  string     `json:"creditExpiry,omitempty"`
+	CreditBalance *float64   `json:"creditBalance,omitempty"`
 }
 
 // StartsCycleAfter uses the same observed reset boundaries that history
@@ -222,6 +226,11 @@ func windowSpan(w QuotaWindow) time.Duration {
 
 // newCycle says whether b, read after a, is of a window started again.
 func newCycle(a, b QuotaPoint) bool {
+	if a.CreditLimit != b.CreditLimit || a.CreditGrants != b.CreditGrants || a.CreditExpiry != b.CreditExpiry ||
+		(a.CreditBalance == nil) != (b.CreditBalance == nil) ||
+		a.CreditBalance != nil && b.CreditBalance != nil && *b.CreditBalance > *a.CreditBalance {
+		return true
+	}
 	if a.ResetsAt == nil && b.ResetsAt == nil {
 		return b.Left > a.Left+5 // filled again
 	}
@@ -252,10 +261,17 @@ func newCycle(a, b QuotaPoint) bool {
 // no share to draw, and neither has one set aside whose Used is 0 for
 // want of a share said (noShare, #4825).
 func pointOf(w QuotaWindow, at, now time.Time) (QuotaPoint, bool) {
-	if w.Unlimited || w.Text || w.noShare || w.Family != "" || w.Name == "" || math.IsNaN(w.Used) {
+	if w.Unlimited || w.Text || w.noShare && (w.Balance == nil || !CreditUnit(w.Unit)) || w.Family != "" || w.Name == "" || math.IsNaN(w.Used) {
 		return QuotaPoint{}, false
 	}
 	p := QuotaPoint{At: at.UTC().Truncate(time.Second), Left: math.Round(max(0, min(100, 100-w.Used))*100) / 100}
+	if CreditUnit(w.Unit) {
+		p.CreditBalance = w.Balance
+		if w.Balance == nil && w.Limit > 0 && !math.IsInf(w.Limit, 0) {
+			p.CreditLimit = w.Limit
+		}
+		p.CreditGrants, p.CreditExpiry = creditGrantEvidence(w)
+	}
 	reset := w.ResetsAt
 	if reset == nil && w.ResetSecs > 0 {
 		r := now.Add(time.Duration(w.ResetSecs) * time.Second)
@@ -283,6 +299,9 @@ func addPoint(pts []QuotaPoint, n QuotaPoint) []QuotaPoint {
 		p1, p2 := pts[k-2], pts[k-1]
 		if !newCycle(p1, p2) && !newCycle(p2, n) {
 			flat := math.Abs(n.Left-p2.Left) < 0.05 && math.Abs(p2.Left-p1.Left) < 0.05
+			if n.CreditBalance != nil && p1.CreditBalance != nil && p2.CreditBalance != nil {
+				flat = *n.CreditBalance == *p2.CreditBalance && *p2.CreditBalance == *p1.CreditBalance
+			}
 			if flat || n.At.Sub(p1.At) < quotaHistGap {
 				pts[k-1] = n
 				return pts
@@ -366,7 +385,11 @@ func noteQuotaHistory(qs []SubscriptionQuota, now time.Time) {
 			at = *q.ReadAt
 		}
 		var current []QuotaWindow // q's windows, a stale replica's as the later window (quota_stale.go)
-		for j, w := range q.Windows {
+		windows := q.Windows
+		if wallet, ok := creditBalanceWindow(q); ok {
+			windows = append(slices.Clip(windows), wallet)
+		}
+		for j, w := range windows {
 			p, ok := pointOf(w, at, now)
 			if !ok {
 				continue
@@ -380,7 +403,7 @@ func noteQuotaHistory(qs []SubscriptionQuota, now time.Time) {
 			}
 			name := w.LineName() // Antigravity's pools each have a 5-hour window
 			before := h[key][name]
-			if kept := withoutStale(q.Provider, before); staleWindowVendors[q.Provider] && len(kept) > 0 {
+			if kept := withoutStale(q.Provider, before); j < len(q.Windows) && staleWindowVendors[q.Provider] && len(kept) > 0 {
 				if cw, stale := currentWindow(w, p, kept[len(kept)-1]); stale {
 					if current == nil {
 						current = slices.Clone(q.Windows)
@@ -429,6 +452,15 @@ func mergeQuotaHist(a, b quotaHist) (changed bool) {
 			slices.SortStableFunc(all, func(x, y QuotaPoint) int { return x.At.Compare(y.At) })
 			out := all[:0:0]
 			for i, p := range all {
+				if i+1 < len(all) && all[i+1].At.Equal(p.At) {
+					newer := &all[i+1]
+					if newer.Left == p.Left && sameReset(newer.ResetsAt, p.ResetsAt) &&
+						newer.CreditLimit == 0 && newer.CreditBalance == nil && newer.CreditGrants == "" && newer.CreditExpiry == "" {
+						newer.CreditLimit, newer.CreditBalance = p.CreditLimit, p.CreditBalance
+						newer.CreditGrants, newer.CreditExpiry = p.CreditGrants, p.CreditExpiry
+					}
+					continue
+				}
 				if i+1 < len(all) && all[i+1].At.Sub(p.At) < quotaHistSame && !newCycle(p, all[i+1]) {
 					continue // the newer of two near the same
 				}
@@ -444,8 +476,9 @@ func mergeQuotaHist(a, b quotaHist) (changed bool) {
 }
 
 func samePoint(x, y QuotaPoint) bool {
-	eq := func(a, b *time.Time) bool { return a == nil && b == nil || a != nil && b != nil && a.Equal(*b) }
-	return x.At.Equal(y.At) && x.Left == y.Left && eq(x.Start, y.Start) && eq(x.ResetsAt, y.ResetsAt)
+	sameBalance := x.CreditBalance == nil && y.CreditBalance == nil || x.CreditBalance != nil && y.CreditBalance != nil && *x.CreditBalance == *y.CreditBalance
+	return x.At.Equal(y.At) && x.Left == y.Left && sameReset(x.Start, y.Start) && sameReset(x.ResetsAt, y.ResetsAt) &&
+		x.CreditLimit == y.CreditLimit && x.CreditGrants == y.CreditGrants && x.CreditExpiry == y.CreditExpiry && sameBalance
 }
 
 // QuotaHistoryData is this computer's history as kept, for the usage sync
@@ -480,6 +513,16 @@ func MergeQuotaHistory(data []byte, now time.Time) error {
 // accounts and windows in name order; provider and user, when given, pick
 // one provider's, or one account's.
 func QuotaHistories(since time.Time, provider, user string) []QuotaHistory {
+	return quotaHistories(since, provider, user, false)
+}
+
+// CreditQuotaHistories includes absolute credit readings alongside the
+// quota percentages needed to calibrate credit rates.
+func CreditQuotaHistories(since time.Time) []QuotaHistory {
+	return quotaHistories(since, "", "", true)
+}
+
+func quotaHistories(since time.Time, provider, user string, credit bool) []QuotaHistory {
 	h, err := filememo.Read("quota-history", quotaHistPath(), parseQuotaHist)
 	if err != nil {
 		return []QuotaHistory{}
@@ -492,6 +535,9 @@ func QuotaHistories(since time.Time, provider, user string) []QuotaHistory {
 		}
 		a := QuotaHistory{Provider: p, User: u, Lines: []QuotaLine{}}
 		for _, name := range slices.Sorted(maps.Keys(h[key])) {
+			if name == CreditBalanceLine && !credit {
+				continue
+			}
 			// a stale replica's readings, kept before they were known as one
 			pts := withoutStale(p, h[key][name])
 			i, _ := slices.BinarySearchFunc(pts, since, func(p QuotaPoint, t time.Time) int { return p.At.Compare(t) })
