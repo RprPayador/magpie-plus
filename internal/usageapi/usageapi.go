@@ -272,7 +272,7 @@ func PeriodOf(s string) usage.Period {
 // by its public auto/<model>, so either id picks the group's calls.
 func FilterOf(q url.Values) usage.Filter {
 	id, _ := strconv.ParseInt(q.Get("route"), 10, 64)
-	return usage.Filter{Day: q.Get("day"), RouteID: id, Model: provider.CanonicalRef(q.Get("model")), Agent: q.Get("agent"), Provider: q.Get("provider"), Purpose: q.Get("purpose"), Account: q.Get("account"), CallerKey: q.Get("callerKey"), Failed: q.Get("failed") == "1", Retried: q.Get("retried") == "1", Query: q.Get("q"), Computer: q.Get("computer"), Through: viaOf(q.Get("via"))}
+	return usage.Filter{Day: q.Get("day"), RouteID: id, Model: provider.CanonicalRef(q.Get("model")), Agent: q.Get("agent"), Provider: q.Get("provider"), Purpose: q.Get("purpose"), Account: q.Get("account"), CallerKey: q.Get("callerKey"), Failed: q.Get("failed") == "1", Retried: q.Get("retried") == "1", Query: q.Get("q"), Computer: q.Get("computer"), Through: viaOf(q.Get("via"))}.WithModelTreePick(q.Get("modelKey"), q.Get("modelProvider"), q.Get("routeModel"))
 }
 
 // viaOf is the source a request's ?via= names, "" for both.
@@ -378,8 +378,13 @@ type Ledger struct {
 // Share is a usage.Share with the name and logo the page shows it by.
 type Share struct {
 	usage.Share
-	Name string `json:"name"`
-	Icon string `json:"icon,omitempty"`
+	ModelKey     string `json:"modelKey,omitempty"`
+	ModelName    string `json:"modelName,omitempty"`
+	Maker        string `json:"maker,omitempty"`
+	RouteIcon    string `json:"routeIcon,omitempty"`
+	SupplierName string `json:"supplierName,omitempty"`
+	Name         string `json:"name"`
+	Icon         string `json:"icon,omitempty"`
 }
 
 // Account is a subscription account the Account filter offers: its
@@ -530,6 +535,7 @@ func ledgerOf(p usage.Period, f usage.Filter, offset int, l usage.RequestPage) L
 	}
 	// what each is of: the rows of the filter, or, for the dimension the
 	// filter has picked, of the rows without that pick
+	var modelCatalog *usage.RequestModelCatalog
 	sharesJSON := func(by map[string][]usage.Share) map[string][]Share {
 		out := map[string][]Share{}
 		for _, d := range usage.Dimensions {
@@ -548,6 +554,12 @@ func ledgerOf(p usage.Period, f usage.Filter, offset int, l usage.RequestPage) L
 					prov, model, _ := strings.Cut(s.ID, "/")
 					a := which(prov)
 					ls.Name, ls.Icon = model+" · "+a.Name, a.Icon
+					if modelCatalog == nil {
+						modelCatalog = usage.RequestModels()
+					}
+					ls.ModelKey, ls.ModelName, ls.RouteIcon = modelCatalog.Face(prov, model)
+					ls.Maker = provider.ModelMakerIcon(ls.ModelKey)
+					ls.SupplierName = a.Name
 				case "callerKey":
 					// the key's own name, as the key filter says it; the
 					// GUI translates the name of the calls with none

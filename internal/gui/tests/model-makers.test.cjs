@@ -165,3 +165,29 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     }
   }
 }
+
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  test(engine + ": Hunyuan and Zhipu makers are named and QwenWork's bundled icon loads", async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.route("**/*", serve("zh"));
+    await page.goto("http://magpie.test/");
+    await page.locator('.row.provider, [data-view="providers"]').first().waitFor();
+    const result = await page.evaluate(async () => {
+      await import("/modelorder.js");
+      const groups = window.makerGroups([
+        { id: "hy4", name: "HY 4", maker: "hunyuan-color" },
+        { id: "glm-5.4", name: "GLM-5.4", maker: "zhipu-color" },
+      ]);
+      const image = icon("qwenwork").querySelector("img");
+      await image.decode();
+      return { names: groups.map((g) => g.label), size: image.naturalWidth };
+    });
+    assert.deepEqual(result.names, ["智谱", "腾讯混元"]);
+    assert.ok(result.size > 0);
+    assert.deepEqual(errors, []);
+  });
+}

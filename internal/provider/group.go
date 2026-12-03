@@ -690,6 +690,7 @@ func buildGroupsIn(entries []Entry) []Group {
 		}
 	}
 	same := heldSettings().ModelSameAs
+	same = modelIDsIn(heldOffEntries(), modelIDsIn(entries, same))
 	for i := range out {
 		out[i].Spelled = spelledIn(out[i], same)
 	}
@@ -958,10 +959,23 @@ func GroupSlug(name string) string {
 }
 
 // AutoGroupOf is the id of the group magpie finds for a provider's model:
-// AutoGroupID of the model the user said it is the same as (settings'
-// ModelSameAs), else of its own id.
+// AutoGroupID of the model the user said it is the same as, its
+// publisher's identified model, or its own id.
 func AutoGroupOf(pid, model string) string {
-	return "auto-" + Slug(mergeKey(pid, model, settings.Load().ModelSameAs))
+	same := heldSettings().ModelSameAs
+	if (mayHavePublishedID(model) || strings.Contains(model, "/")) && same[pid+"/"+model] == "" {
+		matches := func(e Entry) bool { return e.Provider.ID == pid && e.Model == model }
+		entries := providerEntries()
+		i := slices.IndexFunc(entries, matches)
+		if i < 0 {
+			entries = heldOffEntries()
+			i = slices.IndexFunc(entries, matches)
+		}
+		if i >= 0 {
+			same = modelIDsIn(entries[i:i+1], same)
+		}
+	}
+	return "auto-" + Slug(mergeKey(pid, model, same))
 }
 
 // MergeName is the name the groups magpie finds merge p's model by, when
@@ -1076,6 +1090,8 @@ func windowTokens(id string) int64 {
 // (allowPaidSwitch), so a signed-in account may list that one alone.
 var editionTwins = map[string]string{
 	"workbuddy-ai/deepseek-v4.1-flash-sg": "deepseek-v4.1-flash",
+	// CodeArts lists the October 17 release of DeepSeek V4.1 Flash under this ID.
+	"codearts/deepseek-v4.1-flash-1017": "deepseek-v4.1-flash",
 }
 
 // AutoStandIn is the model a request for a group magpie found goes to
@@ -1111,8 +1127,9 @@ func AutoStandInFor(agent, id string) (string, bool) {
 		return "", false // removed, or the user's
 	}
 	var first, kept string
+	same := modelIDsIn(entries, heldSettings().ModelSameAs)
 	for _, e := range entries {
-		if AutoGroupOf(e.Provider.ID, e.Model) != gid {
+		if "auto-"+Slug(mergeKeyIn(e.Provider.Catalogs(), e.Provider.ID, e.Model, same)) != gid {
 			continue
 		}
 		if ownAgent(*e.Provider, agent) {
@@ -1251,9 +1268,20 @@ func autoGroups(entries []Entry, same map[string]string) []Group {
 // serve: 1 makes a group of a model one provider alone serves too
 // (AutoGroupsOfOne).
 func autoGroupsOf(entries []Entry, same map[string]string, least int) []Group {
+	same = modelIDsIn(entries, same)
 	var order []string
 	by := map[string][]Entry{}
 	for _, e := range entries {
+		// A remote magpie's auto/group routes already perform routing
+		// there. They are leaves of this catalog, not local candidates:
+		// an idle provider's cached model must not turn one into a local
+		// auto group with a second, unavailable member.
+		if e.Provider.IsRemoteMagpie() && remoteGroupRoute(e.Model) {
+			continue
+		}
+		if !released(catalog.Model{ID: e.Model, Plain: cmp.Or(e.Plain, e.Default, e.Name)}) {
+			continue
+		}
 		k := mergeKeyIn(e.Provider.Catalogs(), e.Provider.ID, e.Model, same)
 		i := slices.IndexFunc(by[k], func(o Entry) bool { return o.Provider.ID == e.Provider.ID })
 		if i < 0 {

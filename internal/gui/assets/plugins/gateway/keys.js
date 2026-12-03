@@ -690,6 +690,12 @@ const groupOptions = (groups, out) => (groups || []).map((g) => ({ v: (out ? "!@
 // providers' poll) doesn't drop the click
 let keyModelsLoading = null;
 
+function keyModelChoice(m, note = m.id) {
+  return { v: m.id, name: m.modelKey ? m.supplierName || m.providerName || t('Routing groups') : m.name,
+    find: m.id + ' ' + m.name, note, literalName: true, icon: m.icon, modelKey: m.modelKey,
+    modelName: m.modelName || m.name, maker: m.maker };
+}
+
 // gatewayModelsBadge picks the models and the accounts a key may use, in
 // the app's menu: "All models" on hover when it may use any, else which
 // it may, always shown. A pick is sent when the menu closes.
@@ -763,7 +769,7 @@ function gatewayModelsBadge(k) {
           seen.add("group");
           opts.push({ v: "group/*", name: "Every routing group", note: "group/*" });
         }
-        opts.push({ v: m.id, name: m.name, note: m.id, literalName: true });
+        opts.push(keyModelChoice(m));
         continue;
       }
       if (m.provider !== listed) {
@@ -778,7 +784,7 @@ function gatewayModelsBadge(k) {
       // asks it whatever the key may use, and the key may ask it itself
       // (/v1/systemone, another magpie's list) only when it is picked
       // (Kautism on Discord)
-      opts.push({ v: m.id, find: m.id, name: m.name, note: m.decides ? m.id + " · " + t("Decision model: a routing group asks it whatever this key may use; pick it so the key may ask it itself") : m.id, literalName: true });
+      opts.push(keyModelChoice(m, m.decides ? m.id + " · " + t("Decision model: a routing group asks it whatever this key may use; pick it so the key may ask it itself") : m.id));
     }
     endBlock();
     // a provider serving no model now can still be allowed whole, for the
@@ -1547,14 +1553,14 @@ function gatewayLimitEditor(k) {
         seen.add(m.provider);
         opts.push({ v: m.provider + "/*", name: t("Every {provider} model", { provider: m.providerName }), note: m.provider + "/*", literalName: true });
       }
-      opts.push({ v: m.id, name: m.name, note: m.id, literalName: true });
+      opts.push(keyModelChoice(m));
     }
     for (const v of d.models) if (!opts.some((o) => o.v === v)) opts.push({ v, name: v, note: "Not served now", literalName: true });
     openProtoMenu(models, opts, [...d.models], (picked) => {
       d.models = picked;
       paintModels();
       update();
-    }, "Models this limit counts", "sess-menu");
+    }, "Models this limit counts", "sess-menu", "left", false, "Filter models…");
   };
   days.oninput = () => { d.days = days.value; update(); };
   hours.oninput = () => { d.hours = hours.value; update(); };

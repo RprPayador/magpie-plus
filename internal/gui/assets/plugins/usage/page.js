@@ -2077,6 +2077,7 @@ async function bindQuotaCard(from, to) {
 
 let ledger = null; // the page shown: { rows, offset, total, agents, …totals }
 let ledgerWant = ""; // the ledParams it was read with
+let ledModelPick = null;
 let ledOffset = 0, ledPurpose = "", ledAgent = "", ledProvider = "", ledAccount = "", ledCallerKey = "", ledFailed = false, ledRetried = false, ledQuery = "", ledModel = "", ledRoute = 0, ledComputer = "", ledDay = "", ledVia = "";
 
 const LED_PAGE = 100;
@@ -2103,7 +2104,7 @@ const ledLent = new Set();
 const LED_UNLEND = {
   agent: () => { ledAgent = ""; },
   provider: () => { ledProvider = ""; },
-  model: () => { ledModel = ""; ledQuery = ""; $("#ledQ").value = ""; },
+  model: () => { ledModel = ""; ledModelPick = null; ledQuery = ""; $("#ledQ").value = ""; },
   callerKey: () => { ledCallerKey = ""; },
   day: () => { ledDay = ""; },
   purpose: () => { ledPurpose = ""; },
@@ -2115,11 +2116,11 @@ const ledOwn = (k) => ledLent.delete(k);
 
 let ledRouteInfo = null, ledBeforeRoute = null;
 window.openUsageRoute = (route) => {
-  if (!ledBeforeRoute) ledBeforeRoute = { period, ledOffset, ledPurpose, ledAgent, ledProvider, ledAccount, ledCallerKey, ledFailed, ledRetried, ledQuery, ledModel, ledComputer, ledDay, ledVia, lent: [...ledLent] };
+  if (!ledBeforeRoute) ledBeforeRoute = { period, ledOffset, ledPurpose, ledAgent, ledProvider, ledAccount, ledCallerKey, ledFailed, ledRetried, ledQuery, ledModel, ledModelPick, ledComputer, ledDay, ledVia, lent: [...ledLent] };
   ledRoute = route.id;
   ledRouteInfo = route;
   ledReq = null;
-  ledOffset = 0; ledPurpose = ""; ledAgent = ""; ledProvider = ""; ledAccount = ""; ledCallerKey = ""; ledFailed = false; ledRetried = false; ledQuery = ""; ledModel = ""; ledComputer = ""; ledVia = "";
+  ledOffset = 0; ledPurpose = ""; ledAgent = ""; ledProvider = ""; ledAccount = ""; ledCallerKey = ""; ledFailed = false; ledRetried = false; ledQuery = ""; ledModel = ""; ledModelPick = null; ledComputer = ""; ledVia = "";
   ledDay = "";
   ledLent.clear();
   $("#ledQ").value = "";
@@ -2155,7 +2156,7 @@ window.openUsageMCP = (p) => {
 function ledRouteOff() {
   ledRoute = 0; ledRouteInfo = null;
   if (ledBeforeRoute) {
-    ({ period, ledOffset, ledPurpose = "", ledAgent, ledProvider, ledAccount = "", ledCallerKey, ledFailed, ledRetried = false, ledQuery, ledModel, ledComputer = "", ledDay = "", ledVia = "" } = ledBeforeRoute);
+    ({ period, ledOffset, ledPurpose = "", ledAgent, ledProvider, ledAccount = "", ledCallerKey, ledFailed, ledRetried = false, ledQuery, ledModel, ledModelPick, ledComputer = "", ledDay = "", ledVia = "" } = ledBeforeRoute);
     ledLent.clear();
     for (const k of ledBeforeRoute.lent || []) ledLent.add(k);
   }
@@ -2198,7 +2199,11 @@ function ledParams(extra) {
   if (ledFailed) q.set("failed", "1");
   if (ledRetried) q.set("retried", "1");
   if (ledModel) q.set("model", ledModel);
-  else if (ledQuery.trim()) q.set("q", ledQuery.trim());
+  else if (ledModelPick?.key) q.set("modelKey", ledModelPick.key);
+  else if (ledModelPick?.provider) {
+    q.set("modelProvider", ledModelPick.provider);
+    q.set("routeModel", ledModelPick.model);
+  } else if (ledQuery.trim()) q.set("q", ledQuery.trim());
   if (extra) for (const k in extra) q.set(k, extra[k]);
   return q.toString();
 }
@@ -3390,13 +3395,14 @@ function drawLedTrend() {
       // provider/model: both filters, the provider's id has no "/"
       const q = $("#ledQ"), cut = x.id.indexOf("/"), off = picked === x.id;
       ledProvider = off ? "" : x.id.slice(0, cut);
+      ledModelPick = null;
       ledModel = off ? "" : x.id.slice(cut + 1);
       ledQuery = ledModel; q.value = ledQuery;
       ledLent.add("provider").add("model");
     } else if (ledSplit === "provider") { ledProvider = ledProvider === x.id ? "" : x.id; ledLent.add("provider"); }
     else if (ledSplit === "agent") { ledAgent = ledAgent === x.id ? "" : x.id; ledLent.add("agent"); }
     else if (ledSplit === "callerKey") { ledCallerKey = ledCallerKey === x.id ? "" : x.id; ledLent.add("callerKey"); }
-    else { const q = $("#ledQ"); ledModel = ledModel === x.id ? "" : x.id; ledQuery = ledModel; q.value = ledQuery; ledLent.add("model"); }
+    else { const q = $("#ledQ"); ledModelPick = null; ledModel = ledModel === x.id ? "" : x.id; ledQuery = ledModel; q.value = ledQuery; ledLent.add("model"); }
     ledOffset = 0;
     loadLedger().catch((e) => status(e.message, "err"));
   }, false);
@@ -4031,7 +4037,32 @@ function renderLedger() {
   ledProviderMore(providers.find((p) => p.id === ledProvider));
   // a model beside the provider (OHHHHHH05 on X): the models the other filters keep, by tokens;
   // the page's totals, cells and chart are then that model's, gateway and session-log calls alike
-  sessPick($("#ledModel"), "All models", ledModel, (l.by?.model || []).filter((s) => s.id).map((s) => ({ v: s.id, name: s.id, note: t("{n} tokens", { n: fmtN(allTokens(s)) }) })), "Model", (v) => { ledModel = v; ledQuery = ""; $("#ledQ").value = ""; ledOwn("model"); ledOffset = 0; loadLedger().catch((e) => status(e.message, "err")); });
+  const routes = (l.by?.modelAt || []).filter((r) => r.id.includes("/"));
+  const choices = modelRouteGroups(routes, (r) => ({ id: r.id, modelKey: r.modelKey, name: r.modelName || r.name, maker: r.maker })).map((g) => {
+    const count = (rows) => t("{n} tokens", { n: fmtN(rows.reduce((n, r) => n + allTokens(r), 0)) });
+    const children = g.routes.map((r) => {
+      const slash = r.id.indexOf("/");
+      const provider = r.id.slice(0, slash), model = r.id.slice(slash + 1);
+      const supplier = r.supplierName || (l.providers || []).find((p) => p.id === provider)?.name || provider;
+      return { v: "route:" + r.id, name: g.modelKey ? supplier : g.name, chosenName: g.name + " · " + supplier, find: r.id,
+        note: r.id + " · " + count([r]), icon: r.routeIcon || r.icon, route: !!g.modelKey, pick: { provider, model } };
+    });
+    return g.modelKey ? { v: g.id, name: g.name, note: count(g.routes), icon: g.maker, children, pick: { key: g.modelKey } } : children[0];
+  });
+  const represented = new Set(routes.map((r) => r.id.slice(r.id.indexOf("/") + 1)));
+  for (const r of l.by?.model || []) {
+    if (r.id && (!represented.has(r.id) || r.id === ledModel)) choices.push({ v: r.id, name: r.id, note: t("{n} tokens", { n: fmtN(allTokens(r)) }) });
+  }
+  sessPick($("#ledModel"), "All models", ledModelPick?.v || ledModel, choices, routes.length ? "Filter model routes" : "Model", (v) => {
+    const option = choices.flatMap((o) => [o, ...(o.children || [])]).find((o) => o.v === v);
+    ledModelPick = option?.pick ? { ...option.pick, v } : null;
+    ledModel = ledModelPick ? "" : v;
+    ledQuery = "";
+    $("#ledQ").value = "";
+    ledOwn("model");
+    ledOffset = 0;
+    loadLedger().catch((e) => status(e.message, "err"));
+  });
   sessPick($("#ledAccount"), "All accounts", ledAccount, accounts.map((a) => ({ v: a.id, name: a.name || a.id, note: [a.name && a.id, ...(a.providers || []).map((p) => t(p))].filter(Boolean).join(" · ") })), "Account", (v) => { ledAccount = v; ledOffset = 0; loadLedger().catch((e) => status(e.message, "err")); });
   sessPick($("#ledKey"), "All gateway keys", ledCallerKey, callers.map((k) => ({
     v: k.id, name: k.name, note: "",
@@ -4152,7 +4183,7 @@ function renderLedger() {
   const pager = $("#ledPager");
   if (!l.total) {
     wrap.classList.add("none");
-    const filtered = ledPurpose || ledDay || ledRoute || ledAgent || ledProvider || ledAccount || ledComputer || ledCallerKey || ledModel || ledVia || ledFailed || ledRetried || ledQuery.trim();
+    const filtered = ledPurpose || ledDay || ledRoute || ledAgent || ledProvider || ledAccount || ledComputer || ledCallerKey || ledModel || ledModelPick || ledVia || ledFailed || ledRetried || ledQuery.trim();
     const none = noCallsIn(period);
     wrap.replaceChildren(el("div", "led-none", filtered ? t("No requests match these filters.") : t(none, { n: periodHours(period) })));
     if (!filtered) readsNote(wrap.firstChild);
@@ -4411,7 +4442,7 @@ function renderLedger() {
   // still composing its words (suetfungsit on X)
   let typing = 0, composing = false;
   const ledBy = () => { clearTimeout(typing); ledOffset = 0; loadLedger().catch((err) => status(err.message, "err")); };
-  const ledTyped = () => { ledQuery = $("#ledQ").value; ledModel = ""; ledOwn("model"); };
+  const ledTyped = () => { ledQuery = $("#ledQ").value; ledModel = ""; ledModelPick = null; ledOwn("model"); };
   const later = () => { ledTyped(); clearTimeout(typing); typing = setTimeout(ledBy, 250); };
   $("#ledQ").oninput = (e) => { if (e.isComposing || composing) clearTimeout(typing); else later(); };
   $("#ledQ").addEventListener("compositionstart", () => { composing = true; clearTimeout(typing); });
@@ -4419,7 +4450,7 @@ function renderLedger() {
   $("#ledQ").onkeydown = (e) => {
     if (e.isComposing || e.keyCode === 229) return; // the input method's own Enter or Escape
     if (e.key === "Enter") { ledTyped(); ledBy(); }
-    else if (e.key === "Escape" && e.target.value) { e.stopPropagation(); e.target.value = ""; ledQuery = ""; ledModel = ""; ledOwn("model"); ledBy(); }
+    else if (e.key === "Escape" && e.target.value) { e.stopPropagation(); e.target.value = ""; ledQuery = ""; ledModel = ""; ledModelPick = null; ledOwn("model"); ledBy(); }
   };
   $("#ledExport").onclick = async () => {
     const b = $("#ledExport");

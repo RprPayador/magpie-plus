@@ -4572,3 +4572,7 @@ go test -tags nogui ./internal/provider -run 'TestGroup|TestCodexCreditsSwitch|T
 
 The gateway's `TestMain` gives the package a home of its own, so these tests
 never read real providers or accounts.
+
+### Model identity across supplier routes
+
+The Gateway, gateway-key selectors, Agent pickers and Requests filter use the model identity from [`ModelGroupKey`](../../internal/provider/model_identity.go). The identity follows an explicit Same as setting, then the remote Magpie’s published identity or a known publisher alias. Request IDs, key permissions and saved model order keep their exact route values. A Remote Magpie’s automatic or custom group route is a leaf in this catalog and is excluded from local automatic group discovery.

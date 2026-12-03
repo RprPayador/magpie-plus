@@ -88,7 +88,7 @@ func sameList(a, b []Option) bool {
 
 // sameOption reports whether a and b read the same, field by field.
 func sameOption(a, b Option) bool {
-	return a.Value == b.Value && a.Label == b.Label && a.Note == b.Note && a.Icon == b.Icon &&
+	return a.ModelKey == b.ModelKey && a.ModelName == b.ModelName && a.Maker == b.Maker && a.Value == b.Value && a.Label == b.Label && a.Note == b.Note && a.Icon == b.Icon &&
 		slices.Equal(a.Icons, b.Icons) && a.Group == b.Group && a.GroupIcon == b.GroupIcon &&
 		a.Ref == b.Ref && a.Free == b.Free && a.Zero == b.Zero && a.Rate == b.Rate && a.RateWas == b.RateWas && a.Tag == b.Tag &&
 		a.Context == b.Context && a.Takes == b.Takes && a.Direct == b.Direct && a.Via == b.Via &&
@@ -156,17 +156,21 @@ func buildVia(agent, prefix string) []Option {
 	set := settings.Shared()   // the prices the user set, read once for the list
 	var tiered map[string]bool // provider.UltraModels, read at the first fast model
 	for _, e := range shown {
+		key, name, maker := PickerIdentity(e, set.ModelSameAs)
 		if e.Group != "" {
 			groups = append(groups, Option{Value: prefix + e.ID, Label: e.Name, Note: "routing group · via magpie",
-				Icon: e.Provider.Icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID})
+				Icon: e.RouteIcon(), Icons: e.Icons, Group: RoutingGroups, Ref: e.ID, ModelKey: key, ModelName: name, Maker: maker})
 			continue
 		}
 		note := e.Provider.Name + " · via magpie"
+		if e.By != "" {
+			note = e.By + " · " + note
+		}
 		if a := e.Provider.Account; a != nil {
 			note = firstUser(*e.Provider) + " · via magpie"
 		}
 		o := Option{Value: prefix + e.ID, Label: e.Name, Note: note,
-			Icon: e.Provider.Icon, Group: e.Provider.Name, Ref: e.ID, Free: e.Free, Rate: e.Rate, RateWas: e.RateWas, Tag: e.Tag, Context: e.Context, own: own[e.Provider.ID],
+			Icon: e.RouteIcon(), Group: e.Provider.Name, Ref: e.ID, ModelKey: key, ModelName: name, Maker: maker, Free: e.Free, Rate: e.Rate, RateWas: e.RateWas, Tag: e.Tag, Context: e.Context, own: own[e.Provider.ID],
 			sub: e.Provider.Account != nil && (e.Provider.Account.Agent != "claude" || agent == "claude")}
 		if !e.Free {
 			o.Zero = e.Provider.PricedFree(set, e.Model)
@@ -562,3 +566,13 @@ func gatewayV1() string { return gateway.URL() + "/v1" }
 // set for every model (settings.ContextCap) like every window that is known
 // (ul3140773077392 on X, #6259).
 func unknownWindow(n int) int { return settings.Shared().Capped(n) }
+
+// PickerIdentity supplies the model face shared by the gateway and agent lists.
+func PickerIdentity(e provider.Entry, same map[string]string) (key, name, maker string) {
+	key, name = e.ModelIdentity(same)
+	maker = ModelIcon(key)
+	if maker == "" && key != "" {
+		maker = ModelIcon(name)
+	}
+	return
+}

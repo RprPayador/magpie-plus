@@ -2585,18 +2585,20 @@ func codexIn(at place) *Agent {
 				},
 				Options: func(map[string]string) []Option {
 					var out, groups []Option
+					same := settings.Shared().ModelSameAs
 					for _, e := range provider.CodexSubagentPicks() {
+						key, name, maker := PickerIdentity(e, same)
 						if e.Group != "" {
 							groups = append(groups, Option{Value: e.ID, Label: e.Name, Note: "routing group · via magpie",
-								Icon: e.Provider.Icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID})
+								Icon: e.RouteIcon(), Icons: e.Icons, Group: RoutingGroups, Ref: e.ID, ModelKey: key, ModelName: name, Maker: maker})
 							continue
 						}
 						note := e.Provider.Name + " · via magpie"
 						if a := e.Provider.Account; a != nil && a.User != "" {
 							note = a.User + " · via magpie"
 						}
-						out = append(out, Option{Value: e.ID, Label: e.Name, Note: note, Icon: e.Provider.Icon,
-							Group: e.Provider.Name, Ref: e.ID, Context: e.Context})
+						out = append(out, Option{Value: e.ID, Label: e.Name, Note: note, Icon: e.RouteIcon(),
+							Group: e.Provider.Name, Ref: e.ID, Context: e.Context, ModelKey: key, ModelName: name, Maker: maker})
 					}
 					return append(out, groups...)
 				},
@@ -2613,18 +2615,20 @@ func codexIn(at place) *Agent {
 				Set: provider.SetCodexCompactModel,
 				Options: func(map[string]string) []Option {
 					var out, groups []Option
+					same := settings.Shared().ModelSameAs
 					for _, e := range provider.CodexSubagentPicks() {
+						key, name, maker := PickerIdentity(e, same)
 						if e.Group != "" {
 							groups = append(groups, Option{Value: e.ID, Label: e.Name, Note: "routing group · via magpie",
-								Icon: e.Provider.Icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID})
+								Icon: e.RouteIcon(), Icons: e.Icons, Group: RoutingGroups, Ref: e.ID, ModelKey: key, ModelName: name, Maker: maker})
 							continue
 						}
 						note := e.Provider.Name + " · via magpie"
 						if a := e.Provider.Account; a != nil && a.User != "" {
 							note = a.User + " · via magpie"
 						}
-						out = append(out, Option{Value: e.ID, Label: e.Name, Note: note, Icon: e.Provider.Icon,
-							Group: e.Provider.Name, Ref: e.ID, Context: e.Context})
+						out = append(out, Option{Value: e.ID, Label: e.Name, Note: note, Icon: e.RouteIcon(),
+							Group: e.Provider.Name, Ref: e.ID, Context: e.Context, ModelKey: key, ModelName: name, Maker: maker})
 					}
 					return append(out, groups...)
 				},

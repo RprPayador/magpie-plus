@@ -273,11 +273,15 @@ type memberJSON struct {
 }
 
 type modelRef struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Provider string `json:"provider"`
-	PName    string `json:"providerName"`
-	Icon     string `json:"icon,omitempty"`
+	ModelKey  string `json:"modelKey,omitempty"`
+	ModelName string `json:"modelName,omitempty"`
+	Maker     string `json:"maker,omitempty"`
+	RouteIcon string `json:"routeIcon,omitempty"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Provider  string `json:"provider"`
+	PName     string `json:"providerName"`
+	Icon      string `json:"icon,omitempty"`
 	// Icons: a routing group's providers' icons, stacked in the model
 	// picker as the Agents page stacks them
 	Icons   []string `json:"icons,omitempty"`
@@ -325,7 +329,8 @@ type modelRef struct {
 
 // servedRef is a served model as the Routing page lists it
 func servedRef(e provider.Entry, s settings.Settings) modelRef {
-	return modelRef{Free: e.Free, Zero: !e.Free && e.Provider.PricedFree(s, e.Model), ID: e.ID, Name: e.Name, Provider: e.Provider.ID, PName: e.Provider.Name, Icon: e.Provider.Icon, Context: e.Context, Efforts: e.Efforts, CanFast: provider.CanFast(*e.Provider, e.Model), OwnFast: provider.OwnFast(*e.Provider, e.Model), Images: seesImages(e), ImagesUnknown: imagesUnknown(e), Sub: e.Provider.Account != nil, Released: e.ReleaseDate()}
+	key, name, maker := agent.PickerIdentity(e, s.ModelSameAs)
+	return modelRef{ModelKey: key, ModelName: name, Maker: maker, RouteIcon: e.RouteIcon(), Free: e.Free, Zero: !e.Free && e.Provider.PricedFree(s, e.Model), ID: e.ID, Name: e.Name, Provider: e.Provider.ID, PName: e.Provider.Name, Icon: e.Provider.Icon, Context: e.Context, Efforts: e.Efforts, CanFast: provider.CanFast(*e.Provider, e.Model), OwnFast: provider.OwnFast(*e.Provider, e.Model), Images: seesImages(e), ImagesUnknown: imagesUnknown(e), Sub: e.Provider.Account != nil, Released: e.ReleaseDate()}
 }
 
 type poolJSON struct {

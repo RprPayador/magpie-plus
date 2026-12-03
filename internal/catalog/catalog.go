@@ -97,6 +97,9 @@ type Model struct {
 	// first in the chain. Its Remote magpie's upstream names (Provider's
 	// UpstreamProviders) say it after the model (lcc580 on X).
 	By string `json:",omitempty"`
+	// Supplier icon and model identity published by another magpie.
+	ByIcon           string `json:",omitempty"`
+	UpstreamModelKey string `json:",omitempty"`
 	// Via, on a model of another magpie's list, is the magpies it passes
 	// through to its vendor, that one last (magpie_via.go)
 	Via []string `json:",omitempty"`
@@ -1704,6 +1707,14 @@ func KnowsAsWritten(id string) bool {
 func Lists(id string) bool {
 	load()
 	return listed[bareID(id)]
+}
+
+// HasModelID reports whether the catalog lists this exact model ID or names
+// it as a canonical_model_id. Date and variant suffixes stay significant.
+func HasModelID(id string) bool {
+	load()
+	b := bareID(id)
+	return listed[b] || canonical[b]
 }
 
 // SeesImages reports whether models.dev says a model of this id takes

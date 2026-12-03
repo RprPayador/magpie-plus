@@ -10,11 +10,13 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/budget"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/library"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 // keyRow is a gateway key as the Gateway page lists it, with what it has
@@ -31,6 +33,10 @@ type keyRow struct {
 // keyModelJSON is a model a gateway key may be held to, as its picker
 // lists it.
 type keyModelJSON struct {
+	ModelKey     string `json:"modelKey,omitempty"`
+	ModelName    string `json:"modelName,omitempty"`
+	Maker        string `json:"maker,omitempty"`
+	SupplierName string `json:"supplierName,omitempty"`
 	ID           string `json:"id"` // "<provider>/<model>" or "group/<id>", what the key keeps
 	Name         string `json:"name"`
 	Provider     string `json:"provider,omitempty"`
@@ -72,6 +78,13 @@ func withLimits(keys []access.Key) []keyRow {
 	return out
 }
 
+func keyModelChoice(e provider.Entry, same map[string]string) keyModelJSON {
+	key, name, maker := agent.PickerIdentity(e, same)
+	return keyModelJSON{ID: e.Provider.ID + "/" + e.Model, Name: cmp.Or(e.Name, e.Model),
+		Provider: e.Provider.ID, ProviderName: cmp.Or(e.Provider.Name, e.Provider.ID),
+		Icon: e.RouteIcon(), SupplierName: e.By, ModelKey: key, ModelName: name, Maker: maker}
+}
+
 func callerKeyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/caller-keys", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -104,15 +117,17 @@ func callerKeyRoutes(mux *http.ServeMux) {
 		w.Header().Set("Cache-Control", "no-store")
 		out := []keyModelJSON{}
 		accounts := []keyModelJSON{}
+		same := settings.Shared().ModelSameAs
 		for _, e := range provider.Catalog() {
 			if e.Group != "" {
+				key, name, maker := agent.PickerIdentity(e, same)
 				// by the id magpie keeps it by, group/<id>, as a key held to it
 				// before names it: a found group's auto/<model> passes for it
 				// (gateway's allows), and its name is what the picker shows
-				out = append(out, keyModelJSON{ID: provider.GroupPrefix + e.Group, Name: cmp.Or(e.Name, e.Group), Group: true, Icons: e.Icons})
+				out = append(out, keyModelJSON{ID: provider.GroupPrefix + e.Group, Name: cmp.Or(e.Name, e.Group), Group: true, Icons: e.Icons, Icon: e.RouteIcon(), ModelKey: key, ModelName: name, Maker: maker})
 				continue
 			}
-			out = append(out, keyModelJSON{ID: e.Provider.ID + "/" + e.Model, Name: cmp.Or(e.Name, e.Model), Provider: e.Provider.ID, ProviderName: cmp.Or(e.Provider.Name, e.Provider.ID), Icon: e.Provider.Icon})
+			out = append(out, keyModelChoice(e, same))
 		}
 		// the decision groups, after the chat groups: Catalog keeps them
 		// out as no agent chats with one, but the gateway gives a key
@@ -150,7 +165,7 @@ func callerKeyRoutes(mux *http.ServeMux) {
 			if slices.ContainsFunc(out, func(m keyModelJSON) bool { return strings.EqualFold(m.ID, id) }) {
 				continue
 			}
-			m := keyModelJSON{ID: id, Name: cmp.Or(e.Name, e.Model), Provider: e.Provider.ID, ProviderName: cmp.Or(e.Provider.Name, e.Provider.ID), Icon: e.Provider.Icon}
+			m := keyModelChoice(e, same)
 			at := len(out)
 			for i := len(out) - 1; i >= 0; i-- {
 				if out[i].Provider == m.Provider {
@@ -171,7 +186,8 @@ func callerKeyRoutes(mux *http.ServeMux) {
 			if slices.ContainsFunc(out, func(m keyModelJSON) bool { return strings.EqualFold(m.ID, id) }) {
 				continue
 			}
-			m := keyModelJSON{ID: id, Name: cmp.Or(e.Name, e.Model), Provider: e.Provider.ID, ProviderName: cmp.Or(e.Provider.Name, e.Provider.ID), Icon: e.Provider.Icon, Decides: true}
+			m := keyModelChoice(e, same)
+			m.Decides = true
 			at := len(out)
 			for i := len(out) - 1; i >= 0; i-- {
 				if out[i].Provider == m.Provider {
@@ -211,7 +227,7 @@ func callerKeyRoutes(mux *http.ServeMux) {
 				if slices.ContainsFunc(out, func(m keyModelJSON) bool { return strings.EqualFold(m.ID, id) }) {
 					continue
 				}
-				m := keyModelJSON{ID: id, Name: cmp.Or(e.Name, e.ID), Provider: p.ID, ProviderName: cmp.Or(p.Name, p.ID)}
+				m := keyModelChoice(provider.Entry{ID: id, Name: e.Name, Plain: e.Plain, Model: e.ID, Provider: &p, By: e.By, ByIcon: e.ByIcon, UpstreamModelKey: e.UpstreamModelKey}, same)
 				at := len(out)
 				for i := len(out) - 1; i >= 0; i-- {
 					if out[i].Provider == m.Provider {
