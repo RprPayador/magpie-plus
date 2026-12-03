@@ -2185,7 +2185,7 @@ function ledLeave(away) {
 }
 
 function ledParams(extra) {
-  const q = new URLSearchParams({ period });
+  const q = new URLSearchParams({ period, unifiedModels: "1" });
   if (usageZone()) q.set("tz", usageZone());
   if (ledDay) q.set("day", ledDay);
   if (ledAgent) q.set("agent", ledAgent);
@@ -3388,21 +3388,28 @@ function drawLedTrend() {
   rank.chart = chart;
   if (!rank.rail) ledRail($("#ledRail"), rank);
   const picked = ledSplit === "provider" ? ledProvider : ledSplit === "agent" ? ledAgent : ledSplit === "callerKey" ? ledCallerKey
-    : ledSplit === "modelAt" ? (ledProvider && ledModel ? ledProvider + "/" + ledModel : "") : ledModel;
+    : ledSplit === "modelAt" ? (ledModelPick?.provider && ledModelPick?.model ? ledModelPick.provider + "/" + ledModelPick.model : ledProvider && ledModel ? ledProvider + "/" + ledModel : "")
+    : (ledModelPick?.key || ledModel);
   drawLedRank(rank, l, ledSplit, ledMetric, picked, (x) => {
     // a click lists only that one's requests; on the one listed, all again
     if (ledSplit === "modelAt") {
       // provider/model: both filters, the provider's id has no "/"
       const q = $("#ledQ"), cut = x.id.indexOf("/"), off = picked === x.id;
-      ledProvider = off ? "" : x.id.slice(0, cut);
-      ledModelPick = null;
-      ledModel = off ? "" : x.id.slice(cut + 1);
-      ledQuery = ledModel; q.value = ledQuery;
-      ledLent.add("provider").add("model");
+      const prov = x.id.slice(0, cut), model = x.id.slice(cut + 1);
+      ledModelPick = off ? null : { provider: prov, model, v: "route:" + x.id };
+      ledModel = "";
+      ledQuery = ""; q.value = "";
+      ledLent.add("model");
     } else if (ledSplit === "provider") { ledProvider = ledProvider === x.id ? "" : x.id; ledLent.add("provider"); }
     else if (ledSplit === "agent") { ledAgent = ledAgent === x.id ? "" : x.id; ledLent.add("agent"); }
     else if (ledSplit === "callerKey") { ledCallerKey = ledCallerKey === x.id ? "" : x.id; ledLent.add("callerKey"); }
-    else { const q = $("#ledQ"); ledModelPick = null; ledModel = ledModel === x.id ? "" : x.id; ledQuery = ledModel; q.value = ledQuery; ledLent.add("model"); }
+    else if (x.modelKey) {
+      const off = picked === x.modelKey;
+      ledModelPick = off ? null : { key: x.modelKey, v: "model:" + x.modelKey };
+      ledModel = "";
+      ledQuery = ""; $("#ledQ").value = "";
+      ledLent.add("model");
+    } else { const q = $("#ledQ"); ledModelPick = null; ledModel = ledModel === x.id ? "" : x.id; ledQuery = ledModel; q.value = ledQuery; ledLent.add("model"); }
     ledOffset = 0;
     loadLedger().catch((e) => status(e.message, "err"));
   }, false);
@@ -4050,8 +4057,11 @@ function renderLedger() {
     return g.modelKey ? { v: g.id, name: g.name, note: count(g.routes), icon: g.maker, children, pick: { key: g.modelKey } } : children[0];
   });
   const represented = new Set(routes.map((r) => r.id.slice(r.id.indexOf("/") + 1)));
+  const representedKeys = new Set(routes.map((r) => r.modelKey).filter(Boolean));
   for (const r of l.by?.model || []) {
-    if (r.id && (!represented.has(r.id) || r.id === ledModel)) choices.push({ v: r.id, name: r.id, note: t("{n} tokens", { n: fmtN(allTokens(r)) }) });
+    if (r.id && ((!represented.has(r.id) && !representedKeys.has(r.id)) || r.id === ledModel)) {
+      choices.push({ v: r.id, name: r.modelName || r.name || r.id, icon: r.maker || r.icon, note: t("{n} tokens", { n: fmtN(allTokens(r)) }) });
+    }
   }
   sessPick($("#ledModel"), "All models", ledModelPick?.v || ledModel, choices, routes.length ? "Filter model routes" : "Model", (v) => {
     const option = choices.flatMap((o) => [o, ...(o.children || [])]).find((o) => o.v === v);
@@ -6206,8 +6216,13 @@ function renderAllowanceCards(subscriptions, shown, cards, was) {
     if (!first.user && first.alias) head.append(...quotaWho(first));
     if (!first.user && (first.plan || first.until)) head.append(planSpan(first));
     card.append(head);
-    const combined = renderAllowanceCard(card, subs, wallets, now);
+    const handled = renderAllowanceCard(card, subs, wallets, now);
     quotaCardMenus(card, subs); // the card's hide menu (page.js)
+    if (handled) {
+      subscriptions.append(card);
+      continue;
+    }
+    const combined = null;
     // a provider's keys: past a few, the rest folded behind the foot's
     // button, the sum in its head (361 on Discord: OpenRouter's, very long)
     const keys = several && subs.every((q) => !q.windows?.length && !q.plan) && subs.some((q) => q.balance);

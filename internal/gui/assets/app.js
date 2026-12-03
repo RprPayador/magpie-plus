@@ -18501,7 +18501,7 @@ const ledFormatLong = (m, v, p) => m === "speed" ? (v > 0 ? t("{n} tok/s", { n: 
 // takes none, as a split by model at a provider read the provider off
 // undefined, which threw in the middle of every hover (GoForceX on X)
 function ledProv(l, s, id) {
-  const at = (x = "") => x.split("/")[0], ps = s == "model" ? ((l.chartBy || l.by)?.modelAt || []).filter((x) => x.id.slice(at(x.id).length + 1) == id).map((x) => at(x.id)) : [s == "provider" ? id : s == "modelAt" && at(id)];
+  const at = (x = "") => x.split("/")[0], ps = s == "model" ? ((l.chartBy || l.by)?.modelAt || []).filter((x) => x.modelKey === id || x.id.slice(at(x.id).length + 1) == id).map((x) => at(x.id)) : [s == "provider" ? id : s == "modelAt" && at(id)];
   return l.provider || (id?.[0] > "\0" && ps[0] && ps.every((p) => costInYuan(p) == costInYuan(ps[0])) ? ps[0] : "");
 }
 
@@ -18743,10 +18743,11 @@ function drawLedRank(box, l, split, metric, picked, choose, compact) {
     const sw = el("i", "rk-sw");
     sw.style.background = color;
     l1.append(sw);
-    if (x.icon && split !== "model") l1.append(icon(x.icon));
+    const rkIcon = split === "model" ? (x.maker || x.icon) : x.icon;
+    if (rkIcon) l1.append(icon(rkIcon));
     // a model at a provider is its model, then " · provider": the model is
     // what the row keeps whole, the provider is cut first
-    const name = t(x.name || x.id || "—"), nm = el("span", "rk-nm");
+    const name = t(x.modelName || x.name || x.id || "—"), nm = el("span", "rk-nm");
     nm.append(...(split == "modelAt" ? name.split(/(?= · )/) : [name]).map((s, i) => el("span", i && "rk-at", s)));
     nm.title = x.name || x.id ? name : "";
     // by speed, only the speed beside the name: its count, and the other

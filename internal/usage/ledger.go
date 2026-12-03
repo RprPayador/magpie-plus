@@ -96,6 +96,7 @@ type Filter struct {
 	CallerKey                 string
 	RouteID                   int64
 	Model                     string // exact model selected in the ranking
+	UnifiedModels             bool   // aggregate the model breakdown & chart by canonical model identity
 	ModelKey                  string // identity selected in the model tree
 	ModelProvider, RouteModel string // the exact route selected in the model tree
 	modelCatalog              *RequestModelCatalog
@@ -1331,13 +1332,28 @@ func (r *Row) key(by string) string {
 // a "modelAt" is a string built of two, which a page of thousands of rows
 // would otherwise build again for each.
 type keyer struct {
-	public func(string) string
-	models map[string]string
-	at     map[[2]string]string
+	public   func(string) string
+	models   map[string]string
+	at       map[[2]string]string
+	catalog  *RequestModelCatalog
+	families map[[2]string]string
 }
 
 func newKeyer() keyer {
 	return keyer{public: provider.PublicRefs(), models: map[string]string{}, at: map[[2]string]string{}}
+}
+
+func (f Filter) keyer() keyer {
+	k := newKeyer()
+	if f.UnifiedModels {
+		c := f.modelCatalog
+		if c == nil {
+			c = RequestModels()
+		}
+		k.catalog = c
+		k.families = map[[2]string]string{}
+	}
+	return k
 }
 
 func (m keyer) key(r *Row, by string) string {
@@ -1354,6 +1370,18 @@ func (m keyer) key(r *Row, by string) string {
 		}
 	}
 	if by == "model" {
+		if m.catalog != nil {
+			pair := [2]string{r.Provider, model}
+			if key, ok := m.families[pair]; ok {
+				return key
+			}
+			key, _, _ := m.catalog.Face(r.Provider, model)
+			if key == "" {
+				key = model
+			}
+			m.families[pair] = key
+			return key
+		}
 		return model
 	}
 	k, ok := m.at[[2]string{r.Provider, r.Model}]
@@ -1376,9 +1404,12 @@ type Share struct {
 // Breakdown sums rows by a dimension, the one with the most tokens first (then
 // by calls, then by name).
 func Breakdown(rows []Row, by string) []Share {
+	return newKeyer().breakdown(rows, by)
+}
+
+func (keys keyer) breakdown(rows []Row, by string) []Share {
 	at := map[string]*Share{}
 	var out []*Share
-	keys := newKeyer()
 	for _, r := range rows {
 		if r.IsRejected() {
 			continue
@@ -1511,6 +1542,10 @@ func LedgerSeries(p Period, rows []Row) (bucket string, pts []SeriesPoint) {
 // ledgerSeriesAt is LedgerSeries with the period read at now, the moment the
 // rows were read at, so that the chart is of the rows' day.
 func ledgerSeriesAt(p Period, rows []Row, now time.Time) (bucket string, pts []SeriesPoint) {
+	return newKeyer().series(p, rows, now)
+}
+
+func (keys keyer) series(p Period, rows []Row, now time.Time) (bucket string, pts []SeriesPoint) {
 	var first time.Time
 	for _, r := range rows {
 		if r.IsRejected() {
@@ -1529,10 +1564,9 @@ func ledgerSeriesAt(p Period, rows []Row, now time.Time) (bucket string, pts []S
 		}
 	}
 	kept := map[string]map[string]bool{}
-	keys := newKeyer()
 	for _, d := range Dimensions {
 		kept[d] = map[string]bool{}
-		for i, s := range Breakdown(rows, d) {
+		for i, s := range keys.breakdown(rows, d) {
 			if i < seriesKeep {
 				kept[d][s.ID] = true
 			}

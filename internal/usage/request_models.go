@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
@@ -19,7 +20,22 @@ type RequestModelCatalog struct {
 	faces     sync.Map // [2]string{provider, model} to requestModelFace
 }
 
+var requestModelCache struct {
+	sync.Mutex
+	stamp  provider.Stamp
+	at     time.Time
+	models *RequestModelCatalog
+}
+
 func RequestModels() *RequestModelCatalog {
+	stamp := provider.StampNow()
+	requestModelCache.Lock()
+	if requestModelCache.models != nil && requestModelCache.stamp == stamp && time.Since(requestModelCache.at) < time.Minute {
+		models := requestModelCache.models
+		requestModelCache.Unlock()
+		return models
+	}
+	requestModelCache.Unlock()
 	c := &RequestModelCatalog{providers: map[string]provider.Provider{}, lists: map[string]func() map[string]catalog.Model{}, same: settings.Shared().ModelSameAs}
 	for _, p := range provider.All() {
 		c.providers[p.ID] = p
@@ -34,6 +50,9 @@ func RequestModels() *RequestModelCatalog {
 			return by
 		})
 	}
+	requestModelCache.Lock()
+	requestModelCache.models, requestModelCache.stamp, requestModelCache.at = c, stamp, time.Now()
+	requestModelCache.Unlock()
 	return c
 }
 
