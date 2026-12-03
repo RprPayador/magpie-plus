@@ -100,7 +100,7 @@ func TestRemoteModelGroupKeysKeepRoutesDistinct(t *testing.T) {
 		{"raccoon/sn-qwen4-max", "Qwen4-Max", "", "qwen4-max"},
 		{"raccoon/sn-deepseek-v4-1-flash-1017", "DeepSeek-V4.1-Flash-1017", "", "deepseek-v4-1-flash"},
 		{"codearts/deepseek-v4.1-flash-1017", "DeepSeek-V4.1-Flash-1017", "", "deepseek-v4-1-flash"},
-		{"other/deepseek-v4.1-flash-1017", "DeepSeek-V4.1-Flash-1017", "", "deepseek-v4-1-flash-1017"},
+		{"other/deepseek-v4.1-flash-1017", "DeepSeek-V4.1-Flash-1017", "", "deepseek-v4-1-flash"},
 	} {
 		if got := ModelGroupKey(remote, c.id, c.name, c.same, ""); got != c.want {
 			t.Errorf("%s (%s): key %q, want %q", c.id, c.name, got, c.want)

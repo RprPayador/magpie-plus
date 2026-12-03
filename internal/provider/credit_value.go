@@ -44,6 +44,16 @@ type CreditValue struct {
 	Basis             string     `json:"basis"`
 }
 
+// CreditModelRate is a credit-wallet model's multiplier and optional
+// calibrated or official USD-per-million reference, synced across peer Magpies.
+type CreditModelRate struct {
+	Model                 string   `json:"model"`
+	Name                  string   `json:"name,omitempty"`
+	CreditMultiplier      float64  `json:"creditMultiplier"`
+	USDPerMillion         *float64 `json:"usdPerMillion,omitempty"`
+	OfficialUSDPerMillion *float64 `json:"officialUsdPerMillion,omitempty"`
+}
+
 // CreditUnit accepts plan credits and points, including a displayed balance
 // with a number beside the unit.
 func CreditUnit(s string) bool {

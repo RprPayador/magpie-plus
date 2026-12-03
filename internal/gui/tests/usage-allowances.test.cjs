@@ -228,6 +228,10 @@ for (const engine of [process.env.BROWSER || "chromium"]) {
         assert.equal(await page.locator("#quotaUnit button").count(), 3);
         await page.locator("#quotaUnit button").nth(2).click();
         assert.equal(await card("dated").locator(".allowance-lead .allowance-value").innerText(), "≈$10");
+        assert.equal(await page.locator("#quotaRef").isVisible(), false, "reference picker hidden outside Tokens mode");
+        await page.locator("#quotaUnit button").nth(1).click();
+        assert.equal(await page.locator("#quotaRef").isVisible(), true, "reference picker visible in Tokens mode");
+        assert.match(await page.locator("#quotaRef").innerText(), /按 Reference One/);
         await page.locator("#quotaUnit button").nth(0).click();
         assert.equal(await card("dated").locator(".allowance-lead .allowance-value").innerText(), "5 积分");
         // Multi-account provider expands into stacked layers + 1 segmented bar per account
