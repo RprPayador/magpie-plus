@@ -81,10 +81,7 @@ var environSeed = maphash.MakeSeed()
 func environSum() uint64 {
 	var h maphash.Hash
 	h.SetSeed(environSeed)
-	for _, kv := range os.Environ() {
-		h.WriteString(kv)
-		h.WriteByte(0)
-	}
+	writeEnvironSum(&h)
 	return h.Sum64()
 }
 

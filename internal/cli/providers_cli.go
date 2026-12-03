@@ -553,6 +553,36 @@ func listSome(ids []string, n int) string {
 	return strings.Join(ids, ", ")
 }
 
+// providerTestFailed prints one result and says whether it is a failure.
+// A queued model is neither an answer nor a failure: its vendor accepted
+// the request, and routing groups move on while a model tested alone waits.
+func providerTestFailed(r provider.Result, named bool) bool {
+	if r.Queued != "" {
+		msg := "queued · " + r.Queued
+		if r.Millis > 0 {
+			msg = fmt.Sprintf("%d ms · %s", r.Millis, msg)
+		}
+		if named {
+			msg = r.Model + " · " + msg
+		}
+		fmt.Printf("  %s %-10s %s\n", amber.Render("○"), r.Protocol, msg)
+		return false
+	}
+	if r.OK {
+		fmt.Printf("  %s %-10s %s\n", green.Render("✓"), r.Protocol, muted.Render(fmt.Sprintf("%d ms · %s", r.Millis, r.Model)))
+		return false
+	}
+	msg := r.Error
+	if r.Status != 0 {
+		msg = fmt.Sprintf("%d · %s", r.Status, r.Error)
+	}
+	if named {
+		msg = r.Model + " · " + msg
+	}
+	fmt.Printf("  %s %-10s %s\n", amber.Render("✗"), r.Protocol, msg)
+	return true
+}
+
 // providerCmd: `magpie provider <verb> …`
 func providerCmd(args []string) error {
 	if len(args) < 2 {
@@ -718,18 +748,8 @@ func providerCmd(args []string) error {
 		defer cancel()
 		ok := true
 		for _, r := range res(ctx) {
-			if r.OK {
-				fmt.Printf("  %s %-10s %s\n", green.Render("✓"), r.Protocol, muted.Render(fmt.Sprintf("%d ms · %s", r.Millis, r.Model)))
-			} else {
+			if providerTestFailed(r, len(rest) > 1) {
 				ok = false
-				msg := r.Error
-				if r.Status != 0 {
-					msg = fmt.Sprintf("%d · %s", r.Status, r.Error)
-				}
-				if len(rest) > 1 {
-					msg = r.Model + " · " + msg
-				}
-				fmt.Printf("  %s %-10s %s\n", amber.Render("✗"), r.Protocol, msg)
 			}
 		}
 		if !ok {

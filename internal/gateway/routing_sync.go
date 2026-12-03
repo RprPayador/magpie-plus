@@ -21,7 +21,10 @@ const sharedRoutingPrefix = ".shared-"
 const RoutingSharedDays = historyDays
 
 // extraLocalRoutesForDays can supply completed context turns without gateway traces.
-var extraLocalRoutesForDays func([]string) []Route
+var extraLocalRoutesForDays = func(days []string) []Route {
+	routes, _ := LocalContextRoutesForDays(days)
+	return routes
+}
 
 // RoutingViaKey matches legacy traces whose ledger rows predate route IDs.
 func RoutingViaKey(at time.Time, agent string) string {
@@ -32,6 +35,7 @@ func RoutingViaKey(at time.Time, agent string) string {
 func OwnRoutingDays(since time.Time, viaIDs, viaLegacy map[string]bool) map[string][]byte {
 	from := since.Local().Format(dayForm)
 	byDay := map[string]map[int64]Route{}
+	responses := map[string]bool{}
 	add := func(r Route) {
 		day := r.Time.Local().Format(dayForm)
 		if day < from || !r.Done || r.ID == 0 || r.Via != "" ||
@@ -45,6 +49,9 @@ func OwnRoutingDays(since time.Time, viaIDs, viaLegacy map[string]bool) map[stri
 			byDay[day] = map[int64]Route{}
 		}
 		byDay[day][r.ID] = r
+		if r.ResponseID != "" {
+			responses[r.ResponseID] = true
+		}
 	}
 	for _, f := range historyFiles(HistoryDir()) {
 		if f.day < from || strings.Contains(filepath.Base(f.path), sharedRoutingPrefix) {
@@ -64,7 +71,9 @@ func OwnRoutingDays(since time.Time, viaIDs, viaLegacy map[string]bool) map[stri
 			days = append(days, day.Format(dayForm))
 		}
 		for _, r := range extraLocalRoutesForDays(days) {
-			add(r)
+			if r.ResponseID == "" || !responses[r.ResponseID] {
+				add(r)
+			}
 		}
 	}
 	out := make(map[string][]byte, len(byDay))

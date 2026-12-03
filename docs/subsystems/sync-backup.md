@@ -226,6 +226,11 @@ it up rather than making another (`TestLANSharingStaysOnItsComputer`).
 
 ## Runtime and state
 
+With WebDAV Usage sync enabled, the two-minute `.magpie-routing` job also
+shares reconstructed Context records from permitted local sessions.
+These records carry prompt counts and labels in the same encrypted
+routing format. Conversation text is kept in the source session store.
+
 The gateway runs sync every three minutes by default. `SetAuto` can select a
 longer interval or manual sync only. Saving in Settings syncs immediately.
 Each operation holds the sync lock, so configuration changes cannot race a

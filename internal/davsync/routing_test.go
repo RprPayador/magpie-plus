@@ -12,6 +12,7 @@ import (
 
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/sessions"
 	"github.com/yetone/magpie/internal/usage"
 )
 
@@ -99,6 +100,42 @@ func TestShareRoutingRoundTrip(t *testing.T) {
 	if !found {
 		t.Fatalf("downloaded shared route id=555 missing from gateway.History")
 	}
+}
+
+func TestRoutingSharesLocalContext(t *testing.T) {
+	setHome := func() {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	}
+	setHome()
+	at := time.Now().Truncate(time.Second)
+	old := usage.LogCalls
+	t.Cleanup(func() { usage.LogCalls = old })
+	usage.LogCalls = func(time.Time) []sessions.Call {
+		return []sessions.Call{{
+			Agent: "stepcode", Session: "step-local", Time: at, Model: "gpt-5.4",
+			Tokens: sessions.Tokens{Input: 100, CacheRead: 200, Output: 10},
+		}}
+	}
+	mem := &routingMemFiles{blobs: map[string][]byte{}}
+	cfg := Config{URL: "http://example.invalid/dav", Passphrase: "secret", Usage: true}
+	if err := shareRoutingWith(t.Context(), cfg, &routingState{}, mem); err != nil {
+		t.Fatal(err)
+	}
+	setHome()
+	usage.LogCalls = func(time.Time) []sessions.Call { return nil }
+	if err := shareRoutingWith(t.Context(), cfg, &routingState{}, mem); err != nil {
+		t.Fatal(err)
+	}
+	_, routes, _ := gateway.History(at.Local().Format(time.DateOnly))
+	for _, r := range routes {
+		if r.Session == "step-local" && r.Prompt != nil && r.Prompt.Tokens == 300 && r.ID < 1<<53 {
+			return
+		}
+	}
+	t.Fatalf("peer history missing the local context: %+v", routes)
 }
 
 func (m *routingMemFiles) names() []string {

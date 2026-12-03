@@ -829,6 +829,13 @@ project and Delete all sessions are in a folder's ⋯ menu, shown on hover
 (always on a touch screen) and on a right-click. See
 `sessions-folder-list.test.cjs`.
 
+On Windows, native sessions and each WSL distro have separate folder
+groups. A copied session with a shared native ID lists every source.
+Subagents are nested under a parent from their own source. In Plugins →
+Built-in → Sessions, **Preferred workspaces** takes one path per line.
+The first listed path the session recorded selects its display group.
+Session actions continue to use its recorded folder and source.
+
 ### Routing day tallies
 
 Live, an account's row under Accounts and keys counts its tried, answered

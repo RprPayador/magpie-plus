@@ -290,3 +290,6 @@ body.window .row.sm-sub-row { min-height: 42px; padding-left: calc(14px + var(--
 
 /* the rest of a long session, read when asked */
 .sess-talk > .sess-rest { display: block; margin: 12px 0 4px; }
+
+.sess-line .v.sm-workspaces { white-space: pre-line; overflow-wrap: anywhere; }
+.row.pref[data-setting="preferredWorkspaces"] textarea.set-field { width: min(45%, 360px); height: auto; min-height: 62px; padding: 6px 8px; resize: vertical; }

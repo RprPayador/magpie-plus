@@ -68,6 +68,12 @@ func agySystemKeyring() (agyKeyring, error) {
 			return nil, fmt.Errorf("agy signs in with %s here, not with an account in the keyring", k)
 		}
 	}
+	return agyCredentialStore()
+}
+
+// agyCredentialStore locates the shared sign-in independently of CLI-only
+// environment overrides. The desktop app still reads it with a CLI API key set.
+func agyCredentialStore() (agyKeyring, error) {
 	switch runtime.GOOS {
 	case "darwin":
 		return agyMacKeychain{}, nil

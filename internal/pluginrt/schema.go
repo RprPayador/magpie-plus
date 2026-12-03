@@ -21,8 +21,8 @@ import (
 //	}
 //
 // Tags: title (the row's name, in English; the window translates it),
-// description, enum (the values allowed, comma separated), min and max
-// (for a number).
+// description, enum (the values allowed, comma separated), multiline
+// (for text), min and max (for a number).
 
 // Schema is a plugin's settings as JSON Schema says an object: the window
 // draws a form from it. Order is the fields' order, as JSON keeps no order
@@ -38,6 +38,7 @@ type Property struct {
 	Type        string   `json:"type"` // boolean, integer, number, string
 	Title       string   `json:"title"`
 	Description string   `json:"description,omitempty"`
+	Multiline   bool     `json:"x-multiline,omitempty"`
 	Enum        []any    `json:"enum,omitempty"`
 	Minimum     *float64 `json:"minimum,omitempty"`
 	Maximum     *float64 `json:"maximum,omitempty"`
@@ -73,6 +74,7 @@ func SchemaOf(v any) (*Schema, map[string]any) {
 			p.Type, p.Default = "number", rv.Field(i).Float()
 		case reflect.String:
 			p.Type, p.Default = "string", rv.Field(i).String()
+			p.Multiline = f.Tag.Get("multiline") == "true"
 		default:
 			panic(fmt.Sprintf("pluginrt: setting %s is a %s, which a form can't draw", name, f.Type))
 		}

@@ -15,7 +15,7 @@ import (
 // Code, Claude Desktop and Codex only, where the Sessions page read agy's
 // whole conversations). Other agents' files are read whole on the Sessions
 // page (HasTranscript), but not yet told apart by the call.
-var contentAgents = []string{"claude", "claude-desktop", "codex", "qoder", "qoder-cn", "agy"}
+var contentAgents = []string{"claude", "claude-desktop", "codex", "qoder", "qoder-cn", "agy", "antigravity"}
 
 // ContentAgents are the agents ContentOf reads what was said in a call of,
 // in the order they are named.
@@ -45,6 +45,10 @@ func agyContent(c Call, add func(input bool, p Part) bool) error {
 			return errNoPlace
 		}
 	}
+	return agyContentStep(path, step, c.Model, add)
+}
+
+func agyContentStep(path string, step int, model string, add func(input bool, p Part) bool) error {
 	order, steps, err := agyStepsIn(path, nil)
 	if err != nil {
 		return err
@@ -66,7 +70,7 @@ func agyContent(c Call, add func(input bool, p Part) bool) error {
 	}
 	for _, p := range agyParts(steps[step]) {
 		if p.Role == "assistant" {
-			p.Model = c.Model
+			p.Model = model
 		}
 		if !add(false, p) {
 			return nil

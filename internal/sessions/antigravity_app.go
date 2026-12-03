@@ -165,7 +165,7 @@ func antigravityTranscript(db string) string {
 // antigravityTranscriptOf reads the conversation whose database is db from
 // its transcript, as agy's; ErrNoTranscript when the app wrote none.
 func antigravityTranscriptOf(db string, keep func([]byte) bool, add func(bool, Part) bool) error {
-	p := antigravityTranscript(db)
+	p := antigravityTranscriptFile(db)
 	if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
 		return ErrNoTranscript
 	}
@@ -177,11 +177,12 @@ func antigravityCallFiles() []file { return antigravityFiles() }
 
 // agAppCall is one model call of a conversation.
 type agAppCall struct {
-	step     int64
-	at       time.Time
-	model    string
-	tokens   Tokens
-	response string
+	step      int64
+	at        time.Time
+	model     string
+	tokens    Tokens
+	response  string
+	reasoning int
 	// began, first and ended: the step's start, first content and end
 	// (stepTimesOf); a response's later step keeps its first step's
 	// start and first content
@@ -333,6 +334,8 @@ func agAppStep(b []byte) (c agAppCall, gen int64, ok bool) {
 				c.tokens.CacheWrite = int(v)
 			case 5:
 				c.tokens.CacheRead = int(v)
+			case 10:
+				c.reasoning = int(v)
 			}
 		} else if num == 11 {
 			c.response = string(d)
@@ -528,7 +531,7 @@ func readAntigravityCalls(f file) (*callFile, bool) {
 		t := timesFrom(c.began, c.first, c.ended)
 		st.Calls = append(st.Calls, Call{
 			Agent: "antigravity", Time: c.at, Session: st.Session, Model: c.model, Tokens: c.tokens,
-			TTFT: t.ttft, Millis: t.millis,
+			File: st.str(f.path), Reasoning: c.reasoning, TTFT: t.ttft, Millis: t.millis,
 			Msg: st.str(antigravityCallID(st.Session, c)),
 		})
 	}

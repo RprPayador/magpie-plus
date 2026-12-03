@@ -204,6 +204,7 @@ type QuotaWindow struct {
 // SubscriptionQuota is provider-reported allowance usage. This is separate
 // from Dial's local token log: vendors expose percentages, not token totals.
 type SubscriptionQuota struct {
+	localAgy bool // allowance for the desktop app's live account
 	// ProxyEnabled is present on a CLIProxyAPI-backed Antigravity account.
 	// ProxyFrom is the local provider ID of the remote that can toggle it.
 	ProxyEnabled   *bool           `json:"proxyEnabled,omitempty"`
@@ -379,6 +380,7 @@ var subscriptionUsageCache struct {
 	data    []SubscriptionQuota
 	pending chan struct{} // closed when the refresh in flight is done
 	asked   bool          // the user asked (AskClaudeUsage): wait for the refresh
+	agyUser string        // desktop identity covered by the last whole refresh
 }
 
 // OnSubscriptionUsage sets what is told when a refresh has landed, for what
@@ -419,6 +421,7 @@ func SubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 	if settings.AccountDiscoveryOff() {
 		return nil
 	}
+	local, known := localAntigravityLogin()
 	c := &subscriptionUsageCache
 	c.Lock()
 	have, fresh := c.data != nil, time.Since(c.at) < time.Minute
@@ -427,6 +430,9 @@ func SubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 		// allowances read only when asked (#1518): the cards stand as
 		// they were last read till the user asks again
 		fresh = true
+	}
+	if known && local.user != "" && !held && !strings.EqualFold(c.agyUser, local.user) {
+		fresh = false
 	}
 	if c.asked && !held {
 		have, c.asked = false, false
@@ -439,12 +445,23 @@ func SubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 			bg = Asked(bg)
 		}
 		readCtx, seq := quotaReading(bg)
+		readCtx = context.WithValue(readCtx, localAgyLoginKey{}, local)
 		asked := claudeAskGeneration.Load()
 		goRead(func() {
 			out := fetchSubscriptionUsage(readCtx)
 			noteDailyCredits(out, time.Now())
 			noteCardHistory(out, time.Now())
 			c.Lock()
+			if !known {
+				// A transient keyring error says nothing about the last sign-in.
+				for _, q := range c.data {
+					if q.localAgy {
+						out = append(out, q)
+					}
+				}
+			} else {
+				c.agyUser = local.user
+			}
 			c.data = cacheCards(c.data, out, seq, false)
 			c.at, c.pending = time.Now(), nil
 			if claudeAskGeneration.Load() != asked {
@@ -462,14 +479,27 @@ func SubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 	if !have && pending != nil {
 		select {
 		case <-pending:
+			local, known = localAntigravityLogin()
 		case <-ctx.Done():
 			return nil
 		}
 	}
 	c.Lock()
-	out := visibleQuotas(c.data)
+	data := c.data
 	c.Unlock()
+	out := visibleQuotas(localAgyCards(data, local.user, known))
 	return withDailyCredits(withHeardClaudeCards(out), time.Now())
+}
+
+type localAgyLoginKey struct{}
+
+func localAgyCards(data []SubscriptionQuota, user string, known bool) []SubscriptionQuota {
+	if !known {
+		return data
+	}
+	return slices.DeleteFunc(slices.Clone(data), func(q SubscriptionQuota) bool {
+		return q.localAgy && !strings.EqualFold(q.User, user)
+	})
 }
 
 // SubscriptionUsageReading says a read of the accounts' usage is under way:
@@ -714,6 +744,19 @@ func fetchSubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 				if q.User == "" {
 					q.User = l.User // as perLogin names it
 				}
+				return q
+			})
+		}
+	}
+	if r, refreshing := refreshing(ctx); !hidden["antigravity"] && (!refreshing || r.provider == "antigravity") {
+		local, inContext := ctx.Value(localAgyLoginKey{}).(googleAccount)
+		if !inContext {
+			local, _ = localAntigravityLogin()
+		}
+		if local.user != "" {
+			fetches = append(fetches, func() SubscriptionQuota {
+				q := keepReading(ctx, readNow(local.quota(viaLogin("antigravity", local.user), "")), local.user)
+				q.localAgy = true
 				return q
 			})
 		}

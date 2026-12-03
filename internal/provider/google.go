@@ -136,10 +136,41 @@ type googleAuth struct {
 
 // googleAccount is one signed-in Google account of an app.
 type googleAccount struct {
-	app  googleApp
-	user string
-	auth googleAuth
-	own  bool // Gemini CLI's own sign-in
+	app      googleApp
+	user     string
+	auth     googleAuth
+	own      bool // Gemini CLI's own sign-in
+	localAgy bool // live sign-in of the Antigravity desktop app, for allowance only
+}
+
+var antigravityKeyringHere = agyCredentialStore
+
+// localAntigravityLogin reads the app's current sign-in. known includes an
+// empty store, so sign-out can be distinguished from a failed read.
+func localAntigravityLogin() (g googleAccount, known bool) {
+	kr, err := antigravityKeyringHere()
+	if err != nil {
+		return g, false
+	}
+	raw, err := kr.Read()
+	if err != nil {
+		return g, errors.Is(err, errAgyNoEntry)
+	}
+	s, err := agyParse(raw)
+	if err != nil {
+		return g, false
+	}
+	user, refresh := strings.TrimSpace(s.Email), strings.TrimSpace(s.refreshToken())
+	if user == "" || refresh == "" {
+		return g, false
+	}
+	access, _ := s.Token["access_token"].(string)
+	auth := googleAuth{AccessToken: strings.TrimSpace(access), RefreshToken: refresh, Project: "aicode-consumers"}
+	if exp := s.expiry(); !exp.IsZero() {
+		auth.Expiry = exp.UnixMilli()
+	}
+	app, _ := googleAppOf("antigravity")
+	return googleAccount{app: app, user: user, auth: auth, localAgy: true}, true
 }
 
 // geminiDir is where Gemini CLI keeps its sign-in.
@@ -444,6 +475,8 @@ func (g googleAccount) token(ctx context.Context) (string, error) {
 		how := "sign in again from magpie"
 		if g.own {
 			how = "run gemini and sign in again"
+		} else if g.localAgy {
+			how = "sign in again from Antigravity"
 		}
 		msg := "no token"
 		if err != nil {
@@ -1314,7 +1347,7 @@ func (g googleAccount) quota(ctx context.Context, plan string) SubscriptionQuota
 		q.Error = err.Error()
 		return q
 	}
-	if g.app.agent == "antigravity" && len(infos) > 0 {
+	if g.app.agent == "antigravity" && !g.localAgy && len(infos) > 0 {
 		// the reading lists the account's models too: a model Google gave
 		// it since its list was fetched joins the account's list and the
 		// subscription's, for the picker, routing and its bar, without a
@@ -1340,7 +1373,9 @@ func (g googleAccount) quota(ctx context.Context, plan string) SubscriptionQuota
 		q.Windows = append(q.Windows, w)
 	}
 	if g.app.agent == "antigravity" {
-		q.Windows = append(q.Windows, g.pools(ctx, q.Windows)...)
+		pools := g.pools(ctx, q.Windows)
+		inheritPoolResets(q.Windows, pools)
+		q.Windows = append(q.Windows, pools...)
 	}
 	if p, err := g.project(ctx); err == nil && q.Plan == "" {
 		q.Plan = p.plan

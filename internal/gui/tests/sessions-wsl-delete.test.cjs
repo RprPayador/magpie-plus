@@ -84,7 +84,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await view.locator(".sm-select").click();
       assert.equal(await view.locator(".sm-bar").isHidden(), false);
       const folderBox = view.locator(".row.sm-folder input.sm-folder-check");
-      assert.equal(await folderBox.count(), 1);
+      assert.equal(await folderBox.count(), 2, "Windows and WSL have separate folder selections");
 
       // its own box picks it, and Delete posts it after the dialog
       const box = row.locator("input.sm-check");
@@ -99,6 +99,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await ask.waitFor({ state: "detached" });
       await page.waitForFunction(() => !document.querySelector('.row.sm-sess[data-id="w-1"]'));
       assert.deepEqual(calls, [{ agent: "claude", ids: ["w-1"] }]);
+      const localFolder = view.locator(".row.sm-folder .fold").first();
+      if (await localFolder.getAttribute("aria-expanded") === "false") await localFolder.click();
       assert.equal(await view.locator('.row.sm-sess[data-id="l-1"]').count(), 1);
       assert.deepEqual(errors, []);
     });

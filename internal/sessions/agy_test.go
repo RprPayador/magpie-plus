@@ -193,6 +193,7 @@ func TestAgyTranscript(t *testing.T) {
 func TestAgyFolder(t *testing.T) {
 	for _, c := range []struct{ uri, goos, want string }{
 		{"file:///work/proj", "darwin", "/work/proj"},
+		{"file:///work/proj", "windows", "/work/proj"},
 		{"file:///home/a/my%20proj", "linux", "/home/a/my proj"},
 		{"file:///C:/Users/a/proj", "windows", `C:\Users\a\proj`},
 		{"file:///c%3A/Users/a/proj", "windows", `C:\Users\a\proj`},
