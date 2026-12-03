@@ -128,7 +128,7 @@ func (s *quotaScope) cards(cs []provider.SubscriptionQuota) []provider.Subscript
 	out := []provider.SubscriptionQuota{}
 	for _, q := range cs {
 		if q.From == "" && s.card(q.Provider, q.User) {
-			q.CreditExchange, q.CreditValue = nil, nil
+			q.CreditExchange, q.CreditValue, q.CreditModels = nil, nil, nil
 			q.Checkins, q.CheckinBy, q.Checkin, q.CheckinOff, q.CheckinKey = false, "", nil, false, ""
 			q.ProxyEnabled, q.ProxyFrom = nil, ""
 			q.Windows = slices.Clone(q.Windows)
@@ -178,7 +178,7 @@ func (s *quotaScope) quotas(qs []provider.Quota) []provider.Quota {
 	out := []provider.Quota{}
 	for _, q := range qs {
 		if q.From == "" && s.card(q.Provider, q.User) {
-			q.CreditExchange, q.CreditValue = nil, nil
+			q.CreditExchange, q.CreditValue, q.CreditModels = nil, nil, nil
 			ws := make([]provider.QuotaSpan, len(q.Windows))
 			for i, w := range q.Windows {
 				w.Holds, w.HoldsWhy = nil, ""

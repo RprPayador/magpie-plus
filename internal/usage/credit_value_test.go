@@ -265,6 +265,25 @@ func TestCreditEquivalencesUseRequestedPluginAccount(t *testing.T) {
 			t.Errorf("%s: models %+v, want %s at %g credits and $%g per million", tc.account, got, model, tc.rate, tc.usd)
 		}
 	}
+	// WithCreditValues attaches CreditModels to local plugin cards and preserves
+	// CreditModels already synced on remote peer cards.
+	remoteRates := []provider.CreditModelRate{{Model: "remote-m", Name: "Remote Model", CreditMultiplier: 1.5}}
+	qs := WithCreditValues([]provider.SubscriptionQuota{
+		{Provider: id, User: first, Balance: "100 credits"},
+		{Provider: id, User: second, Balance: "50 credits"},
+		{Provider: "remote/wallet", User: "peer-user", From: "remote", Balance: "80 credits", CreditModels: remoteRates},
+	})
+	if len(qs[0].CreditModels) != 1 || qs[0].CreditModels[0].CreditMultiplier != 2 || qs[0].CreditModels[0].Name != "Wallet Model" ||
+		qs[0].CreditModels[0].USDPerMillion == nil || *qs[0].CreditModels[0].USDPerMillion != 6 {
+		t.Fatalf("local card[0] CreditModels = %+v", qs[0].CreditModels)
+	}
+	if len(qs[1].CreditModels) != 1 || qs[1].CreditModels[0].CreditMultiplier != 0.5 ||
+		qs[1].CreditModels[0].USDPerMillion == nil || *qs[1].CreditModels[0].USDPerMillion != 2 {
+		t.Fatalf("local card[1] CreditModels = %+v", qs[1].CreditModels)
+	}
+	if !reflect.DeepEqual(qs[2].CreditModels, remoteRates) {
+		t.Fatalf("remote card CreditModels = %+v, want %+v", qs[2].CreditModels, remoteRates)
+	}
 }
 
 func saveCreditState(t *testing.T, state creditDailyState) {

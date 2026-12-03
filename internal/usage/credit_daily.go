@@ -15,6 +15,7 @@ import (
 	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 const (
@@ -241,17 +242,38 @@ func WithCreditValues(cards []provider.SubscriptionQuota) []provider.Subscriptio
 		return cards
 	}
 	s, err := readCreditDaily(creditDailyPath())
-	if err != nil {
-		return cards
-	}
+	now := Clock()
 	out := slices.Clone(cards)
+	provs := map[string]*provider.Provider{}
+	same := settings.Shared().ModelSameAs
 	for i, q := range out {
-		if creditWallet(q) {
+		if !creditWallet(q) {
+			continue
+		}
+		if err == nil && q.From == "" {
 			// Attach account evidence here. A provider aggregate pools receipts
 			// across plans and units; the Overview can build a compatible
 			// fallback from accounts whose current units and plans it knows.
 			if r := s.Rates[q.Provider].Accounts[creditAccountOf(q.Provider, q.User).user]; r.Value != nil || r.Exchange != nil {
 				out[i].CreditValue, out[i].CreditExchange = r.Value, r.Exchange
+			}
+		}
+		if q.From == "" && len(out[i].CreditModels) == 0 {
+			p, ok := provs[q.Provider]
+			if !ok {
+				if found, ferr := provider.Find(q.Provider); ferr == nil {
+					p = found
+				}
+				provs[q.Provider] = p
+			}
+			if p != nil && p.IsPlugin() {
+				val := out[i].CreditValue
+				if (val == nil || !positive(val.BaseUSDPerMillion)) && err == nil {
+					if pool := s.Rates[q.Provider].Value; pool != nil && positive(pool.BaseUSDPerMillion) {
+						val = pool
+					}
+				}
+				out[i].CreditModels = pluginCreditModels(p, q.User, val, same, now)
 			}
 		}
 	}

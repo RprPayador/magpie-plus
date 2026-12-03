@@ -7,6 +7,7 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 const (
@@ -35,10 +36,12 @@ type EquivalentPrice struct {
 }
 
 type CreditModelEquivalent struct {
-	Model               string   `json:"model"`
-	CreditMultiplier    float64  `json:"creditMultiplier"`
-	USDPerMillion       *float64 `json:"usdPerMillion,omitempty"`
-	EffectiveMultiplier *float64 `json:"effectiveMultiplier,omitempty"`
+	Model                 string   `json:"model"`
+	Name                  string   `json:"name,omitempty"`
+	CreditMultiplier      float64  `json:"creditMultiplier"`
+	USDPerMillion         *float64 `json:"usdPerMillion,omitempty"`
+	OfficialUSDPerMillion *float64 `json:"officialUsdPerMillion,omitempty"`
+	EffectiveMultiplier   *float64 `json:"effectiveMultiplier,omitempty"`
 }
 
 type CreditEquivalence struct {
@@ -68,38 +71,71 @@ func CreditEquivalences(id, user, reference string, at time.Time) CreditEquivale
 	out := CreditEquivalence{References: []EquivalentPrice{}, Models: []CreditModelEquivalent{}}
 	state, _ := readCreditDaily(creditDailyPath())
 	out.Value = state.rateFor(id, user).Value
+	same := settings.Shared().ModelSameAs
 	seen := map[string]bool{}
 	for _, e := range provider.Served() {
-		if e.Group != "" || seen[e.Model] || e.Model == "" {
+		if e.Group != "" || e.Model == "" {
 			continue
 		}
-		seen[e.Model] = true
-		if ref, ok := referencePrice(e.Model, cmp.Or(e.Plain, e.Name, e.Model), at); ok {
+		key, name := e.ModelIdentity(same)
+		canon := cmp.Or(key, catalog.SameModel(e.Model), e.Model)
+		if seen[canon] {
+			continue
+		}
+		refModel := cmp.Or(key, e.Model)
+		ref, ok := referencePrice(refModel, cmp.Or(name, e.Plain, e.Name, refModel), at)
+		if !ok && refModel != e.Model {
+			ref, ok = referencePrice(e.Model, cmp.Or(name, e.Plain, e.Name, e.Model), at)
+		}
+		if ok {
+			seen[canon] = true
 			out.References = append(out.References, ref)
 		}
 	}
-	if reference != "" && !seen[reference] {
-		if ref, ok := referencePrice(reference, reference, at); ok {
-			out.References = append(out.References, ref)
+	if reference != "" {
+		canon := cmp.Or(catalog.SameModel(reference), reference)
+		if !seen[canon] {
+			if ref, ok := referencePrice(reference, cmp.Or(catalog.NameOf(reference), reference), at); ok {
+				seen[canon] = true
+				out.References = append(out.References, ref)
+			}
 		}
 	}
 	slices.SortFunc(out.References, func(a, b EquivalentPrice) int { return cmp.Compare(a.Model, b.Model) })
 	for i := range out.References {
-		if out.References[i].Model == reference || reference == "" {
+		if reference != "" && (out.References[i].Model == reference || catalog.SameModel(out.References[i].Model) == catalog.SameModel(reference)) {
 			out.Reference = &out.References[i]
 			break
+		}
+	}
+	if out.Reference == nil && len(out.References) > 0 {
+		for i := range out.References {
+			if catalog.SameModel(out.References[i].Model) == "deepseek-v4-1-flash" {
+				out.Reference = &out.References[i]
+				break
+			}
+		}
+		if out.Reference == nil {
+			out.Reference = &out.References[0]
 		}
 	}
 	if out.Value != nil && out.Reference != nil {
 		out.TokensPerCredit = tokensPerCredit(out.Value.USDPerCredit, out.Reference.USDPerMillion)
 	}
 	if p, err := provider.Find(id); err == nil && p.IsPlugin() {
-		for _, m := range p.Available() {
-			rate, known := p.CurrentCreditRate(m.ID, cmp.Or(user, p.Account.User))
-			if !known {
-				continue
+		for _, m := range pluginCreditModels(p, user, out.Value, same, at) {
+			eq := CreditModelEquivalent{
+				Model:                 m.Model,
+				Name:                  m.Name,
+				CreditMultiplier:      m.CreditMultiplier,
+				USDPerMillion:         m.USDPerMillion,
+				OfficialUSDPerMillion: m.OfficialUSDPerMillion,
 			}
-			out.Models = append(out.Models, creditModelEquivalent(m.ID, rate, out.Value, out.Reference))
+			if m.USDPerMillion != nil && out.Reference != nil && positive(out.Reference.USDPerMillion) {
+				mult := *m.USDPerMillion / out.Reference.USDPerMillion
+				eq.EffectiveMultiplier = &mult
+			}
+			out.Models = append(out.Models, eq)
 		}
 	}
 	return out
@@ -113,12 +149,49 @@ func creditModelEquivalent(model string, rate float64, value *provider.CreditVal
 			usd = rate * value.BaseUSDPerMillion
 		}
 		v.USDPerMillion = &usd
-		if reference != nil {
+		if reference != nil && positive(reference.USDPerMillion) {
 			multiplier := usd / reference.USDPerMillion
 			v.EffectiveMultiplier = &multiplier
 		}
 	}
 	return v
+}
+
+func pluginCreditModels(p *provider.Provider, user string, value *provider.CreditValue, same map[string]string, at time.Time) []provider.CreditModelRate {
+	acct := cmp.Or(user, p.Account.User)
+	var models []provider.CreditModelRate
+	for _, m := range p.Available() {
+		rate, known := p.CurrentCreditRate(m.ID, acct)
+		if !known {
+			continue
+		}
+		published := cmp.Or(m.Plain, m.Name)
+		key := provider.ModelGroupKey(*p, m.ID, published, same[p.ID+"/"+m.ID], m.UpstreamModelKey)
+		name := provider.ModelGroupName(key, published, m.ID)
+		entry := provider.CreditModelRate{Model: m.ID, Name: name, CreditMultiplier: rate}
+		if rate == 0 || value != nil && positive(value.BaseUSDPerMillion) {
+			usd := 0.0
+			if rate > 0 {
+				usd = rate * value.BaseUSDPerMillion
+			}
+			entry.USDPerMillion = &usd
+		}
+		if ref, ok := referencePrice(cmp.Or(key, m.ID), name, at); ok {
+			usd := ref.USDPerMillion
+			entry.OfficialUSDPerMillion = &usd
+		}
+		models = append(models, entry)
+	}
+	slices.SortFunc(models, func(a, b provider.CreditModelRate) int {
+		if c := cmp.Compare(a.CreditMultiplier, b.CreditMultiplier); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Model, b.Model)
+	})
+	return models
 }
 
 // EffectiveCreditPrice is the maker tariff scaled to a credit wallet's

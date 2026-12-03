@@ -11,10 +11,10 @@ func TestOverviewQuotasFiltersDisabledRemoteProxy(t *testing.T) {
 	p := Provider{ID: "office", Name: "Office", Models: []string{"antigravity-proxy/gemini"}}
 	cards := []SubscriptionQuota{
 		{Provider: "antigravity", Name: "Antigravity", User: "parked@example.test", ProxyEnabled: &off},
-		{Provider: "antigravity", Name: "Antigravity", User: "active@example.test", ProxyEnabled: &on, Checkins: true, Checkin: &WorkBuddyCheckin{}, CheckinKey: "local-action", CreditValue: &CreditValue{}, CreditExchange: &CreditExchange{}},
+		{Provider: "antigravity", Name: "Antigravity", User: "active@example.test", ProxyEnabled: &on, Checkins: true, Checkin: &WorkBuddyCheckin{}, CheckinKey: "local-action", CreditValue: &CreditValue{}, CreditExchange: &CreditExchange{}, CreditModels: []CreditModelRate{{Model: "m1", CreditMultiplier: 0.5}}},
 	}
 	got := namedRemoteCards(p, cards)
-	if len(got) != 1 || got[0].Provider != "office/antigravity" || got[0].User != "active@example.test" || got[0].ProxyFrom != "office" || got[0].CreditValue == nil || got[0].CreditExchange == nil || got[0].Checkin == nil || got[0].CheckinKey != "" {
+	if len(got) != 1 || got[0].Provider != "office/antigravity" || got[0].User != "active@example.test" || got[0].ProxyFrom != "office" || got[0].CreditValue == nil || got[0].CreditExchange == nil || len(got[0].CreditModels) != 1 || got[0].CreditModels[0].CreditMultiplier != 0.5 || got[0].Checkin == nil || got[0].CheckinKey != "" {
 		t.Fatalf("remote quota cards %+v", got)
 	}
 }

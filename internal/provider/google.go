@@ -37,6 +37,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
@@ -143,7 +144,12 @@ type googleAccount struct {
 	localAgy bool // live sign-in of the Antigravity desktop app, for allowance only
 }
 
-var antigravityKeyringHere = agyCredentialStore
+var antigravityKeyringHere = func() (agyKeyring, error) {
+	if testing.Testing() {
+		return nil, errors.New("no desktop keyring in tests")
+	}
+	return agyCredentialStore()
+}
 
 // localAntigravityLogin reads the app's current sign-in. known includes an
 // empty store, so sign-out can be distinguished from a failed read.

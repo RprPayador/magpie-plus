@@ -2,6 +2,7 @@
 // kernel adds them to i18n.js's (magpie.strings).
 magpie.strings({
   zh: {
+    "As {model}": "按 {model}",
     "Check in": "立即签到",
     "Check-in diagnostic": "签到诊断详情",
     "Checked in today": "今日已签到",
@@ -17,7 +18,10 @@ magpie.strings({
     "Expiry breakdown": "到期明细",
     "Expiry unknown": "到期时间未知",
     "Hide account details": "收起账号明细",
+    "Model multipliers ({n})": "模型倍率 ({n})",
     "Model prices": "模型价格",
+    "Official {price} / 1M": "官价 {price} / 1M",
+    "{n}× ref": "{n}× 基准",
     "No credit charges recorded in this period": "此期间没有积分扣费记录",
     "No model rates available": "暂无模型费率",
     "Normalized allowance comparison": "额度换算对比",

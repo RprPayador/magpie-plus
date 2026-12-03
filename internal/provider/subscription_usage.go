@@ -209,8 +209,9 @@ type SubscriptionQuota struct {
 	// ProxyFrom is the local provider ID of the remote that can toggle it.
 	ProxyEnabled   *bool           `json:"proxyEnabled,omitempty"`
 	ProxyFrom      string          `json:"proxyFrom,omitempty"`
-	CreditValue    *CreditValue    `json:"creditValue,omitempty"`
-	CreditExchange *CreditExchange `json:"creditExchange,omitempty"`
+	CreditValue    *CreditValue      `json:"creditValue,omitempty"`
+	CreditExchange *CreditExchange   `json:"creditExchange,omitempty"`
+	CreditModels   []CreditModelRate `json:"creditModels,omitempty"`
 	Provider       string          `json:"provider"`
 	Name           string          `json:"name"`
 	Icon           string          `json:"icon"`

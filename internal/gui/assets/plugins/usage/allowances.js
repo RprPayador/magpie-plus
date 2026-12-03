@@ -296,6 +296,15 @@ function allowanceSubscriptionBar(group) {
   return track;
 }
 
+function allowanceUSDText(usd) {
+  const ref = allowanceUnitPref() === "tokens" ? allowanceReference() : null;
+  if (ref) {
+    const tokens = usd * 1e6 / ref.usdPerMillion;
+    return `${tokens > 0 ? "≈" : ""}${allowanceAmount(tokens, "tokens")}`;
+  }
+  return `${usd > 0 ? "≈" : ""}${allowanceAmount(usd, "usd")}`;
+}
+
 function allowanceLimitView(group, scopeLabel) {
   const section = el("div", "allowance-limit");
   const primary = group.week || group.rows[0];
@@ -313,7 +322,7 @@ function allowanceLimitView(group, scopeLabel) {
     item.dataset.window = w.name;
     const tone = w === group.burst?.w ? 0 : w === group.week?.w ? 1 : 2;
     const parts = [winName(w), allowancePercent(left)];
-    if (cost != null) parts.push(`${cost > 0 ? "≈" : ""}${allowanceAmount(cost, "usd")}`);
+    if (cost != null) parts.push(allowanceUSDText(cost));
     const text = el("span", "", parts.join(" · "));
     if (reset) {
       const time = new Date(reset);
@@ -638,7 +647,7 @@ function allowanceAccountRow(q, series, wallet, subGroups, unit, factor, now) {
     const main = primary.week || primary.rows[0];
     const spendable = subGroups.reduce((s, g) => s + (g.spendable || 0), 0);
     const hasPrice = subGroups.some((g) => g.spendable != null);
-    const label = hasPrice ? `${allowancePercent(main.left)} · ${spendable > 0 ? "≈" : ""}${allowanceAmount(spendable, "usd")}` : allowancePercent(main.left);
+    const label = hasPrice ? `${allowancePercent(main.left)} · ${allowanceUSDText(spendable)}` : allowancePercent(main.left);
     who.append(el("strong", "allowance-account-value", label));
     const track = allowanceSubscriptionBar(primary);
     track.removeAttribute("aria-hidden");
@@ -738,7 +747,7 @@ function renderAllowanceCard(card, subs, wallets, now) {
     const known = groups.filter(({ group }) => group.spendable != null);
     const total = known.reduce((sum, { group }) => sum + group.spendable, 0);
     if (known.length) {
-      summary.append(allowanceLine(t("Spendable subscription value"), (total > 0 ? "≈" : "") + allowanceAmount(total, "usd"), "allowance-lead allowance-spendable"));
+      summary.append(allowanceLine(t("Spendable subscription value"), allowanceUSDText(total), "allowance-lead allowance-spendable"));
       if (known.length !== groups.length) summary.append(el("small", "allowance-note", t("Some limits have no valuation")));
     }
     const aggregated = allowanceAggregateSubscriptions(groups);
@@ -816,6 +825,31 @@ function renderAllowanceControls(cards) {
       slide(units, "quotaUnit");
     }
   }
+  const refBtn = $("#quotaRef");
+  if (refBtn) {
+    const showRef = !!cards?.length && allowanceUnitPref() === "tokens";
+    refBtn.hidden = !showRef;
+    if (showRef) {
+      if (!allowanceReferences) allowanceReadComparison();
+      const ref = allowanceReference();
+      const modelLabel = (r) => (r.name || r.model) + " · " + t("{price} / 1M tokens", { price: allowancePrice(r.usdPerMillion) });
+      refBtn.disabled = !ref;
+      refBtn.textContent = ref ? t("As {model}", { model: ref.name || ref.model }) : t("Reference model");
+      refBtn.title = ref ? `${modelLabel(ref)}\n${t("Official API mix: 95% cache read, 4.5% uncached input, 0.5% output")}` : t("Reference model");
+      refBtn.setAttribute("aria-haspopup", "menu");
+      refBtn.setAttribute("aria-expanded", "false");
+      refBtn.onclick = () => {
+        if (!allowanceReferences?.length || !ref) return;
+        if (refBtn.classList.contains("open")) return closeProtoMenu();
+        const options = allowanceReferences.map((r) => ({ v: r.model, name: modelLabel(r), literalName: true }));
+        openProtoMenu(refBtn, options, ref.model, (id) => {
+          keep("allowanceReference", id);
+          renderQuotas();
+          $("#quotaRef")?.focus(NO_SCROLL);
+        }, "Reference model", "sess-menu");
+      };
+    }
+  }
   const pick = $("#quotaMode");
   pick.hidden = !quotas?.some((q) => !q.error && q.windows?.length);
   if (!pick.hidden) {
@@ -842,14 +876,15 @@ function renderAllowanceControls(cards) {
 
 let allowanceReferences, allowanceReferenceRead, allowanceProviders, allowanceProviderRead;
 const allowanceOpenModels = new Set(), allowanceModelReads = new Map();
-const allowanceReference = () => allowanceReferences?.find((r) => r.model === kept("allowanceReference", "")) || allowanceReferences?.[0];
+const allowanceReference = () => allowanceReferences?.find((r) => r.model === kept("allowanceReference", "")) ||
+  allowanceReferences?.find((r) => /^deepseek-v4[.-]1-flash$/i.test(r.model)) || allowanceReferences?.[0];
 const allowancePrice = (n) => n == null ? "—" : "$" + allowanceNumber(n, 7);
 
 function allowanceReadComparison() {
   if (!allowanceReferenceRead) {
     allowanceReferenceRead = api("usage/credit-equivalence").then((r) => {
       allowanceReferences = (r?.references || []).filter((ref) => allowancePositive(ref.usdPerMillion));
-      if (kept("allowanceUnit", "") === "tokens") renderQuotas();
+      if (allowanceUnitPref() === "tokens") renderQuotas();
       else renderAllowanceComparison();
     }, () => { allowanceReferenceRead = null; });
   }
@@ -861,15 +896,52 @@ function allowanceReadComparison() {
   }
 }
 
+function allowanceRenderModelRow(model, reference, calibratedAllowed) {
+  const calibrated = calibratedAllowed || model.creditMultiplier === 0 ? model.usdPerMillion : null;
+  const mult = model.creditMultiplier === 0 ? `${t("Free")} · 0×` : `${allowanceNumber(model.creditMultiplier, 3)}×`;
+  const parts = [mult];
+  if (calibrated != null) {
+    parts.push((calibrated > 0 ? "≈" : "") + t("{price} / 1M tokens", { price: allowancePrice(calibrated) }));
+    if (reference && calibrated > 0) parts.push(t("{n}× ref", { n: allowanceNumber(calibrated / reference.usdPerMillion, 3) }));
+  } else if (model.officialUsdPerMillion != null) {
+    parts.push(t("Official {price} / 1M", { price: allowancePrice(model.officialUsdPerMillion) }));
+  }
+  const row = allowanceLine(model.name || model.model, parts.join(" · "));
+  if (model.name && model.name !== model.model) row.firstChild.title = model.model;
+  return row;
+}
+
 function allowanceModelDetails(id, reference, walletCards) {
   const details = el("details", "allowance-model-details");
   const body = el("div", "allowance-model-list");
   details.open = allowanceOpenModels.has(id);
-  details.append(el("summary", "", t("Model prices")), body);
+  const syncedCards = walletCards.filter((q) => q.creditModels?.length);
+  const summaryText = syncedCards.length ? t("Model multipliers ({n})", { n: syncedCards[0].creditModels.length }) : t("Model prices");
+  details.append(el("summary", "", summaryText), body);
   const load = async () => {
     if (body.childElementCount) return;
-    // A provider can have several rates. Get the converted prices for each
-    // account with its own sample, so the expanded prices keep that scope.
+    if (syncedCards.length) {
+      // Group synced accounts by distinct rate table, preferring calibrated entries
+      // when sibling accounts share the exact same model multipliers.
+      const ordered = [...syncedCards].sort((a, b) =>
+        (b.creditModels.some((m) => m.usdPerMillion != null) ? 1 : 0) - (a.creditModels.some((m) => m.usdPerMillion != null) ? 1 : 0));
+      const distinct = [], seen = new Set();
+      for (const q of ordered) {
+        const sig = q.creditModels.map((m) => `${m.model}:${m.creditMultiplier}`).join(",");
+        if (seen.has(sig)) continue;
+        seen.add(sig);
+        distinct.push(q);
+      }
+      for (const q of distinct) {
+        if (q.user && distinct.length > 1) body.append(...quotaWho(q));
+        for (const model of q.creditModels) {
+          body.append(allowanceRenderModelRow(model, reference, true));
+        }
+      }
+      if (!body.childElementCount) body.append(el("small", "allowance-note", t("No model rates available")));
+      return;
+    }
+    // Fallback for local/mocked cards without inline creditModels.
     const accounts = walletCards.filter((q) => q.creditValue?.baseUSDPerMillion > 0);
     const reads = accounts.length ? accounts : [null];
     const results = await Promise.all(reads.map((q) => {
@@ -886,10 +958,7 @@ function allowanceModelDetails(id, reference, walletCards) {
       const q = reads[i];
       if (q?.user && reads.length > 1) body.append(...quotaWho(q));
       for (const model of result?.models || []) {
-        const converted = q || model.creditMultiplier === 0 ? model.usdPerMillion : null;
-        const shown = converted == null ? "—" : t("{price} / 1M tokens", { price: allowancePrice(converted) });
-        const relative = reference && converted != null ? ` · ${allowanceNumber(converted / reference.usdPerMillion, 3)}×` : "";
-        body.append(allowanceLine(model.model, `${allowanceNumber(model.creditMultiplier, 3)}× · ${shown}${relative}`));
+        body.append(allowanceRenderModelRow(model, reference, !!q));
       }
     }
     if (!body.childElementCount) body.append(el("small", "allowance-note", t("No model rates available")));
@@ -978,7 +1047,7 @@ function renderAllowanceComparison() {
     tr.dataset.provider = id;
     const name = el("th", "", p.name);
     name.scope = "row";
-    if (wallets.length) name.append(allowanceModelDetails(id, reference, p.cards));
+    if (wallets.length || p.cards.some((q) => q.creditModels?.length)) name.append(allowanceModelDetails(id, reference, p.cards));
     tr.append(name);
     const balance = amount == null ? "—" : allowanceAmount(amount, unit);
     tr.insertCell().textContent = partial && unit !== "credits" ? t("{amount} (partial)", { amount: balance }) : balance;
