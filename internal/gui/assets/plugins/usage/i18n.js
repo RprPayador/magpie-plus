@@ -9,6 +9,7 @@ magpie.strings({
     "Credit expiry details ({n})": "积分到期明细（{n} 笔）",
     "Credit spend": "积分消耗",
     "Custom range": "自定义范围",
+    "Dashed line includes credits with unknown expiry": "虚线包含到期时间未知的积分（未提供到期日）",
     "Dated expiry": "有明确到期日",
     "Device runtime is unavailable": "设备运行环境不可用",
     "Expiry breakdown": "到期明细",

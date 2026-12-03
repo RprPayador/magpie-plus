@@ -6271,8 +6271,8 @@ body.linux .action-confirm::backdrop { -webkit-backdrop-filter: none; backdrop-f
 .allowance-track > i { flex: 0 0 auto; height: 100%; }
 .allowance-track > i + i { box-shadow: inset 1px 0 var(--card); }
 .allowance-track > span { position: absolute; inset: 0 auto 0 0; border-radius: inherit; }
-.allowance-track .allowance-track-main { background: var(--accent); opacity: .55; }
-.allowance-track .allowance-track-short { background: var(--accent); }
+.allowance-track > span.allowance-track-main { background: var(--accent); opacity: .55; }
+.allowance-track > span.allowance-track-short { background: var(--accent); }
 .allowance-tone-0 { background: #ca6658; }
 .allowance-tone-1 { background: #bd862b; }
 .allowance-tone-2 { background: #338c80; }
@@ -6293,6 +6293,7 @@ body.linux .action-confirm::backdrop { -webkit-backdrop-filter: none; backdrop-f
 .allowance-decay .allowance-decay-layer { fill: var(--account-series); fill-opacity: .16; stroke: none; }
 .allowance-decay .allowance-decay-layer:hover { fill-opacity: .28; }
 .allowance-decay .allowance-decay-edge { fill: none; stroke: var(--account-series); stroke-width: 1.1; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
+.allowance-decay .allowance-decay-unknown-line { fill: none; stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 4 3; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
 .allowance-decay .allowance-decay-unknown { fill: var(--muted); }
 .allowance-decay small, .allowance-note, .allowance-reference small { display: block; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 :is(.allowance-expiry, .allowance-model-details, .ci-diagnostic) > summary { cursor: pointer; color: var(--muted); }
