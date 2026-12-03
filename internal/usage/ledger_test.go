@@ -15,6 +15,29 @@ import (
 	"github.com/yetone/magpie/internal/settings"
 )
 
+func TestLedgerCanonicalProviderAndExactRouteFilters(t *testing.T) {
+	for _, supplier := range []string{"raccoon", "trae-cn"} {
+		for _, path := range []string{supplier, "auto:" + supplier, "remote-magpie:auto:" + supplier} {
+			r := Record{Provider: path}
+			if !(Filter{Provider: supplier}).keeps(r) || (Filter{Provider: supplier + "-other"}).keeps(r) ||
+				!(Filter{RoutePath: path}).keeps(r) || (Filter{RoutePath: supplier}).keeps(r) != (path == supplier) {
+				t.Errorf("supplier or exact path did not match correctly for %s", path)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		record Record
+		path   string
+	}{
+		{Record{Provider: "raccoon", Requested: "group/auto-gpt"}, "auto:raccoon"},
+		{Record{Provider: "office", Model: "auto/gpt", Requested: "office/auto/gpt", Upstream: "raccoon"}, "office:auto:raccoon"},
+	} {
+		if !(Filter{RoutePath: tc.path, Provider: "raccoon"}).keeps(tc.record) {
+			t.Errorf("record %+v did not resolve to %s", tc.record, tc.path)
+		}
+	}
+}
+
 // The ledger lists a period's calls newest first, each with the model
 // asked for, sent and served, marked when another answered, and its cost
 // at list price; it filters by agent, failure and text; a record written

@@ -48,6 +48,14 @@ clone a working tree or synchronize arbitrary files.
   `held`, which no reader reads, and comes back when what counted it goes
   (`TestReportedCallCountedOnceAcrossComputers`,
   `TestReportedCopiesKeptBeforeSettledOnce`).
+  When a local gateway served a forwarded request, the Requests view and
+  ledger pair its row with the origin computer's synced row by computer and
+  forwarded request ID. An older row may pair by response ID when the
+  computer and request agree. Provider, exact route, computer, account and
+  caller-key filters can use values from either copy. A matching pair shows
+  the serving gateway's account, caller key, charge and upstream fields
+  once. This pairing is read-only and runs over the rows the sync kept
+  ([`forwarded.go`](../../internal/usage/forwarded.go)).
 - [`agents.go`](../../internal/davsync/agents.go) puts this computer's
   agents, with where each keeps its instructions, MCP servers, skills and
   subagents (`library.Mine`), at `usage/<id>.magpie-agents`, gzipped and

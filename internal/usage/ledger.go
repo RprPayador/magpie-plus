@@ -28,6 +28,7 @@ type Row struct {
 	// like its root thread.
 	SessionRole string `json:"session_role,omitempty"`
 	codexActor  string
+	forwarded   *Row
 	// Cost is the call's effective price in USD, when its model's is known
 	// (Priced); Swapped: the reply named another model than Model
 	Cost    float64 `json:"cost"`
@@ -110,9 +111,10 @@ type Filter struct {
 	// them failed (maohy915 on X). Retried keeps only the requests answered
 	// after a try that failed first (Record.RetriedRequest). The Requests
 	// card still counts each request once, by how it ended.
-	Failed  bool
-	Retried bool
-	Query   string
+	Failed    bool
+	Retried   bool
+	Query     string
+	RoutePath string // exact path, including any recorded hops
 	// Computer narrows to the calls of one computer (#542): ThisComputer,
 	// OtherComputers, or another's id; "" is every computer's
 	Computer string
@@ -160,6 +162,23 @@ func SourceOf(r Row) string {
 // keepsRow is keeps with the one dimension a Record does not carry: which of
 // the two sources the row is of (Row.Source, not the record's).
 func (f Filter) keepsRow(r *Row) bool {
+	alt := r.forwarded
+	if alt == nil {
+		return f.keepsOneRow(r)
+	}
+	// These picks can come from opposite ends of the same request.
+	if f.Provider != "" && !r.matchesProvider(f.Provider) && !alt.matchesProvider(f.Provider) ||
+		f.RoutePath != "" && r.RequestPath() != f.RoutePath && alt.RequestPath() != f.RoutePath ||
+		!f.computer(&r.Record) && !f.computer(&alt.Record) ||
+		f.Account != "" && r.Account() != f.Account && alt.Account() != f.Account ||
+		!f.callerKey(&r.Record) && !f.callerKey(&alt.Record) {
+		return false
+	}
+	f.Provider, f.RoutePath, f.Computer, f.Account, f.CallerKey = "", "", "", "", ""
+	return f.keepsOneRow(r) || f.keepsOneRow(alt)
+}
+
+func (f Filter) keepsOneRow(r *Row) bool {
 	if clearedNow().hides(&r.Record) { // the user's clears (cleared.go)
 		return false
 	}
@@ -198,6 +217,10 @@ func sameGroupModel(recorded, filtered string) bool {
 		provider.CanonicalRef(recorded) == filtered
 }
 
+func (f Filter) callerKey(r *Record) bool {
+	return f.CallerKey == "" || r.CallerKeyID == f.CallerKey || f.CallerKey == NoCallerKey && r.CallerKeyID == ""
+}
+
 func (f Filter) keepsRecord(r *Record, codexIdentity bool, subagent, parentAgent string) bool {
 	if f.Day != "" {
 		var day [len(time.DateOnly)]byte
@@ -205,7 +228,7 @@ func (f Filter) keepsRecord(r *Record, codexIdentity bool, subagent, parentAgent
 			return false
 		}
 	}
-	if f.CallerKey != "" && r.CallerKeyID != f.CallerKey && (f.CallerKey != NoCallerKey || r.CallerKeyID != "") {
+	if !f.callerKey(r) {
 		return false
 	}
 	if f.RouteID != 0 && r.RouteID != f.RouteID {
@@ -229,7 +252,7 @@ func (f Filter) keepsRecord(r *Record, codexIdentity bool, subagent, parentAgent
 			return false
 		}
 	}
-	if f.Provider != "" && r.Provider != f.Provider {
+	if f.RoutePath != "" && r.RequestPath() != f.RoutePath || f.Provider != "" && !r.matchesProvider(f.Provider) {
 		return false
 	}
 	if f.Purpose != "" && PurposeOf(r.Kind) != f.Purpose {
@@ -417,7 +440,7 @@ func logRecord(c sessions.Call) Record {
 	r := Record{Time: c.Time, Agent: c.Agent, Provider: UnknownProvider, Model: c.Model, Served: c.Model, Requested: c.Requested,
 		Input: c.Input, Output: c.Output, CacheRead: c.CacheRead, CacheWrite: c.CacheWrite, CacheWrite1h: c.CacheWrite1h, Reasoning: c.Reasoning, Effort: c.Effort,
 		Millis: c.Millis, TTFT: c.TTFT, Session: c.Session, RequestID: c.RequestID, MessageID: c.Msg, Error: c.ErrorText, ErrType: c.Error, Subagent: sessions.SubagentOf(c.File), ParentAgent: sessions.SubagentParent(c.File),
-		Credits: c.Credits}
+		Credits: c.Credits, CreditCharged: c.Credits}
 	if c.Agent == "codex" {
 		r.ResponseID = c.ResponseID
 		r.Compaction = codexCompactionOf(c)
@@ -497,7 +520,29 @@ func ledgerMatched(since, until time.Time, f Filter, recs []Record, logs []sessi
 	rows = make([]Row, 0, len(recs)+len(logs))
 	agents, providers = []string{}, []string{}
 	identities := newSessionResolver(logs)
-	add := func(r Record, pr *catalog.Price, source, actor string) {
+	readGateway := func(fn func(int, Row)) {
+		for i, r := range recs {
+			if r.Via != "" && !r.Time.Before(since) && !after(until, r.Time) {
+				fn(i, Row{Record: r, Source: r.Source})
+			}
+		}
+	}
+	readOther := func(want func(string, string, string) bool, fn func(int, Row)) {
+		for i, c := range others {
+			if want(c.Computer, c.ResponseID, c.ForwardID) && !c.Time.Before(since) && !after(until, c.Time) {
+				fn(i, Row{Record: c.Record, Source: c.Source})
+			}
+		}
+	}
+	var forward map[int]int
+	skipped := map[int]bool{}
+	if len(others) > 0 && slices.ContainsFunc(recs, func(r Record) bool { return r.Via != "" }) {
+		forward = forwardedPairs(readGateway, readOther, sharedNames())
+		for _, i := range forward {
+			skipped[i] = true
+		}
+	}
+	add := func(r Record, pr *catalog.Price, source, actor string, alt *Row) {
 		if a := ReportedAs(r.Agent); !slices.Contains(agents, a) {
 			agents = append(agents, a)
 		}
@@ -508,12 +553,16 @@ func ledgerMatched(since, until time.Time, f Filter, recs []Record, logs []sessi
 		if source == "" {
 			sent = provider.SentNameIn(wires, r.Provider, r.Model, r.Effort)
 		}
-		row := codexIdentityRow(Row{Record: r, Swapped: r.Served != "" && Swapped(sent, r.Served) && !ListedAs(r.Provider, r.Model, r.Served), Routed: GroupRouted(sent, r.Served), Source: source}, actor, codexIdentities)
+		row := codexIdentityRow(Row{Record: r, Swapped: r.Served != "" && Swapped(sent, r.Served) && !ListedAs(r.Provider, r.Model, r.Served), Routed: GroupRouted(sent, r.Served), Source: source, forwarded: alt}, actor, codexIdentities)
 		if !f.keepsRow(&row) {
 			return
 		}
-		if pr != nil && r.Input+r.Output > 0 {
-			row.Cost, row.Priced = r.CostAt(*pr), true
+		if r.Input+r.Output+r.CacheRead+r.CacheWrite > 0 {
+			if r.OwnCost != nil {
+				row.Cost, row.Priced = *r.OwnCost, true
+			} else if pr != nil {
+				row.Cost, row.Priced = r.CostAt(*pr), true
+			}
 		}
 		row.Agent, row.Client = reportedAs(r.Agent)
 		if !r.IsRejected() {
@@ -535,7 +584,13 @@ func ledgerMatched(since, until time.Time, f Filter, recs []Record, logs []sessi
 			}
 			r.Compaction = compactions[call]
 		}
-		add(r, priceOf(r), r.Source, actor)
+		var alt *Row
+		if id, ok := forward[i]; ok {
+			copy := others[id]
+			copy.Record.renameBy(renamed)
+			alt = &Row{Record: copy.Record, Source: copy.Source}
+		}
+		add(r, priceOf(r), r.Source, actor, alt)
 	}
 	for i, c := range logs {
 		if (!since.IsZero() && c.Time.Before(since)) || after(until, c.Time) || matched[i] {
@@ -554,15 +609,18 @@ func ledgerMatched(since, until time.Time, f Filter, recs []Record, logs []sessi
 		r.SessionAccount = identities.resolve(c)
 		r.SessionOfficialLogin = identities.officialLogin(c, r.SessionAccount)
 		r.SessionProvider = c.Upstream
-		add(r, priceOf(r), "log", actor)
+		add(r, priceOf(r), "log", actor, nil)
 	}
-	for _, c := range others {
+	for i, c := range others {
+		if skipped[i] {
+			continue
+		}
 		r := c.Record
 		if !since.IsZero() && r.Time.Before(since) || after(until, r.Time) {
 			continue
 		}
 		r.renameBy(renamed)
-		add(r, priceOf(r), c.Source, "")
+		add(r, priceOf(r), c.Source, "", nil)
 	}
 	// the two logs, by when each call began
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Time.After(rows[j].Time) })
@@ -1209,13 +1267,13 @@ const NoCallerKey = "none"
 func (f Filter) Without(d string) Filter {
 	switch d {
 	case "provider":
-		f.Provider = ""
+		f.Provider, f.RoutePath = "", ""
 	case "agent":
 		f.Agent = ""
 	case "model", "modelAt":
 		f.Model, f.ModelKey, f.ModelProvider, f.RouteModel, f.modelCatalog = "", "", "", "", nil
 		if d == "modelAt" {
-			f.Provider = ""
+			f.Provider, f.RoutePath = "", ""
 		}
 	case "callerKey":
 		f.CallerKey = ""

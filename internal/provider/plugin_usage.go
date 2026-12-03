@@ -359,6 +359,13 @@ func quotaOfPlugin(q SubscriptionQuota, u plugin.Usage) SubscriptionQuota {
 		if t, err := time.Parse(time.RFC3339, x.ResetsAt); err == nil {
 			w.ResetsAt = &t
 		}
+		for _, batch := range x.CreditBatches {
+			b := CreditBatch{ID: batch.ID, Label: batch.Label, Left: batch.Left, Permanent: batch.Permanent, Estimated: batch.Estimated}
+			if t, err := time.Parse(time.RFC3339, batch.ExpiresAt); err == nil {
+				b.ExpiresAt = &t
+			}
+			w.CreditBatches = append(w.CreditBatches, b)
+		}
 		if t, err := time.Parse(time.RFC3339, x.RunsOutAt); err == nil {
 			w.RunsOutAt, w.RunsOut = &t, x.RunsOut
 		}

@@ -333,10 +333,11 @@ func (b *blockPricer) priceBlock(packed *rowChunk) (*rowChunk, *[]packedRow) {
 	// make: the agent, the client and the provider are all a shape's
 	c.Shapes, c.shapeIDs = slices.Clip(c.Shapes), nil
 	type ids struct {
-		id      uint32 // the provider's string, or the row's shape
-		flags   uint16
-		price   *catalog.Price
-		windows []provider.RateWindow
+		id       uint32 // the provider's string, or the row's shape
+		provider uint32
+		flags    uint16
+		price    *catalog.Price
+		windows  []provider.RateWindow
 	}
 	names := map[[11]uint32]ids{}
 	agents := map[uint32][2]uint32{}
@@ -381,7 +382,7 @@ func (b *blockPricer) priceBlock(packed *rowChunk) (*rowChunk, *[]packedRow) {
 			named, ok := names[k]
 			if !ok {
 				a := b.as(c.Strings[k[5]], c.Strings[k[1]], c.Strings[k[2]], c.Strings[k[3]], c.Strings[k[9]], c.Strings[k[10]], tier)
-				named = ids{k[4], a.flags, a.price, a.windows}
+				named = ids{k[4], k[4], a.flags, a.price, a.windows}
 				names[k] = named
 			}
 			agent, ok := agents[t[0]]
@@ -391,22 +392,24 @@ func (b *blockPricer) priceBlock(packed *rowChunk) (*rowChunk, *[]packedRow) {
 				agents[t[0]] = agent
 			}
 			t[0], t[1], t[rowClient] = agent[0], named.id, agent[1]
-			got = ids{c.shape(t), named.flags, named.price, named.windows}
+			got = ids{c.shape(t), named.provider, named.flags, named.price, named.windows}
 			shapes[sk] = got
 		}
 		p.Shape = got.id
 		p.Flags = p.Flags&^(1|2|32) | got.flags
 		if p.Flags&rowOwnCost != 0 {
 			// a reported call that said what it cost costs that (#1874)
-			if p.Tokens[0]+p.Tokens[1] > 0 {
+			if p.Tokens[0]+p.Tokens[1]+p.Tokens[2]+p.Tokens[3] > 0 {
 				p.Flags |= 1
 			}
 			continue
 		}
 		p.Cost = 0
-		if got.price != nil && p.Tokens[0]+p.Tokens[1] > 0 {
+		if got.price != nil && p.Tokens[0]+p.Tokens[1]+p.Tokens[2]+p.Tokens[3] > 0 {
 			p.Flags |= 1
-			p.Cost = atWindow(got.price, got.windows, p.Time()).In(p.Time()).CostSplit(int(p.Tokens[0]), int(p.Tokens[1]), int(p.Tokens[2]), int(p.Tokens[3]), int(p.Tokens[5]))
+			at := p.Time()
+			unknown := p.Flags&rowCacheUnknown != 0 || p.Tokens[2]+p.Tokens[3] == 0 && CountsNoCache(c.Strings[got.provider])
+			p.Cost = pricedTokens(*atWindow(got.price, got.windows, at), at, unknown, int(p.Tokens[0]), int(p.Tokens[1]), int(p.Tokens[2]), int(p.Tokens[3]), int(p.Tokens[5]))
 		}
 	}
 	return &c, pooled

@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/filelock"
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/lastgood"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
@@ -64,21 +66,9 @@ type computerFile struct {
 // kept in usage-computer.json, which no backup or sync carries.
 func Computer() (id, name string) {
 	p := filepath.Join(dir(), "usage-computer.json")
-	var c computerFile
-	if b, err := os.ReadFile(p); err == nil {
-		json.Unmarshal(b, &c)
-	}
+	c := readComputerFile(p)
 	if !validID(c.ID) {
-		b := make([]byte, 8)
-		rand.Read(b)
-		c.ID = hex.EncodeToString(b)
-		os.MkdirAll(dir(), 0o755)
-		// a file that doesn't parse held this computer's id, the one its
-		// synced days are under: it is kept aside before a new id goes
-		// over it, and not written over when it can't be
-		if j, err := json.Marshal(c); err == nil && lastgood.KeepUnparsed(p, lastgood.Into[computerFile]) == nil {
-			edit.WriteAtomic(p, j)
-		}
+		c = createComputerFile(p)
 	}
 	name = c.Name
 	if name == "" {
@@ -89,6 +79,33 @@ func Computer() (id, name string) {
 		name = c.ID
 	}
 	return c.ID, name
+}
+
+func readComputerFile(path string) computerFile {
+	c, _ := filememo.Read("usage computer", path, func(b []byte) (computerFile, error) {
+		var c computerFile
+		err := json.Unmarshal(b, &c)
+		return c, err
+	})
+	return c
+}
+
+func createComputerFile(path string) computerFile {
+	unlock, held := filelock.Lock(path+".lock", time.Second)
+	defer unlock()
+	c := readComputerFile(path)
+	if validID(c.ID) || !held {
+		return c
+	}
+	b := make([]byte, 8)
+	rand.Read(b)
+	c.ID = hex.EncodeToString(b)
+	// Preserve a malformed file before replacing the ID the sync used.
+	j, err := json.Marshal(c)
+	if err == nil && lastgood.KeepUnparsed(path, lastgood.Into[computerFile]) == nil && edit.WriteAtomic(path, j) == nil {
+		return c
+	}
+	return computerFile{}
 }
 
 func validID(id string) bool {

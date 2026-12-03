@@ -251,9 +251,9 @@ func (s *usageSniffer) parse(b []byte) {
 			s.saw(v.Response.Model)
 			s.saw(v.Model)
 			if v.Response.Usage != nil {
-				s.u.add(v.Response.Usage.usage())
+				s.u.add(v.Response.Usage.streamed())
 			} else if v.Usage != nil {
-				s.u.add(v.Usage.usage())
+				s.u.add(v.Usage.streamed())
 			}
 		}
 	default:

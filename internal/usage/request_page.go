@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -287,7 +288,8 @@ type rowChunk struct {
 	Count  int
 	Latest time.Time
 	// Computer is the other computer whose day this is (#542), by id
-	Computer string
+	Computer  string
+	forwarded bool
 	// serial names the chunk as made, for the cells a page keeps of it
 	// (chunkSerial)
 	serial uint64
@@ -303,19 +305,30 @@ type rowChunk struct {
 // rowMsg is the Text of a row's Claude message id, after rowText's, and
 // rowError its error's
 const (
-	rowMsg   = 38
-	rowError = 9
+	rowMsg       = 38
+	rowError     = 9
+	rowRequestID = 11
 	// rowClient is the Text of the client's own name, when the user counts
 	// it as another agent (Row.Client, #1958)
 	rowClient = 33
 	// rowTexts is how many strings a row has: rowText's and the message id
-	rowTexts = 39
+	rowRoutePath        = 39
+	rowCreditSource     = 40
+	rowForwardID        = 41
+	rowViaComputer      = 42
+	rowCreditMultiplier = 43
+	rowTexts            = 44
 )
 
 // rowVaried are the strings that differ call by call: the error, the
 // request and response ids, the archive and the message id. A row keeps
 // them itself; every other string is the same for most of a chunk's rows.
-var rowVaried = [...]int{rowError, 11, 22, 25, rowMsg}
+var rowVaried = [...]int{rowError, rowRequestID, 22, rowResponseID, rowMsg}
+
+// A serving gateway's forwarding ID is usually its own route ID. Share
+// this marker across the shape instead of giving each serving row a shape
+// of its own or growing every packed row.
+const forwardOwnRoute = "@"
 
 // rowVariedAt is each Text slot's place in Varied, or -1
 var rowVariedAt = func() (at [rowTexts]int8) {
@@ -396,6 +409,17 @@ func (c *rowChunk) add(r Row, msg string, order int64, failed bool) {
 	p := packedRow{Tokens: [6]int32{tokensOf(int64(r.Input)), tokensOf(int64(r.Output)), tokensOf(int64(r.CacheRead)), tokensOf(int64(r.CacheWrite)), tokensOf(int64(r.Reasoning)), tokensOf(int64(r.CacheWrite1h))}, Millis: msOf(r.Millis), TTFT: msOf(r.TTFT), FirstText: msOf(r.FirstText), FirstReasoning: msOf(r.FirstReasoning), Sent: msOf(r.Sent), Flow: msOf(r.Flow), Own: msOf(r.Own), Masking: int32(min(r.Masking, math.MaxInt32)), Retried: msOf(r.Retried), Queued: msOf(r.Queued), Order: order, RouteID: r.RouteID, Cost: r.Cost, Status: smallOf(r.Status), Tries: tinyOf(r.Tries), ImageFiles: smallOf(r.ImageFiles), UpBytes: bytesOf(r.UpBytes), DownBytes: bytesOf(r.DownBytes), FilesSaved: bytesOf(r.ImageFilesSaved)}
 	p.setTime(r.Time)
 	var t [rowTexts]uint32
+	r.normalizeCredit()
+	c.forwarded = c.forwarded || r.Via != ""
+	t[rowRoutePath], t[rowCreditSource] = intern(r.RoutePath), intern(r.CreditMultiplierSource)
+	forwardID := r.ForwardID
+	if r.Via != "" && forwardID != "" && forwardID == strconv.FormatInt(r.RouteID, 10) {
+		forwardID = forwardOwnRoute
+	}
+	t[rowForwardID], t[rowViaComputer] = intern(forwardID), intern(r.ViaComputer)
+	if r.CreditMultiplier > 0 {
+		t[rowCreditMultiplier] = intern(strconv.FormatFloat(r.CreditMultiplier, 'g', -1, 64))
+	}
 	for i, s := range rowText(&r) {
 		t[i] = intern(*s)
 	}
@@ -465,6 +489,14 @@ func (c *rowChunk) add(r Row, msg string, order int64, failed bool) {
 	c.Bytes += int64(unsafe.Sizeof(packedRow{}))
 }
 
+func (r *Row) cloneStrings() {
+	for _, s := range rowText(r) {
+		*s = strings.Clone(*s)
+	}
+	r.RoutePath, r.CreditMultiplierSource = strings.Clone(r.RoutePath), strings.Clone(r.CreditMultiplierSource)
+	r.ForwardID, r.ViaComputer = strings.Clone(r.ForwardID), strings.Clone(r.ViaComputer)
+}
+
 // bytesOf is n in a packed row's 32 bits, held at an int32's ends.
 func bytesOf(n int) int32 {
 	return int32(max(min(n, math.MaxInt32), math.MinInt32))
@@ -504,6 +536,15 @@ func (c *rowChunk) row(i int) Row {
 		}
 	}
 	t := c.texts(p)
+	r.normalizeCredit()
+	r.RoutePath, r.CreditMultiplierSource = c.Strings[c.text(p, rowRoutePath)], c.Strings[c.text(p, rowCreditSource)]
+	r.ForwardID, r.ViaComputer = c.Strings[c.text(p, rowForwardID)], c.Strings[c.text(p, rowViaComputer)]
+	if r.ForwardID == forwardOwnRoute {
+		r.ForwardID = strconv.FormatInt(r.RouteID, 10)
+	}
+	if id := c.text(p, rowCreditMultiplier); id != 0 {
+		r.CreditMultiplier, _ = strconv.ParseFloat(c.Strings[id], 64)
+	}
 	for i, s := range rowText(&r) {
 		*s = c.Strings[t[i]]
 	}
@@ -883,6 +924,8 @@ func liveListKey(id string) string {
 	return statKey(p)
 }
 
+var recordHashBuffers = sync.Pool{New: func() any { return new([32 * 1024]byte) }}
+
 func recordHash(path string, n int64) string {
 	f, e := os.Open(path)
 	if e != nil {
@@ -890,7 +933,9 @@ func recordHash(path string, n int64) string {
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, e = io.CopyN(h, f, n); e != nil {
+	buf := recordHashBuffers.Get().(*[32 * 1024]byte)
+	defer recordHashBuffers.Put(buf)
+	if read, err := io.CopyBuffer(h, io.LimitReader(f, n), buf[:]); err != nil || read != n {
 		return ""
 	}
 	return fmt.Sprintf("%x", h.Sum(nil))
@@ -2529,6 +2574,7 @@ func ownStrings(v reflect.Value) {
 // history's were held while its rows were visited (#2278).
 type pairedRows struct {
 	all           []*rowChunk
+	forwarded     map[rowRef]*forwardedRow
 	skip, matched refSet
 	since, until  time.Time
 }
@@ -2564,7 +2610,8 @@ func pairRowsIn(since, until time.Time, gateways, chunks, others []*rowChunk, id
 		gateway.Chunk.setCodexCompaction(gateway.Index, compactions[local])
 	}
 	all := append(append(slices.Clone(gateways), chunks...), others...)
-	return &pairedRows{all: all, skip: skip, matched: matched, since: since, until: until}
+	forwarded := pairForwardedChunks(gateways, others, since, until, &skip)
+	return &pairedRows{all: all, skip: skip, matched: matched, since: since, until: until, forwarded: forwarded}
 }
 
 // visitActors is visit of the rows of the chunks a Codex thread is known
@@ -2599,6 +2646,9 @@ func (ps *pairedRows) visitChunk(rows *chunkRows, c *rowChunk, r *Row, fn func(t
 			continue
 		}
 		*r = open.row(i)
+		if alt := ps.forwarded[ref]; alt != nil {
+			r.forwarded = &alt.row
+		}
 		fn(timedOf(ref, pr), r)
 	}
 }
@@ -2654,7 +2704,7 @@ func buildRequestBlocksIn(p Period, f Filter, offset, limit int, now time.Time, 
 	var ps *pairedRows
 	var parts, newestParts []*chunkPart
 	split := false
-	if cache != nil {
+	if cache != nil && !mayPairForwarded(gateways, others) {
 		parts, ps, newestParts, split = pageSplit(p, f, now, take, pass, gateways, chunks, others, identities, cache)
 	}
 	if !split {
@@ -3150,9 +3200,12 @@ func sessionRowPricer(cfg settings.Settings) func(Record, string) Row {
 			}
 			row.Swapped = s
 		}
-		if pr := price(r); pr != nil && r.Input+r.Output > 0 {
-			row.Priced = true
-			row.Cost = r.CostAt(*pr)
+		if r.Input+r.Output+r.CacheRead+r.CacheWrite > 0 {
+			if r.OwnCost != nil {
+				row.Cost, row.Priced = *r.OwnCost, true
+			} else if pr := price(r); pr != nil {
+				row.Cost, row.Priced = r.CostAt(*pr), true
+			}
 		}
 		row.Agent, row.Client = reportedAs(r.Agent)
 		return row

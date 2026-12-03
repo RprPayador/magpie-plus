@@ -71,9 +71,12 @@ type Record struct {
 	Wire string `json:"wire,omitempty"`
 	// Upstream: the provider an aggregator (OpenRouter …) said answered
 	// behind it — DeepInfra, Novita — when its reply named one
-	Upstream string `json:"upstream,omitempty"`
-	Input    int    `json:"in"`
-	Output   int    `json:"out"`
+	Upstream    string `json:"upstream,omitempty"`
+	RoutePath   string `json:"routePath,omitempty"`
+	ForwardID   string `json:"forwardId,omitempty"`
+	ViaComputer string `json:"viaComputer,omitempty"`
+	Input       int    `json:"in"`
+	Output      int    `json:"out"`
 	// CacheRead is the prompt tokens read from the vendor's cache, and
 	// CacheWrite those written to it (Anthropic's cache creation,
 	// cache_creation_input_tokens); neither is in Input. Both are written
@@ -272,7 +275,10 @@ type Record struct {
 	OwnCost *float64 `json:"cost,omitempty"`
 	// Credits is what the vendor said the call cost in its plan's own
 	// credits (WorkBuddy's usage.credit, #2512), nil when it said none
-	Credits *float64 `json:"credits,omitempty"`
+	Credits                *float64 `json:"credits,omitempty"`
+	CreditCharged          *float64 `json:"creditCharged,omitempty"`
+	CreditMultiplier       float64  `json:"creditMultiplier,omitempty"`
+	CreditMultiplierSource string   `json:"creditMultiplierSource,omitempty"`
 	// Watched is a row of a request an Observer watched (observe.go): it
 	// has the request's attempts already, so it can pass the row over.
 	// Never persisted.
@@ -335,6 +341,7 @@ var loads int
 // Append writes one record. Errors are swallowed: accounting must never
 // break a call.
 func Append(r Record) {
+	r.normalizeCredit()
 	if r.Time.IsZero() {
 		r.Time = Clock()
 	}
@@ -618,7 +625,36 @@ func (r Record) CostAt(p catalog.Price) float64 {
 	if r.OwnCost != nil {
 		return *r.OwnCost // a reported call's own cost (#1874)
 	}
-	return p.In(r.Time).CostSplit(r.Input, r.Output, r.CacheRead, r.CacheWrite, r.CacheWrite1h)
+	return pricedTokens(p, r.Time, r.cacheNotCounted(), r.Input, r.Output, r.CacheRead, r.CacheWrite, r.CacheWrite1h)
+}
+
+// pricedTokens uses a conservative reusable-prefix estimate when a vendor
+// hides its cache split. Keep the first 1K at input price and approach a
+// 95% hit rate gradually as the reusable prefix grows. The estimate only
+// changes the cost and preserves the tier's whole prompt.
+func pricedTokens(p catalog.Price, at time.Time, unknown bool, in, out, read, write, write1h int) float64 {
+	p = p.In(at)
+	if unknown && read == 0 && write == 0 {
+		tier := p.At(in)
+		if tier.CacheRead > 0 && tier.CacheRead < tier.Input {
+			reusable := float64(max(0, in-1024))
+			read = int(.95 * reusable * (reusable / (reusable + 4096)))
+			in -= read
+		}
+	}
+	return p.CostSplit(in, out, read, write, write1h)
+}
+
+func (r Record) creditCharge() *float64 {
+	if r.CreditCharged != nil {
+		return r.CreditCharged
+	}
+	return r.Credits
+}
+
+func (r *Record) normalizeCredit() {
+	r.Credits = r.creditCharge()
+	r.CreditCharged = r.Credits
 }
 
 // Totals is a sum of calls.
@@ -1039,7 +1075,11 @@ func (t *Totals) addFrom(row Row, price *catalog.Price) {
 			t.Rates = t.Rates.withSpeed(n, w)
 		}
 	}
-	if r.Input+r.Output == 0 {
+	if r.Input+r.Output+r.CacheRead+r.CacheWrite == 0 {
+		return
+	}
+	if r.OwnCost != nil {
+		t.Cost += *r.OwnCost
 		return
 	}
 	if price == nil {
@@ -1059,8 +1099,8 @@ const LoopErrType = "reply_loop"
 // request of its own.
 func (t *Totals) count(r Record) {
 	// a try handed on is billed its credits too, though it is no request
-	if r.Credits != nil {
-		t.Credits += *r.Credits
+	if charged := r.creditCharge(); charged != nil {
+		t.Credits += *charged
 		t.Credited++
 	}
 	if r.HandedOn {
@@ -1204,11 +1244,12 @@ type Summary struct {
 	Period Period    `json:"period"`
 	Since  time.Time `json:"since"`
 	Totals
-	Bucket       string  `json:"bucket"` // hour | day | week
-	Series       []Point `json:"series"`
-	Agents       []Group `json:"agents"`
-	Models       []Group `json:"models"`
-	ProviderKeys []Group `json:"providerKeys"`
+	DailyCreditSpend []DailyCreditSpend `json:"dailyCreditSpend,omitempty"`
+	Bucket           string             `json:"bucket"` // hour | day | week
+	Series           []Point            `json:"series"`
+	Agents           []Group            `json:"agents"`
+	Models           []Group            `json:"models"`
+	ProviderKeys     []Group            `json:"providerKeys"`
 	// Accounts are the subscription accounts' calls, by provider and the
 	// account that answered (#557)
 	Accounts   []Group `json:"accounts"`

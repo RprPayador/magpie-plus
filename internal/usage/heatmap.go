@@ -348,7 +348,7 @@ var heatBeforeOpening func(*rowChunk)
 // days pairs them.
 func heatSplit(since, now time.Time, gateways, chunks, others []*rowChunk, f Filter, identities map[string]sessions.CodexIdentity, cache *partCache) *Heatmap {
 	cut := time.Date(now.Year(), now.Month(), now.Day()-heatRecent, 0, 0, 0, 0, now.Location())
-	if cache == nil || !cut.After(since) {
+	if cache == nil || !cut.After(since) || mayPairForwarded(gateways, others) {
 		return heatmapFrom(since, now, pairRows(heatmapPeriod, now, gateways, chunks, others, identities).heatDaysOf(since, now, f, cache, identities, nil))
 	}
 	sets := [3][]*rowChunk{gateways, chunks, others}

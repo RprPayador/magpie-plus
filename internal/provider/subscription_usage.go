@@ -27,12 +27,13 @@ import (
 
 // QuotaWindow is one rolling allowance reported by a subscription provider.
 type QuotaWindow struct {
-	Unlimited bool       `json:"unlimited,omitempty"`
-	Name      string     `json:"name"`
-	Used      float64    `json:"used"`
-	ResetsAt  *time.Time `json:"resetsAt,omitempty"`
-	ResetSecs int64      `json:"resetSecs,omitempty"`
-	Display   string     `json:"display,omitempty"`
+	CreditBatches []CreditBatch `json:"creditBatches,omitempty"`
+	Unlimited     bool          `json:"unlimited,omitempty"`
+	Name          string        `json:"name"`
+	Used          float64       `json:"used"`
+	ResetsAt      *time.Time    `json:"resetsAt,omitempty"`
+	ResetSecs     int64         `json:"resetSecs,omitempty"`
+	Display       string        `json:"display,omitempty"`
 	// Text is set on a window that is its Display alone, with no share
 	// to tell: a plugin's row of what an account holds or has done
 	// (AutoClaw's 积分余额 and 每日签到, Cursor's on-demand spend, ZCode's
@@ -200,14 +201,16 @@ type QuotaWindow struct {
 // SubscriptionQuota is provider-reported allowance usage. This is separate
 // from Dial's local token log: vendors expose percentages, not token totals.
 type SubscriptionQuota struct {
-	Provider  string        `json:"provider"`
-	Name      string        `json:"name"`
-	Icon      string        `json:"icon"`
-	Plan      string        `json:"plan,omitempty"`
-	AccessSKU string        `json:"accessSku,omitempty"`
-	User      string        `json:"user,omitempty"` // the account, so two of one vendor tell apart
-	Windows   []QuotaWindow `json:"windows"`
-	Balance   string        `json:"balance,omitempty"` // what is left on an API key, instead of windows
+	CreditValue    *CreditValue    `json:"creditValue,omitempty"`
+	CreditExchange *CreditExchange `json:"creditExchange,omitempty"`
+	Provider       string          `json:"provider"`
+	Name           string          `json:"name"`
+	Icon           string          `json:"icon"`
+	Plan           string          `json:"plan,omitempty"`
+	AccessSKU      string          `json:"accessSku,omitempty"`
+	User           string          `json:"user,omitempty"` // the account, so two of one vendor tell apart
+	Windows        []QuotaWindow   `json:"windows"`
+	Balance        string          `json:"balance,omitempty"` // what is left on an API key, instead of windows
 	// BalanceParts are the Balance's amounts each apart, when the balance
 	// field the user wrote has several or a percent (cardParts)
 	BalanceParts []BalancePart `json:"balanceParts,omitempty"`

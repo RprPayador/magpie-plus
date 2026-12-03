@@ -32,10 +32,26 @@ type sessionResolver struct {
 
 func newSessionResolver(logs []sessions.Call) *sessionResolver {
 	r := &sessionResolver{}
-	if len(logs) == 0 {
+	var codex, desktop bool
+	for _, c := range logs {
+		switch c.Agent {
+		case "": // the Requests index builds its resolver before reading any files
+			codex, desktop = true, true
+		case "codex":
+			codex = codex || c.AccountID != "" && c.UserID != ""
+		case "claude", "claude-desktop":
+			desktop = true
+		}
+		if codex && desktop {
+			break
+		}
+	}
+	if codex || desktop {
+		r.identities = provider.SessionIdentities(sessions.CodexDir())
+	}
+	if !desktop {
 		return r
 	}
-	r.identities = provider.SessionIdentities(sessions.CodexDir())
 	r.desktop = map[string]desktopSessionIdentity{}
 	r.bySession = map[string][]desktopSessionIdentity{}
 	r.emails = map[string]string{}

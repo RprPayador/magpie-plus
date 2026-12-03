@@ -375,6 +375,27 @@ func visitBlocks(blocks []*rowChunk, since time.Time, fn func(Record)) {
 	}
 }
 
+// visitMatching checks the packed fields before materializing a record.
+// A match owns the strings it takes out of the borrowed block.
+func (s *logSnapshot) visitMatching(since time.Time, pick func(*rowChunk, *packedRow) bool, fn func(Record)) {
+	rows := lentRows()
+	defer rows.release()
+	for _, packed := range s.blocks {
+		if !since.IsZero() && packed.Latest.Before(since) {
+			continue
+		}
+		c := rows.of(packed)
+		for i := range c.Rows {
+			p := &c.Rows[i]
+			if !p.Time().Before(since) && pick(c, p) {
+				r := c.row(i)
+				r.cloneStrings()
+				fn(r.Record)
+			}
+		}
+	}
+}
+
 // rowSession and rowNativeSession are the Text slots of a row's session
 // and its agent's own conversation id (rowText)
 const (
@@ -432,9 +453,7 @@ func (s *logSnapshot) visitSessions(since time.Time, sessions []string, fn func(
 			if named && !slices.Contains(sessions, r.Session) && !slices.Contains(sessions, r.NativeSession) {
 				continue
 			}
-			for _, str := range rowText(&r) {
-				*str = strings.Clone(*str)
-			}
+			r.cloneStrings()
 			fn(r.Record)
 		}
 	}

@@ -245,7 +245,10 @@ type RouteUsage struct {
 	// Credits is what the reply said the request cost in its plan's
 	// credits (WorkBuddy's usage.credit, #2512), the Routing page's as
 	// the Usage page's; nil when it said none (jiabubu on Discord)
-	Credits *float64 `json:"credits,omitempty"`
+	Credits                *float64 `json:"credits,omitempty"`
+	CreditMultiplier       float64  `json:"creditMultiplier,omitempty"`
+	CreditMultiplierSource string   `json:"creditMultiplierSource,omitempty"`
+	Upstream               string   `json:"upstream,omitempty"`
 	// Tier and TierServed: the service tier the try went out at and the
 	// one its reply said it ran at, as the ledger's row has them
 	// (usage.Record.TierSent, TierServed): a Fast or Ultrafast call costs
@@ -260,7 +263,8 @@ type RouteUsage struct {
 func (u RouteUsage) PricingRecord(at time.Time) usage.Record {
 	return usage.Record{Time: at, Provider: u.Provider, ProviderKeyID: u.ProviderKeyID, Model: u.Model, Input: u.Input,
 		Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Reasoning: u.Reasoning,
-		TierSent: u.Tier, TierServed: u.TierServed}
+		TierSent: u.Tier, TierServed: u.TierServed, CacheUnknown: u.CacheUnknown, Credits: u.Credits, CreditCharged: u.Credits,
+		CreditMultiplier: u.CreditMultiplier, CreditMultiplierSource: u.CreditMultiplierSource, Upstream: u.Upstream}
 }
 
 // GroupRef is the routing group a request asked for.
@@ -1269,10 +1273,11 @@ func routeUsage(id, model, keyID string, u Usage, tier, served string) []RouteUs
 		out = append(out, RouteUsage{Provider: id, ProviderKeyID: keyID, Model: model, Input: d.Input, Output: d.Output,
 			CacheRead: d.CacheRead, CacheWrite: d.CacheWrite, Reasoning: d.Reasoning, Tier: tier, TierServed: served})
 	}
-	if u.Input+u.Output == 0 {
+	if u.Input+u.Output+u.CacheRead+u.CacheWrite == 0 && u.Credits == nil {
 		return out
 	}
 	return append(out, RouteUsage{Provider: id, ProviderKeyID: keyID, Model: model, Input: u.Input, Output: u.Output,
 		CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Reasoning: u.Reasoning,
-		CacheUnknown: u.cacheNotCounted(), Credits: u.Credits, Tier: tier, TierServed: served})
+		CacheUnknown: u.cacheNotCounted(), Credits: u.Credits, Tier: tier, TierServed: served,
+		CreditMultiplier: u.CreditMultiplier, CreditMultiplierSource: u.CreditMultiplierSource, Upstream: u.Upstream})
 }

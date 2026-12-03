@@ -258,6 +258,13 @@ chart legends and model filters treat both routing-group ids as one (the
 filter's model is made the kept `group/auto-…` once, in `usageapi.FilterOf`,
 so only an `auto/…` record reads the providers), and
 `usageapi.LedgerPage` displays the public spelling for both `model` and `req`.
+The Requests `provider` pick matches the supplier in direct, Auto and remote
+paths. `routePath` matches the whole recorded path exactly. Overview,
+Requests and credit calibration use the same token-pricing function. For a
+reply with no cache counts, it estimates the reusable prefix from prompt
+length without adding tokens or including the estimate in measured cache
+hit rates.
+
 This does not apply user usage aliases to Requests. A clear made under either
 group id covers both spellings. Model lists continue to use the catalog ids.
 Verification: `TestUsageAliasCountsTwoIdsAsOne`,

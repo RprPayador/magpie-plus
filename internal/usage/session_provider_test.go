@@ -60,7 +60,12 @@ func TestDesktopSessionAccountMetadata(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
 	root := sessions.DesktopDataDirs()[0]
-	root3p := sessions.DesktopDataDirs()[1]
+	dirs := sessions.DesktopDataDirs()
+	i := slices.IndexFunc(dirs, func(dir string) bool { return filepath.Base(dir) == "Claude-3p" })
+	if i < 0 {
+		t.Fatalf("no third-party Desktop root in %v", dirs)
+	}
+	root3p := dirs[i]
 	account, org := "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
 	write := func(path, text string) {
 		t.Helper()

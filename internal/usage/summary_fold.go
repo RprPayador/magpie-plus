@@ -4,6 +4,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
@@ -21,17 +22,18 @@ import (
 
 // summaryRun is what one summary reads its calls by.
 type summaryRun struct {
-	now            time.Time
-	renamed        provider.Renames
-	alias          func(string) string
-	cleared        *clearSet
-	from, until    time.Time
-	since          time.Time
-	bucket         string
-	series         []Point // the empty timeline
-	period         Period
-	historicalKeys map[string]bool
-	priceOf        func(Record) *catalog.Price
+	now             time.Time
+	renamed         provider.Renames
+	alias           func(string) string
+	cleared         *clearSet
+	from, until     time.Time
+	since           time.Time
+	bucket          string
+	series          []Point // the empty timeline
+	period          Period
+	historicalKeys  map[string]bool
+	priceOf         func(Record) *catalog.Price
+	creditSuppliers creditSupplierIndex
 }
 
 func newSummaryRun(p Period, now, first time.Time, historicalKeys map[string]bool) *summaryRun {
@@ -55,6 +57,7 @@ func newSummaryRun(p Period, now, first time.Time, historicalKeys map[string]boo
 	u.since, u.bucket, u.series = timeline(p, now, first)
 	u.period = p.shown()
 	u.priceOf = Pricer()
+	u.creditSuppliers = creditSuppliers()
 	return u
 }
 
@@ -195,9 +198,9 @@ func (g *groupSet) freeze() {
 
 // summaryCounts is the second pass's sums.
 type summaryCounts struct {
-	totals                                               Totals
-	series                                               []Point
-	agents, models, keys, accounts, callerKeys, sessions groupSet
+	totals                                                           Totals
+	series                                                           []Point
+	agents, models, keys, accounts, callerKeys, sessions, creditDays groupSet
 	// rates are the Rates these counts made themselves and nothing else
 	// holds, which a row is counted into in place: a Rates is otherwise
 	// never changed, only replaced by a copy one bin longer, and a month
@@ -212,7 +215,7 @@ func (u *summaryRun) newCounts() summaryCounts {
 }
 
 func (c *summaryCounts) sets() []*groupSet {
-	return []*groupSet{&c.agents, &c.models, &c.keys, &c.accounts, &c.callerKeys, &c.sessions}
+	return []*groupSet{&c.agents, &c.models, &c.keys, &c.accounts, &c.callerKeys, &c.sessions, &c.creditDays}
 }
 
 // carried is a copy of c to count on in, which leaves c as it is: c's
@@ -281,6 +284,14 @@ func (c *summaryCounts) add(u *summaryRun, k *summaryKeying, r Record) {
 	}
 	pr := u.priceOf(r)
 	c.count(&c.totals, r, pr)
+	if charge := r.creditCharge(); charge != nil && positive(*charge) {
+		if id := u.creditSuppliers.supplier(r); id != "" {
+			day := t.Format(time.DateOnly)
+			spend := c.creditDays.at(day+"|"+id, func() Group { return Group{ID: day, Provider: id} })
+			spend.Credits += *charge
+			spend.Credited++
+		}
+	}
 	i := bucketIndex(u.bucket, u.since, t)
 	if i >= 0 && i < len(c.series) {
 		c.count(&c.series[i].Totals, r, pr)
@@ -348,6 +359,15 @@ func (c *summaryCounts) summary(u *summaryRun) Summary {
 	s.CallerKeys = byTokens(c.callerKeys.list())
 	s.Sessions = byTokens(c.sessions.list())
 	s.SessionCount = len(s.Sessions)
+	for _, g := range c.creditDays.list() {
+		s.DailyCreditSpend = append(s.DailyCreditSpend, DailyCreditSpend{g.ID, g.Provider, g.Credits, g.Credited})
+	}
+	slices.SortFunc(s.DailyCreditSpend, func(a, b DailyCreditSpend) int {
+		if c := strings.Compare(b.Day, a.Day); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Provider, b.Provider)
+	})
 	return s
 }
 
