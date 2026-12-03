@@ -1,15 +1,80 @@
 package gateway
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/routes"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/usage"
 )
+
+func TestCreditCheapRespectsUserModelPrice(t *testing.T) {
+	fresh(t)
+	t.Cleanup(routes.RegisterStacks())
+	const plugID, spec, model = "test-credit-wallet", "opencode-test-credit-wallet", "wallet-model"
+	if err := os.MkdirAll(settings.Dir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"plugins.json":     `{"plugins":[{"spec":"` + spec + `"}]}`,
+		"plugin-auth.json": `{"` + plugID + `":{"type":"oauth","accountId":"wallet-user"}}`,
+	} {
+		if err := os.WriteFile(filepath.Join(settings.Dir(), name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plugin.UseCached([]plugin.Provider{{
+		ID: plugID, Spec: spec, Name: "Wallet", Models: []plugin.Model{{ID: model, Name: "Wallet Model"}},
+		Accounts: []plugin.Account{{Key: plugID, Rates: map[string]float64{model: 2}}},
+	}})
+	t.Cleanup(func() { plugin.UseCached(nil) })
+	p, err := provider.Find(provider.PluginID(plugID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Add(-time.Minute)
+	rates, err := json.Marshal(map[string]any{"rates": map[string]any{
+		p.ID: map[string]any{"value": provider.CreditValue{SampledAt: at, BaseSampledAt: &at, BaseUSDPerMillion: 4}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(usage.Path()), "credit-rates.json"), rates, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cost, ok := usage.EffectiveCreditCost(*p, model, time.Now()); !ok || cost != 8 {
+		t.Fatalf("fixture credit cost = %g, known %v, want 8", cost, ok)
+	}
+
+	const keyID = "priced-api"
+	key := provider.Provider{ID: keyID, Name: "API", Key: "test-key", Chat: "https://example.invalid/v1"}
+	pool := provider.Provider{ID: "group/cheap", Routing: provider.StackCreditCheap + "+" + provider.Ordered}
+	check := func(prices map[string]settings.ModelPrice, want string) {
+		t.Helper()
+		if err := settings.Save(settings.Settings{ModelPrices: prices}); err != nil {
+			t.Fatal(err)
+		}
+		cs := []candidate{{p: *p, model: model, rest: "wallet"}, {p: key, model: model, rest: "api"}}
+		got, wg := weighRouted(pool, cs, model, provider.Chat)
+		if got[0].p.ID != want || wg.decidingRule != provider.StackCreditCheap {
+			t.Errorf("first provider = %s via %q, want %s via %s", got[0].p.ID, wg.decidingRule, want, provider.StackCreditCheap)
+		}
+	}
+	prices := map[string]settings.ModelPrice{keyID + "/" + model: settings.StatedPrice(catalog.Price{Input: 2})}
+	check(prices, keyID)
+	prices[p.ID+"/"+model] = settings.StatedPrice(catalog.Price{Input: 1})
+	check(prices, p.ID)
+}
 
 // A group routed Cheapest first sends one model to the member it costs
 // least on at the request's hour (liyuanzheng on Discord: DeepSeek's own

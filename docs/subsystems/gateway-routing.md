@@ -80,8 +80,9 @@ See [`RoutingRules`](../../internal/provider/routing.go) and the
 The `free` rule refers to a model that costs zero on the specific account.
 `free-plan` refers to the account's plan. `expiring` inside a stack groups
 active expiry into 24-hour, 7-day, 30-day, 365-day and permanent or unknown
-bands. `credit-cheap` uses the calibrated cost of the model at the reference
-token mix. A wallet whose rate has gone stale has unknown cost. The trace
+bands. `credit-cheap` prices the reference token mix using an explicit user
+price when set and the calibrated wallet cost otherwise. A wallet with
+neither a user price nor a fresh calibration has unknown cost. The trace
 records the deciding rule and displays the actual answer after failover.
 
 A known empty credit wallet prevents a request that draws on it. A zero-cost

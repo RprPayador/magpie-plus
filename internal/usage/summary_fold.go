@@ -362,9 +362,10 @@ func (c *summaryCounts) summary(u *summaryRun) Summary {
 	s.Sessions = byTokens(c.sessions.list())
 	s.SessionCount = len(s.Sessions)
 	for _, g := range c.suppliers.list() {
-		relay, origin, _ := strings.Cut(g.Host, "\x00")
+		relay, rest, _ := strings.Cut(g.Host, "\x00")
+		terminal, origin, _ := strings.Cut(rest, "\x00")
 		g.Host = ""
-		s.SupplierUsage = append(s.SupplierUsage, SupplierUsage{Group: g, Relay: relay, Origin: origin})
+		s.SupplierUsage = append(s.SupplierUsage, SupplierUsage{Group: g, Relay: relay, TerminalRelay: terminal, Origin: origin})
 	}
 	slices.SortFunc(s.SupplierUsage, func(a, b SupplierUsage) int { return strings.Compare(a.Group.ID, b.Group.ID) })
 	for _, g := range c.creditDays.list() {

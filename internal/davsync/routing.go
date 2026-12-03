@@ -117,6 +117,10 @@ func shareRoutingWith(ctx context.Context, c Config, r *routingState, fs files) 
 	}
 	ids, legacy := collectViaKeys(since)
 	own := gateway.OwnRoutingDays(since, ids, legacy)
+	scanned, through := since.Format(time.DateOnly), today.Format(time.DateOnly)
+	empty := func(day string) bool {
+		return day >= scanned && day <= through && len(own[day]) == 0 && r.Sent[day] != ""
+	}
 	for day, plain := range own {
 		f := id + "-" + day + routingExt
 		h := sum(plain)
@@ -139,7 +143,7 @@ func shareRoutingWith(ctx context.Context, c Config, r *routingState, fs files) 
 			continue
 		}
 		if who == id {
-			if day < from {
+			if day < from || empty(day) {
 				if err := fs.remove(ctx, f); err != nil {
 					return err
 				}
@@ -176,7 +180,7 @@ func shareRoutingWith(ctx context.Context, c Config, r *routingState, fs files) 
 		}
 	}
 	for day := range r.Sent {
-		if day < from {
+		if day < from || empty(day) {
 			delete(r.Sent, day)
 		}
 	}

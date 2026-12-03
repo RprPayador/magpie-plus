@@ -10,7 +10,7 @@ const at = new Date(Date.now() - 3600e3).toISOString();
 const session = (agent, id, extra = {}) => ({ agent, id, title: id, cwd: "/work/project", start: at, last: at,
   models: [], messages: 2, files: 1, size: 100, deletable: true, ...extra });
 
-async function setup(t, engine, lang, agent, sessions, preferredWorkspaces = "") {
+async function setup(t, engine, lang, agent, sessions, preferredWorkspaces = "", trash = []) {
   const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1000, height: 750 }, reducedMotion: "reduce" });
@@ -27,7 +27,7 @@ async function setup(t, engine, lang, agent, sessions, preferredWorkspaces = "")
     if (url.pathname === "/api/plugins") return json({ plugins: [] });
     if (url.pathname === "/api/groups") return json({ groups: [] });
     if (url.pathname === "/api/providers") return json({ providers: [], presets: [], excluded: [], gateway: { running: true, window: true } });
-    if (url.pathname === "/api/sessions/manage") return json({ agent, agents: [{ agent, count: sessions.length, deletable: true, name: agent, icon: "claude" }], sessions, home: "C:\\Users\\me", terminal: false, trash: [], trashDir: "C:\\trash" });
+    if (url.pathname === "/api/sessions/manage") return json({ agent, agents: [{ agent, count: sessions.length, deletable: true, name: agent, icon: "claude" }], sessions, home: "C:\\Users\\me", terminal: false, trash, trashDir: "C:\\trash" });
     if (url.pathname === "/api/sessions/relocate-claude") {
       const body = req.postDataJSON(); calls.push(body);
       return json({ ...body, sessions: 1, files: 1, bytes: 100, token: "preview" });
@@ -36,6 +36,12 @@ async function setup(t, engine, lang, agent, sessions, preferredWorkspaces = "")
       const body = req.postDataJSON(); calls.push(body);
       sessions = sessions.filter((s) => !body.ids.includes(s.id));
       return json({ deleted: body.ids, refused: [] });
+    }
+    if (url.pathname === "/api/sessions/purge") {
+      const body = req.postDataJSON(); calls.push(body);
+      const purged = body.all ? trash.map((x) => x.key) : body.keys;
+      trash = trash.filter((x) => !purged.includes(x.key));
+      return json({ purged, refused: [] });
     }
     if (url.pathname === "/api/sessions/search") return json({ hits: [], searched: sessions.length, total: sessions.length });
     if (url.pathname.startsWith("/api/")) return json({});
@@ -60,6 +66,30 @@ test("Sessions source and workspace labels are translated in every supported loc
 });
 
 for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"]) {
+  test(`${engine}: Sessions confirms single and bulk permanent deletion`, async (t) => {
+    const trash = Array.from({ length: 7 }, (_, i) => ({
+      id: `session-${i}`, title: `Trashed session ${i}`, key: `key-${i}`, deleted: at, size: 100, icon: "claude",
+    }));
+    const { page, view, calls } = await setup(t, engine, "en", "claude", [session("claude", "kept")], "", trash);
+    await view.locator(".sm-trash-btn").click();
+    const modal = page.locator("#modal .sm-ask-purge");
+    await view.locator(".sm-trash .row").filter({ hasText: "Trashed session 0" })
+      .getByRole("button", { name: "Delete forever", exact: true }).click();
+    await modal.getByText("Delete this session forever?", { exact: true }).waitFor();
+    assert.deepEqual(await modal.locator("li").allTextContents(), ["Trashed session 0"]);
+    assert.deepEqual(calls, []);
+    await modal.getByRole("button", { name: "Delete forever", exact: true }).click();
+    await view.getByText("Trashed session 0", { exact: true }).waitFor({ state: "detached" });
+
+    await view.getByRole("button", { name: "Empty trash", exact: true }).click();
+    await modal.getByText("Empty magpie's trash?", { exact: true }).waitFor();
+    assert.equal(await modal.locator("li.more").textContent(), "+1 more");
+    assert.deepEqual(calls, [{ keys: ["key-0"] }]);
+    await modal.getByRole("button", { name: "Empty trash", exact: true }).click();
+    await view.getByText("Trash is empty", { exact: true }).waitFor();
+    assert.deepEqual(calls, [{ keys: ["key-0"] }, { all: true }]);
+  });
+
   for (const lang of ["en", "zh"]) {
     for (const agent of ["pi", "claude"]) {
       test(`${engine} ${lang} ${agent}: Windows and WSL groups, badges, search and actual action paths`, async (t) => {

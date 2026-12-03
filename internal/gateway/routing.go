@@ -3306,27 +3306,27 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 		for i, c := range cs {
 			pr, ok := c.p.PriceAt(set, c.model, at)
 			rate, credit := c.p.PlanCreditRate(c.model)
+			var setByUser bool
+			if credit && len(set.ModelPrices) > 0 {
+				_, setByUser, _ = provider.UserBasePriceIn(set, c.p.ID, c.model)
+			}
 			if st.ByCreditValue {
 				switch {
 				case wg.modelFree[c.allowanceKey()]:
 					seats[i].EffectivePriced = true
+				case setByUser && ok:
+					seats[i].EffectiveCost, seats[i].EffectivePriced = usage.WeightedUSDPerMillion(pr, at), true
 				case credit && rate > 0:
 					seats[i].EffectiveCost, seats[i].EffectivePriced = usage.EffectiveCreditCost(c.p, c.model, at)
 				case c.p.Account == nil && ok:
 					seats[i].EffectiveCost, seats[i].EffectivePriced = usage.WeightedUSDPerMillion(pr, at), true
 				}
 			}
-			if credit && !c.p.CountFree {
-				var setByUser bool
-				if len(set.ModelPrices) > 0 {
-					_, setByUser, _ = provider.UserBasePriceIn(set, c.p.ID, c.model)
-				}
-				if !setByUser {
-					if scaled, fresh := usage.EffectiveCreditPrice(c.p, c.model, at); fresh {
-						pr, ok = scaled, true
-					} else if pr.Input+pr.Output+pr.CacheRead == 0 {
-						ok = false // a credit-bearing model has no USD rate yet
-					}
+			if credit && !c.p.CountFree && !setByUser {
+				if scaled, fresh := usage.EffectiveCreditPrice(c.p, c.model, at); fresh {
+					pr, ok = scaled, true
+				} else if pr.Input+pr.Output+pr.CacheRead == 0 {
+					ok = false // a credit-bearing model has no USD rate yet
 				}
 			}
 			if !ok {

@@ -38,8 +38,10 @@ clone a working tree or synchronize arbitrary files.
   usage sharing are enabled, within the gateway's routing retention window.
   Completed local routes and context supplied
   by the gateway's local-context hook travel together. Forwarded copies
-  and local archive references stay out of the shards. The routing tick
-  has its own state and uses the same sync lock as setup and usage.
+  and local archive references stay out of the shards. If a previously
+  shared day in the scan window becomes empty, its owner removes its
+  shard and peers drop their cached copies on their next sync. The routing
+  tick has its own state and uses the same sync lock as setup and usage.
 - [`usage.go`](../../internal/davsync/usage.go) shares separately sealed usage
   and quota files through a remote's `files` interface. Each computer keeps
   its last `usage.SharedDays` (90) days on the server and removes the day

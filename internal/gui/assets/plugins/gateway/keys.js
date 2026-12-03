@@ -1139,8 +1139,8 @@ function gatewayTierBadge(k) {
 
 // how a routing group the key asks for routes its requests (justforlxz on
 // X): as the group does, or by a routing of the key's own; a Manual group
-// still sends to its pick. The built-in rotation's routings leave the menu
-// while it is off (ROTATION), one the key has kept.
+// still sends to its pick. When Rotation is off, only its saved option
+// stays in the menu.
 const KEY_ROUTINGS = [
   ["", "As the group routes"], ["smart", "Quota first"], ["order", "In order"], ["drain", "Until used up"], ["pace-drain", "Before expiry, one by one"],
   ["rotate", "In turn"], ["usage", "Least used first"], ["pace", "Use before expiry"], ["weight", "By weight"],
@@ -1149,7 +1149,7 @@ const KEY_ROUTINGS = [
 ];
 function gatewayRoutingBadge(k) {
   const own = k.routing || "";
-  const opts = KEY_ROUTINGS.filter(([v]) => v === own || !(ROTATION.has(v) && featuresOff.has("rotation")))
+  const opts = KEY_ROUTINGS.filter(([v]) => v === own || !(featuresOff.has("rotation") && routingRules.feature(v)))
     .map(([v, name]) => ({ v, name }))
     .concat(jsRoutings(own).filter(([v]) => !KEY_ROUTINGS.some(([id]) => id === v)).map(([v, name]) => ({ v, name, literalName: true })));
   const cur = opts.find((o) => o.v === own) || opts[0];

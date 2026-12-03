@@ -64,3 +64,42 @@ func TestRemoteUsageReconcilesAcrossRelays(t *testing.T) {
 		t.Fatalf("providers %+v", page.Providers)
 	}
 }
+
+func TestRemoteUsageKeepsChargesFromUnavailableRelay(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	id, _ := usage.Computer()
+	for _, peer := range []string{"office", "unavailable"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if peer == "unavailable" {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			json.NewEncoder(w).Encode(Usage{Peer: &peerUsage{
+				Computer: "2234567890abcdef",
+				Served: []servedGroup{{Origin: id, Group: Group{Group: usage.Group{
+					Provider: "substrate", Totals: usage.Totals{Calls: 2, Credits: 8, Credited: 2},
+				}}}},
+			}})
+		}))
+		t.Cleanup(srv.Close)
+		if err := provider.Save(provider.Provider{ID: peer, Name: peer, Key: "test-key", Preset: provider.RemoteMagpiePreset, Chat: srv.URL + "/v1", Anthropic: srv.URL + "/v1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	for relay, credits := range map[string]float64{"office": 2, "unavailable": 3} {
+		usage.Append(usage.Record{Time: now, Provider: relay, RoutePath: relay + ":substrate", Model: "m", Input: 100, Status: 200, Credits: &credits})
+	}
+	page := PageIn(usage.All, time.UTC)
+	if got := page.CreditSuppliers; len(got) != 1 || got[0].Provider != "substrate" || got[0].Credits != 11 || got[0].Credited != 3 {
+		t.Fatalf("suppliers %+v, want 8 credits from office and 3 from the unavailable relay", got)
+	}
+	for relay, credits := range map[string]float64{"office": 8, "unavailable": 3} {
+		if !slices.ContainsFunc(page.Providers, func(g Group) bool {
+			return g.Provider == relay+"/substrate" && g.Credits == credits
+		}) {
+			t.Errorf("provider rows %+v, want %s/substrate at %g credits", page.Providers, relay, credits)
+		}
+	}
+}

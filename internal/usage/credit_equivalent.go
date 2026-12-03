@@ -93,9 +93,9 @@ func CreditEquivalences(id, user, reference string, at time.Time) CreditEquivale
 	if out.Value != nil && out.Reference != nil {
 		out.TokensPerCredit = tokensPerCredit(out.Value.USDPerCredit, out.Reference.USDPerMillion)
 	}
-	if p, err := provider.Find(id); err == nil {
+	if p, err := provider.Find(id); err == nil && p.IsPlugin() {
 		for _, m := range p.Available() {
-			rate, known := p.CreditModelRate(m.ID)
+			rate, known := p.CurrentCreditRate(m.ID, cmp.Or(user, p.Account.User))
 			if !known {
 				continue
 			}

@@ -341,6 +341,24 @@ func TestHeldKeyToldNoWindowHolds(t *testing.T) {
 	}
 }
 
+func TestQuotaScopeHeldStripsCreditCalibration(t *testing.T) {
+	value := &provider.CreditValue{USDPerCredit: 0.5}
+	exchange := &provider.CreditExchange{ActualCredits: 20}
+	qs := []provider.Quota{{Provider: "vendor", CreditValue: value, CreditExchange: exchange,
+		Windows: []provider.QuotaSpan{{Name: "Credits", Used: 40}}}}
+	scope := &quotaScope{every: map[string]bool{"vendor": true}}
+	got := scope.quotas(qs)
+	if len(got) != 1 || len(got[0].Windows) != 1 || got[0].Windows[0].Used != 40 {
+		t.Fatalf("held key lost its allowed quota: %+v", got)
+	}
+	if got[0].CreditValue != nil || got[0].CreditExchange != nil {
+		t.Fatalf("held key received credit calibration: %+v", got[0])
+	}
+	if owner := (*quotaScope)(nil).quotas(qs)[0]; owner.CreditValue != value || owner.CreditExchange != exchange {
+		t.Fatalf("owner quota lost credit calibration: %+v", owner)
+	}
+}
+
 func TestWriteCardsHeldStripsPrivateMetadata(t *testing.T) {
 	on := true
 	scope := &quotaScope{every: map[string]bool{"vendor": true}}

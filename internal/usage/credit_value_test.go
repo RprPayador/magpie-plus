@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 func TestCreditIntervalsUseRecordedLimitsAndGrantContinuity(t *testing.T) {
@@ -217,6 +219,51 @@ func TestCreditReferenceEquivalenceUsesFixedMix(t *testing.T) {
 	}
 	if tokens[0] == tokens[1] {
 		t.Fatalf("changing reference did not change tokens per credit: %v", tokens)
+	}
+}
+
+func TestCreditEquivalencesUseRequestedPluginAccount(t *testing.T) {
+	settleHome(t)
+	const spec, plugID, model = "opencode-test-credit-wallet", "test-credit-wallet", "wallet-model"
+	const first, second = "one@example.test", "two@example.test"
+	if err := os.MkdirAll(settings.Dir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"plugins.json": `{"plugins":[{"spec":"` + spec + `"}]}`,
+		"plugin-auth.json": `{"` + plugID + `":{"type":"oauth","accountId":"` + first + `"},` +
+			`"` + plugID + `#two":{"type":"oauth","accountId":"` + second + `"}}`,
+	} {
+		if err := os.WriteFile(filepath.Join(settings.Dir(), name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plugin.UseCached([]plugin.Provider{{
+		ID: plugID, Spec: spec, Name: "Wallet",
+		Models: []plugin.Model{{ID: model, Name: "Wallet Model"}},
+		Accounts: []plugin.Account{
+			{Key: plugID, Rates: map[string]float64{model: 2}},
+			{Key: plugID + "#two", Rates: map[string]float64{model: 0.5}},
+		},
+	}})
+	t.Cleanup(func() { plugin.UseCached(nil) })
+	now := time.Now()
+	id := provider.PluginID(plugID)
+	saveCreditState(t, creditDailyState{Rates: map[string]creditRatePool{
+		id: {Accounts: map[string]creditRate{
+			first:  {Value: &provider.CreditValue{BaseUSDPerMillion: 3}},
+			second: {Value: &provider.CreditValue{BaseUSDPerMillion: 4}},
+		}},
+	}})
+	for _, tc := range []struct {
+		account   string
+		rate, usd float64
+	}{{first, 2, 6}, {second, 0.5, 2}} {
+		got := CreditEquivalences(id, tc.account, "", now).Models
+		if len(got) != 1 || got[0].Model != model || got[0].CreditMultiplier != tc.rate ||
+			got[0].USDPerMillion == nil || *got[0].USDPerMillion != tc.usd {
+			t.Errorf("%s: models %+v, want %s at %g credits and $%g per million", tc.account, got, model, tc.rate, tc.usd)
+		}
 	}
 }
 

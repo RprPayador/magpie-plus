@@ -71,7 +71,7 @@ func creditGroups(sums map[string]Group) []Group {
 }
 
 type relayUsage struct {
-	origin, supplier string
+	origin, terminal, supplier string
 }
 
 func appendRemoteUsage(ctx context.Context, out *Usage, period usage.Period, zone string) {
@@ -95,11 +95,11 @@ func appendRemoteUsage(ctx context.Context, out *Usage, period usage.Period, zon
 		addGroup(shown[relay], g)
 		addGroup(sums, g)
 	}
-	note := func(dst map[relayUsage]map[string]Group, origin, relay string, g Group) {
+	note := func(dst map[relayUsage]map[string]Group, origin, relay, terminal string, g Group) {
 		if origin == "" || origin == "unknown" {
 			origin = id
 		}
-		key := relayUsage{origin, g.Provider}
+		key := relayUsage{origin, terminal, g.Provider}
 		if dst[key] == nil {
 			dst[key] = map[string]Group{}
 		}
@@ -113,7 +113,7 @@ func appendRemoteUsage(ctx context.Context, out *Usage, period usage.Period, zon
 		if source.Relay == "" {
 			addGroup(sums, g)
 		} else {
-			note(sent, source.Origin, source.Relay, g)
+			note(sent, source.Origin, source.Relay, cmp.Or(source.TerminalRelay, source.Relay), g)
 			replaced[source.Relay] = true
 		}
 	}
@@ -149,7 +149,7 @@ func appendRemoteUsage(ctx context.Context, out *Usage, period usage.Period, zon
 				if g.Origin == "" {
 					add(name, g.Group)
 				} else {
-					note(served, g.Origin, name, g.Group)
+					note(served, g.Origin, name, name, g.Group)
 				}
 			}
 			continue
@@ -199,9 +199,8 @@ func appendRemoteUsage(ctx context.Context, out *Usage, period usage.Period, zon
 		}
 	}
 
-	// The terminal peer may be reached through a different configured hop.
-	// Match across relays by originating computer and supplier, so a direct
-	// connection to that terminal cannot count a chain's charges again.
+	// Match the peer's reading only against calls whose recorded route
+	// leads to that peer, for the same origin and supplier.
 	for key, peers := range served {
 		local := sent[key]
 		if moreUsage(groupTotals(local), groupTotals(peers)) {
