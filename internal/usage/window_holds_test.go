@@ -9,6 +9,7 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/sessions"
 	"github.com/yetone/magpie/internal/settings"
 )
 
@@ -677,5 +678,91 @@ func TestWindowHoldsBaseCostLeavesOutLongContextPremiums(t *testing.T) {
 	h = windowHolds(week(), now, now.Add(-30*24*time.Hour), func(Record) *catalog.Price { return nil }, provider.Renames{}, nil, nil, reads(large))[0].Windows[0].Holds
 	if h == nil || h.Priced || h.Cost != 0 || h.BaseCost != 0 {
 		t.Errorf("unpriced, and a figure told: %+v", h)
+	}
+}
+
+func TestWindowHoldsLocalAgyWeeklySurvivesAnOscillatingFiveHours(t *testing.T) {
+	for _, id := range []string{"antigravity", "agy-cli"} {
+		t.Run(id, func(t *testing.T) {
+			now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+			sevenReset, fiveReset := now.Add(48*time.Hour), now.Add(time.Hour)
+			qs := []provider.SubscriptionQuota{{Provider: id, User: "u@example.com", ReadAt: &now, Windows: []provider.QuotaWindow{
+				{Name: "Claude Opus", Family: "Claude", Pool: "Claude & GPT", Model: "claude-opus-4-7"},
+				{Name: "5 hours", Pool: "Claude & GPT", Aside: true, Used: 99.5, ResetsAt: &fiveReset},
+				{Name: "7 days", Pool: "Claude & GPT", Aside: true, Used: 50, ResetsAt: &sevenReset},
+			}}}
+			short := qs[0].Windows[1]
+			hist := []provider.QuotaHistory{{Provider: id, User: qs[0].User, Lines: []provider.QuotaLine{{Name: short.LineName(), Points: []provider.QuotaPoint{
+				{At: now.Add(-3 * time.Hour), Left: 1, ResetsAt: &fiveReset},
+				{At: now.Add(-2 * time.Hour), Left: 0, ResetsAt: &fiveReset},
+				{At: now, Left: 0.5, ResetsAt: &fiveReset},
+			}}}}}
+			rec := Record{Provider: id, ProviderAccount: qs[0].User, Model: "claude-opus-4-7", Time: now.Add(-time.Hour), Input: 1e6, Status: 200}
+			hold := func() []provider.QuotaWindow {
+				return windowHolds(qs, now, now.Add(-14*24*time.Hour), func(Record) *catalog.Price { return &catalog.Price{Input: 20} },
+					provider.Renames{}, nil, dryRuns(qs, hist, now), func(fn func(Record)) { fn(rec) })[0].Windows
+			}
+			ws := hold()
+			if ws[1].Holds != nil || ws[1].HoldsWhy != provider.HoldsCredits {
+				t.Fatalf("the ambiguous five-hour reading should not be valued: %+v", ws[1])
+			}
+			if h := ws[2].Holds; h == nil || !h.Priced || !near(h.Cost, 40) {
+				t.Fatalf("the 5-hour dry run invalidated the weekly pool: %+v", ws[2])
+			}
+			hist[0].Lines[0].Name = qs[0].Windows[2].LineName()
+			if w := hold()[2]; w.Holds != nil || w.HoldsWhy != provider.HoldsCredits {
+				t.Fatalf("the weekly pool's own dry run should still invalidate its estimate: %+v", w)
+			}
+		})
+	}
+}
+
+func TestWindowHoldsShareWeeklyEstimateWithTheSameChatGPTPlan(t *testing.T) {
+	read := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	reset := read.Add(24 * time.Hour)
+	cost := &provider.WindowHolds{Priced: true, Cost: 100}
+	week := provider.QuotaWindow{Name: "7 days", Used: 25, ResetsAt: &reset}
+	codex := provider.SubscriptionQuota{Provider: "codex", User: "u@example.com", ReadAt: &read, Windows: []provider.QuotaWindow{week}}
+	codex.Windows[0].Holds = cost
+	twin := provider.SubscriptionQuota{Provider: provider.ChatGPTAPIID, User: "api@example.com", SamePlan: codex.User, ReadAt: &read, Windows: []provider.QuotaWindow{week}}
+	old := twin
+	old.Windows = []provider.QuotaWindow{{Name: "7 days", Used: 24, ResetsAt: &reset}}
+	got := sharePlanHolds([]provider.SubscriptionQuota{codex, twin, old})
+	if got[1].Windows[0].Holds != cost || got[2].Windows[0].Holds != nil || twin.Windows[0].Holds != nil {
+		t.Fatalf("expected the valuation to reach just the shared reading: %+v", got)
+	}
+}
+
+func TestWindowHoldsPricesLocalAgyWithoutCountingTheGatewayTwice(t *testing.T) {
+	holdsHome(t)
+	now := holdClock(t, time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC))
+	reset := now.Add(48 * time.Hour)
+	q := provider.SubscriptionQuota{Provider: "agy-cli", User: "u@example.com", ReadAt: &now, Windows: []provider.QuotaWindow{
+		{Name: "Claude Opus", Family: "Claude", Pool: "Claude & GPT", Model: "claude-opus-4-7"},
+		{Name: "7 days", Pool: "Claude & GPT", Aside: true, Used: 20, ResetsAt: &reset},
+	}}
+	call := func(age time.Duration) sessions.Call {
+		return sessions.Call{Agent: "antigravity", Model: "claude-opus-4-7", Time: now.Add(-age), Tokens: sessions.Tokens{Input: 1e6}}
+	}
+	native, routed := call(3*24*time.Hour), call(2*time.Hour)
+	routed.RequestID = "routed-through-magpie"
+	original := LogCalls
+	t.Cleanup(func() { LogCalls = original })
+	LogCalls = func(since time.Time) []sessions.Call {
+		prior := call(6 * 24 * time.Hour)
+		if since.After(prior.Time) {
+			t.Error("must establish native coverage before the weekly window")
+		}
+		return []sessions.Call{prior, native, routed}
+	}
+	Append(Record{Agent: "antigravity", Model: routed.Model, Provider: q.Provider, ProviderAccount: q.User,
+		Time: routed.Time, Input: routed.Input, RequestID: routed.RequestID, Status: 200})
+	if w := WithWindowHolds([]provider.SubscriptionQuota{q}, now)[0].Windows[1]; w.Holds == nil || !w.Holds.Priced ||
+		w.Holds.Routed.Calls != 2 || !near(w.Holds.Cost, 50) {
+		t.Fatalf("want $50 weekly capacity from one native and one routed call: %+v", w)
+	}
+	other := provider.SubscriptionQuota{Provider: q.Provider, User: "other@example.com"}
+	if w := WithWindowHolds([]provider.SubscriptionQuota{q, other}, now)[0].Windows[1]; w.Holds != nil || w.HoldsWhy != provider.HoldsBeforeLog {
+		t.Fatalf("native coverage should not be attributed when two local accounts are present: %+v", w)
 	}
 }

@@ -244,12 +244,22 @@ func pluginLoginQuota(ctx context.Context, l Login) SubscriptionQuota {
 // (clinePassOnly), because keepLast writes a Model down and keeps no
 // window it can't, so a reading that failed keeps the bar.
 func scopePluginWindows(providerID string, q SubscriptionQuota) SubscriptionQuota {
-	if providerID != "cline" {
-		return q
-	}
 	for i, w := range q.Windows {
-		if w.Model == "" && w.Family == "" && w.Pool == "" && w.matches == nil && !w.Text && !w.Aside {
-			q.Windows[i].Model = clinePassPrefix
+		if w.Text || w.Aside {
+			continue
+		}
+		switch providerID {
+		case "cline":
+			if w.Model == "" && w.Family == "" && w.Pool == "" && w.matches == nil {
+				q.Windows[i].Model = clinePassPrefix
+			}
+		case "workbuddy", "workbuddy-ai":
+			// Even zero-rate models are refused once the wallet is empty.
+			// Keep any positive model scope when removing the exemptions.
+			empty := w.Balance != nil && *w.Balance <= 0 || w.Balance == nil && w.Used >= 100
+			if empty && !w.Unlimited && CreditUnit(w.Unit) && len(w.notModels) > 0 {
+				q.Windows[i].matches, q.Windows[i].models, q.Windows[i].notModels = windowMatches(w.models, nil)
+			}
 		}
 	}
 	return q
@@ -380,11 +390,11 @@ func quotaOfPlugin(q SubscriptionQuota, u plugin.Usage) SubscriptionQuota {
 // models it doesn't count) matches a model, with the list it went by:
 // nil and none when it lists neither.
 func windowMatches(models, notModels []string) (func(string) bool, []string, []string) {
-	if set := idSetOf(models); set != nil {
-		return set.has, slices.Clone(models), nil
-	}
-	if set := idSetOf(notModels); set != nil {
-		return func(model string) bool { return !set.has(model) }, nil, slices.Clone(notModels)
+	include, exclude := idSetOf(models), idSetOf(notModels)
+	if include != nil || exclude != nil {
+		return func(model string) bool {
+			return (include == nil || include.has(model)) && (exclude == nil || !exclude.has(model))
+		}, slices.Clone(models), slices.Clone(notModels)
 	}
 	return nil, nil, nil
 }

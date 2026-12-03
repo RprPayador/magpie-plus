@@ -247,8 +247,12 @@ func WithCreditValues(cards []provider.SubscriptionQuota) []provider.Subscriptio
 	out := slices.Clone(cards)
 	for i, q := range out {
 		if creditWallet(q) {
-			r := s.rateFor(q.Provider, q.User)
-			out[i].CreditValue, out[i].CreditExchange = r.Value, r.Exchange
+			// Attach account evidence here. A provider aggregate pools receipts
+			// across plans and units; the Overview can build a compatible
+			// fallback from accounts whose current units and plans it knows.
+			if r := s.Rates[q.Provider].Accounts[creditAccountOf(q.Provider, q.User).user]; r.Value != nil || r.Exchange != nil {
+				out[i].CreditValue, out[i].CreditExchange = r.Value, r.Exchange
+			}
 		}
 	}
 	return out

@@ -80,13 +80,15 @@ func quotas(ctx context.Context) (subs, plans, balances []SubscriptionQuota) {
 // ids (provider/model) for a key's plan or balance, the agent for a
 // subscription.
 type Quota struct {
-	Provider string      `json:"provider"`
-	Name     string      `json:"name"`
-	Kind     string      `json:"kind"` // subscription, plan (bought with a key) or balance (a key's money)
-	Plan     string      `json:"plan,omitempty"`
-	User     string      `json:"user,omitempty"`
-	Windows  []QuotaSpan `json:"windows"`
-	Balance  string      `json:"balance,omitempty"`
+	Provider       string          `json:"provider"`
+	Name           string          `json:"name"`
+	Kind           string          `json:"kind"` // subscription, plan (bought with a key) or balance (a key's money)
+	Plan           string          `json:"plan,omitempty"`
+	User           string          `json:"user,omitempty"`
+	Windows        []QuotaSpan     `json:"windows"`
+	Balance        string          `json:"balance,omitempty"`
+	CreditValue    *CreditValue    `json:"creditValue,omitempty"`
+	CreditExchange *CreditExchange `json:"creditExchange,omitempty"`
 	// BalanceSplit is what the Balance is made of, when the vendor tells
 	// it (SubscriptionQuota's)
 	BalanceSplit []BalancePart `json:"balanceSplit,omitempty"`
@@ -155,8 +157,9 @@ type QuotaSpan struct {
 	// the reset, and RunsOut how much (QuotaWindow.RunsOutAt): WorkBuddy's
 	// credits come in packages that each end on their own day, and a free
 	// account's have no reset at all (#3762).
-	RunsOutAt *time.Time `json:"runsOutAt,omitempty"`
-	RunsOut   float64    `json:"runsOut,omitempty"`
+	CreditBatches []CreditBatch `json:"creditBatches,omitempty"`
+	RunsOutAt     *time.Time    `json:"runsOutAt,omitempty"`
+	RunsOut       float64       `json:"runsOut,omitempty"`
 	// Outlasts is how much of what is left outlasts the reset
 	// (QuotaWindow.Outlasts)
 	Outlasts float64 `json:"outlasts,omitempty"`
@@ -224,13 +227,13 @@ func quotaReport(subs, plans, balances []SubscriptionQuota, now time.Time) []Quo
 		qs   []SubscriptionQuota
 	}{{"subscription", subs}, {"plan", plans}, {"balance", balances}} {
 		for _, q := range g.qs {
-			r := Quota{Provider: q.Provider, Name: q.Name, Kind: g.kind, Plan: q.Plan, User: q.User, AsOf: q.AsOf, ReadAt: q.ReadAt, ReadDeferred: q.ReadDeferred, ReadWhenAsked: q.ReadWhenAsked, ReadError: q.ReadError,
+			r := Quota{Provider: q.Provider, Name: q.Name, Kind: g.kind, Plan: q.Plan, User: q.User, AsOf: q.AsOf, ReadAt: q.ReadAt, ReadDeferred: q.ReadDeferred, ReadWhenAsked: q.ReadWhenAsked, ReadError: q.ReadError, CreditValue: q.CreditValue, CreditExchange: q.CreditExchange,
 				Windows: []QuotaSpan{}, Balance: q.Balance, BalanceSplit: q.BalanceSplit, SharedBalance: q.SharedBalance, Error: q.Error, Until: q.Until, Renew: q.Renew, Resets: q.Resets, ResetsUsed: q.ResetsUsed, Actions: q.Actions, From: q.From, Alias: q.Alias, Seat: q.Seat}
 			// a pool's own windows stand in for the models' drawing on it,
 			// as the usage page shows them
 			for _, w := range PooledWindows(q.Windows) {
 				s := QuotaSpan{Unlimited: w.Unlimited, Name: w.Name, Used: w.Used, Remaining: max(0, 100-w.Used), ResetsAt: w.ResetsAt, Display: w.Display, Text: w.Text, Lane: w.Lane,
-					Amount: w.Amount, Limit: w.Limit, Unit: w.Unit, Pool: w.Pool, RunsOutAt: w.RunsOutAt, RunsOut: w.RunsOut, Outlasts: w.Outlasts, Balance: w.Balance,
+					Amount: w.Amount, Limit: w.Limit, Unit: w.Unit, Pool: w.Pool, RunsOutAt: w.RunsOutAt, RunsOut: w.RunsOut, CreditBatches: w.CreditBatches, Outlasts: w.Outlasts, Balance: w.Balance,
 					Spent: w.Spent, SpentSince: w.SpentSince, Holds: w.Holds, HoldsWhy: w.HoldsWhy, Aside: w.Aside, Group: w.Group}
 				if s.ResetsAt == nil && w.ResetSecs > 0 {
 					t := now.Add(time.Duration(w.ResetSecs) * time.Second)

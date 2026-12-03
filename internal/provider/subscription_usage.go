@@ -160,6 +160,9 @@ type QuotaWindow struct {
 	// a window in the column of its length, whatever its name (LotusDecoder
 	// on X). 0 when not known.
 	Period int64 `json:"period,omitempty"`
+	// ModelScope identifies a model-restricted window in the Overview.
+	// Pool and Family describe the shared limits separately.
+	ModelScope string `json:"modelScope,omitempty"`
 	// TrayKind is, for the GUI only, how Settings names the window among
 	// those the menu bar can show (gui.withTrayKinds): "5h", "7d",
 	// "month", "7d:grok bot"; empty on one the menu bar can't say as a

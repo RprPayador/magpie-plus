@@ -16,6 +16,7 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/sessions"
 	"github.com/yetone/magpie/internal/settings"
 )
 
@@ -35,8 +36,141 @@ func WithWindowHolds(qs []provider.SubscriptionQuota, now time.Time) []provider.
 	hist := provider.QuotaHistories(since, "", "")
 	started := withRecordedWindowStarts(qs, hist, now)
 	dry := dryRuns(started, hist, now)
-	out := windowHolds(started, now, s.firstOwn, apiPricer(), provider.UsageRenames(), provider.SamePlanAccounts(), dry, func(fn func(Record)) { s.visit(since, fn) })
-	return carryHolds(withSpansOf(out, qs), now)
+	renames, same := provider.UsageRenames(), provider.SamePlanAccounts()
+	agy, nativeFirst, native := localAgyCalls(started, now)
+	firstOf := func(q provider.SubscriptionQuota) time.Time {
+		if q.Provider == agy.Provider && strings.EqualFold(q.User, agy.User) && q.From == "" &&
+			!nativeFirst.IsZero() && (s.firstOwn.IsZero() || nativeFirst.Before(s.firstOwn)) {
+			return nativeFirst
+		}
+		return s.firstOwn
+	}
+	out := windowHoldsWithCoverage(started, now, firstOf, apiPricer(), renames, same, dry, func(fn func(Record)) {
+		ids := map[string]bool{}
+		for _, c := range native {
+			if c.RequestID != "" {
+				ids[c.RequestID] = true
+			}
+		}
+		var routed []Record
+		s.visit(since, func(r Record) {
+			fn(r)
+			if len(native) == 0 || r.IsReported() || r.IsRejected() {
+				return
+			}
+			if r.Agent == "" && renames.Own(r.Provider, r.Time) == agy.Provider {
+				r.Agent = "antigravity"
+			}
+			if agyGateway(ReportedAs(r.Agent)) || ids[r.RequestID] {
+				routed = append(routed, r)
+			}
+		})
+		var matched map[int]bool
+		if len(native) > 0 && len(routed) > 0 {
+			matched = gatewayMatches(routed, native)
+		}
+		for i, c := range native {
+			if !matched[i] {
+				fn(Record{Provider: agy.Provider, ProviderAccount: agy.User, Agent: c.Agent, Model: c.Model, Time: c.Time,
+					Input: c.Input, Output: c.Output, CacheRead: c.CacheRead, CacheWrite: c.CacheWrite, CacheWrite1h: c.CacheWrite1h, Status: 200})
+			}
+		}
+	})
+	return sharePlanHolds(carryHolds(withSpansOf(out, qs), now))
+}
+
+func agyWindowProvider(id string) bool {
+	return id == "antigravity" || id == "agy-cli" || id == "agy-cli-plugin"
+}
+
+// Native AGY transcripts do not identify an account. Attribute them only
+// when there is one local AGY identity and a pool whose window we can value.
+func localAgyCalls(qs []provider.SubscriptionQuota, now time.Time) (provider.SubscriptionQuota, time.Time, []sessions.Call) {
+	var account provider.SubscriptionQuota
+	var since time.Time
+	for _, q := range qs {
+		if !agyWindowProvider(q.Provider) || q.From != "" || q.User == "" {
+			continue
+		}
+		if account.User != "" && (account.Provider != q.Provider || !strings.EqualFold(account.User, q.User)) {
+			return provider.SubscriptionQuota{}, time.Time{}, nil
+		}
+		account = q
+		for _, w := range q.Windows {
+			if !w.PoolWindow() {
+				continue
+			}
+			start, _, why := holdsBounds(q, w, readAtOf(q, now))
+			if why == "" && (since.IsZero() || start.Before(since)) {
+				since = start
+			}
+		}
+	}
+	if since.IsZero() {
+		return account, time.Time{}, nil
+	}
+	reader := LogCalls
+	if reader == nil {
+		reader = sessions.Calls
+	}
+	var first time.Time
+	var calls []sessions.Call
+	for _, c := range reader(since.Add(-7 * 24 * time.Hour)) {
+		if !agyLocal(c.Agent) || c.Input+c.Output <= 0 || c.Error != "" || c.Model == "" || c.Time.After(now) || viaGateway(c) {
+			continue
+		}
+		if first.IsZero() || c.Time.Before(first) {
+			first = c.Time
+		}
+		if !c.Time.Before(since) {
+			calls = append(calls, c)
+		}
+	}
+	return account, first, calls
+}
+
+// A ChatGPT API card that borrows Codex's reading borrows its estimate too.
+// Match the actual reading as well as the account so a refresh cannot copy
+// a valuation from a different reset cycle.
+func sharePlanHolds(qs []provider.SubscriptionQuota) []provider.SubscriptionQuota {
+	codex := map[string]provider.SubscriptionQuota{}
+	for _, q := range qs {
+		if q.Provider == "codex" && q.From == "" && q.Error == "" {
+			codex[strings.ToLower(q.User)] = q
+		}
+	}
+	var out []provider.SubscriptionQuota
+	for i, q := range qs {
+		if q.Provider != provider.ChatGPTAPIID || q.SamePlan == "" || q.From != "" || q.Error != "" {
+			continue
+		}
+		twin, found := codex[strings.ToLower(q.SamePlan)]
+		if !found || !sameHoldTime(q.ReadAt, twin.ReadAt) {
+			continue
+		}
+		ws := slices.Clone(q.Windows)
+		for j, w := range ws {
+			for _, source := range twin.Windows {
+				if source.LineName() == w.LineName() && source.Family == w.Family &&
+					source.Used == w.Used && source.ResetSecs == w.ResetSecs && sameHoldTime(source.ResetsAt, w.ResetsAt) {
+					ws[j].Holds, ws[j].HoldsWhy = source.Holds, source.HoldsWhy
+					break
+				}
+			}
+		}
+		if out == nil {
+			out = slices.Clone(qs)
+		}
+		out[i].Windows = ws
+	}
+	if out != nil {
+		return out
+	}
+	return qs
+}
+
+func sameHoldTime(a, b *time.Time) bool {
+	return a == b || a != nil && b != nil && a.Equal(*b)
 }
 
 // holdsSince is the earliest start of a window that could be reckoned.
@@ -141,7 +275,7 @@ func dryRuns(qs []provider.SubscriptionQuota, hist []provider.QuotaHistory, now 
 		}
 		at := readAtOf(q, now)
 		for _, w := range q.Windows {
-			if w.Unlimited || w.Aside || w.Family != "" || math.IsNaN(w.Used) {
+			if w.Unlimited || w.Aside && !w.PoolWindow() || w.Family != "" || math.IsNaN(w.Used) {
 				continue
 			}
 			// kept under its line's name, as history keeps it: two
@@ -210,6 +344,10 @@ func dryRuns(qs []provider.SubscriptionQuota, hist []provider.QuotaHistory, now 
 // to the same ChatGPT account in Codex, provider.SamePlanAccounts): its
 // calls are counted as that one's.
 func windowHolds(qs []provider.SubscriptionQuota, now, first time.Time, priceOf func(Record) *catalog.Price, renamed provider.Renames, same map[string]string, dry map[string][]dryRun, read func(func(Record))) []provider.SubscriptionQuota {
+	return windowHoldsWithCoverage(qs, now, func(provider.SubscriptionQuota) time.Time { return first }, priceOf, renamed, same, dry, read)
+}
+
+func windowHoldsWithCoverage(qs []provider.SubscriptionQuota, now time.Time, firstOf func(provider.SubscriptionQuota) time.Time, priceOf func(Record) *catalog.Price, renamed provider.Renames, same map[string]string, dry map[string][]dryRun, read func(func(Record))) []provider.SubscriptionQuota {
 	type slot struct{ q, w int }
 	type span struct{ start, end time.Time }
 	want := map[slot]span{}
@@ -218,7 +356,7 @@ func windowHolds(qs []provider.SubscriptionQuota, now, first time.Time, priceOf 
 	cards := map[string][]provider.QuotaWindow{} // account → its card's windows
 	for i, q := range qs {
 		cards[q.Provider+"\x00"+strings.ToLower(q.User)] = q.Windows
-		at := readAtOf(q, now)
+		at, first := readAtOf(q, now), firstOf(q)
 		for j, w := range q.Windows {
 			start, _, no := holdsBounds(q, w, at)
 			switch {
@@ -280,7 +418,18 @@ func windowHolds(qs []provider.SubscriptionQuota, now, first time.Time, priceOf 
 			if r.Time.Before(b.start) || r.Time.After(b.end) || !qs[s.q].Windows[s.w].CountsIn(qs[s.q].Windows, r.Model) {
 				continue
 			}
-			inRun[s] = append(inRun[s], runs...)
+			q, w := qs[s.q], qs[s.q].Windows[s.w]
+			for _, k := range runs {
+				// A local AGY pool's 5-hour meter can oscillate around zero
+				// while the same usage still draws on its weekly allowance.
+				if agyWindowProvider(q.Provider) && q.From == "" && w.PoolWindow() && w.Length() == 7*24*time.Hour &&
+					slices.ContainsFunc(q.Windows, func(short provider.QuotaWindow) bool {
+						return short.PoolWindow() && short.Pool == w.Pool && short.Length() == 5*time.Hour && short.LineName() == dry[acct][k.run].line
+					}) {
+					continue
+				}
+				inRun[s] = append(inRun[s], k)
+			}
 			h := sums[s]
 			if h == nil {
 				h = &provider.WindowHolds{Since: b.start}

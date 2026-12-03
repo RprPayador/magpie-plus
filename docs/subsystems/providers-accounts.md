@@ -1016,6 +1016,20 @@ calendar day. `GET /api/usage/credit-equivalence` takes `provider`, `account`
 and `reference`. The reference uses its maker's API price for 95% cache
 reads, 4.5% uncached input and 0.5% output.
 
+The Overview values a wallet with its account's receipt or balance sample.
+It can use a weighted rate from other accounts with the same provider,
+plan, unit and device when the wallet has no evidence of its own. A live
+wallet without a rate leaves a partial estimate or a native credit total.
+The CLI and gateway quota reports carry the account's credit evidence and
+its vendor-reported batches as well.
+
+[`WithWindowHolds`](../../internal/usage/window_holds.go) uses locally
+recorded AGY calls when it can attribute them to a single account and
+matches them against gateway calls before tallying. A local pool's 5-hour
+dry stretch does not invalidate that pool's weekly estimate. A ChatGPT API
+card that reads its Codex twin's window can show that same estimate when
+both cards hold the same reading.
+
 ## Verification
 
 ```sh

@@ -15868,28 +15868,7 @@ function renderQuotas(lazy) {
   // the cards a provider's spend (spendCards, page.js) too
   const cards = withSpendCards(quotas);
   $("#quotaHead").hidden = !!cards && !cards.length;
-  const pick = $("#quotaMode");
-  pick.hidden = !quotas?.some((q) => !q.error && q.windows?.length);
-  if (!pick.hidden) {
-    pick.replaceChildren();
-    for (const [left, name] of [[false, "Used"], [true, "Left"]]) {
-      const b = el("button", "opt" + (left === quotaLeft ? " on" : ""), t(name));
-      b.title = t(left ? "Show how much of each window is left" : "Show how much of each window is used");
-      b.onclick = () => { if (left !== quotaLeft) setQuotaLeft(left); };
-      pick.append(b);
-    }
-    slide(pick, "quotaMode");
-  }
-  const views = $("#quotaView");
-  views.hidden = !cards?.length;
-  if (!views.hidden) {
-    views.replaceChildren(...[["cards", "Cards"], ["table", "Table"]].map(([v, name]) => {
-      const b = el("button", "opt" + (v === quotaView ? " on" : ""), t(name));
-      b.onclick = () => { if (v !== quotaView) { quotaView = v; keep("quotaView", v); renderQuotas(); } };
-      return b;
-    }));
-    slide(views, "quotaView");
-  }
+  renderAllowanceControls(cards);
   renderQuotaTrend();
   renderQuotaHid();
   if (!quotas) {
@@ -15906,6 +15885,8 @@ function renderQuotas(lazy) {
   if (usageArranging) { usageRenderPending = true; restoreRefresh(); return; }
   // less the ones hidden from it (overviewCards, the Usage page's)
   const shown = overviewCards(cards);
+  renderAllowanceComparison();
+  renderAllowanceSpend();
   subscriptions.hidden = !shown.length;
   // the table: a row an account, in the cards' order
   const rows = quotaView === "table" && shown.length && (window.quotaTable ? quotaTable(byUsageOrder(keyCards(shown))) : void quotaTableJS());
@@ -15920,158 +15901,7 @@ function renderQuotas(lazy) {
     restoreRefresh();
     return;
   }
-  // an agent with several accounts is one card, a section per account
-  const groups = [];
-  keepIcons(...was);
-  // a provider's cards bound into another's go on that one (boundCards)
-  for (const sub of boundCards(byUsageOrder(keyCards(shown)), cards)) {
-    const g = sub.user && groups.find((x) => x[0].user && x[0].provider === sub.provider);
-    if (g) g.push(sub); else groups.push([sub]);
-  }
-  for (const subs of groups) {
-    const first = subs[0];
-    // several accounts: each in full or in brief, its bars without the
-    // rest (whqtian, ARNO)
-    const several = subs.length > 1;
-    const card = el("div", "subscription-card" + (first.user ? " several" : ""));
-    card.dataset.key = first.provider;
-    card.dataset.provider = first.provider;
-    if (!first.user) card.dataset.card = first.provider;
-    if (!first.user && first.balanceCard) card.dataset.balCard = first.balanceCard;
-    const head = el("div", "subscription-head");
-    head.append(groups.length > 1 ? usageHandle(first, card) : icon(first.icon), el("b", "", quotaName(first)));
-    // a card with no account's name (a plugin's ZCode): named in its head
-    if (!first.user && first.alias) head.append(...quotaWho(first));
-    if (!first.user && (first.plan || first.until)) head.append(planSpan(first));
-    card.append(head);
-    quotaCardMenus(card, subs); // the card's hide menu (page.js)
-    // a provider's keys: past a few, the rest folded behind the foot's
-    // button, the sum in its head (361 on Discord: OpenRouter's, very long)
-    const keys = several && subs.every((q) => !q.windows?.length && !q.plan) && subs.some((q) => q.balance);
-    const sum = keys && keysSum(subs);
-    if (sum) {
-      const s = el("span", "quota-sum", t("{sum} in all", { sum }));
-      s.title = keysSumTip(subs);
-      head.append(s);
-    }
-    const all = !keys && several && quotaAllOf(subs);
-    if (all) card.append(all);
-    const shut = all && quotaAllFolded(first.provider); // quotaall.js
-    // many accounts (Linx on X: twenty-odd): the same, each a row
-    const accts = !shut && !keys && several && subs.length > ACCTS_FOLD;
-    const folded = shut ? new Set(subs) : keys ? keysFolded(subs) : accts ? acctsFolded(subs) : new Set();
-    // one account or key folds from its head, in brief its windows alone;
-    // folded cards are packed to one height (PILIHU2023 on X): one account,
-    // or several under All N accounts, a row; several in brief, whole rows.
-    // One with no figures (a plan alone) has nothing to fold
-    const figures = !several && (first.windows?.length || first.balance || first.bound);
-    const lone = figures && !usageAcctOpen(first, subs);
-    if (lone || shut || several && !keys && subs.every((q) => !usageAcctOpen(q, subs))) card.dataset.folded = several && !shut ? "n" : 1;
-    // an account's figures; a provider bound into the card (drawBound)
-    // draws its own in its own box
-    const part = (sub, subs, into, brief = !usageAcctOpen(sub, subs)) => {
-      if (sub.spend) return card.append(spendRow(sub));
-      if (folded.has(sub)) return;
-      const several = subs.length > 1;
-      // "Every model" by the account, or the card's name: where the click
-      // was, whichever way the meters under it grow or shrink
-      const history = !brief && quotaHistoryView(sub);
-      const shownSub = history ? quotaHistoryCard(sub, history) : sub;
-      const [meters, every] = history ? [quotaWindows(shownSub), null] : familyQuota(sub);
-      // of several, each account a card of its own in the provider's
-      // (normalcoder_ on X: a hairline between them didn't tell them
-      // apart); a provider's keys, a balance a line, stay lines
-      const box = into || (several && !keys ? card.appendChild(el("div", "subscription-acct")) : card);
-      if (sub.user) {
-        const who = el("div", "subscription-account" + (brief ? " brief" : ""));
-        who.dataset.card = trayCardID(sub);
-        if (sub.balanceCard) who.dataset.balCard = sub.balanceCard;
-        who.append(...quotaWho(sub));
-        const warm = quotaWarm(sub);
-        if (warm) who.append(warm);
-        // in brief, its resets and whether it uses them by itself (#719);
-        // one card folded shows its figures alone
-        const auto = brief && several && autoResetBrief(sub);
-        if (auto) who.append(auto);
-        if (sub.plan || sub.until) who.append(planSpan(sub));
-        if (every) who.append(every);
-        if (several) who.append(usageAcctFold(sub, !brief));
-        box.append(who);
-      } else if (every) (into?.firstChild || head).append(every);
-      // in brief: each window's name, figure and bar, when it resets in
-      // its tooltip; the curve and the rest only in full
-      if (brief) meters.classList.add("brief");
-      box.append(meters);
-      // a remote magpie's gateway key: what its windows don't say (#1547)
-      const keyLine = !brief && !history && keyLimitLine(sub);
-      if (keyLine) box.append(keyLine);
-      // how many of the period's requests to it magpie made itself (#1839)
-      const own = !brief && !history && ownLine(sub);
-      if (own) box.append(own);
-      // WorkBuddy's, Trae CN's or MiniMax Code's daily check-in, how this account's went,
-      // and the switch for it, on the card rather than only in Settings
-      // (#694); the switch on the first card of each vendor's
-      if (sub.checkins && !history) box.append(checkinRow(sub, sub === subs.find((x) => x.checkins && (x.checkinBy || "") === (sub.checkinBy || "")), subs));
-      // what was left over time, against an even burn (#651)
-      const curve = !brief && !sub.error && quotaCurve(sub);
-      if (curve) box.append(curve);
-      // the account's credits, day by day, as magpie counted them (#568):
-      // each pool on its own, named when there are several (#3321)
-      if (!brief && !history && sub.daily && !sub.error) {
-        const pools = [sub.daily, ...(sub.moreDaily || [])];
-        for (const d of pools) box.append(creditDays(d, pools.length > 1));
-      }
-      // what is left besides the windows, under them
-      if (!history && sub.balance && sub.windows?.length && !sub.error) box.append(balanceRow(sub, "What is left on the account besides its windows", false));
-      // the balance over time, and when it runs out at that pace
-      const spend = !brief && !history && !sub.error && balanceCurve(sub);
-      if (spend) box.append(spend);
-      // when the windows were read: "Updated 3 min ago", or the time of
-      // ones standing in for a reading that failed just now (#802; a
-      // balance alone says it in its row)
-      const read = !brief && sub.windows?.length && !sub.error && readWhen(shownSub, true);
-      if (read) box.append(read);
-      if (!brief && !history && sub.resets?.count) {
-        const r = el("div", "quota-resets");
-        r.append(resetsWords(sub.resets, sub));
-        // only Codex's are spent from here: a GLM team's are spent on
-        // bigmodel.cn, a plugin's wherever its vendor spends them
-        if (codexResetCard(sub)) {
-          const use = el("button", "text", t("Use a reset"));
-          use.title = resetUseTitle(sub);
-          use.onclick = () => askReset(sub);
-          r.append(use);
-        }
-        box.append(r);
-      }
-      // a Claude account at its limit: where its free resets are used
-      if (!brief && !history) box.append(claudeResets(sub, "quota-resets", "text"));
-      // the plugin's own buttons on its card (auth.usage's actions)
-      if (!brief && !history && sub.actions?.length) box.append(cardActs(sub, "quota-resets quota-acts"));
-      // the account's standing say on its resets, held or not (#719)
-      const policy = !brief && !history && autoResetRow(sub, "quota-autoreset");
-      if (policy) box.append(policy);
-      // and on its credits, when its windows run out
-      const credits = !brief && !history && creditsRow(sub, "quota-credits");
-      if (credits) box.append(credits);
-    };
-    for (const sub of subs) part(sub, subs);
-    if (first.bound) drawBound(card, first, part);
-    // in the head, of the keys in sight (the foot's has the folded)
-    if (several) {
-      const m = head.appendChild(usageMore(folded.size && !shut ? subs.filter((q) => !folded.has(q)) : subs, "text quota-more"));
-      // kept in its room: the strip stays put
-      if (shut) { m.inert = true; m.style.visibility = "hidden"; }
-    }
-    if (figures) head.append(usageAcctFold(first, !lone));
-    head.append(quotaCardMore(card, subs)); // its menu, where it is seen (page.js)
-    if (keys && (folded.size || usageKeysAll.has(first.provider))) card.append(keysMore(first.provider, folded.size));
-    if (accts && (folded.size || usageAcctsAll.has(first.provider))) card.append(acctsMore(first.provider, folded.size));
-    subscriptions.append(card);
-  }
-  keptIcons = null;
-  markUpstream();
-  packUsageNow(subscriptions);
+  renderAllowanceCards(subscriptions, shown, cards, was);
   restoreFlash();
   restoreRefresh();
   requestAnimationFrame(focusQuotaCard);
@@ -17999,9 +17829,10 @@ function checkinRow(q, first, subs) {
   const today = wbToday();
   // a reason an earlier card of the vendor's says is in the tooltip only
   // (leeoswald368: many Qoder accounts, one long reason each)
-  const msg = r?.msg && subs.find((x) => (x.checkinBy || "") === by && x.checkin?.day === today && x.checkin.msg === r.msg) === q ? " · " + r.msg : "";
+  let msg = r?.msg && subs.find((x) => (x.checkinBy || "") === by && x.checkin?.day === today && x.checkin.msg === r.msg) === q ? " · " + r.msg : "";
   const row = el("div", "wb-checkin");
   row.dataset.feature = "warmups";
+  msg = checkinDiagnostic(q, row, msg);
   let kind = "", text;
   const last = r && r.day !== today && (r.outcome === "claimed" || r.outcome === "done") ? t("last checked in {day}", { day: r.day }) : "";
   if (r && r.day === today) {
@@ -18052,7 +17883,7 @@ function checkinRow(q, first, subs) {
   const say = el("span", "ci-say");
   say.append(el("i", "ci-dot" + (kind ? " " + kind : "")), el("span", "", text));
   say.title = [t(vendor.say), r?.msg].filter(Boolean).join("\n");
-  row.append(say);
+  row.prepend(say);
   if (!first || q.from) return row;
   const auto = el("button", "text ci-auto" + (on ? " on" : ""), t("Auto check-in"));
   auto.type = "button";
@@ -18486,7 +18317,7 @@ function quotaWindows(sub) {
     if (w.historyMissing) track.style.visibility = "hidden";
     track.append(fill);
     quota.append(labels);
-    if (!w.unlimited && !quotaNoShare(w)) quota.append(track);
+    if (!w.combinedTrack && !w.unlimited && !quotaNoShare(w)) quota.append(track);
     // when it starts again, on the clock and how long until then
     let r = null;
     if (w.resetsAt) {
