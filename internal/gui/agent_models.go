@@ -13,6 +13,7 @@ import (
 	"github.com/yetone/magpie/internal/agentplug"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 // Which of the catalog an agent's lists show, picked one model at a time
@@ -74,11 +75,13 @@ type modelGroupJSON struct {
 
 // agentModelJSON is a model an agent may be shown, as the list draws it.
 type agentModelJSON struct {
-	ID    string   `json:"id"`
-	Name  string   `json:"name"`
-	Group string   `json:"group"` // its provider's name, or "Routing groups"
-	Icon  string   `json:"icon,omitempty"`
-	Icons []string `json:"icons,omitempty"`
+	ModelKey  string   `json:"modelKey,omitempty"`
+	ModelName string   `json:"modelName,omitempty"`
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	Group     string   `json:"group"` // its provider's name, or "Routing groups"
+	Icon      string   `json:"icon,omitempty"`
+	Icons     []string `json:"icons,omitempty"`
 	// Logo is its maker's: known by the model's family, or its provider's
 	// when that is the maker; "" when neither says, and for a group, which
 	// has Icons
@@ -320,8 +323,10 @@ func agentModelList(a *agent.Agent) []agentModelJSON {
 	// the ones its visibility keeps after the rest, off, so a provider
 	// added after the agent was narrowed is still in its list to tick
 	n := len(listed)
+	same := settings.Shared().ModelSameAs
 	for i, e := range append(listed, kept...) {
-		m := agentModelJSON{ID: e.ID, Name: e.Name, Group: e.Provider.Name, Icon: e.Provider.Icon, Context: e.Context,
+		key, name, maker := agent.PickerIdentity(e, same)
+		m := agentModelJSON{ID: e.ID, Name: e.Name, Group: e.Provider.Name, Icon: e.RouteIcon(), Context: e.Context, ModelKey: key, ModelName: name,
 			Hidden: off(e.ID), InUse: usedBy(a, vals, e), Own: id == "codex" && provider.CodexOwn(e), Off: every[e.ID]}
 		if i >= n {
 			m.Hidden, m.Kept = true, true
@@ -329,11 +334,14 @@ func agentModelList(a *agent.Agent) []agentModelJSON {
 		if m.Name == "" {
 			m.Name = e.Model
 		}
-		m.Maker = modelMaker(e.Model, e.Name)
+		m.Maker = cmp.Or(maker, modelMaker(e.Model, e.Name))
 		m.Logo, m.Released = m.Maker, e.ReleaseDate()
 		if e.Group != "" {
 			// a group shows its providers' icons, as it does everywhere else
-			m.Group, m.Icons, m.Logo, m.Maker = agent.RoutingGroups, e.Icons, "", ""
+			m.Group, m.Icons = agent.RoutingGroups, e.Icons
+			if key == "" {
+				m.Logo, m.Maker = "", ""
+			}
 		} else if p := provider.Preset(e.Provider.Preset); p != nil {
 			if m.Logo == "" && p.Kind == provider.KindVendor {
 				m.Logo = e.Provider.Icon

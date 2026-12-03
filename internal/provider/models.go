@@ -72,6 +72,7 @@ func (p Provider) listed() []catalog.Model {
 		known = knownCatalogModels(p.Catalogs())
 	}
 	if live, _, ok := p.live(); ok && (p.Account == nil || !p.Account.magpieList) {
+		live = remoteModelFacts(p, live)
 		if p.Account != nil && p.Account.unusable != nil {
 			// a model the list offers that the account was refused
 			// (Copilot's, copilot_refused.go)
@@ -162,7 +163,9 @@ func (p Provider) listed() []catalog.Model {
 
 // released is a catalog's model that is not an experiment or a preview.
 func released(m catalog.Model) bool {
-	return !strings.Contains(m.ID, "-exp") && !strings.Contains(m.ID, "preview")
+	id := strings.ToLower(m.ID)
+	return !strings.Contains(id, "-exp") && !strings.Contains(id, "preview") &&
+		!strings.Contains(strings.ToLower(m.Name), "preview") && !strings.Contains(strings.ToLower(m.Plain), "preview")
 }
 
 // catalogsOf are the models of these models.dev catalogs, the first's of
@@ -2010,7 +2013,7 @@ func (p Provider) ExposedOf(avail []catalog.Model) []catalog.Model {
 		if !p.IsAzure() {
 			// Available has already named the listed models. Reserve their
 			// names and ids without refilling ones it left as ids.
-			unlisted = catalog.Named(unlisted, avail...)
+			unlisted = catalog.Named(remoteModelFacts(p, unlisted), avail...)
 		}
 		for _, m := range unlisted {
 			byID[m.ID] = m
@@ -3928,14 +3931,16 @@ type Entry struct {
 	Plain string `json:"-"`
 	// By is the provider a remote magpie's list names as serving the
 	// model there, the first in a chain of magpies (catalog.Model's)
-	By         string    `json:"-"`
-	Efforts    []string  `json:"efforts,omitempty"`
-	Provider   *Provider `json:"-"`                // a group's: its first member's; shared, read only
-	Group      string    `json:"group,omitempty"`  // set on a routing group (group.go)
-	Named      bool      `json:"-"`                // a routing group the user made or changed: its name is theirs (Labels)
-	Icons      []string  `json:"-"`                // a group's: its providers' icons, one per provider
-	Images     bool      `json:"images,omitempty"` // takes images as input (a group's: a member does)
-	ImageInput *bool     `json:"-"`                // explicit answer, nil when unknown
+	By               string    `json:"-"`
+	ByIcon           string    `json:"-"`
+	UpstreamModelKey string    `json:"-"`
+	Efforts          []string  `json:"efforts,omitempty"`
+	Provider         *Provider `json:"-"`                // a group's: its first member's; shared, read only
+	Group            string    `json:"group,omitempty"`  // set on a routing group (group.go)
+	Named            bool      `json:"-"`                // a routing group the user made or changed: its name is theirs (Labels)
+	Icons            []string  `json:"-"`                // a group's: its providers' icons, one per provider
+	Images           bool      `json:"images,omitempty"` // takes images as input (a group's: a member does)
+	ImageInput       *bool     `json:"-"`                // explicit answer, nil when unknown
 	// Inputs and Outputs are what the model's source listed it takes and
 	// gives (catalog.Model's InputModalities, OutputModalities); see
 	// Modalities
@@ -4321,6 +4326,8 @@ func sharedEntry(p *Provider, m catalog.Model, s settings.Settings) Entry {
 	}
 	if p.IsRemoteMagpie() {
 		e.By = m.By
+		e.ByIcon = m.ByIcon
+		e.UpstreamModelKey = m.UpstreamModelKey
 	}
 	// a model that thinks still does with the levels the user kept or
 	// none at all; one its source says nothing of thinks as most of the

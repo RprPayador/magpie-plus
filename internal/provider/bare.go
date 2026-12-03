@@ -77,7 +77,11 @@ func BareEntries(shown []Entry) []Bare {
 	reached := map[int]bool{}
 	for _, e := range shown {
 		m := e.Model
-		if e.Group != "" || m == "" || seen[m] || ids[m] {
+		if e.Group != "" || m == "" || seen[m] || ids[m] ||
+			e.Provider.IsRemoteMagpie() && remoteGroupRoute(m) {
+			// The remote already routes auto/* and group/*. Listing
+			// them again by a bare id would make one remote route look
+			// like a second, locally discovered model.
 			continue
 		}
 		seen[m] = true

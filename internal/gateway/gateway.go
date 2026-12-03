@@ -2248,6 +2248,10 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			// for Claude Code's Gateway Model Discovery: an id it keeps
 			// (claude_discovery.go)
 			discovers, who := !magpie && claudeCodeDiscovers(r), access.Caller(r.Context())
+			var modelSame map[string]string
+			if magpie {
+				modelSame = settings.Shared().ModelSameAs
+			}
 			for i, e := range rows {
 				if agent == "cindy" {
 					e.Efforts = cindyLevels(e.Efforts)
@@ -2275,6 +2279,10 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 					// magpies, for one that names its models by it
 					// (provider.UpstreamNames, lcc580 on X)
 					m["magpie_by"] = e.ServedBy()
+					m["magpie_provider_icon"] = e.RouteIcon()
+					if key, _ := e.ModelIdentity(modelSame); key != "" {
+						m["magpie_model_key"] = key
+					}
 					// the API it is best asked on here, which
 					// native_endpoints' order doesn't say: that magpie's
 					// agents are wired to it (OoopsHh on X)

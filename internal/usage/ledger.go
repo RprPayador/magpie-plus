@@ -91,13 +91,16 @@ type Filter struct {
 	Day string // YYYY-MM-DD in Zone; "" is the whole period
 	// Zone is the reader's time zone (Zone gives it), which the period's
 	// days, the chart's hours and Day are read in; nil is this computer's
-	Zone      *time.Location
-	CallerKey string
-	RouteID   int64
-	Model     string // exact model selected in the ranking
-	Agent     string
-	Provider  string // a provider's id, as the ledger's rows have it
-	Purpose   string // PurposeOf's key; empty keeps every purpose
+	Zone                      *time.Location
+	CallerKey                 string
+	RouteID                   int64
+	Model                     string // exact model selected in the ranking
+	ModelKey                  string // identity selected in the model tree
+	ModelProvider, RouteModel string // the exact route selected in the model tree
+	modelCatalog              *RequestModelCatalog
+	Agent                     string
+	Provider                  string // a provider's id, as the ledger's rows have it
+	Purpose                   string // PurposeOf's key; empty keeps every purpose
 	// Account narrows to the calls a subscription account answered, by its
 	// name as Record.Account gives it (#557)
 	Account string
@@ -213,6 +216,18 @@ func (f Filter) keepsRecord(r *Record, codexIdentity bool, subagent, parentAgent
 	}
 	if f.Agent != "" && ReportedAs(r.Agent) != f.Agent {
 		return false
+	}
+	if f.ModelProvider != "" && (r.Provider != f.ModelProvider || r.Model != f.RouteModel) {
+		return false
+	}
+	if f.ModelKey != "" {
+		c := f.modelCatalog
+		if c == nil {
+			c = RequestModels()
+		}
+		if key, _, _ := c.Face(r.Provider, r.Model); key != f.ModelKey {
+			return false
+		}
 	}
 	if f.Provider != "" && r.Provider != f.Provider {
 		return false
@@ -1197,10 +1212,11 @@ func (f Filter) Without(d string) Filter {
 		f.Provider = ""
 	case "agent":
 		f.Agent = ""
-	case "model":
-		f.Model = ""
-	case "modelAt":
-		f.Model, f.Provider = "", ""
+	case "model", "modelAt":
+		f.Model, f.ModelKey, f.ModelProvider, f.RouteModel, f.modelCatalog = "", "", "", "", nil
+		if d == "modelAt" {
+			f.Provider = ""
+		}
 	case "callerKey":
 		f.CallerKey = ""
 	}

@@ -24,12 +24,15 @@ import (
 
 // Option is one value the picker offers for a field.
 type Option struct {
-	Value string   `json:"value"`
-	Label string   `json:"label,omitempty"` // display name, when the value is an id
-	Note  string   `json:"note"`
-	Icon  string   `json:"icon,omitempty"`  // bundled icon name
-	Icons []string `json:"icons,omitempty"` // a routing group's providers' icons, stacked
-	Group string   `json:"group,omitempty"` // section header in the picker
+	ModelKey  string   `json:"modelKey,omitempty"`
+	ModelName string   `json:"modelName,omitempty"`
+	Maker     string   `json:"maker,omitempty"`
+	Value     string   `json:"value"`
+	Label     string   `json:"label,omitempty"` // display name, when the value is an id
+	Note      string   `json:"note"`
+	Icon      string   `json:"icon,omitempty"`  // bundled icon name
+	Icons     []string `json:"icons,omitempty"` // a routing group's providers' icons, stacked
+	Group     string   `json:"group,omitempty"` // section header in the picker
 	// GroupIcon is the group's own logo in the picker's rail, when it is
 	// not the first model's (a provider serving other vendors' models)
 	GroupIcon string `json:"groupIcon,omitempty"`

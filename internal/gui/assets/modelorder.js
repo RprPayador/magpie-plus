@@ -23,7 +23,7 @@
 const MAKERS = {
   "claude-color": "Anthropic", openai: "OpenAI", "gemini-color": "Google", "deepseek-color": "DeepSeek", xai: "xAI",
   "qwen-color": "Qwen", kimi: "Moonshot AI", "zhipu-color": "Zhipu", "minimax-color": "MiniMax", "mistral-color": "Mistral",
-  mimocode: "Xiaomi", stepfun: "StepFun",
+  mimocode: "Xiaomi", stepfun: "StepFun", "hunyuan-color": "Tencent Hunyuan",
 };
 const RANK = Object.keys(MAKERS);
 
@@ -65,7 +65,7 @@ function newer(a, b) {
   return a.snap === b.snap ? 0 : a.snap > b.snap ? -1 : 1;
 }
 
-const makerOf = (m) => (RANK.includes(m.maker) ? m.maker : "");
+const makerOf = (m) => m.maker === "zai" ? "zhipu-color" : RANK.includes(m.maker) ? m.maker : "";
 
 // released: below 0 when a came out after b, one with no day last
 const released = (a, b) => (b.released || "").localeCompare(a.released || "");

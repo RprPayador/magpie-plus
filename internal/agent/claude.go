@@ -3039,7 +3039,8 @@ func claudeOwn(cur string, tier func(string) string, ms []catalog.Model) []Optio
 	}
 	for _, m := range ms {
 		if strings.HasPrefix(m.ID, "claude") {
-			own = append(own, Option{Value: m.ID, Note: m.Name, Icon: "claude-color"})
+			key := provider.AutoModelKey(m.ID)
+			own = append(own, Option{Value: m.ID, Note: m.Name, Icon: "claude-color", ModelKey: key, ModelName: provider.ModelGroupName(key, m.Name, m.ID), Maker: "claude-color"})
 		}
 	}
 	return claudeDated(own)

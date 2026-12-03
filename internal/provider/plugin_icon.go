@@ -18,6 +18,9 @@ import (
 // gives it (the auth hook's icon, or package.json's magpie.icon), kept as
 // a picture given by hand is, else the one the plugin market gives it.
 func PluginIcon(pp plugin.Provider) string {
+	if isQwenWork(pp.ID) {
+		return "qwenwork"
+	}
 	if ic := pluginOwnIcon(pp.Icon); ic != "" {
 		return ic
 	}

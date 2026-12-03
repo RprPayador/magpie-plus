@@ -4,6 +4,8 @@
 // works. {name} slots are filled by t(str, vars).
 const I18N = {
   zh: {
+    "{n} routes": "{n} 条路线",
+    "Tencent Hunyuan": "腾讯混元",
     // the update webhook of a magpie in a container (updatehook.js)
     "Asking {host} to update the container…": "正在请 {host} 更新容器…",
     "{host} took it and updates the container to {v}": "{host} 已收到，正在把容器更新到 {v}",
@@ -6033,6 +6035,8 @@ const I18N = {
     "taken out of this agent's model list": "已从这个 Agent 的模型列表中移除",
   },
   "zh-TW": {
+    "{n} routes": "{n} 條路線",
+    "Tencent Hunyuan": "騰訊混元",
     // the update webhook of a magpie in a container (updatehook.js)
     "Asking {host} to update the container…": "正在請 {host} 更新容器…",
     "{host} took it and updates the container to {v}": "{host} 已收到，正在把容器更新到 {v}",
@@ -12046,6 +12050,8 @@ const I18N = {
     "taken out of this agent's model list": "已從這個 Agent 的模型列表中移除",
   },
   ja: {
+    "{n} routes": "{n} 件のルート",
+    "Tencent Hunyuan": "Tencent Hunyuan",
     // the update webhook of a magpie in a container (updatehook.js)
     "Asking {host} to update the container…": "{host} にコンテナの更新を依頼しています…",
     "{host} took it and updates the container to {v}": "{host} が受け付け、コンテナを {v} に更新します",
@@ -18061,6 +18067,8 @@ const I18N = {
     "taken out of this agent's model list": "このエージェントのモデル一覧から外されています",
   },
   de: {
+    "{n} routes": "{n} Routen",
+    "Tencent Hunyuan": "Tencent Hunyuan",
     // the update webhook of a magpie in a container (updatehook.js)
     "Asking {host} to update the container…": "{host} wird gebeten, den Container zu aktualisieren …",
     "{host} took it and updates the container to {v}": "{host} hat es angenommen und aktualisiert den Container auf {v}",

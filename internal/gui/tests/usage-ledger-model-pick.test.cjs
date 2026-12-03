@@ -52,14 +52,14 @@ function ledger(q) {
   };
 }
 
-function server(lang, asked) {
+function server(lang, asked, build = ledger) {
   return async (route) => {
     const url = new URL(route.request().url());
     const json = (data) => route.fulfill({ json: data });
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:false};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme: "light" } });
-    if (url.pathname === "/api/usage/requests") { asked.push(url.searchParams); return json(ledger(url.searchParams)); }
+    if (url.pathname === "/api/usage/requests") { asked.push(url.searchParams); return json(build(url.searchParams)); }
     if (url.pathname === "/api/usage/quotas") return json([]);
     if (url.pathname === "/api/usage") return json({ calls: 0, errors: 0, input: 0, output: 0, reasoning: 0, unpriced: 0, cost: 0, bucket: "day", series: [], agents: [], models: [], path: "" });
     if (url.pathname === "/api/providers") return json({ providers: [], presets: [], excluded: [], models: [], gateway: { running: false } });
@@ -155,5 +155,49 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await ctx.close();
       });
     }
+  });
+}
+
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  test(engine + ": Requests can select a whole model or one exact supplier route", async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const p = await browser.newPage({ viewport: { width: 420, height: 800 }, reducedMotion: "reduce" });
+    const errors = [], asked = [];
+    p.on("pageerror", (e) => errors.push(e.message));
+    const modelAt = [
+      { ...share("glm-5.3"), id: "zhipu/glm-5.3", modelKey: "glm-5-3", modelName: "GLM-5.3", maker: "zhipu-color", routeIcon: "zhipu-color", supplierName: "Zhipu" },
+      { ...share("glm-5.3"), id: "remote-magpie/qoder-cn/gmodel", modelKey: "glm-5-3", modelName: "GLM-5.3", maker: "zhipu-color", routeIcon: "qoder", supplierName: "Qoder CN" },
+    ];
+    await p.route("**/*", server("en", asked, (q) => {
+      const l = ledger(q);
+      l.by.modelAt = modelAt;
+      return l;
+    }));
+    await p.goto("http://magpie.test/");
+    await p.locator('[data-view="usage"]').first().click();
+    await p.locator(":is(#usageTab .opt, .nav-s):visible").nth(1).click();
+    const pick = p.locator("#ledModel"), menu = p.locator(".sess-menu");
+    await reader.click(p, pick);
+    const head = menu.locator(".pm-model-tree");
+    assert.equal(await head.locator("[data-icon]").getAttribute("data-icon"), "zhipu-color");
+    assert.equal(await menu.locator(".pm-model-route").count(), 0);
+    const parent = p.waitForRequest((r) => new URL(r.url()).searchParams.get("modelKey") === "glm-5-3");
+    await reader.click(p, head);
+    await parent;
+    assert.equal(asked.at(-1).get("modelKey"), "glm-5-3");
+    await reader.click(p, pick);
+    await menu.locator(".sc-q").fill("gmodel");
+    const leaf = menu.locator(".pm-model-route");
+    assert.equal(await leaf.count(), 1);
+    assert.equal(await leaf.locator("[data-icon]").getAttribute("data-icon"), "qoder");
+    const request = p.waitForRequest((r) => new URL(r.url()).searchParams.get("routeModel") === "qoder-cn/gmodel");
+    await reader.click(p, leaf);
+    const params = new URL((await request).url()).searchParams;
+    assert.equal(params.get("modelProvider"), "remote-magpie");
+    assert.equal(params.get("modelKey"), null);
+    assert.match(await pick.innerText(), /GLM-5.3 · Qoder CN/);
+    assert.equal(await p.evaluate(() => document.scrollingElement.scrollWidth <= innerWidth), true);
+    assert.deepEqual(errors, []);
   });
 }

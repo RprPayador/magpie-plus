@@ -72,12 +72,16 @@ type modelJSON struct {
 	LoadTo *float64               `json:"loadTo,omitempty"`
 	Loads  []provider.AccountLoad `json:"loads,omitempty"`
 
-	API   string   `json:"api,omitempty"`   // the one API the user said it is asked on
-	Auto  []string `json:"auto,omitempty"`  // the APIs its vendor's list says it is served on, what Auto asks it on
-	NoAPI bool     `json:"noAPI,omitempty"` // the provider has a URL for none of them: agents aren't offered it (provider.NoAPIFor, #2094)
-	Same  string   `json:"same,omitempty"`  // the model the user said it is the same as, for the groups magpie finds (#583)
-	Merge string   `json:"merge,omitempty"` // what those groups merge it by when the user says nothing; absent when ID
-	Kind  string   `json:"kind,omitempty"`  // what the user said it makes: image or video (#1399)
+	API          string   `json:"api,omitempty"`       // the one API the user said it is asked on
+	Auto         []string `json:"auto,omitempty"`      // the APIs its vendor's list says it is served on, what Auto asks it on
+	NoAPI        bool     `json:"noAPI,omitempty"`     // the provider has a URL for none of them: agents aren't offered it (provider.NoAPIFor, #2094)
+	Same         string   `json:"same,omitempty"`      // the model the user said it is the same as, for the groups magpie finds (#583)
+	Merge        string   `json:"merge,omitempty"`     // what those groups merge it by when the user says nothing; absent when ID
+	ModelKey     string   `json:"modelKey,omitempty"`  // identity for the Gateway's model list
+	ModelName    string   `json:"modelName,omitempty"` // canonical name for that identity
+	SupplierName string   `json:"supplierName,omitempty"`
+	RouteIcon    string   `json:"routeIcon,omitempty"` // supplier's icon in the Gateway's model list
+	Kind         string   `json:"kind,omitempty"`      // what the user said it makes: image or video (#1399)
 	// Inputs are the media beyond text and images its source listed it
 	// takes, video and audio (catalog.Model.InputModalities; pingqipai3 on X)
 	Inputs []string `json:"inputs,omitempty"`
@@ -105,8 +109,7 @@ type modelJSON struct {
 	// Upstream is the provider at OpenRouter the user sends the model to
 	// (provider.SetModelUpstream), "" for OpenRouter's own choice
 	Upstream string `json:"upstream,omitempty"`
-	// Proxy is the model's own way out (provider.SetModelProxy), "" for
-	// the provider's
+	// Proxy is the model's own way out (provider.SetModelProxy), "" for the provider's.
 	Proxy string `json:"proxy,omitempty"`
 	// Listed is the reasoning levels the vendor's list gives a model the
 	// user said takes others (Override, provider.ModelEffortOverrides,
@@ -943,10 +946,14 @@ type gatewayJSON struct {
 
 // gwGroupJSON is a routing group as the Gateway view lists it.
 type gwGroupJSON struct {
-	ID        string   `json:"id"` // group/<id>, what a request names
-	Name      string   `json:"name"`
-	Icons     []string `json:"icons"`     // its providers', one each
-	Providers []string `json:"providers"` // their names, in the group's order
+	ID          string   `json:"id"` // group/<id>, what a request names
+	Name        string   `json:"name"`
+	Maker       string   `json:"maker,omitempty"`
+	RouteIcon   string   `json:"routeIcon,omitempty"`
+	Icons       []string `json:"icons"`                 // its providers', one each
+	Providers   []string `json:"providers"`             // their names, in the group's order
+	ModelKey    string   `json:"modelKey,omitempty"`    // the model of a found group
+	RemoteRoute string   `json:"remoteRoute,omitempty"` // sole ready route of a found group, when itself a remote auto group
 	// what agents are told of it, as of a model: its reasoning levels,
 	// whether it takes images (every member does) and the context and
 	// output its members all hold
@@ -956,6 +963,42 @@ type gwGroupJSON struct {
 	Context int      `json:"context,omitempty"`
 	Output  int      `json:"output,omitempty"`
 	Members []string `json:"members,omitempty"` // the models it sends to, provider/model, in its order
+}
+
+// A saved auto group can still name a route whose catalog no longer gives
+// its model's identity. Keep it with its known model while no visible
+// member identifies a different model.
+func gatewayModelGroupKey(e provider.Entry, group provider.Group, visibleKeys map[string]string) string {
+	model, auto := strings.CutPrefix(e.ID, provider.AutoPrefix)
+	if !auto {
+		model, auto = strings.CutPrefix(e.Group, "auto-")
+		if !auto || e.Named {
+			return ""
+		}
+	}
+	key := provider.AutoModelKey(model)
+	if !e.Named {
+		return key
+	}
+	if len(group.Match) > 0 {
+		return ""
+	}
+	matched := false
+	for _, member := range group.Members {
+		id, _ := provider.MemberEffort(member)
+		actual := visibleKeys[id]
+		if actual == "" {
+			continue
+		}
+		if actual != key {
+			return ""
+		}
+		matched = true
+	}
+	if matched {
+		return key
+	}
+	return ""
 }
 
 // mediaInputs is which of video and audio a model's input kinds hold, in
@@ -1510,6 +1553,13 @@ func providerInfoWith(p provider.Provider, ls provider.Listing, agents []agentUs
 		// a value the page reads as its default isn't sent: the window and
 		// reply limit the vendor listed are the ones in use unless the user
 		// set their own, and most models merge by their own id
+		published := cmp.Or(m.Plain, m.Name)
+		j.RouteIcon, j.SupplierName = p.RouteIcon(m.ID, m.ByIcon), m.By
+		j.ModelKey = provider.ModelGroupKey(p, m.ID, published, j.Same, m.UpstreamModelKey)
+		if j.ModelKey != "" {
+			j.ModelName = provider.ModelGroupName(j.ModelKey, published, m.ID)
+			j.Maker = cmp.Or(agent.ModelIcon(j.ModelKey), j.Maker)
+		}
 		if j.Merge = provider.MergeName(p, m.ID); j.Merge == m.ID {
 			j.Merge = ""
 		}
@@ -1900,6 +1950,17 @@ func providersState() providersJSON {
 			s.Gateway.PublicURL, s.Gateway.PublicKind = u, gateway.URLKind(u)
 		}
 	}
+	modelKeys := make(map[string]string)
+	for _, p := range s.Providers {
+		if p.Off {
+			continue
+		}
+		for _, m := range p.Models {
+			if m.On {
+				modelKeys[p.ID+"/"+m.ID] = m.ModelKey
+			}
+		}
+	}
 	for _, e := range cat {
 		if e.Group == "" {
 			continue
@@ -1907,7 +1968,15 @@ func providersState() providersJSON {
 		// its lists are [] when empty, never null, which the page can't
 		// read as a list (#1585)
 		g := gwGroupJSON{ID: e.ID, Name: e.Name, Icons: append([]string{}, e.Icons...), Providers: []string{}, Efforts: e.Efforts, Images: e.Images, Inputs: mediaInputs(e.Inputs), Context: e.Context, Output: e.PublishedOutput()}
-		if _, ms, ok := findGroup(e.ID); ok {
+		g.RouteIcon = e.RouteIcon()
+		if group, ms, ok := findGroup(e.ID); ok {
+			g.ModelKey = gatewayModelGroupKey(e, group, modelKeys)
+			if g.ModelKey != "" && len(ms) == 1 && ms[0].Provider.IsRemoteMagpie() {
+				m := ms[0]
+				if strings.HasPrefix(m.Model, provider.AutoPrefix) || strings.HasPrefix(m.Model, provider.GroupPrefix+"auto-") {
+					g.RemoteRoute = m.Provider.ID + "/" + m.Model
+				}
+			}
 			for _, m := range ms {
 				if id := m.Provider.ID + "/" + m.Model; !slices.Contains(g.Members, id) {
 					g.Members = append(g.Members, id)
@@ -1916,6 +1985,14 @@ func providersState() providersJSON {
 					g.Providers = append(g.Providers, m.Provider.Name)
 				}
 			}
+		}
+		switch e.Group {
+		case "pi-active":
+			g.Maker = "pi"
+		case "claude-active":
+			g.Maker = "claude-color"
+		default:
+			g.Maker = modelMaker(g.ModelKey, g.Name)
 		}
 		s.Gateway.Groups = append(s.Gateway.Groups, g)
 	}
