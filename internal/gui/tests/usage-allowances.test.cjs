@@ -182,6 +182,8 @@ for (const engine of [process.env.BROWSER || "chromium"]) {
         assert.equal(await card("codex").locator(".allowance-accounts").count(), 0, "collapsed card hides per-account rows");
         assert.equal(await card("agy-cli").locator('[data-window="7 days"]').count(), 2, "distinct pools retain their own weekly limits");
         assert.equal(await card("agy-cli").locator(".allowance-spendable .allowance-value").innerText(), "≈$90");
+        assert.equal(await card("agy-cli").locator('.allowance-track [data-part="burst"]').first().evaluate((e) => e.style.width), "5%");
+        assert.equal(await card("agy-cli").locator('.allowance-track [data-part="week"]').first().evaluate((e) => e.style.width), "75%");
 
         // Expanding a card shows 1 bar per account and stacks multi-account decay curves
         await card("codex").locator(".allowance-details").click();
@@ -196,6 +198,7 @@ for (const engine of [process.env.BROWSER || "chromium"]) {
         assert.match(await raccoon.locator('.allowance-legend [data-band="5"]').innerText(), /到期时间未知/);
         assert.equal(await raccoon.locator(".allowance-legend .allowance-legend-item").count(), 6);
         assert.equal(await raccoon.locator(".allowance-decay-unknown").count(), 1);
+        assert.equal(await raccoon.locator(".allowance-decay-unknown-line").count(), 1, "unknown expiry renders dashed line");
         assert.equal(await raccoon.locator(".allowance-decay-layer").count(), 0, "collapsed curve is single-line");
         const curve = await raccoon.locator(".allowance-decay-line").getAttribute("d");
         const drops = [...curve.matchAll(/H([\d.]+)V/g)].map((m) => Number(m[1]));
