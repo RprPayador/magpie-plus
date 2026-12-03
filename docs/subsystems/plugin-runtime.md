@@ -151,7 +151,7 @@ as" (#3897).
   Providers' "Make a routing group of …" (`data-feature="routing"`), the
   Usage list's View routing and its time as a link, and the context card's
   Latest request; a panel left on its Routing tab shows Agents.
-- **Usage** (`plugins/usage`, `Client: i18n.js, client.js, page.js`):
+- **Usage** (`plugins/usage`, `Client: i18n.js, client.js, allowances.js, page.js`):
   the page that was the largest part of app.js (about 3000 lines: the
   Overview's cards, the Requests ledger, the Sessions tab and the Agents
   list). Its part's `html` is the page's markup that was index.html's
@@ -177,6 +177,15 @@ as" (#3897).
   (`data-feature="usage"`): the tray panel's Open Usage and Routing's View
   usage. A `show("usage")` left anywhere gives way to Agents. The panel's
   Allowances tab stays.
+
+The Overview's [`allowances.js`](../../internal/gui/assets/plugins/usage/allowances.js)
+draws the spendable value and individual reset times. A weekly bar overlays
+the 5-hour share, and an exhausted binding window sets spendable value to
+zero. Credit grants keep their exact expiry instants and distinguish explicit
+permanence from unknown expiry. The comparison uses the reference model's
+weighted API price, and Credit spend reads `CreditSuppliers` for its own
+selected period. The account cards use the existing check-in and quota
+controls from `app.js` through `renderAllowanceCards` in `page.js`.
 
 ## Gateway extension points (P3): observer
 

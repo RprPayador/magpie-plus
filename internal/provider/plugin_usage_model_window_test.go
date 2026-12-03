@@ -77,3 +77,29 @@ func TestClinePluginUsageWindowsOnlyCountClinePassModels(t *testing.T) {
 		t.Fatalf("non-Cline plugin window was unexpectedly scoped: %v", used)
 	}
 }
+
+func TestPluginExhaustedWorkBuddyCreditWindowPreservesPositiveModels(t *testing.T) {
+	for _, id := range []string{"workbuddy", "workbuddy-ai"} {
+		t.Run(id, func(t *testing.T) {
+			read := func(left float64, include bool) QuotaWindow {
+				var models []string
+				if include {
+					models = []string{"paid-model", "free-model"}
+				}
+				w := QuotaWindow{Name: "Total credits", Unit: "credits", Balance: &left}
+				w.matches, w.models, w.notModels = windowMatches(models, []string{"free-model"})
+				q := scopePluginWindows(id, SubscriptionQuota{Windows: []QuotaWindow{w}})
+				return q.Windows[0]
+			}
+			if w := read(10, true); !w.Counts("paid-model") || w.Counts("free-model") || w.Counts("unrelated-model") {
+				t.Fatalf("a nonempty wallet changed its positive or negative scope: %+v", w)
+			}
+			if w := read(0, true); !w.Counts("paid-model") || !w.Counts("free-model") || w.Counts("unrelated-model") || len(w.notModels) > 0 {
+				t.Fatalf("an empty wallet should remove exclusions and keep its positive scope: %+v", w)
+			}
+			if w := read(0, false); !w.Counts("free-model") || !w.Counts("unrelated-model") {
+				t.Fatalf("an empty wallet with only exclusions should hold all models: %+v", w)
+			}
+		})
+	}
+}

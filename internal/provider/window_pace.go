@@ -1,6 +1,10 @@
 package provider
 
-import "time"
+import (
+	"slices"
+	"strings"
+	"time"
+)
 
 // Pace is how far w's use, read at readAt, is from an even pace through
 // the window at now, in points of the window (fflake33 on Discord): what
@@ -45,6 +49,12 @@ func WithWindowPeriods(qs []SubscriptionQuota) []SubscriptionQuota {
 			ws := make([]QuotaWindow, len(q.Windows))
 			for j, w := range q.Windows {
 				w.Period = int64(w.Length() / time.Second)
+				if w.Model != "" || len(w.models)+len(w.notModels) > 0 {
+					models, excluded := slices.Clone(w.models), slices.Clone(w.notModels)
+					slices.Sort(models)
+					slices.Sort(excluded)
+					w.ModelScope = w.Model + ";" + strings.Join(models, ",") + ";" + strings.Join(excluded, ",")
+				}
 				ws[j] = w
 			}
 			q.Windows = ws
