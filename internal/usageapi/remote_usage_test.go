@@ -1,0 +1,66 @@
+package usageapi
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/usage"
+)
+
+func TestRemoteUsageReconcilesAcrossRelays(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	id, _ := usage.Computer()
+	var asks atomic.Int32
+	for _, peer := range []string{"middle", "office"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/magpie/usage" {
+				http.NotFound(w, r)
+				return
+			}
+			asks.Add(1)
+			if r.URL.Query().Get("tz") != "Asia/Shanghai" || r.URL.Query().Get("period") != string(usage.Today) {
+				t.Errorf("peer query %s", r.URL.RawQuery)
+			}
+			served := []servedGroup{}
+			computer := "1234567890abcdef"
+			if peer == "office" {
+				computer = "2234567890abcdef"
+				group := func(credits float64) Group {
+					return Group{Group: usage.Group{ID: "substrate", Provider: "substrate", Totals: usage.Totals{Calls: 1, Credits: credits, Credited: 1}}, Name: "Substrate API", Icon: "custom-star"}
+				}
+				served = append(served, servedGroup{group(4), id}, servedGroup{group(7), ""})
+			}
+			json.NewEncoder(w).Encode(Usage{Peer: &peerUsage{Computer: computer, Served: served}})
+		}))
+		t.Cleanup(srv.Close)
+		if err := provider.Save(provider.Provider{ID: peer, Name: peer, Key: "test-key", Preset: provider.RemoteMagpiePreset, Chat: srv.URL + "/v1", Anthropic: srv.URL + "/v1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	credits := 4.0
+	usage.Append(usage.Record{Time: time.Now(), Provider: "middle", RoutePath: "middle:office:substrate", Model: "m", Input: 100, Status: 200, Credits: &credits})
+	zone, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := StateLocal(usage.Today, zone)
+	if asks.Load() != 0 || len(local.CreditSuppliers) != 1 || local.CreditSuppliers[0].Credits != 4 {
+		t.Fatalf("local suppliers %+v, asks %d", local.CreditSuppliers, asks.Load())
+	}
+	page := PageIn(usage.Today, zone)
+	if asks.Load() != 2 || len(page.CreditSuppliers) != 1 || page.CreditSuppliers[0].Credits != 11 || page.CreditSuppliers[0].Credited != 2 || page.CreditSuppliers[0].Name != "Substrate API" || page.CreditSuppliers[0].Icon != "custom-star" {
+		t.Fatalf("suppliers %+v, asks %d", page.CreditSuppliers, asks.Load())
+	}
+	if !slices.ContainsFunc(page.Providers, func(g Group) bool {
+		return g.Provider == "office/substrate" && g.Name == "office › Substrate API" && g.Credits == 11 && g.Icon == "custom-star"
+	}) {
+		t.Fatalf("providers %+v", page.Providers)
+	}
+}

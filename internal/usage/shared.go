@@ -9,6 +9,7 @@ package usage
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -16,6 +17,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filelock"
@@ -33,9 +36,10 @@ const SharedDays = 90
 
 // SharedDay is one computer's calls of one day, as it puts them on the server.
 type SharedDay struct {
-	Computer string       `json:"computer"` // its id
-	Name     string       `json:"name"`     // what it is called, its host name
-	Day      string       `json:"day"`      // 2006-01-02, the day where it is
+	Computer string       `json:"computer"`        // its id
+	Owner    string       `json:"owner,omitempty"` // gateway that writes a client device shard
+	Name     string       `json:"name"`            // what it is called, its host name
+	Day      string       `json:"day"`             // 2006-01-02, the day where it is
 	Calls    []SharedCall `json:"calls"`
 	// Served are the rids of the calls its gateway served through a
 	// plugin that lists its account's calls (auth.calls), the plugin's
@@ -129,25 +133,111 @@ func ValidComputer(id string) bool { return validID(id) }
 // that computer, which counts it itself, and where the request archive
 // keeps a call is this computer's own.
 func OwnDays(since time.Time) map[string][]SharedCall {
+	days, _ := OwnUsageDays(since)
+	return days
+}
+
+// DeviceLabel is a printable client label of at most 64 bytes.
+func DeviceLabel(v string) string {
+	if len(v) > 64 || !utf8.ValidString(v) || strings.IndexFunc(v, func(r rune) bool { return !unicode.IsPrint(r) }) >= 0 {
+		return ""
+	}
+	return strings.TrimSpace(v)
+}
+
+// deviceComputerID scopes a client label to the gateway that owns its shards.
+// Another gateway with a client of the same name has its own files to write.
+func deviceComputerID(owner, label string) string {
+	h := sha256.Sum256([]byte("device\x00" + owner + "\x00" + strings.ToLower(label)))
+	return hex.EncodeToString(h[:16])
+}
+
+// DeviceComputerID is this gateway's stable ID for a client label.
+func DeviceComputerID(name string) string {
+	if name = DeviceLabel(name); name == "" {
+		return ""
+	}
+	owner, _ := Computer()
+	return deviceComputerID(owner, name)
+}
+
+// usageComputer identifies the row in filters without changing accounting ownership.
+func (r Record) usageComputer() string {
+	if r.Computer != "" {
+		return r.Computer
+	}
+	return r.deviceComputer
+}
+
+// DeviceShared is one client device's calls, partitioned by local day.
+type DeviceShared struct {
+	Computer string
+	Name     string
+	Days     map[string][]SharedCall
+}
+
+// OwnDevices reports the labels of direct client devices seen by this gateway.
+func OwnDevices() map[string]string {
+	snapshot := readLogSnapshot()
+	if len(snapshot.devices) == 0 {
+		return nil
+	}
+	owner, _ := Computer()
+	out := map[string]string{}
+	for _, label := range snapshot.devices {
+		out[deviceComputerID(owner, label)] = label
+	}
+	return out
+}
+
+// OwnDeviceDays returns the direct calls attributed to client devices.
+func OwnDeviceDays(since time.Time) []DeviceShared {
+	_, devices := OwnUsageDays(since)
+	return devices
+}
+
+// OwnUsageDays partitions a single ledger snapshot into host and client days.
+func OwnUsageDays(since time.Time) (map[string][]SharedCall, []DeviceShared) {
 	reader := LogCalls
 	if reader == nil {
 		reader = sessions.Calls
 	}
 	rows, _, _, _ := ledgerWith(since, Filter{}, gatewayRecords(since.Add(-24*time.Hour)), reader(since))
-	out := map[string][]SharedCall{}
+	own := map[string][]SharedCall{}
+	byID := map[string]*DeviceShared{}
+	owner := ""
 	for i := len(rows) - 1; i >= 0; i-- { // oldest first
 		r := rows[i]
 		if r.Via != "" {
 			continue
 		}
-		r.Archive, r.Computer, r.ClientIP, r.ClientFwd = "", "", "", "" // the address a call came from stays here
+		days := own
+		if label := DeviceLabel(r.Device); label != "" {
+			if owner == "" {
+				owner, _ = Computer()
+			}
+			id := deviceComputerID(owner, label)
+			d := byID[id]
+			if d == nil {
+				d = &DeviceShared{Computer: id, Days: map[string][]SharedCall{}}
+				byID[id] = d
+			}
+			d.Name = label
+			days = d.Days
+		}
+		r.Archive, r.Computer, r.ClientIP, r.ClientFwd, r.Device = "", "", "", "", ""
 		if len(r.Error) > 300 {
 			r.Error = r.Error[:300]
 		}
 		day := r.Time.Local().Format(time.DateOnly)
-		out[day] = append(out[day], SharedCall{Record: r.Record, Source: r.Source})
+		days[day] = append(days[day], SharedCall{Record: r.Record, Source: r.Source})
 	}
-	return out
+	devices := make([]DeviceShared, 0, len(byID))
+	for _, d := range byID {
+		devices = append(devices, *d)
+	}
+	slices.SortFunc(devices, func(a, b DeviceShared) int { return strings.Compare(a.Computer, b.Computer) })
+	return own, devices
 }
 
 // sharedFile is where another computer's day is kept here.
@@ -200,7 +290,10 @@ func latestDay(computer string) string {
 
 // sharedNames are the other computers kept here, by id, and what each is called.
 func sharedNames() map[string]string {
-	out := map[string]string{}
+	out := OwnDevices()
+	if out == nil {
+		out = map[string]string{}
+	}
 	kept := SharedKept()
 	if len(kept) == 0 {
 		return out
@@ -311,6 +404,14 @@ func readShared(p string) (SharedDay, bool) {
 	return d, true
 }
 
+func (d SharedDay) deviceOwner() string {
+	label := DeviceLabel(d.Name)
+	if label == "" || !ValidComputer(d.Owner) || deviceComputerID(d.Owner, label) != d.Computer {
+		return ""
+	}
+	return d.Owner
+}
+
 // sharedRecords are the other computers' calls since since, each with its
 // computer.
 func sharedRecords(since time.Time) (calls []SharedCall) {
@@ -325,6 +426,7 @@ func sharedRecords(since time.Time) (calls []SharedCall) {
 				continue
 			}
 			c.Computer = s.computer
+			c.shardOwner = d.deviceOwner()
 			calls = append(calls, c)
 		}
 	}

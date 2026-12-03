@@ -69,6 +69,15 @@ period under it (`settings.UsageBound`, *Merge into…* on the card's menu;
 [GUI shell](gui-shell.md)). That is display only: each provider routes,
 holds keys, alerts and keeps its history as before.
 
+## Remote quota metadata
+
+The gateway's remote quota cards include check-in results, calibrated
+credit values and exchange rates for unheld keys. A held key with quota
+access sees its scoped cards with check-in data, calibrated credit fields
+and window holds removed. Remote Antigravity proxy cards carry the gateway
+that owns the CLIProxyAPI account control. A full-access gateway key can
+change that account through `POST /v1/magpie/quotas/antigravity-proxy-toggle`.
+
 ## Responsibilities and sources of truth
 
 | Part | Responsibility | Source |

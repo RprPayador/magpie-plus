@@ -383,7 +383,9 @@ type keyReading struct {
 // PeerCards are the cards another magpie is told to weigh
 // (/v1/magpie/quotas/cards): CachedCards without the accounts here the
 // user left off (cardsToldPeers).
-func PeerCards(now time.Time) []SubscriptionQuota { return cardsToldPeers(CachedCards(now)) }
+func PeerCards(now time.Time) []SubscriptionQuota {
+	return cardsToldPeers(peerProxyCards(CachedCards(now)))
+}
 
 // cardsToldPeers is cards without the accounts here the user left off. Routing
 // here never picks such an account, and a peer's RemoteSeat picks the

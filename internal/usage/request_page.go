@@ -292,7 +292,10 @@ type rowChunk struct {
 	forwarded bool
 	// serial names the chunk as made, for the cells a page keeps of it
 	// (chunkSerial)
-	serial uint64
+	serial        uint64
+	shardOwner    string
+	localComputer string
+
 	// mapped is the file Archive was read from, when it is of its pages
 	mapped *diskMapping
 	// raw is the gateway block a chunk is priced of. lazy is the pricer of
@@ -317,7 +320,9 @@ const (
 	rowForwardID        = 41
 	rowViaComputer      = 42
 	rowCreditMultiplier = 43
-	rowTexts            = 44
+	rowDevice           = 44
+	rowDeviceComputer   = 45
+	rowTexts            = 46
 )
 
 // rowVaried are the strings that differ call by call: the error, the
@@ -416,7 +421,13 @@ func (c *rowChunk) add(r Row, msg string, order int64, failed bool) {
 	if r.Via != "" && forwardID != "" && forwardID == strconv.FormatInt(r.RouteID, 10) {
 		forwardID = forwardOwnRoute
 	}
-	t[rowForwardID], t[rowViaComputer] = intern(forwardID), intern(r.ViaComputer)
+	t[rowForwardID], t[rowViaComputer], t[rowDevice] = intern(forwardID), intern(r.ViaComputer), intern(r.Device)
+	if label := DeviceLabel(r.Device); c.Computer == "" && r.Via == "" && label != "" {
+		if c.localComputer == "" {
+			c.localComputer, _ = Computer()
+		}
+		t[rowDeviceComputer] = intern(deviceComputerID(c.localComputer, label))
+	}
 	if r.CreditMultiplier > 0 {
 		t[rowCreditMultiplier] = intern(strconv.FormatFloat(r.CreditMultiplier, 'g', -1, 64))
 	}
@@ -494,7 +505,8 @@ func (r *Row) cloneStrings() {
 		*s = strings.Clone(*s)
 	}
 	r.RoutePath, r.CreditMultiplierSource = strings.Clone(r.RoutePath), strings.Clone(r.CreditMultiplierSource)
-	r.ForwardID, r.ViaComputer = strings.Clone(r.ForwardID), strings.Clone(r.ViaComputer)
+	r.ForwardID, r.ViaComputer, r.Device = strings.Clone(r.ForwardID), strings.Clone(r.ViaComputer), strings.Clone(r.Device)
+	r.deviceComputer = strings.Clone(r.deviceComputer)
 }
 
 // bytesOf is n in a packed row's 32 bits, held at an int32's ends.
@@ -538,7 +550,7 @@ func (c *rowChunk) row(i int) Row {
 	t := c.texts(p)
 	r.normalizeCredit()
 	r.RoutePath, r.CreditMultiplierSource = c.Strings[c.text(p, rowRoutePath)], c.Strings[c.text(p, rowCreditSource)]
-	r.ForwardID, r.ViaComputer = c.Strings[c.text(p, rowForwardID)], c.Strings[c.text(p, rowViaComputer)]
+	r.ForwardID, r.ViaComputer, r.Device = c.Strings[c.text(p, rowForwardID)], c.Strings[c.text(p, rowViaComputer)], c.Strings[c.text(p, rowDevice)]
 	if r.ForwardID == forwardOwnRoute {
 		r.ForwardID = strconv.FormatInt(r.RouteID, 10)
 	}
@@ -563,7 +575,8 @@ func (c *rowChunk) row(i int) Row {
 			r.OwnCost = &own
 		}
 	}
-	r.Computer = c.Computer
+	r.Computer, r.shardOwner = c.Computer, c.shardOwner
+	r.deviceComputer = c.Strings[c.text(p, rowDeviceComputer)]
 	if c.codexIdentities != nil {
 		r = codexIdentityRow(r, c.codexActors.at(i), c.codexIdentities)
 	}
@@ -1125,7 +1138,7 @@ func queryPageOf(p Period, f Filter, offset, limit int, readSource func(sessions
 	b := readRequestBlocks(idx, st, p, now, settled, readSource, share)
 	defer b.priced.release() // on a panic too: a shared block is held until let go
 	var names map[string]string
-	if someShared {
+	if someShared || len(st.snapshot.devices) > 0 {
 		names = sharedNames()
 	}
 	if building != nil {
@@ -1390,7 +1403,7 @@ func readRequestBlocks(idx *requestIndex, st requestState, p Period, now, settle
 		c := idx.chunks[s.path]
 		if reused := c != nil && c.Source.Size == s.size && c.Source.Modified.Equal(s.mod); !reused {
 			d, _ := readShared(s.path)
-			c = &rowChunk{Source: sessions.CallSource{Path: s.path, Size: s.size, Modified: s.mod}, Computer: s.computer, Rows: make([]packedRow, 0, len(d.Calls))}
+			c = &rowChunk{Source: sessions.CallSource{Path: s.path, Size: s.size, Modified: s.mod}, Computer: s.computer, shardOwner: d.deviceOwner(), Rows: make([]packedRow, 0, len(d.Calls))}
 			for i, call := range d.Calls {
 				r := call.Record
 				r.Computer = ""

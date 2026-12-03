@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	pathpkg "path"
 	"strings"
 	"time"
@@ -61,6 +62,9 @@ type usageState struct {
 	// plugin that lists its account's calls (usage.ServedDays), hashed: a
 	// day's that changed is made again, before yesterday too
 	Served map[string]string `json:"served,omitempty"`
+	// DeviceSent owns device shards by full file name. A nil map triggers
+	// a full window on upgrade so former host shards are repartitioned.
+	DeviceSent *map[string]string `json:"deviceSent,omitempty"`
 }
 
 // files are a remote's usage files: listed with a version each, read,
@@ -106,12 +110,21 @@ func shareUsage(ctx context.Context, c Config, st *state, force bool) {
 
 func shareWith(ctx context.Context, c Config, u *usageState, fs files) error {
 	id, name := usage.Computer()
-	now := usage.Clock()
+	if !usage.ValidComputer(id) {
+		return errors.New("cannot establish this computer's usage identity")
+	}
+	if _, err := os.Stat(usage.Path()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if version, complete := usage.LogVersion(); version != 0 && !complete {
+		return errors.New("usage log could not be read completely")
+	}
+	now := usage.Clock().Local()
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local)
 	first := today.AddDate(0, 0, 1-usage.SharedDays)
 	from := first.Format(time.DateOnly)
 	since := first
-	if u.Whole {
+	if u.Whole && u.DeviceSent != nil {
 		since = today.AddDate(0, 0, -1)
 	}
 	if u.Sent == nil {
@@ -132,47 +145,67 @@ func shareWith(ctx context.Context, c Config, u *usageState, fs files) error {
 			since = at
 		}
 	}
-	days := usage.OwnDays(since)
+	days, devices := usage.OwnUsageDays(since)
+	if u.DeviceSent == nil {
+		u.Whole = false
+		u.DeviceSent = &map[string]string{}
+	}
+	deviceSent := *u.DeviceSent
+	ownDevices := usage.OwnDevices()
+	if ownDevices == nil {
+		ownDevices = map[string]string{}
+	}
+	for _, dev := range devices {
+		ownDevices[dev.Computer] = dev.Name
+	}
+	listed, err := fs.list(ctx)
+	if err != nil {
+		return err
+	}
 	for day := range served {
 		if _, ok := days[day]; !ok && day >= since.Format(time.DateOnly) {
 			days[day] = []usage.SharedCall{}
 		}
 	}
+	for _, dev := range devices {
+		for day, calls := range dev.Days {
+			f := dev.Computer + "-" + day + usageExt
+			h, err := shareDay(ctx, fs, c.Passphrase, f, deviceSent[f], listed, usage.SharedDay{
+				Computer: dev.Computer, Owner: id, Name: dev.Name, Day: day, Calls: calls,
+			})
+			if err != nil {
+				return err
+			}
+			deviceSent[f] = h
+		}
+	}
 	for day, calls := range days {
-		if day < from {
-			continue
-		}
-		plain, err := json.Marshal(usage.SharedDay{Computer: id, Name: name, Day: day, Calls: calls, Served: served[day]})
+		f := id + "-" + day + usageExt
+		h, err := shareDay(ctx, fs, c.Passphrase, f, u.Sent[day], listed, usage.SharedDay{
+			Computer: id, Name: name, Day: day, Calls: calls, Served: served[day],
+		})
 		if err != nil {
-			return err
-		}
-		h := sum(plain)
-		if u.Sent[day] == h {
-			continue
-		}
-		var z bytes.Buffer
-		w := gzip.NewWriter(&z)
-		w.Write(plain)
-		w.Close()
-		sealed, err := backup.SealData(z.Bytes(), c.Passphrase)
-		if err != nil {
-			return err
-		}
-		if err := fs.write(ctx, id+"-"+day+usageExt, sealed); err != nil {
 			return err
 		}
 		u.Sent[day] = h
-	}
-	for day := range days {
 		if rids := served[day]; len(rids) > 0 {
 			u.Served[day] = sum([]byte(strings.Join(rids, "\n")))
+		} else {
+			delete(u.Served, day)
 		}
 	}
-	u.Whole = true
-
-	listed, err := fs.list(ctx)
-	if err != nil {
-		return err
+	scanned := since.Format(time.DateOnly)
+	deviceDays := map[string]bool{}
+	for _, dev := range devices {
+		for day := range dev.Days {
+			deviceDays[dev.Computer+"-"+day+usageExt] = true
+		}
+	}
+	// A failed removal stays in state so the next pass retries it.
+	for f := range deviceSent {
+		if who, _, ok := usageName(f); ok {
+			ownDevices[who] = who
+		}
 	}
 	there := map[string]bool{}
 	for f, ver := range listed {
@@ -180,9 +213,17 @@ func shareWith(ctx context.Context, c Config, u *usageState, fs files) error {
 		if !ok {
 			continue
 		}
-		if who == id {
-			if day < from { // the window's end: its owner takes it away
-				fs.remove(ctx, f)
+		if who == id || ownDevices[who] != "" {
+			empty := day >= scanned && (who == id && len(days[day]) == 0 && len(served[day]) == 0 || who != id && !deviceDays[f])
+			if day < from || empty {
+				if err := fs.remove(ctx, f); err != nil {
+					return err
+				}
+				if who == id {
+					delete(u.Sent, day)
+				} else {
+					delete(deviceSent, f)
+				}
 			}
 			continue
 		}
@@ -223,7 +264,7 @@ func shareWith(ctx context.Context, c Config, u *usageState, fs files) error {
 	// side of this one's.
 	mirrored := first.AddDate(0, 0, 2).Format(time.DateOnly)
 	for _, k := range usage.SharedKept() {
-		if who, day, _ := strings.Cut(k, "/"); !there[k] && day >= mirrored {
+		if who, day, _ := strings.Cut(k, "/"); ownDevices[who] != "" || !there[k] && day >= mirrored {
 			usage.DropShared(who, day)
 		}
 	}
@@ -232,9 +273,46 @@ func shareWith(ctx context.Context, c Config, u *usageState, fs files) error {
 			delete(u.Got, f)
 		}
 	}
+	for f := range deviceSent {
+		if _, day, ok := usageName(f); !ok || day < from {
+			delete(deviceSent, f)
+		}
+	}
 	// a reported call read on several computers counts once (plugins#1835)
+	u.Whole = true
 	usage.SettleShared()
 	return shareQuotas(ctx, c, u, fs, listed, id)
+}
+
+func shareDay(ctx context.Context, fs files, pass, f, sent string, listed map[string]string, d usage.SharedDay) (string, error) {
+	plain, err := json.Marshal(d)
+	if err != nil {
+		return "", err
+	}
+	h := sum(plain)
+	if _, present := listed[f]; sent == h && present {
+		return h, nil
+	}
+	return h, writeSealed(ctx, fs, pass, f, plain, d.Owner != "")
+}
+
+func writeSealed(ctx context.Context, fs files, pass, name string, plain []byte, atomic bool) error {
+	var z bytes.Buffer
+	w := gzip.NewWriter(&z)
+	if _, err := w.Write(plain); err != nil {
+		return err
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	sealed, err := backup.SealData(z.Bytes(), pass)
+	if err != nil {
+		return err
+	}
+	if d, ok := fs.(*dav); ok && atomic {
+		return d.writeAtomicShard(ctx, name, sealed)
+	}
+	return fs.write(ctx, name, sealed)
 }
 
 // shareQuotas merges the other computers' quota histories into this one's,
@@ -300,8 +378,10 @@ func kept(who, day string) bool {
 }
 
 // usageName is a usage file's computer and day.
-func usageName(f string) (who, day string, ok bool) {
-	base, ok := strings.CutSuffix(f, usageExt)
+func usageName(f string) (who, day string, ok bool) { return dailyName(f, usageExt) }
+
+func dailyName(f, ext string) (who, day string, ok bool) {
+	base, ok := strings.CutSuffix(f, ext)
 	if !ok || len(base) < 12 {
 		return "", "", false
 	}
@@ -341,7 +421,13 @@ func readSealed(ctx context.Context, fs files, f, pass string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return io.ReadAll(io.LimitReader(zr, 256<<20))
+	defer zr.Close()
+	const max = 256 << 20
+	plain, err := io.ReadAll(io.LimitReader(zr, max+1))
+	if err == nil && len(plain) > max {
+		err = fmt.Errorf("uncompressed shared file %s exceeds %d bytes", f, max)
+	}
+	return plain, err
 }
 
 // WebDAV
@@ -379,7 +465,7 @@ func (d *dav) list(ctx context.Context) (map[string]string, error) {
 			h = u.Path
 		}
 		name := pathpkg.Base(strings.TrimRight(h, "/"))
-		if r.Collected != nil || !strings.HasSuffix(name, usageExt) && !strings.HasSuffix(name, quotasExt) && !strings.HasSuffix(name, agentsExt) {
+		if r.Collected != nil || !strings.HasSuffix(name, usageExt) && !strings.HasSuffix(name, quotasExt) && !strings.HasSuffix(name, agentsExt) && !strings.HasSuffix(name, routingExt) {
 			continue
 		}
 		v := r.ETag
@@ -401,6 +487,34 @@ func (d *dav) read(ctx context.Context, name string) ([]byte, error) {
 		return nil, fmt.Errorf("reading %s from the WebDAV server: HTTP %d", name, res.StatusCode)
 	}
 	return io.ReadAll(io.LimitReader(res.Body, 64<<20))
+}
+
+func (d *dav) writeAtomicShard(ctx context.Context, name string, data []byte) error {
+	if !d.noMove {
+		// Verify a staging upload before it can replace an existing day. Keep
+		// the existing verified PUT for servers that don't support MOVE.
+		temp := name + "." + sum(data)[:16] + ".part"
+		if err := d.write(ctx, temp, data); err != nil {
+			_ = d.remove(ctx, temp)
+			return err
+		}
+		real := d.usageURL(name)
+		res, err := d.send(ctx, "MOVE", d.usageURL(temp), nil, map[string]string{"Destination": real, "Overwrite": "T"})
+		if err != nil {
+			return err
+		}
+		res.Body.Close()
+		if res.StatusCode >= 200 && res.StatusCode < 300 {
+			_, err = d.check(ctx, real, name, len(data))
+			return err
+		}
+		_ = d.remove(ctx, temp)
+		if !moveRefused(res.StatusCode) {
+			return fmt.Errorf("moving %s into place on the WebDAV server: HTTP %d", name, res.StatusCode)
+		}
+		d.noMove = true
+	}
+	return d.write(ctx, name, data)
 }
 
 func (d *dav) write(ctx context.Context, name string, data []byte) error {

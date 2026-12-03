@@ -28,6 +28,7 @@ import (
 // agent by its User-Agent as well. No vendor is ever sent them: they come
 // off every request as it arrives, and go on only to a remote magpie.
 const (
+	ComputerHeader    = "X-Magpie-Computer"
 	AgentHeader       = "X-Magpie-Agent"
 	ViaHeader         = "X-Magpie-Via"
 	viaComputerHeader = "X-Magpie-Via-Computer"
@@ -71,6 +72,7 @@ const (
 // with the request (#672).
 type caller struct {
 	agent, via  string
+	device      string
 	viaComputer string
 	session     string
 	native      [2]string // header, value
@@ -118,6 +120,7 @@ func withCaller(next http.Handler) http.Handler {
 			// another magpie's search: only the model itself searches
 			ctx = context.WithValue(ctx, searchingKey{}, true)
 		}
+		r.Header.Del(ComputerHeader)
 		r.Header.Del(AgentHeader)
 		r.Header.Del(ViaHeader)
 		r.Header.Del(viaComputerHeader)
@@ -139,7 +142,7 @@ func withCaller(next http.Handler) http.Handler {
 // agent that made it there, never as "magpie" (linkaww on Discord: the
 // masking log named magpie where usage named Pi).
 func callerFrom(r *http.Request) caller {
-	c := caller{agent: agentOf(r), session: boundedSession(r.Header.Get(SessionHeader)), ua: r.Header.Get("User-Agent")}
+	c := caller{agent: agentOf(r), device: deviceLabel(r.Header.Get(ComputerHeader)), session: boundedSession(r.Header.Get(SessionHeader)), ua: r.Header.Get("User-Agent")}
 	if dshCompacts(r.Header) {
 		c.compact = boundedSession(r.Header.Get(dshCompactHeader))
 	}
@@ -164,8 +167,11 @@ func callerFrom(r *http.Request) caller {
 		if v := strings.TrimSpace(r.Header.Get(MaskedAsHeader)); len(v) <= 128 {
 			c.maskedAs = v
 		}
-		if a := label(r.Header.Get(AgentHeader)); a != "" {
+		a := label(r.Header.Get(AgentHeader))
+		if a != "" {
 			c.agent = usage.AgentOf(a)
+		}
+		if a != "" || c.hops > 0 {
 			c.via = label(r.Header.Get(ViaHeader))
 			if c.via == "" {
 				c.via, _, _ = net.SplitHostPort(r.RemoteAddr)
@@ -250,6 +256,9 @@ func label(v string) string {
 	return v
 }
 
+// deviceLabel validates the client-supplied display label without trimming away controls.
+func deviceLabel(v string) string { return usage.DeviceLabel(v) }
+
 // boundedSession is a session header's value as magpie keeps it: trimmed,
 // at most 128 bytes, as sessionOf takes it.
 func boundedSession(v string) string {
@@ -285,6 +294,9 @@ func passOnCaller(ctx context.Context, req *http.Request) {
 	if !ok {
 		return
 	}
+	if c.device != "" {
+		req.Header.Set(ComputerHeader, c.device)
+	}
 	if c.session != "" {
 		req.Header.Set(SessionHeader, c.session)
 	}
@@ -298,10 +310,9 @@ func passOnCaller(ctx context.Context, req *http.Request) {
 		req.Header.Set(ClaudeCacheTTLHeader, v)
 	}
 
-	if c.agent == "" {
-		return
+	if c.agent != "" {
+		req.Header.Set(AgentHeader, c.agent)
 	}
-	req.Header.Set(AgentHeader, c.agent)
 	chain := c.chain
 	if h := hostName(); h != "" {
 		chain = append(slices.Clip(chain), h)
@@ -311,12 +322,12 @@ func passOnCaller(ctx context.Context, req *http.Request) {
 	}
 	if c.via != "" {
 		req.Header.Set(ViaHeader, c.via)
-		if c.viaComputer == "" && c.hops == 0 {
-			c.viaComputer, _ = usage.Computer()
-		}
-		if c.viaComputer != "" {
-			req.Header.Set(viaComputerHeader, c.viaComputer)
-		}
+	}
+	if c.viaComputer == "" && c.hops == 0 {
+		c.viaComputer, _ = usage.Computer()
+	}
+	if c.viaComputer != "" {
+		req.Header.Set(viaComputerHeader, c.viaComputer)
 	}
 	if len(chain) > 0 {
 		req.Header.Set(ViaChainHeader, strings.Join(chain, ","))

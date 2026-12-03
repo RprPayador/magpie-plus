@@ -584,12 +584,14 @@ var notYet = map[string]string{
 	"GET /api/usage/requests":                    U,  // usage.go
 	"GET /api/usage/requests/content":            U,  // usage.go
 	"GET /api/usage/traffic":                     U,  // usage.go: the live rate
+	"GET /api/usage/credit-equivalence":          U,  // usage.go: the Usage page's credit history and exchange rates
 	"POST /api/usage/checkin-account":            U,  // usage.go: one account now; `magpie accounts checkin` does every account
 	"POST /api/usage/clear":                      U,  // usage.go
 	"POST /api/usage/codex-reset":                U,  // usage.go
 	"POST /api/usage/deleted":                    U,  // usage.go
 	"POST /api/usage/minimax-checkin":            U,  // usage.go
 	"POST /api/usage/plugin-checkin":             U,  // usage.go
+	"POST /api/usage/proxy-toggle":               U,  // api.go
 	"POST /api/usage/qoder-checkin":              U,  // usage.go
 	"POST /api/usage/quotas/refresh":             U,  // usage.go
 	"POST /api/usage/requests/export":            U,  // usage.go

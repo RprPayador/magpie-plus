@@ -119,6 +119,7 @@ func topOf(s Summary, n int) Summary {
 // The exported result remains owned by its caller.
 func cloneSummary(s Summary) Summary {
 	s.Series = slices.Clone(s.Series)
+	s.SupplierUsage = slices.Clone(s.SupplierUsage)
 	s.DailyCreditSpend = slices.Clone(s.DailyCreditSpend)
 	s.Agents = slices.Clone(s.Agents)
 	s.Models = slices.Clone(s.Models)

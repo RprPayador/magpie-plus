@@ -310,10 +310,11 @@ type state struct {
 	Sum    string    `json:"sum,omitempty"` // the server's file, hashed
 	// Server is that file's version, as the server tells it: the next sync
 	// asks for the file only if it isn't still this one
-	Server version           `json:"server,omitzero"`
-	Local  map[string]string `json:"local,omitempty"`
-	Remote map[string]string `json:"remote,omitempty"`
-	Usage  *usageState       `json:"usage,omitempty"`
+	Server  version           `json:"server,omitzero"`
+	Local   map[string]string `json:"local,omitempty"`
+	Remote  map[string]string `json:"remote,omitempty"`
+	Routing *routingState     `json:"routing,omitempty"`
+	Usage   *usageState       `json:"usage,omitempty"`
 	// Agents is this computer's agents as put, and the others' brought in
 	// (agents.go)
 	Agents *agentsState `json:"agents,omitempty"`
@@ -677,8 +678,10 @@ func Off() error {
 			os.Remove(path(cacheName))
 		} else {
 			st.Error, st.Notice, st.Undo, st.Usage, st.Applied, st.Agents = "", nil, "", nil, nil, nil
+			st.Routing = nil
 			saveState(st)
 		}
+		dropSharedRouting()
 		usage.DropAllShared()          // the others' usage came by sync: it goes with it (#542)
 		library.SetElsewhere(nil, nil) // and so did the others' agents (agents.go)
 		defer filememo.Forget()        // read again, where a request holds it
@@ -1017,6 +1020,7 @@ func syncNow(ctx context.Context, force bool, expect string) error {
 		st.Last = time.Now()
 		shareUsage(ctx, c, &st, force)
 		shareAgents(ctx, c, &st, force)
+		shareRouting(ctx, c, &st, force)
 	}
 	saveState(st)
 	return err
@@ -1061,6 +1065,8 @@ func Run(ctx context.Context) { run(ctx, 20*time.Second) }
 func run(ctx context.Context, first time.Duration) {
 	t := time.NewTimer(first)
 	defer t.Stop()
+	routes := time.NewTimer(first + routingEvery)
+	defer routes.Stop()
 	last := ""
 	var tried time.Time // the last sync Run made
 	var gap time.Duration
@@ -1069,6 +1075,9 @@ func run(ctx context.Context, first time.Duration) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-routes.C:
+			routes.Reset(routingNow(ctx))
+			continue
 		case <-t.C:
 		}
 		t.Reset(poll)

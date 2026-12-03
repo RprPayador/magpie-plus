@@ -201,6 +201,10 @@ type QuotaWindow struct {
 // SubscriptionQuota is provider-reported allowance usage. This is separate
 // from Dial's local token log: vendors expose percentages, not token totals.
 type SubscriptionQuota struct {
+	// ProxyEnabled is present on a CLIProxyAPI-backed Antigravity account.
+	// ProxyFrom is the local provider ID of the remote that can toggle it.
+	ProxyEnabled   *bool           `json:"proxyEnabled,omitempty"`
+	ProxyFrom      string          `json:"proxyFrom,omitempty"`
 	CreditValue    *CreditValue    `json:"creditValue,omitempty"`
 	CreditExchange *CreditExchange `json:"creditExchange,omitempty"`
 	Provider       string          `json:"provider"`

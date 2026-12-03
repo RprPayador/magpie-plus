@@ -60,7 +60,8 @@ type logSnapshot struct {
 	// recorded them: "" for a host two providers were on. A probe made
 	// while a provider was being added, under its host, is that
 	// provider's after it is deleted too (probeChunk; cybercaius).
-	hosts map[string]string
+	hosts   map[string]string
+	devices map[string]string
 	// full is where the full blocks end, for log-v1.bin
 	full logFull
 }
@@ -164,6 +165,7 @@ func readLogSnapshot() *logSnapshot {
 		next.keyProviders = maps.Clone(old.keyProviders)
 		next.probes = slices.Clone(old.probes) // the last reopened as a copy (probeRows.add)
 		next.hosts = maps.Clone(old.hosts)
+		next.devices = maps.Clone(old.devices)
 		next.full = old.full
 	} else if old == nil {
 		// a start: the blocks kept, and the lines after them
@@ -172,6 +174,7 @@ func readLogSnapshot() *logSnapshot {
 			next.off, next.first, next.firstOwn = d.full.off, d.full.first, d.full.firstOwn
 			next.blocks, next.probes = d.blocks, d.probes
 			next.keyProviders, next.hosts = maps.Clone(d.full.keyProviders), maps.Clone(d.full.hosts)
+			next.devices = maps.Clone(d.full.devices)
 			logDiskKept(path, d.full.off)
 			if logDiskLoaded != nil {
 				logDiskLoaded(d.full.n + d.full.probes)
@@ -214,7 +217,7 @@ func readLogSnapshot() *logSnapshot {
 			n++
 		}
 		next.full = logFull{n: len(next.blocks), probes: n, off: next.off, hash: fmt.Sprintf("%x", sum.Sum(nil)), digest: marshalLogHash(sum),
-			first: next.first, firstOwn: next.firstOwn, keyProviders: maps.Clone(next.keyProviders), hosts: maps.Clone(next.hosts)}
+			first: next.first, firstOwn: next.firstOwn, keyProviders: maps.Clone(next.keyProviders), hosts: maps.Clone(next.hosts), devices: maps.Clone(next.devices)}
 	}
 	rd := bufio.NewReaderSize(io.LimitReader(f, info.Size()-next.off), 64<<10)
 	// one record and the reader's own buffer for every line: a Record a
@@ -236,6 +239,12 @@ func readLogSnapshot() *logSnapshot {
 			continue
 		}
 		next.sawHost(r)
+		if label := DeviceLabel(r.Device); r.Via == "" && !r.IsRejected() && !r.IsProbe() && label != "" {
+			if next.devices == nil {
+				next.devices = map[string]string{}
+			}
+			next.devices[strings.ToLower(label)] = label
+		}
 		if r.IsProbe() {
 			if !quietProbe(r) { // a model list answered is no row (ferock)
 				probes.add(r, next.off)

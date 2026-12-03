@@ -46,6 +46,8 @@ type ModelMove struct {
 }
 
 type Route struct {
+	// Via marks a route received through another Magpie for sync deduplication.
+	Via string `json:"via,omitempty"`
 	// CallerKey: the gateway key the request came with, by its id and the
 	// name it had then, never its secret: a key held to a budget, models
 	// or accounts is told the routes of its own requests alone
@@ -866,6 +868,7 @@ func (t *trace) changed() {
 func (t *trace) beginFor(req *http.Request, r Route) *Route {
 	r.CallerKey, r.CallerKeyName = callerKeyOf(req.Context())
 	r.Client, r.ClientName, r.ClientFwd = clientOf(req)
+	r.Via = callerOf(req).via
 	rt := t.begin(r)
 	noteRoute(req.Context(), rt)
 	return rt

@@ -340,3 +340,42 @@ func TestHeldKeyToldNoWindowHolds(t *testing.T) {
 		t.Errorf("the caller's windows were written to: %+v", qs[0].Windows)
 	}
 }
+
+func TestWriteCardsHeldStripsPrivateMetadata(t *testing.T) {
+	on := true
+	scope := &quotaScope{every: map[string]bool{"vendor": true}}
+	list := []provider.SubscriptionQuota{{Provider: "vendor", CreditValue: &provider.CreditValue{}, CreditExchange: &provider.CreditExchange{}, Checkin: &provider.WorkBuddyCheckin{}, Checkins: true, CheckinOff: true, CheckinKey: "hidden", CheckinBy: "hidden", ProxyEnabled: &on, ProxyFrom: "other", Windows: []provider.QuotaWindow{{Holds: &provider.WindowHolds{}, HoldsWhy: "hidden", Name: "daily"}}}}
+	got := scope.cards(list)
+	if len(got) != 1 {
+		t.Fatalf("got %+v", got)
+	}
+	q := got[0]
+	if q.CreditValue != nil || q.CreditExchange != nil || q.Checkin != nil || q.Checkins || q.CheckinOff || q.CheckinKey != "" || q.CheckinBy != "" || q.ProxyEnabled != nil || q.ProxyFrom != "" || q.Windows[0].Holds != nil || q.Windows[0].HoldsWhy != "" || q.Windows[0].Name != "daily" {
+		t.Fatalf("held card: %+v", q)
+	}
+	if list[0].Windows[0].Holds == nil || list[0].CreditValue == nil {
+		t.Fatal("redaction changed owner card")
+	}
+}
+
+func TestAntigravityProxyToggleRequiresFullKeyAndExplicitState(t *testing.T) {
+	for _, tc := range []struct {
+		who   access.Identity
+		query string
+		code  int
+	}{
+		{access.Identity{}, "?user=me@example.test&enabled=false", http.StatusUnauthorized},
+		{access.Identity{KeyID: "owner", ReadOnly: true}, "?user=me@example.test&enabled=true", http.StatusUnauthorized},
+		{access.Identity{KeyID: "held", Models: []string{"one"}}, "?user=me@example.test&enabled=true", http.StatusForbidden},
+		{access.Identity{KeyID: "owner"}, "?user=me@example.test", http.StatusBadRequest},
+	} {
+		req := httptest.NewRequest(http.MethodPost, provider.RemoteAntigravityProxyTogglePath+tc.query, nil)
+		req.RemoteAddr = "127.0.0.1:8000"
+		req = req.WithContext(access.WithIdentity(req.Context(), tc.who))
+		rec := httptest.NewRecorder()
+		New().antigravityProxyToggle(rec, req)
+		if rec.Code != tc.code {
+			t.Fatalf("key %+v: %d %s, want %d", tc.who, rec.Code, rec.Body, tc.code)
+		}
+	}
+}

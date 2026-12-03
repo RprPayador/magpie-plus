@@ -873,8 +873,10 @@ func accountOf(p provider.Provider) string {
 }
 
 func appendUsage(r *http.Request, rec usage.Record) {
+	c := callerOf(r)
+	rec.Device = c.device
 	if rec.Via != "" {
-		rec.ViaComputer = callerOf(r).viaComputer
+		rec.ViaComputer = c.viaComputer
 		if rec.ForwardID == "" && rec.RouteID != 0 && rec.Kind != usage.KindAdvisor && !rec.HandedOn && !rec.IsRejected() {
 			rec.ForwardID = strconv.FormatInt(rec.RouteID, 10)
 		}
