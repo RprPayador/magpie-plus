@@ -66,6 +66,32 @@ goes to its model (`AutoStandIn`); a group of one that one of the user's
 holds keeps it on until taken out (`foundHeld`, as `SetAutoGroups` does;
 `TestAutoGroupsOfOne`).
 
+## Priority rule stacks
+
+Routing groups and providers can save a priority stack such as
+`free+expiring+credit-cheap+rotate`. Each rule refines the candidates tied
+by the earlier rules, and each tolerance band is anchored within that tier.
+Stateful strategies such as In turn must come last and advance only within
+that stack's highest-ranked tied tier. Rotation serves stacks and the
+standalone strategies. Saved standalone IDs retain their existing behavior.
+See [`RoutingRules`](../../internal/provider/routing.go) and the
+[stack implementation](../../internal/routes/stack.go).
+
+The `free` rule refers to a model that costs zero on the specific account.
+`free-plan` refers to the account's plan. `expiring` inside a stack groups
+active expiry into 24-hour, 7-day, 30-day, 365-day and permanent or unknown
+bands. `credit-cheap` uses the calibrated cost of the model at the reference
+token mix. A wallet whose rate has gone stale has unknown cost. The trace
+records the deciding rule and displays the actual answer after failover.
+
+A known empty credit wallet prevents a request that draws on it. A zero-cost
+model bypasses the shared wallet on providers that allow this. WorkBuddy
+requires an active credit balance for every model. Definitive HTTP 402 credit
+exhaustion and HTTP 403 account restrictions rest for at least 12 hours, with
+those rests persisted in `rests.json`. A read after a successful check-in can
+lift a credit rest when the account has a positive balance. Temporary HTTP
+402 refusals and plain HTTP 403 errors follow their regular retry rules.
+
 ## Responsibilities and sources of truth
 
 | Part | Responsibility | Source |

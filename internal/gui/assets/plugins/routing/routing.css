@@ -1520,3 +1520,14 @@ button.rt-gal-sub[aria-expanded="true"] svg { transform: rotate(90deg); }
 /* the share sheet's words: the window's own font, across the field */
 .rt-gshare input:not([type]), .rt-gshare textarea { width: 100%; box-sizing: border-box; }
 .rt-gshare textarea { font: inherit; resize: vertical; }
+.rt-stack-box { display: grid; gap: 8px; min-width: 0; margin-block: 8px; }
+.rt-stack-box[hidden] { display: none; }
+.rt-stack-presets, .rt-stack-add { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
+.rt-stack-lbl { flex-basis: 100%; color: var(--muted); font-size: 11px; }
+.rt-stack-box button { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; scroll-margin-block: 64px; }
+.rt-stack-list { display: grid; gap: 3px; min-width: 0; }
+.rt-stack-item { display: flex; align-items: center; justify-content: space-between; gap: 5px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; min-width: 0; }
+.rt-stack-name { min-width: 0; overflow-wrap: anywhere; }
+.rt-stack-ops { display: flex; gap: 3px; flex: none; }
+.rt-stack-box .rt-stack-preset.on { color: var(--accent); border-color: currentColor; }
+.rt-stack-item:focus, .rt-stack-box button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }

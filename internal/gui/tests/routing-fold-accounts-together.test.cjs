@@ -101,9 +101,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
               open: e.classList.contains("open"), bar: !e.classList.contains("nobar") && getComputedStyle(e.querySelector(".bar")).display !== "none",
               fill: e.querySelector(".bar i").style.width, text: e.querySelector("em").textContent, tip: e.querySelector("em").title,
             }));
-            // three accounts fold open: each says its own, the fold nothing of theirs
+            assert.equal((await look(same)).open, false, "three accounts start folded");
+            // Opened, each account has its own bar.
+            await same.click();
             let s = await look(same);
-            assert.ok(s.open, "three accounts open by default");
+            assert.ok(s.open, "the fold can still be opened");
             assert.ok(!s.bar, "an open fold has no bar of its own");
             assert.ok(!s.text.includes(words[lang][0]), `open: ${s.text}`);
             // folded: the figure first, and the bar at it
@@ -118,8 +120,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             assert.ok(s.tip.split("\n").length >= 3, "each window and how it was put together, on hover: " + s.tip);
             // no account is named in it
             assert.ok(!/@example\.com/.test(s.text.split(" · ")[0]), s.text);
-            // different plans: folded, as it was
-            await mixed.click();
+            // Different plans start folded too.
             await page.locator(".rt-accts > li.rt-fold:not(.open)").nth(1).waitFor();
             const m = await look(mixed);
             assert.ok(!m.open && !m.bar, JSON.stringify(m));

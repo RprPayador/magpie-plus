@@ -390,22 +390,27 @@ type Weighed struct {
 	// run its span from now. Lapse is when the soonest credits left are
 	// lost (left.lapse), Smart's tie-break: the Routing page tells the
 	// order by these, the keys it was sorted by (#5646)
-	Soon     []time.Time       `json:"soon,omitempty"`
-	Lapse    *time.Time        `json:"lapse,omitempty"`
-	Pace     float64           `json:"pace,omitempty"`     // remaining allowance per hour until its window resets
-	Due      *time.Time        `json:"due,omitempty"`      // when the allowance window used for pace resets
-	Tokens   float64           `json:"tokens,omitempty"`   // least used: tokens it served lately
-	Free     bool              `json:"free,omitempty"`     // its model costs nothing there (free first)
-	Expires  *time.Time        `json:"expires,omitempty"`  // free quota by expiry: when a free one's quota is first lost (free, then cheapest: a paid one's too)
-	LateTTFT float64           `json:"lateTtft,omitempty"` // speed first: its ms to the first token lately, 0 if not measured (speed.go)
-	LateTPS  float64           `json:"lateTps,omitempty"`  // speed first: its tokens a second lately, 0 if not told
-	Price    *SeatPrice        `json:"price,omitempty"`    // cheapest first: what its model costs on it now, nil if not known
-	Context  int               `json:"context,omitempty"`  // small context first: its model's context window there, 0 if not known
-	Turn     bool              `json:"turn,omitempty"`     // in turn: it was this one's turn
-	Fit      int               `json:"fit,omitempty"`      // keyFit
-	Speaks   provider.Protocol `json:"speaks,omitempty"`   // a key made for one protocol only
-	Rest     *Rest             `json:"rest,omitempty"`     // resting after a failure, when the request came
-	Unlisted bool              `json:"unlisted,omitempty"`
+	Soon         []time.Time       `json:"soon,omitempty"`
+	Lapse        *time.Time        `json:"lapse,omitempty"`
+	Pace         float64           `json:"pace,omitempty"`   // remaining allowance per hour until its window resets
+	Due          *time.Time        `json:"due,omitempty"`    // when the allowance window used for pace resets
+	Tokens       float64           `json:"tokens,omitempty"` // least used: tokens it served lately
+	ModelFree    bool              `json:"modelFree,omitempty"`
+	FreePlan     bool              `json:"freePlan,omitempty"`
+	Exhausted    bool              `json:"exhausted,omitempty"`
+	StackRouting string            `json:"stackRouting,omitempty"`
+	DecidingRule string            `json:"decidingRule,omitempty"`
+	Free         bool              `json:"free,omitempty"`     // its model costs nothing there (free first)
+	Expires      *time.Time        `json:"expires,omitempty"`  // free quota by expiry: when a free one's quota is first lost (free, then cheapest: a paid one's too)
+	LateTTFT     float64           `json:"lateTtft,omitempty"` // speed first: its ms to the first token lately, 0 if not measured (speed.go)
+	LateTPS      float64           `json:"lateTps,omitempty"`  // speed first: its tokens a second lately, 0 if not told
+	Price        *SeatPrice        `json:"price,omitempty"`    // cheapest first: what its model costs on it now, nil if not known
+	Context      int               `json:"context,omitempty"`  // small context first: its model's context window there, 0 if not known
+	Turn         bool              `json:"turn,omitempty"`     // in turn: it was this one's turn
+	Fit          int               `json:"fit,omitempty"`      // keyFit
+	Speaks       provider.Protocol `json:"speaks,omitempty"`   // a key made for one protocol only
+	Rest         *Rest             `json:"rest,omitempty"`     // resting after a failure, when the request came
+	Unlisted     bool              `json:"unlisted,omitempty"`
 	// UseFirst: its provider is set to be used first, which Smart puts
 	// ahead of the other providers' (provider.Provider.UseFirst)
 	UseFirst bool `json:"useFirst,omitempty"`
@@ -752,10 +757,14 @@ func weighed(c candidate, p provider.Provider, wg weighing, fallback bool, from 
 	if wg.tokens != nil {
 		w.Tokens = wg.tokens[c.rest]
 	}
-	if wg.free != nil {
-		w.Free = wg.free[c.rest]
+	key := c.allowanceKey()
+	w.ModelFree, w.FreePlan = wg.modelFree[key], wg.freePlan[key]
+	w.Free = w.ModelFree // older traces and clients use this spelling
+	w.Exhausted = wg.lefts[key].exhausted
+	if wg.decision == key {
+		w.DecidingRule = wg.decidingRule
 	}
-	if t, ok := wg.expires[c.rest]; ok {
+	if t, ok := wg.expires[key]; ok {
 		w.Expires = &t
 	}
 	if sp, ok := wg.speed[c.restID()]; ok {

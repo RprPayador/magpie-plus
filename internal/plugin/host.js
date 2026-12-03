@@ -2850,6 +2850,9 @@ function rowOf(id, a, keys, stored, p, own) {
       accountId: whoOf(stored[k]),
       hint: hintOf(stored[k]),
       models: own.length === 0 ? undefined : i === 0 ? ids(p) : own[i - 1]?.models ? ids(own[i - 1]) : undefined,
+      rates: Object.fromEntries(Object.values((i === 0 ? p : own[i - 1])?.models ?? {})
+        .filter((m) => m.status !== "deprecated" && (m.free === true || rateOf(m.rate) > 0))
+        .map((m) => [m.id, rateOf(m.rate) || 0])),
       fellBack: i === 0 ? !!p.fellBack : !!(own[i - 1]?.fellBack || own[i - 1]?.failed),
       listError: (i === 0 ? p.fellBack && p.listError : own[i - 1]?.listError) || "",
     })),

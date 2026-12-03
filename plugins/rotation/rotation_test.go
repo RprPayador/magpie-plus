@@ -46,6 +46,9 @@ func TestOnServesOffDoesNot(t *testing.T) {
 				t.Fatalf("%s served: %v, want %v (%+v)", name, !want, want, rt.Statuses())
 			}
 		}
+		if routes.Served("free+expiring+credit-cheap+rotate") != want {
+			t.Fatalf("stack served while rotation enabled=%v: want %v", !want, want)
+		}
 		if !routes.Served("") {
 			t.Fatal("Smart isn't served")
 		}
@@ -87,6 +90,27 @@ func TestInUse(t *testing.T) {
 	}
 	if n, err := m.InUse(); err != nil || n != 2 {
 		t.Fatalf("a provider in turn and a group by weight: %d %v", n, err)
+	}
+	const stack = "free+expiring+credit-cheap+rotate"
+	if err := provider.SaveGroup(provider.Group{Name: "Stack", Members: []string{"a/m", "b/m"}, Routing: stack}); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.SetRouting("b", stack); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := provider.Find("b"); err != nil || p.Routing != stack {
+		t.Fatalf("stack was not saved on provider: %v, %v", p, err)
+	}
+	if n, err := m.InUse(); err != nil || n != 4 {
+		t.Fatalf("standalones and stacks both keep Rotation enabled: %d %v", n, err)
+	}
+	for _, invalid := range []string{"rotate+free", "free++fast"} {
+		if err := provider.SetRouting("b", invalid); err == nil {
+			t.Errorf("accepted invalid provider routing %q", invalid)
+		}
+		if err := provider.SaveGroup(provider.Group{Name: "Invalid", Members: []string{"a/m", "b/m"}, Routing: invalid}); err == nil {
+			t.Errorf("accepted invalid group routing %q", invalid)
+		}
 	}
 	if err := os.WriteFile(provider.Path(), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)

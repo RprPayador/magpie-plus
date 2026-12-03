@@ -213,7 +213,14 @@ func (s *Server) serveRetrieval(w http.ResponseWriter, r *http.Request, path, op
 			return
 		}
 	}
-	tries = probeOne(tries) // of those resting, only the one back soonest (#1799)
+	ready, held := creditReady(tries, time.Now())
+	if len(ready) == 0 && held.Status != 0 {
+		call.Status, call.Error = held.Status, held.creditHoldMessage()
+		writeError(w, provider.Chat, call.Status, call.Error)
+		s.record(call)
+		return
+	}
+	tries = probeOne(ready) // of those resting, only the one back soonest (#1799)
 	var skipped []string
 	went := asked // the model the last try asked for
 	// the Routing page lists it as it does a chat, each account, key or

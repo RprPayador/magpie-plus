@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"math"
 	"slices"
 	"strings"
 	"time"
@@ -102,15 +101,5 @@ func creditGrantEvidence(w QuotaWindow) (identity, expiries string) {
 // CreditModelRate reads a plugin's exact model rate. An explicit free model
 // returns zero with ok set, whereas an unlisted rate is unknown.
 func (p Provider) CreditModelRate(model string) (rate float64, ok bool) {
-	if !p.IsPlugin() {
-		return 0, false
-	}
-	m, ok := pluginModel(*p.Account.plugin, model)
-	if !ok {
-		return 0, false
-	}
-	if m.Free {
-		return 0, true
-	}
-	return m.Rate, m.Rate > 0 && !math.IsInf(m.Rate, 0)
+	return p.PlanCreditRate(model)
 }

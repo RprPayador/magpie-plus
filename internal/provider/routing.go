@@ -79,6 +79,68 @@ const (
 	SmallFirst = "fit"
 )
 
+const (
+	StackSmart       = "smart"
+	StackExpiry      = "expiring"
+	StackCreditCheap = "credit-cheap"
+	StackFreePlan    = "free-plan"
+)
+
+// RoutingRule is the canonical strategy ID, including older saved spellings.
+func RoutingRule(id string) string {
+	switch id {
+	case "ordered":
+		return Ordered
+	case "weighted":
+		return Weighted
+	case "small":
+		return SmallFirst
+	case "free-expiring":
+		return FreeExpiring
+	}
+	return id
+}
+
+// RoutingRules parses a priority stack. A terminal strategy orders only the
+// seats still tied after every preceding rule. Standalone modes keep their
+// original behavior, including expiring (Free quota by expiry).
+func RoutingRules(routing string) ([]string, bool) {
+	if !strings.Contains(routing, "+") {
+		return nil, false
+	}
+	rules := strings.Split(routing, "+")
+	seen := map[string]bool{}
+	for i, id := range rules {
+		rule := RoutingRule(id)
+		if id == "free-expiring" {
+			rule = id // distinct from the expiry-tier rule inside a stack
+		}
+		if seen[rule] || !stackRule(rule, i == len(rules)-1) {
+			return nil, false
+		}
+		seen[rule], rules[i] = true, rule
+	}
+	return rules, true
+}
+
+func stackRule(id string, last bool) bool {
+	switch id {
+	case FreeFirst, StackExpiry, StackCreditCheap, StackFreePlan, Fastest, Cheapest, LeastUsed, Pace, SmallFirst:
+		return true
+	case StackSmart, Ordered, Rotate, Weighted, Drain, PaceDrain, "free-expiring", FreeCheapest:
+		return last
+	}
+	return false
+}
+
+// RoutingTerminal is the strategy that controls turns for a valid stack.
+func RoutingTerminal(routing string) string {
+	if rules, ok := RoutingRules(routing); ok {
+		return RoutingRule(rules[len(rules)-1])
+	}
+	return RoutingRule(routing)
+}
+
 // FreePlan says whether an account's plan, as its vendor or plugin names
 // it, is a free one: "Free", "Free plan", a trial. FreeExpiring spends
 // such an account's quota before a paid one's.
@@ -104,8 +166,11 @@ func PluginRouting(routing string) bool { return pluginRouting.MatchString(routi
 // GroupRouting says whether routing is one a routing group can be routed
 // by besides Smart (""): a built-in one, Manual, or a plugin's.
 func GroupRouting(routing string) bool {
-	switch routing {
-	case Ordered, Rotate, LeastUsed, Pace, Weighted, FreeFirst, Fastest, Cheapest, Drain, PaceDrain, FreeExpiring, FreeCheapest, SmallFirst, Manual:
+	if _, ok := RoutingRules(routing); ok {
+		return true
+	}
+	switch RoutingRule(routing) {
+	case "", Ordered, Rotate, LeastUsed, Pace, Weighted, FreeFirst, Fastest, Cheapest, Drain, PaceDrain, FreeExpiring, FreeCheapest, SmallFirst, Manual:
 		return true
 	}
 	return PluginRouting(routing)
@@ -114,6 +179,9 @@ func GroupRouting(routing string) bool {
 // SetRouting changes how a provider's requests spread over its keys or
 // accounts.
 func SetRouting(id, routing string) error {
+	if strings.Contains(routing, "+") && !GroupRouting(routing) {
+		return fmt.Errorf("invalid routing stack %q", routing)
+	}
 	p, err := Find(id)
 	if err != nil {
 		return err
@@ -457,7 +525,8 @@ type Limit struct {
 	RunsOut time.Time
 	// RunsOutLeft is how much, in Unit, is lost at RunsOut
 	// (QuotaWindow.RunsOut): zero when not told
-	RunsOutLeft float64
+	RunsOutLeft   float64
+	creditBatches []CreditBatch
 	// Outlasts is how much of what is left, in Unit, outlasts Resets
 	// (QuotaWindow.Outlasts): zero when all of it is lost there
 	Outlasts float64
@@ -746,6 +815,76 @@ func (a Allowance) Unreached(model string, now time.Time) int {
 		}
 	}
 	return n
+}
+
+// ActiveExpiry is the soonest known loss of remaining allowance. Old
+// resets are ignored and grants with no remaining credit are skipped.
+func (a Allowance) ActiveExpiry(model string, now time.Time) time.Time {
+	model = strings.ToLower(model)
+	var expiry time.Time
+	consider := func(t time.Time) {
+		if t.After(now) && (expiry.IsZero() || t.Before(expiry)) {
+			expiry = t
+		}
+	}
+	for _, l := range a {
+		if !l.applies(model) || l.Balance != nil && *l.Balance <= 0 {
+			continue
+		}
+		if l.Used < 100 && l.atReset(l.Used) > 0 {
+			consider(l.Resets)
+		}
+		if len(l.creditBatches) == 0 && l.Used < 100 {
+			consider(l.RunsOut)
+		}
+		for _, b := range l.creditBatches {
+			if !b.Permanent && b.Left > 0 && b.ExpiresAt != nil {
+				consider(*b.ExpiresAt)
+			}
+		}
+	}
+	return expiry
+}
+
+// ForFreeModel keeps shared rate limits and model-specific allowances.
+// A free model does not draw on a shared paid wallet.
+func (a Allowance) ForFreeModel() Allowance {
+	paidWallet := func(l Limit) bool {
+		return l.Model == "" && l.matches == nil && (l.Balance != nil || CreditUnit(l.Unit))
+	}
+	if slices.ContainsFunc(a, paidWallet) {
+		return slices.DeleteFunc(slices.Clone(a), paidWallet)
+	}
+	return a
+}
+
+// CreditBalance is the least active credit balance applicable to a model.
+// A past reset supersedes a usage share. An explicit wallet balance still
+// governs until a reading gives a new balance.
+func (a Allowance) CreditBalance(model string, now time.Time) (float64, bool) {
+	model = strings.ToLower(model)
+	var left float64
+	var known bool
+	for _, l := range a {
+		if !l.applies(model) || l.Balance == nil && !l.Resets.IsZero() && !l.Resets.After(now) {
+			continue
+		}
+		var value float64
+		switch {
+		case l.Balance != nil:
+			value = *l.Balance
+		case CreditUnit(l.Unit) && l.Of > 0:
+			value = min(l.Of-l.Amount, l.Of*(1-l.Used/100))
+		case CreditUnit(l.Unit) && l.Used >= 100:
+			value = 0
+		default:
+			continue
+		}
+		if !known || value < left {
+			left, known = value, true
+		}
+	}
+	return left, known
 }
 
 // Left is how much a wallet that counts model has left, in unit
@@ -1466,7 +1605,7 @@ func allowanceOf(ws []QuotaWindow, now time.Time) Allowance {
 		if w.RunsOutAt != nil {
 			l.RunsOut, l.RunsOutLeft = *w.RunsOutAt, w.RunsOut
 		}
-		l.Outlasts = w.Outlasts
+		l.Outlasts, l.creditBatches = w.Outlasts, w.CreditBatches
 		if w.Balance != nil {
 			// a wallet is known by its balance, with no share invented:
 			// one with nothing left is used up, as the vendor refuses it

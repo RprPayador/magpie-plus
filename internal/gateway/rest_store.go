@@ -17,10 +17,9 @@ import (
 // restingUntil, which is memory: a restart of magpie started it over at
 // 30 minutes, its rest gone too (PaulT on Discord). Each such rest — its
 // rung (Failures) and when it ends — is kept in rests.json beside
-// providers.json, and read back once at start (loadRests), so the key
-// rests out what is left and climbs on from its rung. Only the ladder's
-// rests are kept: the others are a minute to a few hours, or end when the
-// vendor said, and a reading finds them again.
+// providers.json, and read back once at start (loadRests). The same file
+// holds definitive credit exhaustion and account restrictions until they
+// expire or are lifted.
 
 // restsPath is the file the ladder's rests are kept in.
 func restsPath() string { return filepath.Join(filepath.Dir(provider.Path()), "rests.json") }
@@ -30,10 +29,12 @@ func restsPath() string { return filepath.Join(filepath.Dir(provider.Path()), "r
 // left untried for over a month starts over.
 const restsKeep = longestMonthly
 
-// ladderRest says r is a key's rest on creditLadder.
-func ladderRest(r Rest) bool { return r.Why == failCredit && r.By == "credit" && r.Failures > 0 }
+// persistedRest keeps the key's ladder and durable vendor refusals.
+func persistedRest(r Rest) bool {
+	return !r.DurableAt.IsZero() || r.Why == failCredit && r.By == "credit" && r.Failures > 0
+}
 
-// savedRest is a ladder rest as rests.json has it.
+// savedRest holds the information needed to return a rest after restart.
 type savedRest struct {
 	Rest
 	First bool      `json:"first,omitempty"`
@@ -58,7 +59,7 @@ var restsLoaded = struct {
 	from map[string]bool
 }{from: map[string]bool{}}
 
-// saveRests writes the ladder's rests to rests.json, through a file
+// saveRests writes durable and ladder rests to rests.json, through a file
 // renamed over it, when they changed. Called after any change that set or
 // dropped one, outside restingUntil.
 func saveRests() {
@@ -70,7 +71,7 @@ func saveRests() {
 	restingUntil.Lock()
 	for k, until := range restingUntil.m {
 		r, ok := restingUntil.note[k]
-		if !ok || !ladderRest(r) || now.Sub(until) > restsKeep {
+		if !ok || !persistedRest(r) || now.Sub(until) > restsKeep {
 			continue
 		}
 		r.Until = until
@@ -97,18 +98,13 @@ func saveRests() {
 	if err != nil {
 		return
 	}
-	tmp := target + ".magpie-tmp"
-	if os.WriteFile(tmp, b, 0o600) != nil {
-		return
-	}
-	if steady.Rename(tmp, target) != nil {
-		os.Remove(tmp)
+	if steady.WriteFile(target, b, 0o600) != nil {
 		return
 	}
 	restsSaving.path, restsSaving.last = path, string(b)
 }
 
-// loadRests reads the ladder's rests a magpie before this one kept, once
+// loadRests reads durable and ladder rests a magpie before this one kept, once
 // for each file. A rest ended since keeps its rung, as it would have here,
 // unless it ended over restsKeep ago; a key no longer in providers.json
 // is let go. A file that can't be read or parsed adds nothing: no rest is
@@ -138,10 +134,10 @@ func loadRests() {
 	restingUntil.Lock()
 	for k, v := range saved {
 		r := v.Rest
-		if !ladderRest(r) || r.Until.IsZero() || now.Sub(r.Until) > restsKeep || !known(k) {
+		if !persistedRest(r) || r.Until.IsZero() || now.Sub(r.Until) > restsKeep || !(known(k) || v.Agent != "" && v.User != "" && !r.DurableAt.IsZero()) {
 			continue
 		}
-		if alone(k) {
+		if alone(k) && r.Why == failCredit {
 			// a whole key out of credit at a provider that now rests each
 			// model alone was rested so by a magpie before v0.1.4818
 			// (ModelsRestAlone): kept, it held the free models the key
@@ -153,7 +149,7 @@ func loadRests() {
 			continue
 		}
 		r.Failures = min(r.Failures, len(creditLadder))
-		if longest := now.Add(creditLadder[len(creditLadder)-1]); r.Until.After(longest) {
+		if longest := now.Add(creditLadder[len(creditLadder)-1]); r.DurableAt.IsZero() && r.Until.After(longest) {
 			r.Until = longest // a clock set back since is no longer rest
 		}
 		r.Key = k

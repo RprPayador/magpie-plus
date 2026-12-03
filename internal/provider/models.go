@@ -2400,6 +2400,29 @@ func (p Provider) FreeModel(model string) bool {
 	return ok && pr.Input == 0 && pr.Output == 0 && pr.CacheRead == 0 && pr.CacheWrite == 0
 }
 
+// ModelFree reports a vendor's zero-cost route, independently of the plan
+// label and the user's routing preference to count the provider free.
+func (p Provider) ModelFree(model string) bool {
+	if rate, known := p.PlanCreditRate(model); known {
+		return rate == 0
+	}
+	if p.IsPlugin() {
+		// The union catalog can describe the rate on a different account.
+		return false
+	}
+	if p.IsRemoteMagpie() {
+		if rate, known := p.CurrentCreditRate(model, ""); known {
+			return rate == 0
+		}
+	}
+	for _, m := range p.Available() {
+		if strings.EqualFold(m.ID, model) && m.Free {
+			return true
+		}
+	}
+	return p.PricedFree(settings.Settings{}, model)
+}
+
 // PricedFree says model is listed at $0 on p (ListPrice) on every count
 // and at every size: a free model a catalog prices at 0 there, as
 // OpenRouter's foo:free, OpenCode Zen's -free ones or NVIDIA NIM's. The

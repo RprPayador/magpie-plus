@@ -25,6 +25,7 @@ func init() {
 		InUse: inUse,
 		Parts: []pluginrt.Part{{Slot: "part", Key: "rotation"}},
 		Apply: func(c *pluginrt.Ctx) error {
+			c.OnDispose(routes.RegisterStacks())
 			for name, s := range routes.Builtin {
 				c.OnDispose(routes.Register(name, s))
 			}
@@ -42,7 +43,7 @@ func inUse() (int, error) {
 	}
 	n := 0
 	for _, r := range routings {
-		if _, ok := routes.Builtin[r]; ok {
+		if routes.UsesRotation(r) {
 			n++
 		}
 	}

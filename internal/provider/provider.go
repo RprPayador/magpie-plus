@@ -1489,6 +1489,9 @@ func Slug(name string) string {
 
 // Save adds or replaces a provider.
 func Save(p Provider) error {
+	if strings.Contains(p.Routing, "+") && !GroupRouting(p.Routing) {
+		return fmt.Errorf("invalid routing stack %q", p.Routing)
+	}
 	// a key given a Vertex AI provider is refused here, before normalize
 	// drops it: it would never be sent
 	if p.IsVertex() && len(p.Keys) > 0 {
@@ -2368,7 +2371,7 @@ func normalize(p Provider) Provider {
 	if p.Decide == "" {
 		p.Decide = p.googleDecisions()
 	}
-	if p.Routing != Ordered && p.Routing != Rotate && p.Routing != LeastUsed && p.Routing != Pace && p.Routing != Weighted && p.Routing != FreeFirst && p.Routing != Fastest && p.Routing != Drain && p.Routing != PaceDrain && !PluginRouting(p.Routing) {
+	if p.Routing == Manual || !GroupRouting(p.Routing) {
 		p.Routing = ""
 	}
 	if !slices.Contains(Affinities, p.Affinity) {

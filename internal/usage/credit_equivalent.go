@@ -125,25 +125,35 @@ func creditModelEquivalent(model string, rate float64, value *provider.CreditVal
 // observed cost at the reference mix. It only prices a known credit model
 // whose base-rate evidence is fresh enough to guide routing.
 func EffectiveCreditPrice(p provider.Provider, model string, now time.Time) (catalog.Price, bool) {
-	rate, ok := p.CreditModelRate(model)
-	if !ok {
-		return catalog.Price{}, false
-	}
-	if rate == 0 {
-		return catalog.Price{}, true
-	}
-	state, err := readCreditDaily(creditDailyPath())
-	if err != nil {
-		return catalog.Price{}, false
-	}
-	v := state.rateFor(p.ID, p.Account.User).Value
-	if !freshCreditRate(v, now) || v.BaseSampledAt == nil || v.BaseSampledAt.After(now) ||
-		now.Sub(*v.BaseSampledAt) > creditFreshFor || !positive(v.BaseUSDPerMillion) {
-		return catalog.Price{}, false
+	usd, ok := EffectiveCreditCost(p, model, now)
+	if !ok || usd == 0 {
+		return catalog.Price{}, ok
 	}
 	ref, ok := referencePrice(model, model, now)
 	if !ok {
 		return catalog.Price{}, false
 	}
-	return ref.Price.Times(rate * v.BaseUSDPerMillion / ref.USDPerMillion), true
+	return ref.Price.Times(usd / ref.USDPerMillion), true
+}
+
+// EffectiveCreditCost is the calibrated USD per million tokens. It does
+// not require a maker tariff for the model to compare wallet costs.
+func EffectiveCreditCost(p provider.Provider, model string, now time.Time) (float64, bool) {
+	rate, ok := p.CreditModelRate(model)
+	if !ok {
+		return 0, false
+	}
+	if rate == 0 {
+		return 0, true
+	}
+	state, err := readCreditDaily(creditDailyPath())
+	if err != nil {
+		return 0, false
+	}
+	v := state.rateFor(p.ID, p.Account.User).Value
+	if !freshCreditRate(v, now) || v.BaseSampledAt == nil || v.BaseSampledAt.After(now) ||
+		now.Sub(*v.BaseSampledAt) > creditFreshFor || !positive(v.BaseUSDPerMillion) {
+		return 0, false
+	}
+	return rate * v.BaseUSDPerMillion, true
 }

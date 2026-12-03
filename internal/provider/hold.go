@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"hash/maphash"
 	"os"
 	"slices"
@@ -563,3 +564,30 @@ func heldSettings() settings.Settings { return heldOf("settings", settings.Load)
 // HeldSettings is the settings as heldSettings reads them, for a look
 // outside the package made many times in one request.
 func HeldSettings() settings.Settings { return heldSettings() }
+
+// OnCheckinBalance receives the allowance read after a successful check-in.
+// The read must have begun after the claim to confirm that it restored credits.
+var checkinBalanceHook func(string, string, Allowance, time.Time)
+
+func OnCheckinBalance(f func(string, string, Allowance, time.Time)) { checkinBalanceHook = f }
+
+func refreshCheckinBalance(providerID, user string, claimed time.Time) {
+	if checkinBalanceHook == nil {
+		return
+	}
+	goRead(func() {
+		p, err := Find(providerID)
+		if err != nil || p.Account == nil {
+			return
+		}
+		agent := p.Account.UsageAgent()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if !ReadUsageNow(ctx, agent, user) {
+			return
+		}
+		if at, failed, ok := UsageRead(agent, user); ok && !failed && !at.Before(claimed) {
+			checkinBalanceHook(agent, user, Allowances(agent)[user], at)
+		}
+	})
+}

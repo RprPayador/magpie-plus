@@ -101,7 +101,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         if (lang !== "en") assert.notEqual(await say("Free, then cheapest"), "Free, then cheapest", `${lang} names Free, then cheapest`);
         // the group's routings are the built-in rotation's, so the Routing
         // strategies plugin turned off takes them off the group's editor
-        assert.deepEqual(await page.evaluate(() => ["cheap", "expiring", "free-cheap", "fit"].filter((id) => !ROTATION.has(id))), []);
+        assert.deepEqual(await page.evaluate(() => ["cheap", "expiring", "free-cheap", "fit"].filter((id) => !window.routingRules.feature(id))), []);
         const wide = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
         assert.ok(wide <= 0, `the page scrolls sideways by ${wide}px`);
         assert.deepEqual(errors, []);

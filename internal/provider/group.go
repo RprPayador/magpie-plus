@@ -2182,6 +2182,9 @@ func CleanNote(s string) string {
 // SaveGroup adds or replaces a group of the user's. Changing one magpie
 // found makes it the user's.
 func SaveGroup(g Group) error {
+	if strings.Contains(g.Routing, "+") && !GroupRouting(g.Routing) {
+		return fmt.Errorf("invalid routing stack %q", g.Routing)
+	}
 	g = g.own() // cleaned below in place: the caller's lists stay as they were
 	g.canonicalRefs()
 	g.ID = strings.ToLower(strings.TrimSpace(g.ID))

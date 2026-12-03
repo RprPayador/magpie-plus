@@ -155,6 +155,7 @@ func (c checkiner) checkinNow(ctx context.Context, soon bool) []WorkBuddyCheckin
 		switch {
 		case r.Outcome == CheckinClaimed:
 			r.Claimed = now
+			refreshCheckinBalance(a.provider, a.User, time.Now())
 		case seen && prev.claimedOn(day):
 			// a done after magpie's own claim is that claim
 			r.Claimed = cmp.Or(prev.Claimed, prev.At)

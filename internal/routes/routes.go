@@ -16,6 +16,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // Seat is one route of a pool, as a strategy weighs it.
@@ -53,6 +55,8 @@ type Seat struct {
 	// its windows' renewals (Allowance.Lapse): zero when not told. Smart
 	// goes by it when Soon ties.
 	Lapse time.Time
+	// Expiry is the active loss of allowance for the expiry-tier rule.
+	Expiry *time.Time
 	// Lapsing is the share of its allowance, in points of Used, that is
 	// lost soon unspent (Allowance.Lapsing): zero when not told. Least
 	// used first sends a seat with room and some ahead, as credits lost
@@ -123,6 +127,9 @@ type Seat struct {
 	// Window is its model's context window there, in tokens, 0 when not
 	// known. SmallFirst goes by it.
 	Window int
+	// EffectiveCost is USD per million tokens at the calibrated reference mix.
+	EffectiveCost   float64
+	EffectivePriced bool
 }
 
 // Strategy orders a pool.
@@ -131,7 +138,9 @@ type Strategy struct {
 	// pool names the pool (a provider's id, or "group/<id>"), for a
 	// strategy that keeps a round per pool. It is asked with two seats or
 	// more.
-	Order func(pool string, seats []Seat) []int
+	Order                   func(pool string, seats []Seat) []int
+	stack                   func(pool string, seats []Seat, now time.Time) ([]int, string)
+	ByCreditValue, ByExpiry bool
 	// Exact: its order stands as it says. Otherwise, of a provider's API
 	// keys, those that fit the request better go first, each kept in its
 	// order among those alike.
@@ -160,7 +169,8 @@ type Strategy struct {
 
 var reg = struct {
 	sync.RWMutex
-	m map[string][]*Strategy // routing → registered, the last one serving
+	m      map[string][]*Strategy // routing → registered, the last one serving
+	stacks int
 }{m: map[string][]*Strategy{}}
 
 // Register serves routing by s until remove is called. Registering one
@@ -190,6 +200,14 @@ func Find(routing string) (Strategy, bool) {
 	defer reg.RUnlock()
 	l := reg.m[routing]
 	if len(l) == 0 {
+		l = reg.m[provider.RoutingRule(routing)]
+	}
+	if len(l) == 0 && reg.stacks > 0 {
+		if rules, ok := provider.RoutingRules(routing); ok {
+			return stackStrategy(rules), true
+		}
+	}
+	if len(l) == 0 {
 		return Strategy{}, false
 	}
 	return *l[len(l)-1], true
@@ -205,14 +223,24 @@ func Served(routing string) bool {
 // permutation of them, or a strategy that panics, leaves them in their
 // listed order, logged. A strategy only orders, so failing it fails open:
 // every route is still tried.
-func Apply(s Strategy, pool string, seats []Seat) (order []int) {
+func Apply(s Strategy, pool string, seats []Seat) []int {
+	order, _ := ApplyAt(s, pool, seats, time.Now())
+	return order
+}
+
+// ApplyAt also gives the rule that separated the first seat from its peers.
+func ApplyAt(s Strategy, pool string, seats []Seat, now time.Time) (order []int, rule string) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("routes: %s's strategy panicked: %v", pool, r)
-			order = identity(len(seats))
+			order, rule = identity(len(seats)), ""
 		}
 	}()
-	order = s.Order(pool, seats)
+	if s.stack != nil {
+		order, rule = s.stack(pool, seats, now)
+	} else {
+		order = s.Order(pool, seats)
+	}
 	seen := make([]bool, len(seats))
 	ok := len(order) == len(seats)
 	for _, i := range order {
@@ -224,7 +252,7 @@ func Apply(s Strategy, pool string, seats []Seat) (order []int) {
 	}
 	if !ok {
 		log.Printf("routes: %s's strategy gave %v for %d routes; trying them in order", pool, order, len(seats))
-		return identity(len(seats))
+		return identity(len(seats)), ""
 	}
-	return order
+	return order, rule
 }

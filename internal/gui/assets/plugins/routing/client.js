@@ -15,6 +15,36 @@
 // the gateway's trace, and from then on the page keeps itself (it watches
 // its own hidden, the language and the window). dirty and discard are a
 // routing group being edited, asked of it before the reader leaves.
+// The Routing page and provider editor share the same grammar and turn modes.
+const routingRules = (() => {
+  const aliases = { ordered: "order", weighted: "weight", small: "fit" };
+  const standalone = ["", "order", "drain", "pace-drain", "rotate", "usage", "pace", "free", "fast", "cheap", "expiring", "free-cheap", "fit", "weight"];
+  const priorities = ["free", "expiring", "credit-cheap", "fast", "free-plan", "cheap", "fit", "usage", "pace"];
+  const terminal = ["smart", "order", "rotate", "weight", "drain", "pace-drain", "free-expiring", "free-cheap"];
+  const normalize = (id) => Object.hasOwn(aliases, id) ? aliases[id] : id;
+  const parse = (value) => {
+    if (typeof value !== "string") return null;
+    const ids = value.split("+").map(normalize);
+    if (ids.length === 1) {
+      const id = ids[0];
+      return id === "expiring" || id === "free-expiring" ? ["free-expiring"]
+        : standalone.includes(id) ? [id || "smart"] : null;
+    }
+    return new Set(ids).size === ids.length && ids.every((id, i) => priorities.includes(id) || i === ids.length - 1 && terminal.includes(id)) ? ids : null;
+  };
+  const encode = (ids) => ids.length === 1 && ids[0] === "smart" ? ""
+    : ids.length === 1 && ids[0] === "free-expiring" ? "expiring" : ids.join("+");
+  const last = (value) => parse(value)?.at(-1) ?? value;
+  return { standalone, rules: [...priorities, ...terminal], parse, encode, last,
+    feature: (value) => value !== "" && !!parse(value),
+    sinkable: (value) => !["rotate", "weight", "manual"].includes(last(value)) };
+})();
+routingRules.providerOptions = (saved) => {
+  if (!(routingRules.parse(saved)?.length > 1) && !["cheap", "expiring", "free-expiring", "free-cheap", "fit", "small"].includes(saved)) return [];
+  return [[saved, saved, saved]];
+};
+window.routingRules = routingRules;
+
 magpie.plugin("routing", (ctx) => {
   ctx.slots.add("page", {
     key: "routing",
@@ -850,7 +880,18 @@ function routingPage(part) {
   };
   // modeOf: a routing's name and what it does, a JS gateway plugin's
   // ("<plugin>/<name>", app.js jsRoutings) as it is named, served or not
-  const modeOf = (r) => MODES[r] || (r && jsRoutings(r).find(([id]) => id === r)?.slice(1, 3)) || MODES[""];
+  const parseStack = routingRules.parse;
+  const STACK_PRESETS = ["free+expiring+credit-cheap", "free+expiring+credit-cheap+rotate", "free+expiring+credit-cheap+fast"];
+  const ruleName = (id) => t(({ smart: "Quota first", expiring: "Expiry tier", "free-expiring": "Free quota by expiry", "credit-cheap": "Lowest unit cost", "free-plan": "Free plan first" })[id] || MODES[id]?.[0] || id);
+  const stackName = (v) => parseStack(v).map(ruleName).join(" → ");
+  const stackHint = (v) => t("Earlier rules decide first. Later rules break ties.") + " " + stackName(v);
+  const modeOf = (r) => {
+    const rules = parseStack(r);
+    if (rules?.length > 1) return [stackName(r), stackHint(r)];
+    const id = rules ? routingRules.encode(rules) : r;
+    if (MODES[id]) return MODES[id].map((word) => t(word));
+    return (id && jsRoutings(id).find(([saved]) => saved === id)?.slice(1, 3)) || MODES[""].map((word) => t(word));
+  };
   // withJS: routing options and the JS gateway plugins' after them, with
   // saved when none serves it now; one of opts' own (a group's Manual) is
   // not a plugin's
@@ -1088,12 +1129,40 @@ function routingPage(part) {
     return t("Nothing could take {model}.", { model: r.model });
   }
 
+  const modelFree = (w) => w.modelFree ?? (w.free && !w.freePlan);
+  const emptyCredits = (w) => w.exhausted || w.noCredits || !modelFree(w) && w.balance != null && w.balance <= 0;
+  const exhaustedWord = (w) => emptyCredits(w) ? t("Credits exhausted") : failWord("quota");
+  function eligibility(w, rest, now) {
+    if (emptyCredits(w)) return "exhausted";
+    if (rest && at(rest.until) > now) return "resting";
+    if (w.unlisted || w.window || w.noURL) return "held";
+    const reset = usedRenews(w);
+    if (w.known && w.used >= 100 && !w.credits && (!modelFree(w) || w.modelFree) && (!reset || reset > now)) return "exhausted";
+    return "available";
+  }
+  function eligibilitySummary(states) {
+    const count = (state) => states.filter((x) => x === state).length;
+    return [["available", "{n} available"], ["resting", "{n} resting"], ["exhausted", "{n} exhausted"], ["held", "{n} held"]]
+      .flatMap(([state, label]) => count(state) ? [t(label, { n: count(state) })] : []);
+  }
+
   // why routing put the first where it did
   function firstWhy(r) {
     const f = r.order[0];
     if (!f) return noneWhy(r);
     const w = who(f);
     if (r.sealedTask && r.leadAccount === f.id) return t("{who} goes first: it answered the parent agent and may be needed to read this encrypted task.", { who: w });
+    const rules = parseStack(f.stackRouting ?? f.routing);
+    if (rules?.length > 1 || ["free", "expiring", "free-cheap"].includes(routingRules.encode(rules || []))) {
+      const answer = r.tries?.find((x) => x.done && tryOk(x));
+      const winner = answer && tried(r, answer);
+      if (winner && winner !== f) return t("{who} answered after an earlier route failed.", { who: who(winner) });
+    }
+    if (rules?.length > 1) {
+      if (f.exhausted) return t("{who} has no credits for this model.", { who: w });
+      if (f.decidingRule && !f.rest) return t("{rule} put {who} first.", { rule: ruleName(f.decidingRule), who: w });
+      return t("The rule stack put {who} first.", { who: w });
+    }
     if (r.compaction && r.order.length === 1) return t("{who} compacted this conversation natively, and only it can read that compaction, so the conversation stays on it: other accounts aren't asked. Start a new conversation to use them.", { who: w });
     if (r.order.length === 1) {
       if (f.rest) return t("{who} is the only one, so it's tried though it is resting.", { who: w });
@@ -1111,7 +1180,7 @@ function routingPage(part) {
       // weighed only against its own member's others, if any
       const own = weighedWith(r, f);
       if (own.length > 1) return firstWhy({ ...r, order: own, group: null });
-      if (placeRouting(r, f) === "weight") return t("By weight: it's {who}'s share — each model takes requests as the weight set beside it says.", { who: w });
+      if (routingRules.last(placeRouting(r, f)) === "weight") return t("By weight: it's {who}'s share — each model takes requests as the weight set beside it says.", { who: w });
       const ahead = r.order.filter((x) => x !== f && x.rest).map(who);
       return ahead.length
         ? t("In order: with {rested} resting after a failure, {who} is the first that can answer.", { rested: ahead.join(", "), who: w })
@@ -1130,16 +1199,16 @@ function routingPage(part) {
       case "rotate": return t("In turn: it's {who}'s turn — each request starts one further along.", { who: w });
       case "weight": return t(f.kind === "account" ? "By weight: it's {who}'s share — each account takes requests as its weight says." : "By weight: it's {who}'s share — each key takes requests as its weight says.", { who: w });
       case "free":
-        if (f.free) return restedTo(t("it costs nothing there, so it's spent first."))
+        if (modelFree(f)) return restedTo(t("it costs nothing there, so it's spent first."))
           || t("Free first: {model} costs nothing on {who}, so it's tried before any that spends the allowance.", { model: f.model, who: w });
         return t("Free first: every one that costs nothing is spent or resting, so {model} on {who}, which spends the allowance, is next.", { model: f.model, who: w });
       case "expiring": {
         // Free quota by expiry (routes.FreeExpiring): when a free one's
         // quota is first lost, as the gateway read it (Weighed.expires)
         const left = f.expires && at(f.expires) - at(r.time);
-        if (f.free && left > 0) return restedTo(t("its free quota is lost soonest, in {d}.", { d: dur(left) }))
+        if ((modelFree(f) || f.freePlan) && left > 0) return restedTo(t("its free quota is lost soonest, in {d}.", { d: dur(left) }))
           || t("Free quota by expiry: {who}'s free quota is lost soonest, in {d}, so it's spent first.", { who: w, d: dur(left) });
-        if (f.free) return restedTo(t("it has free quota left, so it's spent before any paid one."))
+        if (modelFree(f) || f.freePlan) return restedTo(t("it has free quota left, so it's spent before any paid one."))
           || t("Free quota by expiry: {who} has free quota left, so it's spent before any paid one.", { who: w });
         return t("Free quota by expiry: no free one has quota left, so {who}, which is paid for, is next.", { who: w });
       }
@@ -1148,13 +1217,13 @@ function routingPage(part) {
         // quota by expiry says them, then the paid by price (Weighed.price),
         // of those alike by when their quota is lost (Weighed.expires)
         const left = f.expires && at(f.expires) - at(r.time), p = f.price;
-        if (f.free && left > 0) return restedTo(t("its free quota is lost soonest, in {d}.", { d: dur(left) }))
+        if ((modelFree(f) || f.freePlan) && left > 0) return restedTo(t("its free quota is lost soonest, in {d}.", { d: dur(left) }))
           || t("Free, then cheapest: {who}'s free quota is lost soonest, in {d}, so it's spent first.", { who: w, d: dur(left) });
-        if (f.free) return restedTo(t("it has free quota left, so it's spent before any paid one."))
+        if (modelFree(f) || f.freePlan) return restedTo(t("it has free quota left, so it's spent before any paid one."))
           || t("Free, then cheapest: {who} has free quota left, so it's spent before any paid one.", { who: w });
         if (!p) return t("Free, then cheapest: no free one has quota left, and no price is known for {model} on {who}, so it goes after every one that has a price.", { model: f.model, who: w });
         const price = t("{in} in, {out} out a million tokens", { in: fmtCost({ cost: p.input }, f.provider), out: fmtCost({ cost: p.output }, f.provider) });
-        if (left > 0 && peers.some((x) => !x.free && x.price?.input === p.input && x.price?.output === p.output))
+        if (left > 0 && peers.some((x) => !(modelFree(x) || x.freePlan) && x.price?.input === p.input && x.price?.output === p.output))
           return restedTo(t("it costs least now — {price} — and of those that cost as much its quota is lost soonest, in {d}.", { price, d: dur(left) }))
             || t("Free, then cheapest: no free one has quota left; {model} costs least on {who} now — {price} — and of those that cost as much its quota is lost soonest, in {d}.", { model: f.model, who: w, price, d: dur(left) });
         return restedTo(t("it costs least now — {price}.", { price }))
@@ -2106,11 +2175,15 @@ function routingPage(part) {
   // the title of the session a request is of, as its agent named it, or
   // nothing: never one matched to it by its prompt (parentMatched), which
   // the list's head says is a guess (connor_yang on Discord)
-  const titleOf = (r) => oneLine(!r || r.parentMatched ? "" : r.agent === "codex" ? codexNames.get(groupSession(r)) || "" : otherTitles.get(ownKey(r)) || "");
+  const titleOf = (r) => cleanTitle(!r || r.parentMatched ? "" : r.agent === "codex" ? codexNames.get(groupSession(r)) || "" : otherTitles.get(ownKey(r)) || "");
   // sessionName is what a request's session is called where it has a
   // name: its agent's title for it (the trace's, or one read since), else
   // nothing
-  const sessionName = (r) => oneLine(r.sessionTitle) || titleOf(r);
+  const sessionName = (r) => cleanTitle(r.sessionTitle) || titleOf(r);
+  const cleanTitle = (value) => {
+    const name = oneLine(value);
+    return /^[{\[]/.test(name) ? "" : name;
+  };
   // oneLine is a title as one line. A title is often its session's first
   // prompt, and WebKit breaks a line at U+2028/U+2029 even under nowrap, so
   // a session's block meant for one line of it stacked every line of the
@@ -2166,7 +2239,7 @@ function routingPage(part) {
   try { openTo = localStorage.getItem("magpie.routingDepth") || ""; } catch {}
   if (!DEPTHS.some(([v]) => v === openTo)) openTo = "";
   // a stage fold of n accounts (acct) or keys starts open?
-  const foldStartsOpen = (acct, n) => openTo === "accounts" || !openTo && acct && n < LONG;
+  const foldStartsOpen = () => openTo === "accounts";
   // how many side by side fold: two already when only models are shown
   const foldAt = () => openTo === "models" ? 2 : FOLD_AT;
   {
@@ -3239,10 +3312,10 @@ function routingPage(part) {
     const foldOf = new Map();
     let run = [];
     const flush = () => {
-      if (run.length >= foldAt()) {
+      if (run.length >= (rows.get(run[0])?.w.kind === "account" ? 2 : foldAt())) {
         const w = rows.get(run[0]).w, f = foldNode(foldKey(w, rows.get(run[0]).path), w), acct = w.kind === "account";
         f.ids = run;
-        shut(f, isOpen(f.pk, foldStartsOpen(acct, run.length)),
+        shut(f, isOpen(f.pk, foldStartsOpen()),
           acct ? "Fold these accounts into one row" : "Fold these keys into one row", acct ? "Show each account" : "Show each key");
         for (const id of run) foldOf.set(id, f);
       }
@@ -3558,7 +3631,8 @@ function routingPage(part) {
       // rest of one model only: the account's other models' rows don't
       // rest with it (#1960)
       const r = src().get(row.rid) || pinned || cur, { answered, rests, gave, went } = findings(r);
-      const w = row.w, rest = rests.get(w.id) || rests.get(w.id + "\u0000" + (w.model || "")), resting = rest && at(rest.until) > n;
+      const w = row.w, rest = rests.get(w.id) || rests.get(w.id + "\u0000" + (w.model || ""));
+      const state = row.eligibility = eligibility(w, rest, n), resting = state === "resting";
       // v: w as its bar says it, the plan's window (planSeat); f: the
       // window its words say, v but where routing held it back by its own
       const v = planSeat(w);
@@ -3568,7 +3642,8 @@ function routingPage(part) {
       // has the account shows (connor_yang on Discord): the request's
       // own, not each request's words
       let s, b, named = "";
-      if (w.unlisted) s = unlistedWord(w);
+      if (state === "exhausted") s = exhaustedWord(w);
+      else if (w.unlisted) s = unlistedWord(w);
       else if (resting) s = restSay(rest);
       else if (w.window) s = t("request longer than its {n} window · passed over", { n: ctxShort(w.window) });
       // a row another request weighed, answering that one: the header
@@ -3597,7 +3672,8 @@ function routingPage(part) {
       // allowance: the windows are what the rest of it costs, so "100%
       // used" and its bar said the seat that always can answer was spent
       // (#3763). The gateway says .free under a routing that weighs by it.
-      else if (w.free) s = t("free · costs nothing");
+      else if (modelFree(w)) s = t("free · costs nothing");
+      else if (w.freePlan && !w.known) s = t("Free plan");
       // its figure is the plan's window, as its bar (v), but where the
       // words are why routing held it back, of the window it went by: the
       // row names that one ("5h 2% left · all but used up"), as a resting
@@ -3623,7 +3699,7 @@ function routingPage(part) {
       // doing (dzxx0496 on Discord): answering, kept for last, passed over.
       // A resting row says when it is back instead, a free one has nothing
       // to renew, and a row that says it already isn't told twice.
-      if (!resting && !w.unlisted && w.known && !w.free) {
+      if (!resting && !w.unlisted && w.known && !modelFree(w)) {
         const soon = usedRenews(f), renew = soon > n ? t("renews in {d}", { d: dur(soon - n) }) : "";
         if (renew && !s.includes(renew)) s += " · " + renew;
       }
@@ -3660,14 +3736,14 @@ function routingPage(part) {
           return e;
         }));
       }
-      const bar = w.known && !w.free && w.balance == null;
+      const bar = w.known && !modelFree(w) && w.balance == null;
       row.li.classList.toggle("nobar", !bar);
       row.bi.style.width = bar ? fill(v) : "0";
       // on: the row answers or answered the request shown; flying: a
       // request is with it now. Only that moves (the dot's pulse, the
       // wire's flow): an answer that is over stays lit, still, or a
       // finished request reads as one still being called (#2386)
-      const flying = !resting && (trying.has(id) || onWire.has(id));
+      const flying = state === "available" && (trying.has(id) || onWire.has(id));
       const on = flying || (!resting && answered.has(id));
       lightRow(row.li, row.wire, on, flying);
       // quiet: the reply is still out but no content came for liveQuietMs;
@@ -3675,7 +3751,7 @@ function routingPage(part) {
       const quiet = flying && r.id === cur.id && !cur.done && cur.contentAt && Date.now() - cur.contentAt >= liveQuietMs;
       row.li.classList.toggle("quiet", !!quiet);
       row.li.classList.toggle("low", !!(tiered(w) && w.known && group(w) !== "fine"));
-      row.li.classList.toggle("rest", !!resting || gave.has(id));
+      row.li.classList.toggle("rest", resting || state === "exhausted" || gave.has(id));
       row.li.classList.toggle("left", !!w.unlisted || !!w.window);
       // in the colour of the agent whose request is on it: the one it
       // answers now, the one whose magpie is at it, else the request it
@@ -3683,28 +3759,26 @@ function routingPage(part) {
       // never shows the last agent's colour (Pkh on Discord)
       const by = trying.has(id) ? srcOf(trying.get(id)) : onWire.get(id) ?? srcOf(r);
       if (on) row.wire.style.setProperty("--agent", hueOf(by)); else row.wire.style.removeProperty("--agent");
-      row.wire.classList.toggle("rest", !!resting || !!w.unlisted || !!w.window);
+      row.wire.classList.toggle("rest", state !== "available");
     }
     // a fold tells of its keys together: the one answering or that
     // answered, by name, then how many are there to route to and how many
     // rest
     const together = (f, ms, sum) => {
       const has = (m, c) => m.li.classList.contains(c);
-      const on = ms.find((m) => has(m, "now")) || ms.find((m) => has(m, "on")), resting = ms.filter((m) => has(m, "rest")).length;
-      const held = ms.filter((m) => !has(m, "rest") && has(m, "left")).length; // at a cap, or used up (#2129)
+      const on = ms.find((m) => has(m, "now")) || ms.find((m) => has(m, "on"));
+      const states = ms.map((m) => m.eligibility);
       const parts = [];
       if (sum) parts.push(sum.text);
       if (on) parts.push(`${f.w ? whoOnly(on.w) : who(on.w)}: ${on.st.textContent}`);
-      if (resting + held < ms.length) parts.push(t("{n} available", { n: ms.length - resting - held }));
-      if (resting) parts.push(t("{n} resting", { n: resting }));
-      if (held) parts.push(t("{n} held", { n: held }));
+      parts.push(...eligibilitySummary(states));
       setText(f.st, parts.join(" · "));
       // a title or an intent the row cut short is read whole over the fold too
       const tip = tipLines(on?.st.title ? f.st.textContent : "", sum?.tip);
       if (f.st.title !== tip) { if (tip) f.st.title = tip; else f.st.removeAttribute("title"); }
       lightRow(f.li, f.wire, !!on, ms.some((m) => has(m, "now")));
       tint(f.wire, on?.wire);
-      return !!ms.length && resting + held === ms.length;
+      return !!ms.length && !states.includes("available");
     };
     for (const f of folds.values()) {
       const ms = (f.ids || []).map((id) => rows.get(id)).filter(Boolean);
@@ -4830,7 +4904,7 @@ function routingPage(part) {
       const suggestions = !byKey && g.r.agent === "codex" && g.rows.every((r) => purposeOf(r.kind) === "kind:ambient_suggestions");
       // its title: the agent's own, else its first prompt, on one line
       // (flandern1211_58540 on Discord: a folder and an id told nothing)
-      const name = (g.rows.find((r) => r.sessionTitle)?.sessionTitle || otherTitles.get(ownKey(g.r)) || (memory ? t("Background memory task") : suggestions ? t("Background prompt suggestions") : "")).replace(/\s+/g, " ").trim();
+      const name = g.rows.map(sessionName).find(Boolean) || (memory ? t("Background memory task") : suggestions ? t("Background prompt suggestions") : "");
       // the folder the session works in, as its latest request said it
       // (#1068): it tells two runs of one agent apart before their titles
       const folder = g.key ? g.rows.find((r) => r.folder)?.folder || "" : "";
@@ -5505,7 +5579,7 @@ function routingPage(part) {
   // words name the window its bar is. w itself on a kept day, with no card
   // or when the two are one window; routing's tiers and order still go by w
   function planSeat(w) {
-    const q = day || w.kind !== "account" || w.free || w.balance != null ? null : cardOf(w);
+    const q = day || w.kind !== "account" || modelFree(w) || w.balance != null ? null : cardOf(w);
     const ws = q ? familyWindows(stopping(q).windows) || [] : [];
     const x = planWindow(ws);
     if (!x || x.name === (w.usedWindow || (ws.length === 1 ? x.name : ""))) return w;
@@ -5524,7 +5598,7 @@ function routingPage(part) {
   // page's own and leaves this alone (#6861, chen2652: clicked once, it
   // took every fold's bar away here for good, with no word of why)
   function foldQuota(ms) {
-    if (ms.length < 2 || ms.some((m) => m.w.free)) return null;
+    if (ms.length < 2 || ms.some((m) => modelFree(m.w))) return null;
     const cards = ms.map((m) => cardOf(m.w));
     if (cards.some((q) => !q) || new Set(cards).size !== cards.length) return null;
     if (new Set(cards.map((q) => q.plan || "")).size > 1) return null;
@@ -5789,8 +5863,8 @@ function routingPage(part) {
       // when LONG or more
       if (folding(w)) {
         const ks = kin.get(kinOf(w));
-        if (ks.length >= FOLD_AT) {
-          const pk = w.provider + (w.kind === "account" ? "/@" : "/*"), open = isOpen(pk, w.kind === "account" && ks.length < LONG);
+        if (ks.length >= (w.kind === "account" ? 2 : FOLD_AT)) {
+          const pk = w.provider + (w.kind === "account" ? "/@" : "/*"), open = isOpen(pk, false);
           // folded, an account to sign in again is still drawn under it:
           // what the reader has to fix is never folded away
           const signIns = !open && ks.some(needsSignIn);
@@ -5805,12 +5879,13 @@ function routingPage(part) {
       if (w.kind === "provider") name.append(el("b", "", w.model || w.name));
       else name.append(el("b", "", whoOnly(w)), el("span", "", planName(w.plan) || (w.kind === "key" ? t("API key") : "")));
       let st, cls = "", asOf = "", carded = false, readError = "";
-      const resting = a.rest && at(a.rest.until) > n, grid = winsBy.get(a);
+      const state = eligibility(w, a.rest, n), resting = state === "resting", grid = winsBy.get(a);
       // its models resting alone, while the account answers its others:
       // a line of their own, naming them, under what the account has left
       const parts = resting ? [] : [...a.mrests].filter(([, x]) => at(x.rest.until) > n)
         .sort(([m, x], [l, y]) => at(x.rest.until) - at(y.rest.until) || m.localeCompare(l));
-      if (resting) { st = restSay(a.rest); cls = "rest"; }
+      if (state === "exhausted") { st = exhaustedWord(w); cls = "rest"; }
+      else if (resting) { st = restSay(a.rest); cls = "rest"; }
       else if (w.unlisted) { st = unlistedWord(w); cls = "left"; }
       else if (w.noURL) st = noURLWord(w);
       // its windows each, below, say what the one figure would
@@ -6040,10 +6115,8 @@ function routingPage(part) {
     chev.append(svg(CHEV, 12, 1.7));
     const name = el("div", "nm");
     name.append(el("b", "", t(acct ? "{n} accounts" : "{n} keys", { n: ks.length })), chev);
-    const resting = ks.filter((a) => a.rest && at(a.rest.until) > n).length;
-    const st = [];
-    if (resting < ks.length) st.push(t("{n} available", { n: ks.length - resting }));
-    if (resting) st.push(t("{n} resting", { n: resting }));
+    const states = ks.map((a) => eligibility(a.w, a.rest, n));
+    const st = eligibilitySummary(states);
     const sum = (f) => ks.reduce((x, a) => x + f(a), 0), fails = {};
     for (const a of ks) for (const [k, v] of Object.entries(a.fails)) fails[k] = (fails[k] || 0) + v;
     const last = Math.max(0, ...ks.map((a) => a.last));
@@ -6058,7 +6131,7 @@ function routingPage(part) {
     // account's: its name, then how many are available and resting; how
     // they fared together is each one's, on hover
     row.classList.toggle("said", true);
-    const kids = [name, el("div", "st" + (resting === ks.length ? " rest" : ""), st.join(" · ")), tally];
+    const kids = [name, el("div", "st" + (states.includes("available") ? "" : " rest"), st.join(" · ")), tally];
     // drawn again only when what it says changes
     if (kids.length !== row.children.length || kids.some((k, i) => !k.isEqualNode(row.children[i]))) row.replaceChildren(...kids);
     return row;
@@ -6912,13 +6985,13 @@ function routingPage(part) {
   window.routingGroupsHome();
   if (gHome()) byWidth(gHome(), { max520: (w) => w <= 520, max720: (w) => w <= 720 });
   const GLOBE = "M13.5 8a5.5 5.5 0 1 1-11 0a5.5 5.5 0 1 1 11 0M2.5 8h11M8 2.5c1.5 1.6 2.2 3.4 2.2 5.5S9.5 11.9 8 13.5M8 2.5C6.5 4.1 5.8 5.9 5.8 8s.7 3.9 2.2 5.5";
-  const ROUTE_OPTS = [["", "Quota first"], ["order", "In order"], ["drain", "Until used up"], ["pace-drain", "Before expiry, one by one"], ["rotate", "In turn"], ["usage", "Least used first"], ["pace", "Use before expiry"], ["free", "Free first"], ["fast", "Speed first"]];
-  // a group may also be routed by hand: every request to the member the
-  // user picks on its card (provider.Manual, #317) — a provider's keys can't
-  // and by its members' weights, as a provider's keys are (#1910)
-  const GROUP_ROUTE_OPTS = [...ROUTE_OPTS, ["cheap", "Cheapest first"], ["expiring", "Free quota by expiry"], ["free-cheap", "Free, then cheapest"], ["fit", "Small context first"], ["weight", "By weight"], ["manual", "Manual"]];
-  // the group's own built-in plugin rotation routings (app.js ROTATION)
-  for (const id of ["cheap", "expiring", "free-cheap", "fit"]) ROTATION.add(id);
+  const ROUTE_OPTS = routingRules.standalone.map((id) => [id, MODES[id][0]]);
+  const GROUP_ROUTE_OPTS = [...ROUTE_OPTS, ["manual", "Manual"]];
+  const groupRoutes = (saved) => {
+    const stack = [...new Set([...STACK_PRESETS, ...(parseStack(saved)?.length > 1 ? [saved] : [])])];
+    const choices = withJS([...GROUP_ROUTE_OPTS, ...stack.map((id) => [id, stackName(id)])], saved);
+    return choices.filter(([id]) => !featuresOff.has("rotation") || !routingRules.feature(id) || id === saved);
+  };
   const AFF_OPTS = [["", "Auto"], ["session", "Session"], ["turn", "Within a turn"], ["off", "Off"], ["strict", "Strict"]];
   // what one rate limited with quota left does then (provider.Sink), as in
   // a provider's editor (app.js SINKS)
@@ -6963,7 +7036,7 @@ function routingPage(part) {
     const o = FIRST_OPTS.find(([v]) => v === Math.max(n || 0, 0));
     return o ? t(o[1]) : took(n * 1000);
   };
-  const sinkable = (routing) => routing !== "rotate" && routing !== "weight" && routing !== "manual";
+  const sinkable = routingRules.sinkable;
   const AFF_HINT = {
     "": "A conversation stays with the account or key that answered it while what the vendor cached of it is worth keeping — within a turn always, across turns while it's fresh.",
     session: "A conversation stays with the account or key that answered it for the whole session, while it can answer.",
@@ -9259,7 +9332,7 @@ function routingPage(part) {
       line.title = t("{by} couldn't say which intent or effort a turn is the last time it was asked: {error}. Until it answers, no rule with an intent matches and turns reason as the agent asked. Each request's details say what it was asked.", { by: clsOf(g).join(", ") || t("the classifier"), error: cf.error });
       main.append(line);
     }
-    const m = withJS(GROUP_ROUTE_OPTS, g.routing).find(([id]) => id === (g.routing || "")) || ROUTE_OPTS[0];
+    const m = groupRoutes(g.routing).find(([id]) => id === (g.routing || "")) || [g.routing, modeOf(g.routing)[0]];
     const tags = el("span", "tags");
     tags.append(routeTag(g, m));
     if (g.affinity) tags.append(el("span", "tag", t(AFF_OPTS.find(([id]) => id === g.affinity)?.[1] || "")));
@@ -9345,7 +9418,7 @@ function routingPage(part) {
     b.onclick = (e) => {
       e.stopPropagation(); // the card opens the editor; this its routing
       if (b.classList.contains("open")) return closeProtoMenu();
-      const opts = withJS(GROUP_ROUTE_OPTS, cur);
+      const opts = groupRoutes(cur);
       openProtoMenu(b, opts.map(([id, n]) => ({ v: id, name: n, note: "", title: GROUP_HINT[id] ? t(GROUP_HINT[id]) : modeOf(id)[1] })), cur, async (v) => {
         closeProtoMenu();
         if (v === cur || (groupDirty() && !(await confirmDiscard()))) return b.focus({ preventScroll: true });
@@ -10038,7 +10111,7 @@ function routingPage(part) {
         list.append(row);
       });
       addBtn.querySelector("span").textContent = t(d.members.length ? "Add another model" : "Add a model");
-      sortBtn.hidden = d.routing !== "weight" || byWeight().every((id, i) => d.members[i] === id);
+      sortBtn.hidden = routingRules.last(d.routing) !== "weight" || byWeight().every((id, i) => d.members[i] === id);
     };
     // the picker stays open for as many models as are wanted, each ticked
     // once in, and says which other groups a model is in already (PAMI on
@@ -10258,14 +10331,94 @@ function routingPage(part) {
     listW.append(listPick, listHint);
     advIn.append(el("label", "", t("Model lists")), listW);
 
-    const gHint = (v) => GROUP_HINT[v] ? t(GROUP_HINT[v]) : MODES[v] || !v ? t(GROUP_HINT[""]) : modeOf(v)[1];
-    const rHint = el("div", "hint", gHint(d.routing));
-    // In turn drawn under its words, as Stays has it (app.js drawRotFig)
-    const rFig = el("div", "rot-wrap");
-    const drawFig = () => drawRotFig(rFig, d.routing === "rotate", d.affinity || "");
-    drawFig();
-    const rw = el("div");
-    rw.append(routingSegs(withJS(GROUP_ROUTE_OPTS, d.routing).map(([id, n, js]) => [id, t(n), , js]), d.routing, (v) => { d.routing = v; rHint.textContent = gHint(v); drawFig(); draw(); drawRules(); drawSink(); }), rHint, rFig);
+    const gHint = (v) => parseStack(v)?.length > 1 ? stackHint(v) : GROUP_HINT[v] ? t(GROUP_HINT[v]) : modeOf(v)[1];
+    const rHint = el("div", "hint", gHint(d.routing)), rFig = el("div", "rot-wrap");
+    const drawFig = () => drawRotFig(rFig, routingRules.last(d.routing) === "rotate", d.affinity || "");
+    const rw = el("div"), modeBox = el("div"), stackBox = el("div", "rt-stack-box");
+    let lastStack = parseStack(d.routing) ? d.routing : gEdit.lastStack;
+    const modeOfRouting = (v) => parseStack(v) ? "stack" : v;
+    const drawMode = () => {
+      const old = modeBox.contains(document.activeElement);
+      const extra = jsRoutings(d.routing).filter(([id]) => id !== "manual" && !parseStack(id)).map(([id, n, , js]) => [id, n, , js]);
+      modeBox.replaceChildren(routingSegs([["stack", t("Rule stack")], ["manual", t("Manual")], ...extra], modeOfRouting(d.routing), (v) => {
+        setRouting(v === "stack" ? (lastStack ?? STACK_PRESETS[0]) : v);
+      }));
+      if (old) modeBox.querySelector(".on")?.focus({ preventScroll: true });
+    };
+    function setRouting(value, focus) {
+      d.routing = value;
+      if (parseStack(value)) gEdit.lastStack = lastStack = value;
+      rHint.textContent = gHint(value);
+      drawMode(); drawStack(); drawFig(); draw(); drawRules(); drawSink();
+      if (focus) {
+        const [key, op] = focus;
+        const row = [...stackBox.querySelectorAll("[data-rule]")].find((x) => x.dataset.rule === key);
+        const button = row?.querySelector(`[data-op="${op}"]:enabled`);
+        (button || row || stackBox.querySelector(".rt-stack-preset.on") || stackBox.querySelector("button"))?.focus({ preventScroll: true });
+      }
+    }
+    function drawStack() {
+      const ids = parseStack(d.routing);
+      stackBox.hidden = !ids;
+      if (!ids) return;
+      const presets = el("div", "rt-stack-presets"), list = el("div", "rt-stack-list"), add = el("div", "rt-stack-add");
+      const choice = (id, preset) => {
+        const b = el("button", "rt-stack-preset", preset ? stackName(id) : modeOf(id)[0]);
+        b.type = "button";
+        b.dataset.preset = id;
+        if (routingRules.feature(id)) b.dataset.feature = "rotation";
+        const selected = routingRules.encode(ids) === id;
+        b.classList.toggle("on", selected);
+        b.setAttribute("aria-pressed", String(selected));
+        b.onclick = () => {
+          setRouting(id);
+          [...stackBox.querySelectorAll("[data-preset]")].find((x) => x.dataset.preset === id)?.focus({ preventScroll: true });
+        };
+        presets.append(b);
+      };
+      presets.append(el("span", "rt-stack-lbl", t("Presets")));
+      for (const id of STACK_PRESETS) choice(id, true);
+      for (const id of routingRules.standalone) choice(id, false);
+      ids.forEach((id, i) => {
+        const row = el("div", "rt-stack-item"), ops = el("span", "rt-stack-ops");
+        row.dataset.rule = id;
+        row.tabIndex = -1;
+        const action = (op, glyph, label, next) => {
+          const b = el("button", "rt-stack-btn " + op, glyph);
+          b.type = "button";
+          b.dataset.op = op;
+          b.setAttribute("aria-label", t(label, { rule: ruleName(id) }));
+          const value = next && routingRules.encode(next);
+          b.disabled = value == null || !parseStack(value) || (ids.length === 1 && op === "rm");
+          b.onclick = () => setRouting(value, [op === "rm" ? next[Math.min(i, next.length - 1)] : id, op]);
+          ops.append(b);
+        };
+        const moved = (j) => {
+          if (j < 0 || j >= ids.length) return null;
+          const next = [...ids];
+          [next[i], next[j]] = [next[j], next[i]];
+          return next;
+        };
+        action("up", "↑", "Move {rule} up", moved(i - 1));
+        action("down", "↓", "Move {rule} down", moved(i + 1));
+        action("rm", "×", "Remove {rule}", ids.filter((_, j) => j !== i));
+        row.append(el("span", "rt-stack-name", ruleName(id)), ops);
+        list.append(row);
+      });
+      for (const id of routingRules.rules) {
+        const value = routingRules.encode([...ids, id]);
+        if (!parseStack(value) || featuresOff.has("rotation")) continue;
+        const b = el("button", "rt-stack-chip", "+ " + ruleName(id));
+        b.type = "button";
+        b.dataset.addRule = id;
+        b.onclick = () => setRouting(value, [id, "rm"]);
+        add.append(b);
+      }
+      if (add.childElementCount) add.prepend(el("span", "rt-stack-lbl", t("Add a rule")));
+      stackBox.replaceChildren(presets, list, add);
+    }
+    drawMode(); drawStack(); drawFig();
+    rw.append(modeBox, stackBox, rHint, rFig);
     rw.append(el("div", "hint", t(GROUP_NEST)));
     advIn.append(el("label", "", t("Routing")), rw);
     // one rate limited with quota left: its place, or the back
@@ -11478,7 +11631,7 @@ function routingPage(part) {
       };
       const lab = (s, c) => { const w = el("span", "lab"); w.append(el("small", "", s), c); return w; };
       // by weight: each key's or account's share (#841), set beside it in the provider's editor
-      const opts = withJS([...ROUTE_OPTS, ["weight", "By weight"]], p.routing);
+      const opts = groupRoutes(p.routing).filter(([id]) => id !== "manual");
       ctl.append(
         lab(t("Routing"), routingSegs(opts.map(([id, n, js]) => [id, t(n), , js]), p.routing || "", (v) => set("route", { id: p.provider, routing: v }, t("{name}: {routing}", { name: p.name, routing: t(opts.find(([id]) => id === v)[1]) })))),
         lab(t("Stays"), segs(AFF_OPTS.map(([id, n]) => [id, t(n)]), p.affinity || "", (v) => set("affinity", { id: p.provider, affinity: v }, t("{name}: {routing}", { name: p.name, routing: t(AFF_OPTS.find(([id]) => id === v)[1]) })))));

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -190,6 +191,96 @@ func PluginAtForTest(id, pluginID, api string) Provider {
 // Another plugin's provider is sent them declared (#7350).
 func (p Provider) PluginTakesDeferred() bool {
 	return p.IsPlugin() && p.Account.plugin.DeferredTools
+}
+
+// PlanCreditRate reads the exact model rate on the dispatched account.
+// A known zero means the account spends no credits for that model.
+func (p Provider) PlanCreditRate(model string) (float64, bool) {
+	if !p.IsPlugin() {
+		return 0, false
+	}
+	return creditRateOf(*p.Account.plugin, model, p.Account.pluginKey)
+}
+
+// CurrentCreditRate reads a cached supplier listing by account label. With
+// no matching account, only a rate shared across the listing is returned.
+func (p Provider) CurrentCreditRate(model, user string) (float64, bool) {
+	if p.IsRemoteMagpie() {
+		for _, m := range p.liveByID(model) {
+			if m.Rate > 0 {
+				return m.Rate, true
+			}
+			if m.Free {
+				return 0, true
+			}
+		}
+		return 0, false
+	}
+	if !p.IsPlugin() {
+		return 0, false
+	}
+	pp := *p.Account.plugin
+	if user != "" {
+		if strings.EqualFold(user, p.Account.User) {
+			return p.PlanCreditRate(model)
+		}
+		for _, a := range pp.Accounts {
+			if user == a.Key || strings.EqualFold(user, a.AccountID) {
+				return creditRateOf(pp, model, a.Key)
+			}
+		}
+		for _, l := range pluginLogins(pp) {
+			if strings.EqualFold(user, l.User) {
+				return creditRateOf(pp, model, l.acct.Key)
+			}
+		}
+	}
+	return creditRateOf(pp, model, "")
+}
+
+func creditRateOf(pp plugin.Provider, model, key string) (float64, bool) {
+	m, ok := pluginModel(pp, model)
+	if !ok || pp.FellBack {
+		return 0, false
+	}
+	legacy := func() (float64, bool) {
+		if m.Rate > 0 && !math.IsInf(m.Rate, 0) {
+			return m.Rate, true
+		}
+		return 0, m.Free && m.Rate == 0
+	}
+	if len(pp.Accounts) == 0 {
+		return legacy()
+	}
+	var rate float64
+	var found, contributed bool
+	for _, a := range pp.Accounts {
+		if a.Models != nil && !slices.Contains(a.Models, m.ID) {
+			continue
+		}
+		var r float64
+		var known bool
+		if !a.FellBack {
+			if a.Rates != nil {
+				r, known = a.Rates[m.ID]
+				known = known && r >= 0 && !math.IsInf(r, 0)
+			} else if !contributed {
+				r, known = legacy()
+			}
+		}
+		contributed = true
+		if key != "" {
+			if key == a.Key {
+				return r, known
+			}
+			continue
+		}
+		if !known || found && rate != r {
+			return 0, false
+		}
+		rate, found = r, true
+	}
+	return rate, found
 }
 
 // PluginProvider is the id OpenCode knows the plugin's provider p is by

@@ -1403,6 +1403,10 @@ func (s *Server) drawingAccounts(r *http.Request, p provider.Provider, model, as
 	if len(cs) == 0 {
 		cs = []candidate{{p: p, model: model, rest: p.ID}}
 	}
+	cs, held := creditReady(cs, time.Now())
+	if len(cs) == 0 {
+		return nil, held.Status, held.Until, held.creditHoldMessage()
+	}
 	return cs, 0, time.Time{}, ""
 }
 
