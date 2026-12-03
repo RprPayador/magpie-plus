@@ -140,7 +140,7 @@ func TestContentAgents(t *testing.T) {
 			t.Errorf("%s", a)
 		}
 	}
-	for _, a := range []string{"kimi", "droid", "opencode", "antigravity", ""} {
+	for _, a := range []string{"kimi", "droid", "opencode", ""} {
 		if HasContent(a) {
 			t.Errorf("%s reads", a)
 		}

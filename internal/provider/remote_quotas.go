@@ -150,6 +150,10 @@ func CachedCards(now time.Time) []SubscriptionQuota {
 	c.Lock()
 	data := c.data
 	c.Unlock()
+	if slices.ContainsFunc(data, func(q SubscriptionQuota) bool { return q.localAgy }) {
+		local, known := localAntigravityLogin()
+		data = localAgyCards(data, local.user, known)
+	}
 	subs := withDailyCredits(visibleQuotas(withAccountReadings(data)), now)
 	p := &planQuotaCache
 	p.Lock()

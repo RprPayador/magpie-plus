@@ -506,6 +506,12 @@ A signed-in account's model list exists only at its vendor (the ChatGPT backend'
 
 ## Runtime path
 
+The Antigravity 2.x desktop allowance card follows the active account in
+the shared system keyring. An account change hides the previous card and
+refreshes the active card under the user's allowance-read preference.
+The desktop sign-in is used for reporting, independently of the
+retired built-in route and agy-cli's requested print-only reads.
+
 1. **Add.** The Providers page adds a key provider through `Add` or `Save`, or an account through `StartSignIn`. An agent signed in on its own is found by `Accounts` with no step from the user.
 2. **Resolve.** The gateway calls `provider.Resolve` or `GroupFor` with the model name, then plans candidates over the provider's keys or accounts.
 3. **Sign.** For each try, `Sign` gives the request its auth. A token about to expire is refreshed first, and the rotated tokens go back to their one holder: the agent's store, or `logins.json` for an account standing behind it.

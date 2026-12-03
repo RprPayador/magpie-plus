@@ -44,7 +44,7 @@ func TestAntigravityInsidersSessions(t *testing.T) {
 		t.Helper()
 		ss := List(0)
 		s := find(t, ss, "antigravity", insiderID)
-		if s.Title != title || s.Cwd != filepath.FromSlash("/work/insiders") || !s.ReadOnly || s.Resume != "" {
+		if s.Title != title || s.Cwd != "/work/insiders" || !s.ReadOnly || s.Resume != "" {
 			t.Errorf("Insiders title/folder/read-only/resume = %q/%q/%v/%q", s.Title, s.Cwd, s.ReadOnly, s.Resume)
 		}
 		if s.Path != filepath.Join(insiders, "conversations", id+".db") {

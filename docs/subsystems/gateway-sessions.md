@@ -809,6 +809,14 @@ real ZCode conversation was read), `TestZCodeSessionsRead` in memdistill.
 
 ## Local Gateway Conversation Recording
 
+The Context tab also shows calls from permitted local session files.
+[`LocalContextRoutesForDays`](../../internal/gateway/local_context.go)
+uses the Usage ledger's matching rules to exclude calls the gateway
+served and calibrates the estimated prompt breakdown to the native call's
+reported token count. Antigravity and agy's plaintext transcripts can
+also supply steps and prompt components. The Context record carries
+counts, labels and an optional session title.
+
 The Sessions page offers an explicit, default-off recording switch. Confirmation
 discloses that prompts, replies and tool results can contain private files and
 code. The switch is a card above the session list that says what is kept and

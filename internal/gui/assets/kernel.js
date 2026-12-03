@@ -194,8 +194,8 @@
           control = ui.menu(p.enum.map((v) => ({ v, name: typeof v === "number" ? v.toLocaleString(locale) : t(String(v)) })), value, p.title, (v) => onChange({ [key]: v }));
         } else {
           const number = p.type === "integer" || p.type === "number";
-          control = el("input", "set-field");
-          control.type = number ? "number" : "text";
+          control = el(p["x-multiline"] ? "textarea" : "input", "set-field");
+          if (!p["x-multiline"]) control.type = number ? "number" : "text";
           control.value = value ?? "";
           control.setAttribute("aria-label", title);
           if (number) {

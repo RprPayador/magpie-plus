@@ -15,8 +15,10 @@ package provider
 // "(Low)" and gemini-3.5-flash-low "(Medium)"; else its id's word.
 
 import (
+	"math"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
 )
@@ -290,4 +292,35 @@ func antigravityPicks(ids []string) []string {
 		}
 	}
 	return out
+}
+
+// inheritPoolResets supplies an unreported reset when agreeing model
+// windows in the same pool report it for the same time span.
+func inheritPoolResets(models, pools []QuotaWindow) {
+	for i := range pools {
+		if pools[i].Model != "" || pools[i].ResetsAt != nil {
+			continue
+		}
+		resets := map[time.Time]bool{}
+		for _, m := range models {
+			if m.Pool != pools[i].Pool || m.Model == "" || m.ResetsAt == nil ||
+				math.Abs(m.Used-pools[i].Used) > .5 {
+				continue
+			}
+			span := m.Span
+			if span == 0 {
+				span = modelSpan
+			}
+			if span == pools[i].Span {
+				resets[*m.ResetsAt] = true
+			}
+		}
+		if len(resets) != 1 {
+			continue
+		}
+		for reset := range resets {
+			pools[i].ResetsAt = &reset
+			pools[i].ResetSecs = int64(max(time.Until(reset), 0) / time.Second)
+		}
+	}
 }

@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -105,6 +107,8 @@ func ContentOf(c Call) (Content, error) {
 	switch {
 	case c.Agent == "agy": // a step of its transcript, found by the call's Msg
 		err = agyContent(c, out.add)
+	case c.Agent == "antigravity": // a step of the app's transcript (antigravityContent)
+		err = antigravityContent(c, out.add)
 	case c.File == "":
 		err = errNoPlace
 	case c.Agent == "codex":
@@ -407,4 +411,47 @@ func codexOutput(raw json.RawMessage) string {
 		return o.Output
 	}
 	return string(raw)
+}
+
+// ---- Antigravity & agy
+
+func antigravityTranscriptFile(path string) string {
+	if !strings.HasSuffix(path, ".db") {
+		return path
+	}
+	full := antigravityTranscript(path)
+	if _, err := os.Stat(full); errors.Is(err, os.ErrNotExist) {
+		return filepath.Join(filepath.Dir(full), "transcript.jsonl")
+	}
+	return full
+}
+
+// antigravityContent resolves the vendor response ID or step name to the
+// same part of the transcript as the CLI's call detail.
+func antigravityContent(c Call, add func(input bool, p Part) bool) error {
+	if c.File == "" || c.Session == "" {
+		return errNoPlace
+	}
+	key, fromApp := strings.CutPrefix(c.Msg, "antigravity:")
+	if !fromApp {
+		return errNoPlace
+	}
+	if response, ok := strings.CutPrefix(strings.TrimPrefix(key, "insiders-"), "response:"); ok {
+		calls, err := antigravityRead(c.File)
+		if err != nil {
+			return err
+		}
+		for _, call := range calls {
+			if call.response == response {
+				return agyContentStep(antigravityTranscriptFile(c.File), int(call.step), c.Model, add)
+			}
+		}
+		return errNoPlace
+	}
+	stepText, ok := strings.CutPrefix(key, c.Session+":")
+	step, err := strconv.Atoi(stepText)
+	if !ok || err != nil || step < 0 {
+		return errNoPlace
+	}
+	return agyContentStep(antigravityTranscriptFile(c.File), step, c.Model, add)
 }

@@ -119,8 +119,9 @@ type ctxJSON struct {
 // ctxSessions is how many sessions are listed, the latest; ctxPoints how
 // many requests a session's line keeps, the latest.
 const (
-	ctxSessions = 80
-	ctxPoints   = 160
+	ctxSessions   = 120
+	ctxAgentFloor = 3
+	ctxPoints     = 160
 	// ctxSessionPoints is how many a session's own line keeps, the latest
 	ctxSessionPoints = 1000
 )
@@ -182,6 +183,7 @@ type ctxRec struct {
 	Millis                  int64 // how long it took: it ended at Time and this
 	Agent, Model, Kind, Sub string
 	Session, Parent, Conv   string
+	Title                   string
 	ResponseID              string
 	Done, Failed, Canceled  bool
 	// Unmatched is a call whose opening a fork copied too, whose reply names
@@ -199,7 +201,7 @@ type ctxRec struct {
 // recOf is r as the tab reads it, its whole prompt kept when whole.
 func recOf(r gateway.Route, whole bool) ctxRec {
 	c := ctxRec{ID: r.ID, Time: r.Time, Millis: r.Millis, Agent: r.Agent, Model: r.Model, Kind: r.Kind, Sub: r.Sub,
-		Session: r.Session, Parent: r.ParentSession, Conv: r.Conv, ResponseID: r.ResponseID, Done: r.Done,
+		Session: r.Session, Parent: r.ParentSession, Conv: r.Conv, Title: r.Title, ResponseID: r.ResponseID, Done: r.Done,
 		Failed: r.Status >= 400 || r.Error != "", Canceled: usage.CanceledBy(r.Status, r.Error),
 		Cache: cacheOf(r), CacheKnown: cacheKnown(r)}
 	if p := r.Prompt; p != nil {
@@ -547,6 +549,7 @@ func contextOfRecsFor(routes []ctxRec, days int, only string) ctxJSON {
 	}
 	agents := map[string]*agentAcc{}
 	sess := map[string]*ctxSession{}
+	recTitles := map[string]string{}
 	var listed []sessions.Session
 	list := func() []sessions.Session {
 		if listed == nil {
@@ -626,6 +629,9 @@ func contextOfRecsFor(routes []ctxRec, days int, only string) ctxJSON {
 		}
 		acc.sessions[key] = true
 		sk := r.Agent + "\x00" + key
+		if r.Title != "" {
+			recTitles[sk] = r.Title
+		}
 		s := sess[sk]
 		if s == nil {
 			s = &ctxSession{Agent: r.Agent, Key: key, First: r.Time, Points: []ctxPoint{}}
@@ -662,19 +668,53 @@ func contextOfRecsFor(routes []ctxRec, days int, only string) ctxJSON {
 		if acc := agents[s.Agent]; acc != nil && s.Requests > 1 {
 			acc.fills = append(acc.fills, float64(s.Peak)/float64(s.Window))
 		}
-		if len(out.Sessions) < ctxSessions {
-			if len(s.Points) > keep {
-				s.Points = s.Points[len(s.Points)-keep:]
+	}
+	picked := make(map[string]bool, ctxSessions)
+	if only != "" {
+		if _, ok := sess[only]; ok {
+			picked[only] = true
+		}
+	} else if len(order) <= ctxSessions {
+		for _, sk := range order {
+			picked[sk] = true
+		}
+	} else {
+		perAgent := map[string]int{}
+		for _, sk := range order {
+			if len(picked) >= ctxSessions {
+				break
 			}
-			out.Sessions = append(out.Sessions, *s)
-			switch s.Agent {
-			case "codex":
-				codexIDs = append(codexIDs, s.Key)
-			case "claude-desktop":
-				desktopIDs = append(desktopIDs, s.Key)
-			case "pi-desktop", "pi":
-				piIDs = append(piIDs, s.Key)
+			a := sess[sk].Agent
+			if perAgent[a] < ctxAgentFloor {
+				picked[sk] = true
+				perAgent[a]++
 			}
+		}
+		for _, sk := range order {
+			if len(picked) >= ctxSessions {
+				break
+			}
+			if !picked[sk] {
+				picked[sk] = true
+			}
+		}
+	}
+	for _, sk := range order {
+		if !picked[sk] {
+			continue
+		}
+		s := sess[sk]
+		if len(s.Points) > keep {
+			s.Points = s.Points[len(s.Points)-keep:]
+		}
+		out.Sessions = append(out.Sessions, *s)
+		switch s.Agent {
+		case "codex":
+			codexIDs = append(codexIDs, s.Key)
+		case "claude-desktop":
+			desktopIDs = append(desktopIDs, s.Key)
+		case "pi-desktop", "pi":
+			piIDs = append(piIDs, s.Key)
 		}
 	}
 	if len(codexIDs) > 0 {
@@ -722,6 +762,13 @@ func contextOfRecsFor(routes []ctxRec, days int, only string) ctxJSON {
 	for k, name := range sessions.Titles(untitled) {
 		if i, ok := at[k]; ok {
 			out.Sessions[i].Title = name
+		}
+	}
+	for i := range out.Sessions {
+		if out.Sessions[i].Title == "" {
+			if title := recTitles[out.Sessions[i].Agent+"\x00"+out.Sessions[i].Key]; title != "" {
+				out.Sessions[i].Title = title
+			}
 		}
 	}
 	for _, acc := range agents {
@@ -901,18 +948,15 @@ func dayStamp(day string) string {
 // contextRecs reads the routes of the days asked for: the history kept,
 // and the live trace's not yet in it. stamp is what they were read from.
 func contextRecs(r *http.Request, days int) (out []ctxRec, stamp string) {
-	ctxKept.Lock()
-	defer ctxKept.Unlock()
-	return contextRecsLocked(r, days)
-}
-
-func contextRecsLocked(r *http.Request, days int) (out []ctxRec, stamp string) {
 	now := time.Now()
 	list := make([]string, 0, days)
 	for i := days - 1; i >= 0; i-- {
 		list = append(list, now.AddDate(0, 0, -i).Format("2006-01-02"))
 	}
-	out, stamp = daysRecsLocked(r, list)
+	local, localStamp := gateway.LocalContextRoutesForDays(list)
+	ctxKept.Lock()
+	defer ctxKept.Unlock()
+	out, stamp = daysRecsLocked(r, list, local, localStamp)
 	// a day out of the range is let go; the range's days are kept for the
 	// next refresh
 	asked := map[string]bool{}
@@ -930,7 +974,7 @@ func contextRecsLocked(r *http.Request, days int) (out []ctxRec, stamp string) {
 // daysRecsLocked reads the routes of the days listed, from what is kept
 // of them when their files are as they were, and the live trace's not yet
 // in the history.
-func daysRecsLocked(r *http.Request, list []string) (out []ctxRec, stamp string) {
+func daysRecsLocked(r *http.Request, list []string, localRoutes []gateway.Route, localStamp string) (out []ctxRec, stamp string) {
 	seen := map[int64]bool{}
 	var key strings.Builder
 	for _, day := range list {
@@ -961,6 +1005,27 @@ func daysRecsLocked(r *http.Request, list []string) (out []ctxRec, stamp string)
 			}
 		}
 	}
+	if localStamp != "" {
+		fmt.Fprintf(&key, "|local=%s", localStamp)
+	}
+	if len(localRoutes) > 0 {
+		gwResp := map[string]bool{}
+		for _, existing := range out {
+			if existing.ResponseID != "" {
+				gwResp[existing.ResponseID] = true
+			}
+		}
+		for _, x := range localRoutes {
+			if !x.Done || seen[x.ID] || (x.ResponseID != "" && gwResp[x.ResponseID]) {
+				continue
+			}
+			seen[x.ID] = true
+			if x.ResponseID != "" {
+				gwResp[x.ResponseID] = true
+			}
+			out = append(out, recOf(x, true))
+		}
+	}
 	// a group magpie found by the id agents pick it by (publicRoute)
 	pub := publicRefs()
 	for i := range out {
@@ -974,9 +1039,9 @@ func daysRecsLocked(r *http.Request, list []string) (out []ctxRec, stamp string)
 const ctxSessionDays = 30
 
 // contextSession is one agent's session as the Context tab counts it,
-// every request of it the gateway saw from the day of from to the day of
+// every recorded request of it from the day of from to the day of
 // to (the session's first and last, as the Sessions page has them), read
-// within the last ctxSessionDays days; nil when the gateway saw none.
+// within the last ctxSessionDays days; nil when there are no requests.
 // The days read stay kept until the tab's next read lets go of those
 // out of its range.
 func contextSession(r *http.Request, agent, id string, from, to time.Time) *ctxSession {
@@ -999,8 +1064,9 @@ func contextSession(r *http.Request, agent, id string, from, to time.Time) *ctxS
 			break
 		}
 	}
+	local, localStamp := gateway.LocalContextRoutesForDays(list)
 	ctxKept.Lock()
-	recs, _ := daysRecsLocked(r, list)
+	recs, _ := daysRecsLocked(r, list, local, localStamp)
 	ctxKept.Unlock()
 	out := contextOfRecsFor(recs, len(list), agent+"\x00"+id)
 	if len(out.Sessions) == 0 {
@@ -1013,9 +1079,9 @@ func contextSession(r *http.Request, agent, id string, from, to time.Time) *ctxS
 // again when its routes are the same and it isn't ctxAgain old, or
 // ctxWhileUnmatched old when it left a route out of every session.
 func contextFor(r *http.Request, days int) ctxJSON {
+	recs, stamp := contextRecs(r, days)
 	ctxKept.Lock()
 	defer ctxKept.Unlock()
-	recs, stamp := contextRecsLocked(r, days)
 	stamp = strconv.Itoa(days) + "|" + stamp
 	keep := ctxAgain
 	if ctxKept.out.held {

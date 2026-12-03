@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -26,6 +27,7 @@ func TestMain(m *testing.M) {
 		// never the runner's keychain: a test that wants the Copilot
 		// CLI's token there stands one in itself
 		copilotCLISecret = func(string) string { return "" }
+		antigravityKeyringHere = func() (agyKeyring, error) { return nil, errors.New("no desktop keyring in tests") }
 		// the fakes of ChatGPT's backend read turns plain; codex_zstd's
 		// tests send them as the real one is sent
 		CodexZstdForTests(false)

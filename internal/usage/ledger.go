@@ -463,6 +463,22 @@ func gatewayMatches(recs []Record, logs []sessions.Call) map[int]bool {
 	return matched
 }
 
+// NonGatewayCallIndexes identifies the native calls missing from the gateway
+// ledger, using the same matching rules as Usage without pricing the calls.
+func NonGatewayCallIndexes(since time.Time, calls []sessions.Call) []int {
+	if len(calls) == 0 {
+		return nil
+	}
+	matched := gatewayMatches(gatewayRecords(since.Add(-24*time.Hour)), calls)
+	out := make([]int, 0, len(calls))
+	for i, c := range calls {
+		if !matched[i] && !c.Time.Before(since) {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
 func gatewayMatchesDetails(recs []Record, logs []sessions.Call) (map[int]bool, map[int]int, map[int]string, map[int]*bool) {
 	gateway, local := &rowChunk{}, &rowChunk{}
 	for i, r := range recs {
