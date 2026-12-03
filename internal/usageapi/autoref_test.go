@@ -39,3 +39,20 @@ func TestLedgerFoundGroupNames(t *testing.T) {
 		t.Fatalf("model menu split: %+v", got)
 	}
 }
+
+func TestUnifiedModelsMerges1017InLedgerAPI(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	now := time.Now()
+	usage.Append(usage.Record{Time: now.Add(-3 * time.Minute), Agent: "codex", Provider: "deepseek", Model: "deepseek-v4.1-flash", Input: 100, Status: 200})
+	usage.Append(usage.Record{Time: now.Add(-2 * time.Minute), Agent: "codex", Provider: "codearts", Model: "deepseek-v4.1-flash-1017", Input: 200, Status: 200})
+	usage.Append(usage.Record{Time: now.Add(-1 * time.Minute), Agent: "codex", Provider: "raccoon", Model: "sn-deepseek-v4-1-flash-1017", Input: 300, Status: 200})
+	page := LedgerPage(usage.All, FilterOf(url.Values{"unifiedModels": {"1"}}), 0, 20)
+	got := page.By["model"]
+	if len(got) != 1 || got[0].ID != "deepseek-v4-1-flash" || got[0].ModelKey != "deepseek-v4-1-flash" || got[0].Input != 600 || got[0].Calls != 3 {
+		t.Fatalf("expected merged deepseek-v4-1-flash in ledger API, got %+v", got)
+	}
+}

@@ -93,7 +93,8 @@ function allowanceWallet(q, now) {
     if (available > 0) { allowanceAdd(batches, at, available); remainder -= available; }
   }
   if (remainder > 1e-10) allowanceAdd(batches, "unknown", remainder);
-  return { unit, batches, count: [...batches.values()].reduce((a, b) => a + b, 0) };
+  const totalCount = [...batches.values()].reduce((a, b) => a + b, 0);
+  return { unit, batches, count: totalCount, capacity: Math.max(totalCount, count, parent?.limit || 0) };
 }
 
 function allowanceAccountRate(q) {
@@ -176,15 +177,64 @@ function allowanceSubscription(q, now) {
   return groups;
 }
 
+const allowanceOpen = new Set(kept("allowanceDetailsOpen", []));
+const allowanceDetailsOpen = (id) => allowanceOpen.has(id);
+function setAllowanceDetailsOpen(id, open) {
+  if (open === allowanceDetailsOpen(id)) return false;
+  if (open) allowanceOpen.add(id); else allowanceOpen.delete(id);
+  keep("allowanceDetailsOpen", [...allowanceOpen]);
+  renderQuotas();
+  return true;
+}
+addEventListener("storage", (e) => {
+  if (e.key !== "magpie.allowanceDetailsOpen") return;
+  allowanceOpen.clear();
+  for (const id of kept("allowanceDetailsOpen", [])) allowanceOpen.add(id);
+  renderQuotas();
+});
+
+function allowanceSeriesClass(node, series) {
+  if (series < 6) node.classList.add(`allowance-series-${series}`);
+  else node.style.setProperty("--account-series", `hsl(${Math.round(series * 137.508) % 360} 48% 50%)`);
+}
+
 function allowanceTrack(fraction, overlay) {
   const track = el("div", "allowance-track");
   const main = el("span", "allowance-track-main");
-  main.style.width = `${fraction * 100}%`;
+  main.style.width = `${Math.max(0, Math.min(100, fraction * 100))}%`;
   track.append(main);
   if (overlay != null) {
     const short = el("span", "allowance-track-short");
-    short.style.width = `${overlay * 100}%`;
+    short.style.width = `${Math.max(0, Math.min(100, overlay * 100))}%`;
     track.append(short);
+  }
+  track.setAttribute("aria-hidden", "true");
+  return track;
+}
+
+function allowanceBandOf(key, now) {
+  const band = allowanceBand(key, now);
+  return band === -1 ? 3 : band;
+}
+
+function allowanceBandTotals(batches, now) {
+  const byBand = new Map();
+  for (const [key, n] of batches) {
+    if (n > 0) allowanceAdd(byBand, allowanceBandOf(key, now), n);
+  }
+  return byBand;
+}
+
+function allowanceSegmentedTrack(byBand, denom) {
+  const track = el("div", "allowance-track allowance-segmented");
+  if (denom > 0) {
+    for (const [band, n] of [...byBand].sort(([a], [b]) => a - b)) {
+      if (!(n > 0)) continue;
+      const part = el("i", "allowance-tone-" + band);
+      part.dataset.band = String(band);
+      part.style.width = `${Math.max(0, Math.min(100, 100 * n / denom))}%`;
+      track.append(part);
+    }
   }
   track.setAttribute("aria-hidden", "true");
   return track;
@@ -196,112 +246,206 @@ function allowanceLine(label, value, cls = "") {
   return line;
 }
 
-function allowanceLimitView(group) {
+function allowanceLimitView(group, scopeLabel) {
   const section = el("div", "allowance-limit");
-  const scope = group.rows[0].w.pool || group.rows[0].w.family;
-  if (scope) section.append(el("strong", "", scope));
-  if (group.week) section.append(allowanceTrack(group.week.left, group.burst?.left));
-  for (const { w, left, cost, reset } of group.rows) {
-    const percent = allowancePercent(left);
-    const label = winName(w);
-    const value = cost != null ? `${percent} · ${cost > 0 ? "≈" : ""}${allowanceAmount(cost, "usd")}` : percent;
-    const line = allowanceLine(label, value, "allowance-window");
-    line.dataset.window = w.name;
+  const primary = group.week || group.rows[0];
+  const barFrac = primary ? primary.left : 0;
+  const burstFrac = group.week && group.burst ? Math.min(group.week.left, group.burst.left) : null;
+  if (scopeLabel) {
+    const head = el("div", "allowance-limit-head");
+    head.append(el("strong", "", scopeLabel), el("strong", "allowance-value", allowancePercent(barFrac)));
+    section.append(head);
+  }
+  section.append(allowanceTrack(barFrac, burstFrac));
+  const legend = el("div", "allowance-legend");
+  const rows = group.week && group.burst ? [group.burst, group.week, ...group.rows.filter((r) => r !== group.week && r !== group.burst)] : group.rows;
+  for (const { w, left, cost, reset } of rows) {
+    const item = el("span", "allowance-legend-item");
+    item.dataset.window = w.name;
+    const tone = w === group.burst?.w ? 0 : w === group.week?.w ? 1 : 2;
+    const parts = [winName(w), allowancePercent(left)];
+    if (cost != null) parts.push(`${cost > 0 ? "≈" : ""}${allowanceAmount(cost, "usd")}`);
+    item.append(el("i", "allowance-tone-" + tone), parts.join(" · "));
     if (reset) {
       const time = new Date(reset);
-      const caption = el("time", "", t("Resets {date}", { date: time.toLocaleString(intlLang(), { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) }));
+      const caption = el("time", "", " · " + t("Resets {date}", { date: time.toLocaleString(intlLang(), { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) }));
       caption.dateTime = time.toISOString();
-      line.append(caption);
+      item.append(caption);
     }
-    section.append(line);
+    legend.append(item);
   }
+  section.append(legend);
   return section;
+}
+
+function allowanceAggregateSubscriptions(items) {
+  const byScope = new Map();
+  for (const { q, group } of items) {
+    let agg = byScope.get(group.scope);
+    if (!agg) {
+      agg = { scope: group.scope, label: group.rows[0].w.pool || group.rows[0].w.family || "", count: 0, byWindow: new Map() };
+      byScope.set(group.scope, agg);
+    }
+    agg.count++;
+    for (const r of group.rows) {
+      const k = r.duration || r.w.name;
+      let w = agg.byWindow.get(k);
+      if (!w) {
+        w = { w: r.w, leftSum: 0, count: 0, costSum: 0, priced: false, duration: r.duration, reset: r.reset };
+        agg.byWindow.set(k, w);
+      }
+      w.leftSum += r.left;
+      w.count++;
+      if (r.cost != null) { w.costSum += r.cost; w.priced = true; }
+      if (r.reset && (!w.reset || r.reset < w.reset)) w.reset = r.reset;
+    }
+  }
+  return [...byScope.values()].map((agg) => {
+    const rows = [...agg.byWindow.values()].map((w) => ({
+      w: w.w, left: w.count ? w.leftSum / w.count : 0, cost: w.priced ? w.costSum : null, duration: w.duration, reset: w.reset,
+    }));
+    return {
+      scope: agg.scope, label: agg.label, rows,
+      week: rows.find((r) => r.duration === 604800),
+      burst: rows.find((r) => r.duration === 18000),
+    };
+  });
 }
 
 const allowanceExpiryOrder = (a, b) => a === b ? 0 : typeof a === "bigint" ? (typeof b === "bigint" && a > b ? 1 : -1) :
   typeof b === "bigint" ? 1 : a === "permanent" ? -1 : 1;
 
-function allowanceExpiryView(batches, unit, now) {
+function allowanceExpiryView(batches, unit, now, open, accountSeries) {
   const total = [...batches.values()].reduce((a, b) => a + b, 0);
-  if (!total) return [];
-  const byBand = new Map();
-  for (const [key, n] of batches) {
-    // A dated grant beyond the one-year scale still expires; keep it in
-    // the time-based tier and give it its actual date in the breakdown.
-    const band = allowanceBand(key, now);
-    allowanceAdd(byBand, band === -1 ? 3 : band, n);
-  }
+  const byBand = allowanceBandTotals(batches, now);
+  const parts = [allowanceSegmentedTrack(byBand, total)];
+  if (!(total > 0)) return parts;
   const legend = el("div", "allowance-legend");
+  const hasBeyondYear = [...batches.keys()].some((key) => typeof key === "bigint" && allowanceDaysTo(key, now) > 365);
   for (const [band, n] of [...byBand].sort(([a], [b]) => a - b)) {
     if (n < .005 && 100 * n / total < .005) continue;
-    const row = allowanceLine(t(allowanceTerms[band]), `${allowanceAmount(n, unit)} · ${allowancePercent(n / total)}`);
-    row.dataset.band = band;
-    if (band === 3 && [...batches.keys()].some((key) => typeof key === "bigint" && allowanceDaysTo(key, now) > 365)) {
-      row.firstChild.textContent = t("Dated expiry");
-    }
-    legend.append(row);
+    const label = band === 3 && hasBeyondYear ? t("Dated expiry") : t(allowanceTerms[band]);
+    const item = el("span", "allowance-legend-item");
+    item.dataset.band = String(band);
+    item.append(el("i", "allowance-tone-" + band), `${label} · ${allowanceAmount(n, unit)} · ${allowancePercent(n / total)}`);
+    legend.append(item);
   }
+  if (legend.childElementCount) parts.push(legend);
   const dates = [...batches].filter(([key]) => typeof key === "bigint").sort(([a], [b]) => allowanceExpiryOrder(a, b));
-  const expiry = el("details", "allowance-expiry");
-  expiry.append(el("summary", "", t("Expiry breakdown")));
-  for (const [key, n] of [...batches].sort(([a], [b]) => allowanceExpiryOrder(a, b))) {
-    if (n < .005 && 100 * n / total < .005) continue;
-    const instant = typeof key === "bigint" ? new Date(Number(key / 1000000n)) : null;
-    const label = instant ? instant.toLocaleString(intlLang()) : t(allowanceTerms[allowanceBand(key, now)]);
-    const line = allowanceLine(label, allowanceAmount(n, unit));
-    if (instant) {
-      const time = el("time", "", label);
-      const fraction = String(key % 1000000000n).padStart(9, "0");
-      time.dateTime = instant.toISOString().replace(/\.\d+Z$/, "." + fraction + "Z");
-      time.title = time.dateTime;
-      line.firstChild.replaceWith(time);
+  const curve = allowanceDecay(dates, total, batches.get("unknown") || 0, now, open ? accountSeries : [], unit);
+  if (curve) parts.push(curve);
+  if (open && batches.size) {
+    const expiry = el("details", "allowance-expiry");
+    let count = 0;
+    for (const [key, n] of [...batches].sort(([a], [b]) => allowanceExpiryOrder(a, b))) {
+      if (n < .005 && 100 * n / total < .005) continue;
+      count++;
+      const instant = typeof key === "bigint" ? new Date(Number(key / 1000000n)) : null;
+      const label = instant ? instant.toLocaleString(intlLang()) : t(allowanceTerms[allowanceBandOf(key, now)]);
+      const line = allowanceLine(label, allowanceAmount(n, unit));
+      if (instant) {
+        const time = el("time", "", label);
+        const fraction = String(key % 1000000000n).padStart(9, "0");
+        time.dateTime = instant.toISOString().replace(/\.\d+Z$/, "." + fraction + "Z");
+        time.title = time.dateTime;
+        line.firstChild.replaceWith(time);
+      }
+      line.dataset.expiry = String(key);
+      expiry.append(line);
     }
-    line.dataset.expiry = key;
-    expiry.append(line);
+    if (count) {
+      expiry.prepend(el("summary", "", t("Credit expiry details ({n})", { n: count })));
+      parts.push(expiry);
+    }
   }
-  return [legend, allowanceDecay(dates, total, batches.get("unknown") || 0, now), expiry];
+  return parts;
 }
 
-function allowanceDecay(dates, total, unknown, now) {
+function allowanceDecay(dates, total, unknown, now, accountSeries = [], unit = "credits") {
+  if (!(total > 0)) return null;
+  const knownTotal = Math.max(0, total - unknown);
+  if (!dates.length && !knownTotal && !unknown) return null;
   const graph = el("div", "allowance-decay");
   const ns = "http://www.w3.org/2000/svg", width = 300, floor = 68;
   const chart = document.createElementNS(ns, "svg"), start = 38, endX = 290;
   chart.setAttribute("viewBox", `0 0 ${width} 88`);
   chart.setAttribute("role", "img");
-  chart.setAttribute("aria-label", t("Projected balance from known expiry dates"));
+  const stacked = accountSeries.filter((a) => a.known > 0);
+  chart.setAttribute("aria-label", t(stacked.length ? "Projected remaining balance by account" : "Projected balance from known expiry dates"));
   graph.append(chart);
-  const draw = (tag, attrs, text) => {
+  const draw = (tag, attrs, text, parent = chart) => {
     const node = document.createElementNS(ns, tag);
     for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
     if (text != null) node.textContent = text;
-    chart.append(node);
+    parent.append(node);
     return node;
   };
   const days = (at) => allowanceDaysTo(at, now);
-  const end = Math.max(32, (dates.length ? days(dates.at(-1)[0]) : 0) * 1.08);
-  const x = (d) => start + (endX - start) * Math.log1p(d) / Math.log1p(end);
-  const y = (n) => floor - 62 * Math.max(0, n) / total;
+  const lastDay = dates.length ? days(dates.at(-1)[0]) : 0;
+  const horizonTarget = Math.max(45, lastDay * 1.15);
+  const end = [45, 60, 90, 120, 180, 365, 540, 730].find((d) => d >= horizonTarget) ?? Math.ceil(lastDay * 1.15);
+  const x = (d) => start + (endX - start) * Math.log1p(Math.max(0, d)) / Math.log1p(end);
+  const y = (n) => floor - 62 * Math.max(0, Math.min(total, n)) / total;
   for (const n of [total, total / 2, 0]) {
     const at = y(n);
     draw("path", { d: `M${start} ${at}H${endX}`, class: "allowance-axis" });
-    draw("text", { x: start - 4, y: at + 3, "text-anchor": "end" }, allowanceCompact(n));
+    draw("text", { x: start - 4, y: at + 3, "text-anchor": "end" }, (unit === "usd" ? "$" : "") + allowanceCompact(n));
   }
+  const tickCandidates = [0, 1, 7, 30, 90, 180, 365, end];
   let lastLabel = -Infinity;
-  for (const day of [0, 1, 2, 4, 8, 16, 31]) {
+  for (const day of tickCandidates) {
+    if (day > end) continue;
     const at = x(day);
-    if (at - lastLabel < 25) continue;
+    if (day !== end && endX - at < 36) continue;
+    if (at - lastLabel < 34) continue;
     lastLabel = at;
-    draw("text", { x: at, y: 82, "text-anchor": "middle" }, day ? t("{n}d", { n: day }) : "0");
+    draw("text", { x: at, y: 82, "text-anchor": day === 0 ? "start" : day === end ? "end" : "middle" }, day ? t("{n}d", { n: day }) : t("Now"));
   }
-  let balance = total - unknown, path = `M${start} ${y(balance)}`;
-  for (const [date, n] of dates) {
-    const at = x(days(date));
-    path += `H${at}V${y(balance -= n)}`;
+  const xs = dates.map(([date]) => x(days(date)));
+  const stepPath = (levels) => {
+    let d = `M${start} ${y(levels[0])}`;
+    for (let i = 0; i < xs.length; i++) d += `H${xs[i]}V${y(levels[i + 1])}`;
+    return d + `H${endX}`;
+  };
+  const stepRevPath = (levels) => {
+    let d = `L${endX} ${y(levels[xs.length])}`;
+    for (let i = xs.length - 1; i >= 0; i--) d += `H${xs[i]}V${y(levels[i])}`;
+    return d + `H${start}`;
+  };
+  const levelsOf = (batches, known) => {
+    const lv = [known];
+    let cur = known;
+    for (const [date] of dates) {
+      cur = Math.max(0, cur - (batches.get(date) || 0));
+      lv.push(cur);
+    }
+    return lv;
+  };
+  const totalLevels = [knownTotal];
+  let curTotal = knownTotal;
+  for (const [, n] of dates) {
+    curTotal = Math.max(0, curTotal - n);
+    totalLevels.push(curTotal);
   }
-  path += `H${endX}`;
-  if (dates.length) draw("path", { d: path + `V${floor}H${start}Z`, class: "allowance-decay-area" });
-  if (total > unknown) draw("path", { d: path, class: "allowance-decay-line" });
-  if (unknown) {
+  const totalPath = stepPath(totalLevels);
+  if (stacked.length) {
+    let lower = totalLevels.map(() => 0);
+    for (const acct of stacked) {
+      const acctLevels = levelsOf(acct.batches, acct.known);
+      const upper = lower.map((v, i) => v + acctLevels[i]);
+      const group = draw("g", {});
+      allowanceSeriesClass(group, acct.series);
+      const upperPath = stepPath(upper);
+      const layer = draw("path", { d: upperPath + stepRevPath(lower) + "Z", class: "allowance-decay-layer" }, null, group);
+      draw("title", {}, `${acct.name} · ${t("Now")} · ${allowanceAmount(acct.known, unit)}`, layer);
+      draw("path", { d: upperPath, class: "allowance-decay-edge" }, null, group);
+      lower = upper;
+    }
+  } else if (dates.length) {
+    draw("path", { d: totalPath + `V${floor}H${start}Z`, class: "allowance-decay-area" });
+  }
+  if (knownTotal > 0) draw("path", { d: totalPath, class: "allowance-decay-line" });
+  if (unknown > 0) {
     draw("circle", { cx: start, cy: y(total), r: 3, class: "allowance-decay-unknown" });
     graph.append(el("small", "", t("Unknown expiry is included in today's balance only")));
   }
@@ -317,16 +461,33 @@ function allowanceWalletTotal(wallets) {
   return { count, usd, unpriced, priced };
 }
 
-function allowanceCreditView(wallets, now) {
+function allowanceAccountLabel(q) {
+  return q.alias || q.seat || q.user || quotaName(q);
+}
+
+function allowanceCreditView(subs, walletMap, now, open) {
+  const wallets = subs.map((q) => walletMap.get(q)).filter(Boolean);
   const { count, usd, unpriced } = allowanceWalletTotal(wallets);
   const requested = kept("allowanceUnit", "usd"), reference = allowanceReference();
   const convert = !unpriced && usd != null && requested !== "credits" && (requested !== "tokens" || reference);
   const unit = convert ? requested : "credits";
   const factor = unit === "tokens" ? 1e6 / reference.usdPerMillion : 1;
   const batches = new Map();
-  for (const wallet of wallets) {
+  const accountSeries = [];
+  for (let i = 0; i < subs.length; i++) {
+    const q = subs[i], wallet = walletMap.get(q);
+    if (!wallet) continue;
     const rate = unit === "credits" ? 1 : (wallet.usdPerCredit || 0) * factor;
-    for (const [key, n] of wallet.batches) allowanceAdd(batches, key, n * rate);
+    const acctBatches = new Map();
+    let acctTotal = 0, acctUnknown = 0;
+    for (const [key, n] of wallet.batches) {
+      const scaled = n * rate;
+      allowanceAdd(batches, key, scaled);
+      allowanceAdd(acctBatches, key, scaled);
+      acctTotal += scaled;
+      if (key === "unknown") acctUnknown += scaled;
+    }
+    accountSeries.push({ q, series: i, name: allowanceAccountLabel(q), batches: acctBatches, total: acctTotal, known: Math.max(0, acctTotal - acctUnknown) });
   }
   const amount = unit === "credits" ? count : usd * factor;
   const title = t({ credits: "Remaining credits", usd: "Remaining allowance", tokens: "Remaining tokens" }[unit]);
@@ -337,8 +498,8 @@ function allowanceCreditView(wallets, now) {
   if (unpriced && usd > 0 && requested !== "credits") {
     parts.push(el("small", "allowance-note", t("Partial valuation: {amount}", { amount: "≈" + allowanceAmount(usd, "usd") })));
   }
-  if (amount > 0) parts.push(...allowanceExpiryView(batches, unit, now));
-  return parts;
+  parts.push(...allowanceExpiryView(batches, unit, now, open, accountSeries));
+  return { parts, unit, factor };
 }
 
 function allowanceCash(q, now) {
@@ -354,15 +515,104 @@ function allowanceCash(q, now) {
   return wallet.balance ?? Math.max(0, wallet.limit - (wallet.amount ?? wallet.limit * wallet.used / 100));
 }
 
+function allowanceAccountRow(q, series, wallet, subGroups, unit, factor, now) {
+  const entry = el("div", "allowance-account");
+  const who = el("div", "subscription-account");
+  who.dataset.card = trayCardID(q);
+  const dot = el("i", "allowance-account-dot");
+  allowanceSeriesClass(dot, series);
+  who.append(dot);
+  if (q.user) who.append(...quotaWho(q));
+  else who.append(el("span", "user", allowanceAccountLabel(q)));
+  if (typeof q.proxyEnabled === "boolean" && typeof proxyToggleBtn === "function") who.append(proxyToggleBtn(q));
+  if (q.checkinKey && !q.from && typeof checkinDue === "function" && checkinDue({ ...q, checkins: true, checkinOff: false })) {
+    const btn = el("button", "text allowance-checkin", t("Check in"));
+    btn.type = "button";
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      btn.disabled = true;
+      try {
+        if (!window.ciNowSend) await import("../../checkinnow.js");
+        await ciNowSend({ key: q.checkinKey, user: q.user }, q.checkinBy || "", () => {});
+      } catch (err) {
+        statusErr(err);
+      } finally {
+        btn.disabled = false;
+      }
+    };
+    who.append(btn);
+  } else if (q.checkinKey && !q.from && q.checkin?.day === wbToday() && ["claimed", "done"].includes(q.checkin.outcome)) {
+    who.append(el("span", "allowance-checkin-status", t("Checked in today") + (q.checkin.credit ? " +" + q.checkin.credit : "")));
+  }
+  entry.append(who);
+  if (wallet) {
+    const rate = unit === "credits" ? 1 : (wallet.usdPerCredit != null ? wallet.usdPerCredit * factor : null);
+    const useUnit = rate != null ? unit : "credits";
+    const scale = rate != null ? rate : 1;
+    const scaledBatches = new Map();
+    for (const [k, n] of wallet.batches) allowanceAdd(scaledBatches, k, n * scale);
+    const amount = wallet.count * scale;
+    const denom = Math.max(amount, wallet.capacity * scale);
+    const byBand = allowanceBandTotals(scaledBatches, now);
+    const valText = (useUnit !== "credits" && amount > 0 ? "≈" : "") + allowanceAmount(amount, useUnit);
+    who.append(el("strong", "allowance-account-value", valText));
+    const track = allowanceSegmentedTrack(byBand, denom);
+    track.removeAttribute("aria-hidden");
+    track.setAttribute("role", "img");
+    const tipParts = [valText, ...[...byBand].sort(([a], [b]) => a - b).map(([b, n]) => `${t(allowanceTerms[b])} · ${allowanceAmount(n, useUnit)}`)];
+    track.title = tipParts.join("\n");
+    track.setAttribute("aria-label", track.title);
+    entry.append(track);
+  } else if (subGroups?.length) {
+    const primary = subGroups[0];
+    const main = primary.week || primary.rows[0];
+    const burst = primary.week ? primary.burst : null;
+    const spendable = subGroups.reduce((s, g) => s + (g.spendable || 0), 0);
+    const hasPrice = subGroups.some((g) => g.spendable != null);
+    const label = hasPrice ? `${allowancePercent(main.left)} · ${spendable > 0 ? "≈" : ""}${allowanceAmount(spendable, "usd")}` : allowancePercent(main.left);
+    who.append(el("strong", "allowance-account-value", label));
+    const track = allowanceTrack(main.left, burst ? Math.min(main.left, burst.left) : null);
+    track.removeAttribute("aria-hidden");
+    track.setAttribute("role", "img");
+    track.title = primary.rows.map((r) => `${winName(r.w)}: ${allowancePercent(r.left)}`).join(" · ");
+    track.setAttribute("aria-label", track.title);
+    entry.append(track);
+  } else {
+    const cash = allowanceCash(q, now);
+    who.append(el("strong", "allowance-account-value", cash != null ? allowanceAmount(cash, "usd") : "—"));
+    if (q.error) entry.append(el("small", "allowance-note", q.error));
+    else entry.append(allowanceSegmentedTrack(new Map(), 0));
+  }
+  return entry;
+}
+
 function renderAllowanceCard(card, subs, wallets, now) {
+  if (subs[0]?.spend) return false;
   const credits = subs.map((q) => wallets.get(q)).filter(Boolean);
-  const groups = subs.flatMap((q) => (allowanceSubscription(q, now) || []).map((group) => ({ q, group })));
+  const subByAccount = new Map();
+  const groups = subs.flatMap((q) => {
+    const gs = allowanceSubscription(q, now) || [];
+    if (gs.length) subByAccount.set(q, gs);
+    return gs.map((group) => ({ q, group }));
+  });
   const cash = subs.map((q) => allowanceCash(q, now)).filter((n) => n != null);
-  if (!credits.length && !groups.length && !cash.length && !subs.some((q) => q.checkinBy || q.checkins)) return;
+  const hasCheckin = subs.some((q) => q.checkinBy || q.checkins || (q.from && q.checkin));
+  if (!credits.length && !groups.length && !cash.length && !hasCheckin) return false;
+  const id = subs[0].provider, open = allowanceDetailsOpen(id);
   card.classList.add("allowance-card");
   const summary = el("div", "allowance-summary");
-  if (credits.length) summary.append(...allowanceCreditView(credits, now));
-  if (cash.length) summary.append(allowanceLine(t("Remaining allowance"), allowanceAmount(cash.reduce((a, b) => a + b, 0), "usd"), "allowance-lead"));
+  let creditUnit = "credits", creditFactor = 1;
+  if (credits.length) {
+    const view = allowanceCreditView(subs, wallets, now, open);
+    creditUnit = view.unit;
+    creditFactor = view.factor;
+    summary.append(...view.parts);
+  }
+  if (cash.length && !credits.length) {
+    const totalCash = cash.reduce((a, b) => a + b, 0);
+    summary.append(allowanceLine(t("Remaining allowance"), allowanceAmount(totalCash, "usd"), "allowance-lead"));
+    summary.append(allowanceSegmentedTrack(totalCash > 0 ? new Map([[2, totalCash]]) : new Map(), totalCash));
+  }
   if (groups.length) {
     const known = groups.filter(({ group }) => group.spendable != null);
     const total = known.reduce((sum, { group }) => sum + group.spendable, 0);
@@ -370,25 +620,54 @@ function renderAllowanceCard(card, subs, wallets, now) {
       summary.append(allowanceLine(t("Spendable subscription value"), (total > 0 ? "≈" : "") + allowanceAmount(total, "usd"), "allowance-lead allowance-spendable"));
       if (known.length !== groups.length) summary.append(el("small", "allowance-note", t("Some limits have no valuation")));
     }
-    for (const { q, group } of groups) {
-      const part = allowanceLimitView(group);
-      if (subs.length > 1 && q.user) {
-        const who = el("div", "allowance-account-name");
-        who.append(...quotaWho(q));
-        part.prepend(who);
-      }
-      summary.append(part);
+    const aggregated = allowanceAggregateSubscriptions(groups);
+    for (const group of aggregated) {
+      summary.append(allowanceLimitView(group, aggregated.length > 1 ? group.label : ""));
     }
   }
-  if (summary.childElementCount) card.append(summary);
-  const combined = new Map();
-  for (const { q, group } of groups) {
-    if (!group.week || !group.burst) continue;
-    if (!combined.has(q)) combined.set(q, new Set());
-    combined.get(q).add(group.week.w);
-    combined.get(q).add(group.burst.w);
+  const ci = subs.find((q) => (q.checkins || q.checkinBy) && !q.from && typeof checkinDue === "function" && checkinDue(q)) ||
+    subs.find((q) => (q.checkins || q.checkinBy) && !q.from);
+  if (ci && typeof checkinRow === "function") {
+    summary.append(checkinRow(ci, true, subs));
+  } else {
+    const rci = subs.find((q) => q.from && q.checkin);
+    if (rci && typeof checkinRow === "function") summary.append(checkinRow(rci, false, subs));
   }
-  return combined;
+  const actions = el("div", "allowance-actions");
+  const detailsBtn = el("button", "text allowance-details", t(open ? "Hide account details" : "Show account details ({n})", { n: subs.length }));
+  detailsBtn.type = "button";
+  detailsBtn.setAttribute("aria-expanded", String(open));
+  detailsBtn.append(svg(CHEV, 11, 1.6));
+  detailsBtn.onclick = () => {
+    setAllowanceDetailsOpen(id, !open);
+    document.querySelector(`.subscription-card[data-provider="${CSS.escape(id)}"] .allowance-details`)?.focus(NO_SCROLL);
+  };
+  actions.append(detailsBtn);
+  const refresh = el("button", "icon allowance-refresh");
+  refresh.type = "button";
+  refresh.title = t("Refresh allowances");
+  refresh.setAttribute("aria-label", refresh.title);
+  refresh.append(svg("M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3", 12, 1.6));
+  refresh.onclick = async () => {
+    if (refresh.getAttribute("aria-busy") === "true") return;
+    refresh.setAttribute("aria-busy", "true");
+    try { await loadQuotas(true); } finally { refresh.removeAttribute("aria-busy"); }
+    if (document.activeElement === document.body) {
+      document.querySelector(`.subscription-card[data-provider="${CSS.escape(id)}"] .allowance-refresh`)?.focus(NO_SCROLL);
+    }
+  };
+  actions.append(refresh);
+  summary.append(actions);
+  if (open) {
+    const list = el("div", "allowance-accounts");
+    for (let i = 0; i < subs.length; i++) {
+      const q = subs[i];
+      list.append(allowanceAccountRow(q, i, wallets.get(q), subByAccount.get(q), creditUnit, creditFactor, now));
+    }
+    summary.append(list);
+  }
+  card.append(summary);
+  return true;
 }
 
 function checkinDiagnostic(q, row, msg) {
@@ -557,7 +836,7 @@ function renderAllowanceComparison() {
     const values = [...cash, ...spendable];
     if (total.usd != null && wallets.length) values.push(total.usd);
     const usd = values.length ? values.reduce((a, b) => a + b, 0) : unknown ? null : 0;
-    const amount = unit === "credits" ? total.count : unit === "usd" ? usd : usd === 0 ? 0 : usd != null && factor != null ? usd * factor : null;
+    const amount = unit === "credits" ? (wallets.length ? total.count : null) : unit === "usd" ? usd : usd === 0 ? 0 : usd != null && factor != null ? usd * factor : null;
     return { id, p, wallets, amount, rate, factor, partial: unknown && values.length > 0 };
   });
   const max = rows.reduce((n, row) => Math.max(n, row.amount || 0), 0);

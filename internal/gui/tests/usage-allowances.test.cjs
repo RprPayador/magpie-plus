@@ -171,32 +171,54 @@ for (const engine of [process.env.BROWSER || "chromium"]) {
         assert.equal(await card("workbuddy-ai").locator(".wb-checkin[data-state=ok]").count(), 1);
         assert.equal(await card("workbuddy-ai").locator(".allowance-decay-line").count(), 1);
         assert.equal(await card("workbuddy-ai").locator(".allowance-decay-area").count(), 0);
+        assert.equal(await card("workbuddy-ai").locator(".allowance-summary > .allowance-track.allowance-segmented").count(), 1);
         assert.equal(await card("trae-cn").locator(".allowance-decay").count(), 0);
         assert.equal(await card("codex").locator(".allowance-spendable .allowance-value").innerText(), "$0");
         assert.equal(await card("codex").locator(".allowance-summary .allowance-track").count(), 1);
         assert.deepEqual(await card("codex").locator(".allowance-track-short").evaluate((e) => e.style.width), "0%");
         assert.match(await card("codex").locator('[data-window="7 days"]').innerText(), /≈\$80/);
         assert.ok(await card("codex").locator('[data-window="7 days"] time').getAttribute("datetime"));
-        assert.equal(await card("codex").locator(".allowance-window").count(), 3, "the monthly limit must not replace the weekly limit");
-        assert.equal(await card("codex").locator(".quota-windows .quota-track").count(), 1, "the separate monthly track stays visible");
-        assert.equal(await card("codex").locator(".quota-windows .quota-n:visible").count(), 3, "the upstream value controls stay available");
+        assert.equal(await card("codex").locator(".allowance-legend-item").count(), 3, "the monthly limit must not replace the weekly limit");
+        assert.equal(await card("codex").locator(".allowance-accounts").count(), 0, "collapsed card hides per-account rows");
         assert.equal(await card("agy-cli").locator('[data-window="7 days"]').count(), 2, "distinct pools retain their own weekly limits");
         assert.equal(await card("agy-cli").locator(".allowance-spendable .allowance-value").innerText(), "≈$90");
 
+        // Expanding a card shows 1 bar per account and stacks multi-account decay curves
+        await card("codex").locator(".allowance-details").click();
+        assert.equal(await card("codex").locator(".allowance-accounts .allowance-account").count(), 1);
+        assert.equal(await card("codex").locator(".allowance-accounts .allowance-account .allowance-track").count(), 1);
+        await card("codex").locator(".allowance-details").click();
+        assert.equal(await card("codex").locator(".allowance-accounts").count(), 0);
+
         const raccoon = card("raccoon");
-        assert.match(await raccoon.locator('[data-band="4"]').innerText(), /无期限/);
-        assert.match(await raccoon.locator('[data-band="5"]').innerText(), /到期时间未知/);
-        assert.equal(await raccoon.locator(".allowance-legend .allowance-line").count(), 6);
+        assert.equal(await raccoon.locator(".allowance-summary > .allowance-track.allowance-segmented i").count(), 6);
+        assert.match(await raccoon.locator('.allowance-legend [data-band="4"]').innerText(), /无期限/);
+        assert.match(await raccoon.locator('.allowance-legend [data-band="5"]').innerText(), /到期时间未知/);
+        assert.equal(await raccoon.locator(".allowance-legend .allowance-legend-item").count(), 6);
         assert.equal(await raccoon.locator(".allowance-decay-unknown").count(), 1);
+        assert.equal(await raccoon.locator(".allowance-decay-layer").count(), 0, "collapsed curve is single-line");
         const curve = await raccoon.locator(".allowance-decay-line").getAttribute("d");
         const drops = [...curve.matchAll(/H([\d.]+)V/g)].map((m) => Number(m[1]));
         assert.equal(drops.length, 7, "merge only simultaneous expiry timestamps, including sub-cent grants in the curve");
         for (let i = 1; i < drops.length; i++) assert.ok(drops[i] > drops[i - 1], "every later expiry keeps its own x-coordinate");
         assert.ok(drops[3] - drops[0] < .01, "close expiries stay close to their actual timestamps");
         assert.ok(drops[2] - drops[1] < 1e-6, "sub-millisecond expiries retain their separate coordinates");
+        await raccoon.locator(".allowance-details").click();
+        assert.equal(await raccoon.locator(".allowance-decay-layer").count(), 1, "expanded curve draws stacked account layer");
+        assert.equal(await raccoon.locator(".allowance-accounts .allowance-account").count(), 1);
+        assert.equal(await raccoon.locator(".allowance-accounts .allowance-account .allowance-track.allowance-segmented").count(), 1);
+        await raccoon.locator(".allowance-expiry summary").click();
         assert.equal(await raccoon.locator(`[data-expiry="${BigInt(now + hour + 2000) * 1000000n}"]`).count(), 0, "rounding dust omitted from text");
         assert.equal(await raccoon.locator(`[data-expiry="${BigInt(now + hour + 1000) * 1000000n}"] .allowance-value`).textContent(), "2.2 积分");
+        await card("dated").locator(".allowance-details").click();
+        await card("dated").locator(".allowance-expiry summary").click();
         assert.equal(await card("dated").locator(`[data-expiry="${BigInt(now + 65 * day) * 1000000n}"] .allowance-value`).textContent(), "$10");
+        // Multi-account provider expands into stacked layers + 1 segmented bar per account
+        await card("rates").locator(".allowance-details").click();
+        assert.equal(await card("rates").locator(".allowance-accounts .allowance-account").count(), 6);
+        assert.equal(await card("rates").locator(".allowance-accounts .allowance-account .allowance-track").count(), 6);
+        assert.equal(await card("rates").locator(".allowance-decay-layer").count(), 6, "multi-account expand stacks every account curve");
+        await assertFits(page, [...ids, "rates"]);
 
         const compare = page.locator("#quotaComparison");
         const row = (id) => compare.locator(`tr[data-provider="${id}"]`);

@@ -2691,7 +2691,7 @@ func buildRequestBlocksIn(p Period, f Filter, offset, limit int, now time.Time, 
 	groups := map[string]map[string]*Share{}
 	chartGroups := map[string]map[string]*Share{}
 	seriesGroups := map[string]map[string]*Share{}
-	keys := newKeyer()
+	keys := f.keyer()
 	for _, d := range Dimensions {
 		groups[d] = map[string]*Share{}
 		chartGroups[d] = map[string]*Share{}
@@ -3022,7 +3022,8 @@ func pageFromLedgerAt(p Period, f Filter, offset, limit int, all Ledgered, now t
 		chartRows = all.Filtered(chartFilter).Rows
 		out.ChartBy = map[string][]Share{}
 	}
-	out.Bucket, out.Series = ledgerSeriesAt(p, chartRows, now)
+	keys := f.keyer()
+	out.Bucket, out.Series = keys.series(p, chartRows, now)
 	if p == heatmapPeriod {
 		out.Heat = heatmapOf(p.Since(now), now, func(add func(Row)) {
 			for _, r := range chartRows {
@@ -3037,16 +3038,16 @@ func pageFromLedgerAt(p Period, f Filter, offset, limit int, all Ledgered, now t
 		byAgent[a] = append(byAgent[a], r)
 	}
 	for a, rows := range byAgent {
-		if m := Breakdown(rows, "modelAt"); len(m) > 0 {
+		if m := keys.breakdown(rows, "modelAt"); len(m) > 0 {
 			out.AgentModels[a] = m
 		}
 	}
 	for _, d := range Dimensions {
 		g := f.Without(d)
-		out.By[d] = Breakdown(all.Filtered(g).Rows, d)
+		out.By[d] = keys.breakdown(all.Filtered(g).Rows, d)
 		if f.Day != "" {
 			g.Day = ""
-			out.ChartBy[d] = Breakdown(all.Filtered(g).Rows, d)
+			out.ChartBy[d] = keys.breakdown(all.Filtered(g).Rows, d)
 		}
 	}
 	if names := sharedNames(); len(names) > 0 {

@@ -74,7 +74,11 @@ func AutoModelKey(model string) string {
 	case "hy4flash", "hy4flash-free":
 		return "hy4-flash"
 	default:
-		return mergeName(model)
+		if k := mergeName(model); k == "deepseek-v4-1-flash-1017" {
+			return "deepseek-v4-1-flash"
+		} else {
+			return k
+		}
 	}
 }
 
@@ -133,17 +137,22 @@ func publishedModelID(p Provider, id, name string) string {
 	// Raccoon (商汤小浣熊) resells makers' models under an "sn-" prefix and
 	// sometimes a release tag (sn-deepseek-v4-1-flash-1017): the maker's
 	// own id, so they join the group of the model every other provider serves.
-	if source == "raccoon" {
+	if source == "raccoon" || source == "" || source == "unknown" {
 		if base, ok := strings.CutPrefix(strings.ToLower(modelID), "sn-"); ok {
-			if base == "deepseek-v4-1-flash-1017" {
-				base = "deepseek-v4.1-flash"
+			if i := strings.LastIndexByte(base, '-'); i > 0 && len(base)-i-1 == 4 && strings.Trim(base[i+1:], "0123456789") == "" {
+				base = base[:i]
 			}
 			return mergeName(base)
 		}
 	}
+	// models.dev & resellers (CodeArts, Mistral, Chutes, etc.) publish DeepSeek
+	// V4.1 Flash under its snapshot tag deepseek-v4.1-flash-1017 / deepseek-v4-1-flash-1017.
+	if mergeName(modelID) == "deepseek-v4-1-flash-1017" {
+		return "deepseek-v4.1-flash"
+	}
 	if isQwenWork(source) && modelID == "deepseek-flash" {
 		key := strings.NewReplacer(" ", "", "-", "", ".", "").Replace(strings.ToLower(name))
-		if key == "deepseekv41flash" {
+		if key == "" || key == "deepseekv41flash" {
 			return "deepseek-v4.1-flash"
 		}
 	}

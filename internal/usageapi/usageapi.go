@@ -321,7 +321,7 @@ func PeriodOf(s string) usage.Period {
 // by its public auto/<model>, so either id picks the group's calls.
 func FilterOf(q url.Values) usage.Filter {
 	id, _ := strconv.ParseInt(q.Get("route"), 10, 64)
-	return usage.Filter{Day: q.Get("day"), RouteID: id, Model: provider.CanonicalRef(q.Get("model")), Agent: q.Get("agent"), Provider: q.Get("provider"), RoutePath: q.Get("routePath"), Purpose: q.Get("purpose"), Account: q.Get("account"), CallerKey: q.Get("callerKey"), Failed: q.Get("failed") == "1", Retried: q.Get("retried") == "1", Query: q.Get("q"), Computer: q.Get("computer"), Through: viaOf(q.Get("via"))}.WithModelTreePick(q.Get("modelKey"), q.Get("modelProvider"), q.Get("routeModel"))
+	return usage.Filter{Day: q.Get("day"), RouteID: id, Model: provider.CanonicalRef(q.Get("model")), UnifiedModels: q.Get("unifiedModels") == "1", Agent: q.Get("agent"), Provider: q.Get("provider"), RoutePath: q.Get("routePath"), Purpose: q.Get("purpose"), Account: q.Get("account"), CallerKey: q.Get("callerKey"), Failed: q.Get("failed") == "1", Retried: q.Get("retried") == "1", Query: q.Get("q"), Computer: q.Get("computer"), Through: viaOf(q.Get("via"))}.WithModelTreePick(q.Get("modelKey"), q.Get("modelProvider"), q.Get("routeModel"))
 }
 
 // viaOf is the source a request's ?via= names, "" for both.
@@ -587,6 +587,23 @@ func ledgerOf(p usage.Period, f usage.Filter, offset int, l usage.RequestPage) L
 	var modelCatalog *usage.RequestModelCatalog
 	sharesJSON := func(by map[string][]usage.Share) map[string][]Share {
 		out := map[string][]Share{}
+		keyNames := map[string]string{}
+		keyRoutes := map[string]bool{}
+		if f.UnifiedModels && len(by["modelAt"]) > 0 {
+			if modelCatalog == nil {
+				modelCatalog = usage.RequestModels()
+			}
+			for _, s := range by["modelAt"] {
+				prov, model, _ := strings.Cut(s.ID, "/")
+				key, name, _ := modelCatalog.Face(prov, model)
+				if key != "" {
+					keyRoutes[key] = true
+					if keyNames[key] == "" && name != "" {
+						keyNames[key] = name
+					}
+				}
+			}
+		}
 		for _, d := range usage.Dimensions {
 			shares := []Share{}
 			for _, s := range by[d] {
@@ -598,6 +615,16 @@ func ledgerOf(p usage.Period, f usage.Filter, offset int, l usage.RequestPage) L
 				case "agent":
 					a := who(s.ID)
 					ls.Name, ls.Icon = a.Name, a.Icon
+				case "model":
+					if f.UnifiedModels && s.ID != "" {
+						if keyRoutes[s.ID] || !strings.HasPrefix(s.ID, provider.GroupPrefix) {
+							ls.ModelKey = s.ID
+							ls.ModelName = cmp.Or(keyNames[s.ID], provider.ModelGroupName(s.ID, "", s.ID))
+							ls.Name = ls.ModelName
+							ls.Maker = provider.ModelMakerIcon(s.ID)
+							ls.Icon = ls.Maker
+						}
+					}
 				case "modelAt":
 					// the model, and the provider it went to
 					prov, model, _ := strings.Cut(s.ID, "/")
