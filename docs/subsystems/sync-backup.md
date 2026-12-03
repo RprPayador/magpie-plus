@@ -29,6 +29,17 @@ clone a working tree or synchronize arbitrary files.
 - [`plan.go`](../../internal/davsync/plan.go) previews a sync (`Preview`,
   `PreviewWith`), runs the one previewed (`SyncPreviewed`) and undoes the
   last sync that brought parts in (`UndoSync`).
+- A gateway splits direct calls tagged with `X-Magpie-Computer` out of its
+  host's usage days into client-device days. The device ID is scoped to
+  the writing gateway. Each shard records that gateway so a receiving
+  Magpie can still match forwarded usage to its original call.
+- [`routing.go`](../../internal/davsync/routing.go) shares sealed, gzipped
+  routing days over WebDAV every two minutes while automatic sync and
+  usage sharing are enabled, within the gateway's routing retention window.
+  Completed local routes and context supplied
+  by the gateway's local-context hook travel together. Forwarded copies
+  and local archive references stay out of the shards. The routing tick
+  has its own state and uses the same sync lock as setup and usage.
 - [`usage.go`](../../internal/davsync/usage.go) shares separately sealed usage
   and quota files through a remote's `files` interface. Each computer keeps
   its last `usage.SharedDays` (90) days on the server and removes the day

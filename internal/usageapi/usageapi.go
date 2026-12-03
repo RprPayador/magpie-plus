@@ -66,12 +66,42 @@ type Usage struct {
 	// for the Overview's card of a provider with no balance or plan to
 	// read (a pay-as-you-go DashScope key, Puremilk_chun on X): only
 	// providers set up now and switched on, with a call in the period.
-	Providers []Group `json:"providers"`
+	Providers       []Group    `json:"providers"`
+	CreditSuppliers []Group    `json:"creditSuppliers"`
+	Peer            *peerUsage `json:"peerUsage,omitempty"`
 }
 
-// State is the Usage page's summary of a period: what /api/usage and the
-// gateway's GET /v1/magpie/usage answer.
+// State summarizes this gateway's ledger in its usage time zone.
 func State(p usage.Period) Usage { return stateOf(usage.Summarize(p)) }
+
+// StateLocal answers a peer using this gateway's ledger alone.
+func StateLocal(p usage.Period, zone *time.Location) Usage {
+	out := stateOf(usage.SummarizeTopIn(p, -1, zone))
+	out.Peer = peerState(out.SupplierUsage)
+	return out
+}
+
+// StatePeer is the compact supplier projection used for peer aggregation.
+func StatePeer(p usage.Period, zone *time.Location) any {
+	s := usage.SummarizeTopIn(p, 0, zone)
+	all := provider.All()
+	return struct {
+		Peer      *peerUsage `json:"peerUsage"`
+		Providers []Group    `json:"providers"`
+	}{peerState(s.SupplierUsage), providerGroups(s.Models, all)}
+}
+
+func peerState(groups []usage.SupplierUsage) *peerUsage {
+	id, _ := usage.Computer()
+	out := &peerUsage{Computer: id, Served: []servedGroup{}}
+	which := providerFaces(provider.All())
+	for _, g := range groups {
+		if g.Relay == "" {
+			out.Served = append(out.Served, servedGroup{supplierGroup(g, which), g.Origin})
+		}
+	}
+	return out
+}
 
 // PageSessions is how many sessions Page lists: the Usage page draws none of
 // them, and SessionCount says how many there are.
@@ -86,7 +116,25 @@ func Page(p usage.Period) Usage { return PageIn(p, nil) }
 // PageIn is Page with the period's days and the chart's hours in zone, the
 // reader's (ZoneOf); nil is this computer's.
 func PageIn(p usage.Period, zone *time.Location) Usage {
-	return stateOf(usage.SummarizeTopIn(p, PageSessions, zone))
+	return PageInContext(context.Background(), p, zone)
+}
+
+// PageInContext builds the Usage page with bounded peer reads using ctx.
+func PageInContext(ctx context.Context, p usage.Period, zone *time.Location) Usage {
+	if zone == nil {
+		zone = usage.Zone("")
+	}
+	out := stateOf(usage.SummarizeTopIn(p, PageSessions, zone))
+	appendRemoteUsage(ctx, &out, p, zone.String())
+	return out
+}
+
+// PageRequest passes through the browser's zone name, even when it resolves
+// to time.Local on this computer or its day boundaries are shifted here.
+func PageRequest(p usage.Period, r *http.Request) Usage {
+	out := stateOf(usage.SummarizeTopIn(p, PageSessions, ZoneOf(r)))
+	appendRemoteUsage(r.Context(), &out, p, r.URL.Query().Get("tz"))
+	return out
 }
 
 // ZoneOf is the reader's time zone, which the Usage page names in ?tz= (its
@@ -117,6 +165,7 @@ func stateOf(s usage.Summary) Usage {
 	all := provider.All()
 	which := providerFaces(all)
 	out.Providers = providerGroups(s.Models, all)
+	out.CreditSuppliers = localCreditSuppliers(s.SupplierUsage, which)
 	for _, g := range s.Models {
 		p := which(g.Provider)
 		ug := Group{Group: g, Name: g.Model, Sub: p.Name, Icon: p.Icon}

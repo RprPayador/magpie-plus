@@ -207,7 +207,8 @@ type summaryCounts struct {
 	// of a million timed calls copied every sum's histograms for each
 	// one, ~17 GB (972a667bb; xuanwo on X). Each copy of the counts, a
 	// prefix's or one carried on from it, starts with none.
-	rates map[*Rates]bool
+	suppliers groupSet
+	rates     map[*Rates]bool
 }
 
 func (u *summaryRun) newCounts() summaryCounts {
@@ -215,7 +216,7 @@ func (u *summaryRun) newCounts() summaryCounts {
 }
 
 func (c *summaryCounts) sets() []*groupSet {
-	return []*groupSet{&c.agents, &c.models, &c.keys, &c.accounts, &c.callerKeys, &c.sessions, &c.creditDays}
+	return []*groupSet{&c.agents, &c.models, &c.keys, &c.accounts, &c.callerKeys, &c.sessions, &c.creditDays, &c.suppliers}
 }
 
 // carried is a copy of c to count on in, which leaves c as it is: c's
@@ -284,6 +285,7 @@ func (c *summaryCounts) add(u *summaryRun, k *summaryKeying, r Record) {
 	}
 	pr := u.priceOf(r)
 	c.count(&c.totals, r, pr)
+	c.addSupplier(u.creditSuppliers, r, pr)
 	if charge := r.creditCharge(); charge != nil && positive(*charge) {
 		if id := u.creditSuppliers.supplier(r); id != "" {
 			day := t.Format(time.DateOnly)
@@ -359,6 +361,12 @@ func (c *summaryCounts) summary(u *summaryRun) Summary {
 	s.CallerKeys = byTokens(c.callerKeys.list())
 	s.Sessions = byTokens(c.sessions.list())
 	s.SessionCount = len(s.Sessions)
+	for _, g := range c.suppliers.list() {
+		relay, origin, _ := strings.Cut(g.Host, "\x00")
+		g.Host = ""
+		s.SupplierUsage = append(s.SupplierUsage, SupplierUsage{Group: g, Relay: relay, Origin: origin})
+	}
+	slices.SortFunc(s.SupplierUsage, func(a, b SupplierUsage) int { return strings.Compare(a.Group.ID, b.Group.ID) })
 	for _, g := range c.creditDays.list() {
 		s.DailyCreditSpend = append(s.DailyCreditSpend, DailyCreditSpend{g.ID, g.Provider, g.Credits, g.Credited})
 	}

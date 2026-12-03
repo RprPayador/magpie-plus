@@ -197,11 +197,11 @@ func (f Filter) computer(r *Record) bool {
 	case "":
 		return true
 	case ThisComputer:
-		return r.Computer == ""
+		return r.usageComputer() == ""
 	case OtherComputers:
-		return r.Computer != ""
+		return r.usageComputer() != ""
 	}
-	return r.Computer == f.Computer
+	return r.usageComputer() == f.Computer
 }
 
 func (f Filter) keeps(r Record) bool {
@@ -529,7 +529,7 @@ func ledgerMatched(since, until time.Time, f Filter, recs []Record, logs []sessi
 	}
 	readOther := func(want func(string, string, string) bool, fn func(int, Row)) {
 		for i, c := range others {
-			if want(c.Computer, c.ResponseID, c.ForwardID) && !c.Time.Before(since) && !after(until, c.Time) {
+			if want(forwardedComputer(c.Computer, c.shardOwner), c.ResponseID, c.ForwardID) && !c.Time.Before(since) && !after(until, c.Time) {
 				fn(i, Row{Record: c.Record, Source: c.Source})
 			}
 		}
@@ -589,6 +589,9 @@ func ledgerMatched(since, until time.Time, f Filter, recs []Record, logs []sessi
 			copy := others[id]
 			copy.Record.renameBy(renamed)
 			alt = &Row{Record: copy.Record, Source: copy.Source}
+		}
+		if r.deviceComputer == "" && r.Via == "" && r.Device != "" {
+			r.deviceComputer = DeviceComputerID(r.Device)
 		}
 		add(r, priceOf(r), r.Source, actor, alt)
 	}
@@ -1300,10 +1303,10 @@ func (r *Row) key(by string) string {
 		}
 		return r.CallerKeyID
 	case "computer":
-		if r.Computer == "" {
-			return ThisComputer
+		if id := r.usageComputer(); id != "" {
+			return id
 		}
-		return r.Computer
+		return ThisComputer
 	}
 	return r.Model
 }

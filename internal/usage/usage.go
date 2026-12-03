@@ -75,8 +75,12 @@ type Record struct {
 	RoutePath   string `json:"routePath,omitempty"`
 	ForwardID   string `json:"forwardId,omitempty"`
 	ViaComputer string `json:"viaComputer,omitempty"`
-	Input       int    `json:"in"`
-	Output      int    `json:"out"`
+	// Device is the client-supplied display label for this call.
+	Device         string `json:"device,omitempty"`
+	shardOwner     string // the gateway that wrote a synced device shard
+	deviceComputer string // local ledger partition for a direct device call
+	Input          int    `json:"in"`
+	Output         int    `json:"out"`
 	// CacheRead is the prompt tokens read from the vendor's cache, and
 	// CacheWrite those written to it (Anthropic's cache creation,
 	// cache_creation_input_tokens); neither is in Input. Both are written
@@ -1244,6 +1248,7 @@ type Summary struct {
 	Period Period    `json:"period"`
 	Since  time.Time `json:"since"`
 	Totals
+	SupplierUsage    []SupplierUsage    `json:"-"`
 	DailyCreditSpend []DailyCreditSpend `json:"dailyCreditSpend,omitempty"`
 	Bucket           string             `json:"bucket"` // hour | day | week
 	Series           []Point            `json:"series"`

@@ -178,3 +178,19 @@ func TestDeletedProviderNamedAndMerged(t *testing.T) {
 		t.Fatal("named a provider that is not deleted")
 	}
 }
+
+func TestStateLocalUsesReaderDay(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	old := usage.Clock
+	now := time.Date(2026, 12, 3, 1, 0, 0, 0, time.UTC)
+	usage.Clock = func() time.Time { return now }
+	t.Cleanup(func() { usage.Clock = old })
+	usage.Append(usage.Record{Time: now.Add(-2 * time.Hour), Provider: "test", Model: "m", Input: 1, Status: 200})
+	zone := time.FixedZone("UTC+8", 8*3600)
+	if got := StateLocal(usage.Today, zone); got.Calls != 1 || got.Since.Location() != zone {
+		t.Fatalf("reader's day: calls=%d since=%v", got.Calls, got.Since)
+	}
+	if got := StateLocal(usage.Today, time.UTC); got.Calls != 0 {
+		t.Fatalf("UTC day includes yesterday: %+v", got.Totals)
+	}
+}

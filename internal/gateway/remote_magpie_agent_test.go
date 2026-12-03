@@ -97,8 +97,8 @@ func TestRemoteMagpieAgent(t *testing.T) {
 		t.Errorf("remote recorded the token's agent as %q via %q; want alma, via this computer", r.Agent, r.Via)
 	}
 	send("/v1/messages", `{"model":"office/fake/m1","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`,
-		map[string]string{"User-Agent": "opencode/1.2.3"})
-	if r := there(2); r.Agent != "opencode" || r.Via == "" {
+		map[string]string{"User-Agent": "opencode/1.2.3", ComputerHeader: "Desk Tablet"})
+	if r := there(2); r.Agent != "opencode" || r.Via == "" || r.Device != "Desk Tablet" {
 		t.Errorf("remote recorded the User-Agent's agent as %q via %q; want opencode", r.Agent, r.Via)
 	}
 	// this computer's own record of it is the agent's, not passed on
@@ -110,8 +110,8 @@ func TestRemoteMagpieAgent(t *testing.T) {
 
 	// a request that isn't a magpie's names no one but itself
 	send("/v1/chat/completions", `{"model":"fake/m1","messages":[{"role":"user","content":"hi"}]}`,
-		map[string]string{"User-Agent": "curl/8.0", AgentHeader: "codex", ViaHeader: "elsewhere"})
-	if r := there(3); r.Agent != "curl" || r.Via != "" {
+		map[string]string{"User-Agent": "curl/8.0", AgentHeader: "codex", ViaHeader: "elsewhere", ComputerHeader: "Tab-S8U"})
+	if r := there(3); r.Agent != "curl" || r.Via != "" || r.Device != "Tab-S8U" {
 		t.Errorf("a client's own %s was taken: %q via %q", AgentHeader, r.Agent, r.Via)
 	}
 	mu.Lock()
@@ -129,4 +129,32 @@ func TestLastSeenNotVia(t *testing.T) {
 	if !usage.LastSeen("remote-only-agent").IsZero() {
 		t.Error("an agent on another computer counted as this one's")
 	}
+}
+
+func TestRemoteMagpieDeviceLabel(t *testing.T) {
+	for _, v := range []string{"\tdevice", "device\x7f", "\xff", strings.Repeat("界", 22)} {
+		if got := deviceLabel(v); got != "" {
+			t.Errorf("accepted %q as %q", v, got)
+		}
+	}
+	if got := deviceLabel(strings.Repeat("a", 64)); len(got) != 64 {
+		t.Fatalf("64-byte label = %q", got)
+	}
+}
+
+func TestRemoteMagpieDeviceWithInvalidAgentLabelKeepsOrigin(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	req.Header.Set(ComputerHeader, "tablet")
+	req.Header.Set("User-Agent", strings.Repeat("x", 65))
+	withCaller(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		hop := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		hop.Header.Set("User-Agent", magpieUA())
+		passOnCaller(r.Context(), hop)
+		got := callerFrom(hop)
+		id, _ := usage.Computer()
+		if got.device != "tablet" || got.via == "" || got.viaComputer != id || got.hops != 1 {
+			t.Fatalf("forwarded caller = %+v, want device tablet and origin %q", got, id)
+		}
+	})).ServeHTTP(httptest.NewRecorder(), req)
 }

@@ -780,3 +780,32 @@ func TestRemoteUsageOnlyProviderStillShowsItsCard(t *testing.T) {
 		t.Fatalf("nothing picked: every card of the remote is told: %v", got)
 	}
 }
+
+func TestRemoteQuotaProxyToggleUsesPeerKey(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	var called atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == RemoteCardsPath {
+			json.NewEncoder(w).Encode(map[string]any{"data": []SubscriptionQuota{}})
+			return
+		}
+		if r.URL.Path != RemoteAntigravityProxyTogglePath {
+			http.NotFound(w, r)
+			return
+		}
+		called.Add(1)
+		q := r.URL.Query()
+		if r.Method != http.MethodPost || q.Get("user") != "test@example.test" || q.Get("enabled") != "false" || r.Header.Get("Authorization") != "Bearer fixture-key" {
+			t.Errorf("bad toggle request: %s %s", r.Method, r.URL)
+		}
+		json.NewEncoder(w).Encode(map[string]bool{"enabled": false})
+	}))
+	t.Cleanup(srv.Close)
+	if err := Save(Provider{ID: "office", Name: "Office", Key: "fixture-key", Preset: RemoteMagpiePreset, Chat: srv.URL + "/v1", Anthropic: srv.URL + "/v1"}); err != nil {
+		t.Fatal(err)
+	}
+	if on, err := ToggleRemoteAntigravityProxy(context.Background(), "office", "test@example.test", false); on || err != nil || called.Load() != 1 {
+		t.Fatalf("remote toggle=%t, %v, requests %d", on, err, called.Load())
+	}
+}

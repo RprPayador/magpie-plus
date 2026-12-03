@@ -4983,3 +4983,34 @@ func rateEndpointsOf(p provider.Provider) []string {
 	}
 	return out
 }
+
+func toggleAntigravityProxy(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		User    string `json:"user"`
+		From    string `json:"from"`
+		Enabled *bool  `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		fail(w, err)
+		return
+	}
+	if in.Enabled == nil || strings.TrimSpace(in.User) == "" {
+		fail(w, errors.New("provide the Antigravity account and its requested proxy state"))
+		return
+	}
+	var on bool
+	var err error
+	if strings.TrimSpace(in.From) == "" {
+		on, err = provider.ToggleAntigravityProxyAccount(in.User, *in.Enabled)
+	} else {
+		on, err = provider.ToggleRemoteAntigravityProxy(r.Context(), in.From, in.User, *in.Enabled)
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if onTrayUsage != nil {
+		onTrayUsage()
+	}
+	writeJSON(w, map[string]any{"user": in.User, "enabled": on})
+}

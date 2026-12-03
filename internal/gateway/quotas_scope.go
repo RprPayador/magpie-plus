@@ -2,11 +2,13 @@ package gateway
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/usage"
 )
 
 // A key held to a budget, models or accounts is told none of this
@@ -126,6 +128,13 @@ func (s *quotaScope) cards(cs []provider.SubscriptionQuota) []provider.Subscript
 	out := []provider.SubscriptionQuota{}
 	for _, q := range cs {
 		if q.From == "" && s.card(q.Provider, q.User) {
+			q.CreditExchange, q.CreditValue = nil, nil
+			q.Checkins, q.CheckinBy, q.Checkin, q.CheckinOff, q.CheckinKey = false, "", nil, false, ""
+			q.ProxyEnabled, q.ProxyFrom = nil, ""
+			q.Windows = slices.Clone(q.Windows)
+			for i := range q.Windows {
+				q.Windows[i].Holds, q.Windows[i].HoldsWhy = nil, ""
+			}
 			out = append(out, q)
 		}
 	}
@@ -149,8 +158,11 @@ func writeCards(w http.ResponseWriter, r *http.Request, s *quotaScope) {
 	// here, which the other magpie can't (linkaww on Discord: a Docker
 	// magpie's Codex card had none on the computer reading it). A held key
 	// is told none, as in quotas.
-	if s == nil && provider.ReckonHolds != nil {
-		cs = provider.ReckonHolds(cs, time.Now())
+	if s == nil {
+		cs = usage.WithCreditValues(provider.WithCheckins(cs))
+		if provider.ReckonHolds != nil {
+			cs = provider.ReckonHolds(cs, time.Now())
+		}
 	}
 	// with what routing reads of each window, so the other magpie can
 	// weigh this one by them (#6708)

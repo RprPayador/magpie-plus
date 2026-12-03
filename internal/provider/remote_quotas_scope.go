@@ -69,7 +69,7 @@ func cardWantedFor(ids []string) func(id string) bool {
 		}
 		path := mid[:i]
 		for {
-			paths[path] = true
+			paths[quotaCardPath(path)] = true
 			j := strings.LastIndex(path, "/")
 			if j < 0 {
 				break
@@ -77,7 +77,15 @@ func cardWantedFor(ids []string) func(id string) bool {
 			path = path[:j]
 		}
 	}
-	return func(id string) bool { return paths[id] }
+	return func(id string) bool { return paths[quotaCardPath(id)] }
+}
+
+func quotaCardPath(id string) string {
+	head := strings.LastIndexByte(id, '/') + 1
+	if id[head:] == "antigravity-proxy" {
+		return id[:head] + "antigravity"
+	}
+	return id
 }
 
 // RemoteCardOf is the id here of the cards of the remote's provider that
@@ -94,7 +102,7 @@ func RemoteCardOf(p Provider, model string) string {
 	if !p.IsRemoteMagpie() || i <= 0 || strings.HasPrefix(model, GroupPrefix) {
 		return ""
 	}
-	return p.ID + "/" + model[:i]
+	return p.ID + "/" + quotaCardPath(model[:i])
 }
 
 // withoutLoops is cards less those whose way comes back to this magpie.
@@ -119,7 +127,7 @@ func cardAccountKey(q SubscriptionQuota) string {
 	if q.GatewayKey != nil || q.Provider == "" || q.Kind != "subscription" {
 		return ""
 	}
-	leaf := q.Provider[strings.LastIndex(q.Provider, "/")+1:]
+	leaf := quotaCardPath(q.Provider[strings.LastIndex(q.Provider, "/")+1:])
 	if q.User != "" {
 		return q.Kind + "\x00" + leaf + "\x00" + strings.ToLower(strings.TrimSpace(q.User))
 	}
@@ -160,6 +168,7 @@ func newerCard(a, b SubscriptionQuota) bool {
 // oneCardPerAccount is cards with one card of each account: the newest
 // complete reading of its copies, in the place of the first copy.
 func oneCardPerAccount(cards []SubscriptionQuota) []SubscriptionQuota {
+	cards = slices.Clone(cards)
 	best := map[string]int{}
 	drop := map[int]bool{}
 	for i, q := range cards {
@@ -173,9 +182,11 @@ func oneCardPerAccount(cards []SubscriptionQuota) []SubscriptionQuota {
 			continue
 		}
 		if newerCard(q, cards[j]) {
+			cards[i] = withProxyControl(q, cards[j])
 			drop[j] = true
 			best[k] = i
 		} else {
+			cards[j] = withProxyControl(cards[j], q)
 			drop[i] = true
 		}
 	}
@@ -189,4 +200,11 @@ func oneCardPerAccount(cards []SubscriptionQuota) []SubscriptionQuota {
 		}
 	}
 	return out
+}
+
+func withProxyControl(winner, other SubscriptionQuota) SubscriptionQuota {
+	if winner.ProxyEnabled == nil && other.ProxyEnabled != nil {
+		winner.ProxyEnabled, winner.ProxyFrom = other.ProxyEnabled, other.ProxyFrom
+	}
+	return winner
 }

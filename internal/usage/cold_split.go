@@ -111,7 +111,7 @@ func (c *rowChunk) within(lo, hi time.Time) *rowChunk {
 	var rows chunkRows
 	defer rows.release()
 	open := rows.of(c)
-	out := &rowChunk{Source: c.Source, Computer: c.Computer}
+	out := &rowChunk{Source: c.Source, Computer: c.Computer, shardOwner: c.shardOwner, forwarded: c.forwarded}
 	var actors codexActors
 	// ids is each string's id in out, plus one, and order out's strings
 	// by their id in c; the first is "" in both

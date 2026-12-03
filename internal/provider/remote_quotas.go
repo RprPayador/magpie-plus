@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,9 @@ const RemoteRefreshPath = "/v1/magpie/quotas/refresh"
 // can't be undone, so the gateway takes it only with a gateway key of full
 // access, never from a page or app it lets in without one.
 const RemoteCodexResetPath = "/v1/magpie/quotas/codex-reset"
+
+// RemoteAntigravityProxyTogglePath changes an account on the serving gateway.
+const RemoteAntigravityProxyTogglePath = "/v1/magpie/quotas/antigravity-proxy-toggle"
 
 // RemoteResetWait is how long a remote magpie is waited for to spend a
 // reset: its use (20s at most) and its wait for routing to know (10s).
@@ -347,6 +351,18 @@ func namedRemoteCards(p Provider, cards []SubscriptionQuota) []SubscriptionQuota
 		if q.Provider == "" || catalog.Loops(q.Via) || !wanted(q.Provider) {
 			continue
 		}
+		if q.ProxyEnabled != nil {
+			if !*q.ProxyEnabled && q.ProxyFrom == "" {
+				continue
+			}
+			if !*q.ProxyEnabled {
+				q.ProxyEnabled, q.ProxyFrom = nil, ""
+			} else if q.ProxyFrom == "" {
+				q.ProxyFrom = p.ID
+			} else {
+				q.ProxyEnabled, q.ProxyFrom = nil, ""
+			}
+		}
 		if q.Provider == "codex" {
 			// a magpie before the ChatGPT plan's card was named for it
 			// (tmr11235 on X) still calls it "Codex"
@@ -362,7 +378,7 @@ func namedRemoteCards(p Provider, cards []SubscriptionQuota) []SubscriptionQuota
 		if q.Provider != p.ID+"/codex" || q.Resets != nil && q.Resets.ByWindow {
 			q.Resets = nil
 		}
-		q.Checkins, q.CheckinBy, q.Checkin, q.CheckinOff = false, "", nil, false
+		q.CheckinKey = "" // status is visible, the check-in button acts locally
 		// a plugin's card actions run on the other magpie's plugin
 		q.Actions = nil
 		if q.Windows == nil {
@@ -553,6 +569,74 @@ func remoteJSON(ctx context.Context, p Provider, method, path string, wait time.
 		return nil
 	}
 	return json.Unmarshal(list.Data, dst)
+}
+
+// RemoteUsageBodies reads the local summary of each enabled peer in parallel.
+func RemoteUsageBodies(ctx context.Context, period, zone string) map[string]json.RawMessage {
+	ps := remoteMagpies()
+	got := make([]json.RawMessage, len(ps))
+	q := url.Values{"period": {period}, "tz": {zone}, "peer": {"1"}}
+	var wg sync.WaitGroup
+	for i, p := range ps {
+		wg.Go(func() {
+			b, err := remoteBodyAs(ctx, p, http.MethodGet, "/v1/magpie/usage?"+q.Encode(), remoteWait, 8<<20, "remote magpie does not share usage")
+			if err == nil {
+				got[i] = b
+			}
+		})
+	}
+	wg.Wait()
+	out := map[string]json.RawMessage{}
+	for i, b := range got {
+		if len(b) > 0 {
+			out[ps[i].ID] = b
+		}
+	}
+	return out
+}
+
+// ToggleRemoteAntigravityProxy changes a CLIProxyAPI account through its remote.
+func ToggleRemoteAntigravityProxy(ctx context.Context, from, user string, enabled bool) (bool, error) {
+	from = strings.TrimSpace(from)
+	p, card, ok := remoteOf(from)
+	if !ok {
+		for _, candidate := range remoteMagpies() {
+			if remoteName(candidate) != from {
+				continue
+			}
+			if ok {
+				return false, fmt.Errorf("remote magpie name %q is ambiguous", from)
+			}
+			p, ok = candidate, true
+		}
+	}
+	if !ok {
+		return false, fmt.Errorf("remote magpie %q not found", from)
+	}
+	if card != "" && quotaCardPath(card) != "antigravity" {
+		return false, errors.New("choose an Antigravity account on this remote magpie")
+	}
+	if strings.TrimSpace(user) == "" {
+		return false, errors.New("name the Antigravity account to toggle")
+	}
+	q := url.Values{"user": {user}, "enabled": {strconv.FormatBool(enabled)}}
+	b, err := remoteBody(ctx, p, http.MethodPost, RemoteAntigravityProxyTogglePath+"?"+q.Encode(), 20*time.Second)
+	if err != nil {
+		return false, err
+	}
+	var out struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		return false, err
+	}
+	if out.Enabled == nil || *out.Enabled != enabled {
+		return false, errors.New("remote did not confirm the requested Antigravity proxy state")
+	}
+	// Refresh through the same peer now that its state changed.
+	remoteCards(ctx, p, true)
+	toldUsage()
+	return *out.Enabled, nil
 }
 
 // remoteBody asks p's gateway, with its key, waiting wait at most, and

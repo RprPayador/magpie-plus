@@ -64,7 +64,12 @@ func (s *Server) usageSummary(w http.ResponseWriter, r *http.Request) {
 	if refuseHeld(w, r, "this gateway key is held to a budget, models or accounts, so it is told its own calls alone: GET /v1/magpie/usage/requests") {
 		return
 	}
-	out := usageapi.State(usageapi.PeriodOf(r.URL.Query().Get("period")))
+	period, zone := usageapi.PeriodOf(r.URL.Query().Get("period")), usageapi.ZoneOf(r)
+	if r.URL.Query().Get("peer") == "1" {
+		writeJSON(w, 200, usageapi.StatePeer(period, zone))
+		return
+	}
+	out := usageapi.StateLocal(period, zone)
 	if !local(r) {
 		out.Path = "" // where the log is on this machine
 	}

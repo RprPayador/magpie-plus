@@ -34,7 +34,7 @@ type (
 )
 
 var (
-	usageState   = usageapi.PageIn
+	usageState   = usageapi.PageRequest
 	ledgerPage   = usageapi.LedgerPage
 	periodOf     = usageapi.PeriodOf
 	ledgerFilter = usageapi.FilterIn
@@ -158,7 +158,7 @@ func usageUnread(rw http.ResponseWriter, err error) bool {
 func usageRoutes(mux *http.ServeMux, w Windows) {
 	mux.HandleFunc("GET /api/usage", coldTurn(func(rw http.ResponseWriter, r *http.Request) {
 		// the days and hours of the reader's zone, which the page names
-		writeJSON(rw, usageState(periodOf(r.URL.Query().Get("period")), usageapi.ZoneOf(r)))
+		writeJSON(rw, usageState(periodOf(r.URL.Query().Get("period")), r))
 	}))
 	// the providers a deleted one's calls can be merged into: those there
 	// are now and shown, by name

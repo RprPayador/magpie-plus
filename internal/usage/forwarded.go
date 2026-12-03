@@ -43,6 +43,13 @@ func (r Record) matchesProvider(id string) bool {
 		r.Upstream != "" && provider.CanonicalProviderPath(r.Upstream).Provider == id
 }
 
+func forwardedComputer(computer, owner string) string {
+	if owner != "" {
+		return owner
+	}
+	return computer
+}
+
 // forwardedPairs joins only gateway rows of the same origin computer and
 // request. An ambiguous ID, unrelated reported call or incomplete try is
 // left independent. A serving gateway's ID survives protocol translation.
@@ -105,7 +112,8 @@ func forwardedPairs[K comparable](readLocal func(func(K, Row)), readShared func(
 		return exact || legacy
 	}
 	readShared(wants, func(k K, r Row) {
-		exact, legacy := identity{r.Computer, r.ForwardID, true}, identity{r.Computer, r.ResponseID, false}
+		computer := forwardedComputer(r.Computer, r.shardOwner)
+		exact, legacy := identity{computer, r.ForwardID, true}, identity{computer, r.ResponseID, false}
 		_, wantExact := ids[exact]
 		_, wantLegacy := ids[legacy]
 		if r.Computer == "" || !wantExact && !wantLegacy || !eligible(r) {
@@ -184,7 +192,7 @@ func pairForwardedChunks(gateways, others []*rowChunk, since, until time.Time, s
 				p := &open.Rows[i]
 				forward, response := open.text(p, rowForwardID), open.text(p, rowResponseID)
 				if forward == 0 && response == 0 || p.Time().Before(since) || after(until, p.Time()) ||
-					want != nil && !want(c.Computer, open.Strings[response], open.Strings[forward]) {
+					want != nil && !want(forwardedComputer(c.Computer, c.shardOwner), open.Strings[response], open.Strings[forward]) {
 					continue
 				}
 				r := open.row(i)

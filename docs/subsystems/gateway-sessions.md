@@ -1268,6 +1268,12 @@ window's `/api/usage` and `/api/usage/requests`
 ([`internal/usageapi`](../../internal/usageapi/usageapi.go)), read-only and
 without conversation text. They follow `/v1/magpie/quotas`' guard: this
 machine, or another with an enabled gateway key, behind the same Host check.
+The gateway summary reads its ledger in `?tz=` without contacting its
+Remote magpies. The Usage page combines peer provider readings and credit
+suppliers with the local ledger. The compact peer summary identifies the
+origin of incoming relay calls so the page can reconcile the serving
+peer's reading with the requesting gateway's reading.
+
 A key that is held (`heldKey`: a budget, models or accounts) is refused the
 summary and gets the ledger filtered to its own `CallerKey`, with its filter
 lists cut to its own rows (`usageapi.OwnPage`): the ledger's facets are drawn

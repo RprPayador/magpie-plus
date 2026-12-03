@@ -467,3 +467,56 @@ func TestUsageServedCallsShared(t *testing.T) {
 		t.Fatalf("b after a said it served the call: %d rows, %d reported", p.Total, p.Reported.Calls)
 	}
 }
+
+func TestUsageDeviceShardsMigrateAndExpire(t *testing.T) {
+	a, b := newComputer(t), newComputer(t)
+	a.use(t)
+	now := time.Now().Local().Truncate(time.Hour)
+	old := usage.Clock
+	usage.Clock = func() time.Time { return now }
+	t.Cleanup(func() { usage.Clock = old })
+	ctx := context.Background()
+	cfg := Config{Passphrase: "test key", Usage: true}
+	fs := &routingMemFiles{blobs: map[string][]byte{}}
+	who, _ := usage.Computer()
+	day := now.Format(time.DateOnly)
+	row := call(now.Add(-time.Minute), "m", 10)
+	row.Device = "tablet"
+	usage.Append(row)
+	host := who + "-" + day + usageExt
+	if err := writeSealed(ctx, fs, cfg.Passphrase, host, []byte(`{"computer":"`+who+`","day":"`+day+`"}`), false); err != nil {
+		t.Fatal(err)
+	}
+	state := &usageState{Whole: true}
+	if err := shareWith(ctx, cfg, state, fs); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := fs.blobs[host]; exists || len(fs.blobs) != 1 {
+		t.Fatalf("after partition: %v", fs.names())
+	}
+	var f string
+	for f = range fs.blobs {
+	}
+	d, err := readDay(ctx, fs, f, cfg.Passphrase)
+	if err != nil || d.Name != "tablet" || d.Owner != who || len(d.Calls) != 1 || d.Calls[0].Input != 10 {
+		t.Fatalf("device day %+v, %v", d, err)
+	}
+	if len(usage.SharedKept()) != 0 {
+		t.Fatalf("gateway imported its own shard: %v", usage.SharedKept())
+	}
+	b.use(t)
+	if err := shareWith(ctx, cfg, &usageState{}, fs); err != nil {
+		t.Fatal(err)
+	}
+	if page := usage.QueryPage(usage.All, usage.Filter{}, 0, 10); page.Total != 1 || page.Rows[0].Computer != d.Computer {
+		t.Fatalf("remote page %+v", page)
+	}
+	a.use(t)
+	now = now.AddDate(0, 0, usage.SharedDays+1)
+	if err := shareWith(ctx, cfg, state, fs); err != nil {
+		t.Fatal(err)
+	}
+	if len(fs.blobs) != 0 {
+		t.Fatalf("expired device file remains: %v", fs.names())
+	}
+}
