@@ -372,9 +372,10 @@ type Account struct {
 	Hint string `json:"hint,omitempty"`
 	// Models are the ids of the provider's models this account has, when
 	// the provider has more than one account; none, it has them all.
-	Models    []string `json:"models,omitempty"`
-	FellBack  bool     `json:"fellBack,omitempty"`
-	ListError string   `json:"listError,omitempty"`
+	Models    []string           `json:"models,omitempty"`
+	Rates     map[string]float64 `json:"rates"` // absent in older listings, zero for explicitly free models
+	FellBack  bool               `json:"fellBack,omitempty"`
+	ListError string             `json:"listError,omitempty"`
 }
 
 var (
@@ -762,7 +763,8 @@ func keepListed(ps, last []Provider) []Provider {
 		if p.FellBack && !l.FellBack && len(l.Models) > 0 {
 			ps[i].Models, ps[i].FellBack, ps[i].ListError = l.Models, false, ""
 			// the first account's list is the provider's: it is kept with it
-			if len(ps[i].Accounts) > 0 && ps[i].Accounts[0].Models == nil {
+			if len(ps[i].Accounts) > 0 && len(l.Accounts) > 0 && ps[i].Accounts[0].Key == l.Accounts[0].Key && ps[i].Accounts[0].Models == nil {
+				ps[i].Accounts[0].Rates = l.Accounts[0].Rates
 				ps[i].Accounts[0].FellBack, ps[i].Accounts[0].ListError = false, ""
 			}
 		}
@@ -772,6 +774,7 @@ func keepListed(ps, last []Provider) []Provider {
 			}
 			for _, b := range l.Accounts {
 				if b.Key == a.Key && !b.FellBack && len(b.Models) > 0 {
+					ps[i].Accounts[j].Rates = b.Rates
 					ps[i].Accounts[j].Models, ps[i].Accounts[j].FellBack, ps[i].Accounts[j].ListError = b.Models, false, ""
 				}
 			}
@@ -977,6 +980,7 @@ func Cached() []Provider {
 		for i, a := range p.Accounts {
 			for _, w := range was {
 				if w.Key == a.Key {
+					p.Accounts[i].Rates = w.Rates
 					p.Accounts[i].Models, p.Accounts[i].FellBack, p.Accounts[i].ListError = w.Models, w.FellBack, w.ListError
 				}
 			}

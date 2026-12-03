@@ -28,7 +28,7 @@ const routes = [
   route(101, {}),
 ];
 
-function serve(lang) {
+function serve(lang, sample = routes) {
   return async (request) => {
     const url = new URL(request.request().url());
     const json = (data) => request.fulfill({ json: data });
@@ -44,7 +44,7 @@ function serve(lang) {
     });
     if (url.pathname === "/api/gateway/trace") {
       if (url.searchParams.get("wait")) await new Promise((resolve) => setTimeout(resolve, 20e3));
-      return json({ mine: true, now: now.toISOString(), seq: 102, totals: { requests: routes.length }, routes });
+      return json({ mine: true, now: now.toISOString(), seq: sample[0].id, totals: { requests: sample.length }, routes: sample });
     }
     if (url.pathname === "/api/gateway/history") return json({ cut: false, days: [], routes: [] });
     if (url.pathname === "/api/usage/quotas") return json([]);
@@ -87,4 +87,34 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.deepEqual(errors, []);
     });
   }
+}
+
+
+if (!process.env.BROWSER || process.env.BROWSER === "chromium") {
+  test("chromium: two accounts fold, exclude empty wallets and keep the user's fold toggle", async (t) => {
+    const browser = await chromium.launch({ channel: "chromium" });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1100, height: 1200 }, reducedMotion: "reduce" });
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    const empty = { ...account, id: "codex@empty@example.com", who: "empty@example.com", balance: 0, exhausted: true, freePlan: true };
+    const sample = [route(103, { order: [account, empty], session: "conversation-1", sessionTitle: '{"title":"RAW_SESSION_PAYLOAD"}' }),
+      route(102, { order: [account, empty], session: "conversation-1", sessionTitle: '{"title":"RAW_SESSION_PAYLOAD"}' })];
+    await page.route("**/*", serve("en", sample));
+    await page.addInitScript(() => localStorage.setItem("magpie.routingBySession", "1"));
+    await page.goto("http://magpie.test/?view=routing");
+    const header = page.locator(".rt-acts .rt-keys").first();
+    await header.waitFor();
+    assert.match(await header.textContent(), /2 accounts.*1 available.*1 exhausted/);
+    assert.equal(await header.getAttribute("aria-expanded"), "false");
+    assert.doesNotMatch(await page.locator("#view-routing").innerText(), /RAW_SESSION_PAYLOAD/);
+    await header.press("Enter");
+    assert.equal(await header.getAttribute("aria-expanded"), "true");
+    assert.match(await page.locator(".rt-acts").innerText(), /Credits exhausted/);
+    await page.reload();
+    await header.waitFor();
+    assert.equal(await header.getAttribute("aria-expanded"), "true");
+    assert.deepEqual(errors, []);
+  });
 }

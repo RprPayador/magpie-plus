@@ -238,7 +238,7 @@ func unforbid(f forbidden) {
 // a provider rest or after a model-specific rest.
 func clearRest(key string) {
 	restingUntil.Lock()
-	kept := ladderRest(restingUntil.note[key])
+	kept := persistedRest(restingUntil.note[key])
 	delete(restingUntil.m, key)
 	delete(restingUntil.note, key)
 	delete(restingUntil.askedResting, key) // back, it is handed requests again
@@ -251,9 +251,10 @@ func clearRest(key string) {
 
 // How long a candidate sits out, by why it failed.
 const (
-	creditRest  = 30 * time.Minute // out of credit: until someone tops it up
-	quotaRest   = 15 * time.Minute // out of quota, with no word of when it resets
-	longestWait = time.Hour        // the most a vendor's own "try again at" is trusted
+	durableCooldown = 12 * time.Hour
+	creditRest      = 30 * time.Minute // out of credit: until someone tops it up
+	quotaRest       = 15 * time.Minute // out of quota, with no word of when it resets
+	longestWait     = time.Hour        // the most a vendor's own "try again at" is trusted
 	// chatgptCreditRest is how long a ChatGPT account out of its credits
 	// sits out when neither the refusal nor its reading says when it can
 	// answer again: its credits come with the plan, by the month, and its
@@ -320,6 +321,24 @@ var creditLadder = []time.Duration{creditRest, 2 * time.Hour, 8 * time.Hour, 24 
 // spent), and a vendor's "try again in 30 seconds" or "1 分钟后重试".
 // These rest creditRest, as before; they don't climb creditLadder.
 var creditSoon = lazyre.New(`(?i)openrouter_in_flight_budget|can only afford|fewer max_tokens|(?:try again|retry)(?: after| in)?\s*\d|\d+\s*(?:秒|分钟|小时)[后後]`)
+
+// Only a refusal that establishes exhaustion or an account restriction
+// gets the durable minimum. A bare 402 keeps the existing retry rules.
+func durableRefusal(r Rest, header http.Header, body []byte, now time.Time) bool {
+	if r.Status == http.StatusForbidden {
+		return r.Why == failRestricted
+	}
+	if r.Status != http.StatusPaymentRequired || r.Why != failCredit {
+		return false
+	}
+	words := wordsOf(body)
+	if creditSoon.Match(words) || retryAfter(header, now) > 0 && r.By != "resets" {
+		return false
+	}
+	return r.By == "resets" || brokeWords.Match(words) || bodyHas(words, "insufficient_quota") || exhaustedBalance.Match(words)
+}
+
+var exhaustedBalance = lazyre.New(`(?i)(?:balance|credits?|funds?) (?:is |are )?(?:too low|depleted|exhausted|negative|(?:is )?zero)|(?:no|out of) (?:prepaid )?(?:credits?|funds?)|(?:spend|billing) limit`)
 
 // creditBackoff is the rest of a key (c, no subscription account) out of
 // credit, rested by id: the vendor's own time when it names one (a
@@ -983,9 +1002,10 @@ func openRouterSharedPool(body []byte) bool {
 
 // Rest is why a candidate sits out after a failure, and until when.
 type Rest struct {
-	Why    string    `json:"why"`    // failCredit, failQuota, failRate, failOther
-	Status int       `json:"status"` // what it answered
-	Until  time.Time `json:"until"`
+	Why       string    `json:"why"`    // failCredit, failQuota, failRate, failOther
+	Status    int       `json:"status"` // what it answered
+	Until     time.Time `json:"until"`
+	DurableAt time.Time `json:"durableAt,omitzero"`
 	// By is what set how long: "credit" (half an hour, a key longer each
 	// time again: creditLadder), "retry-after" (the
 	// vendor's own headers), "resets" (the time Claude Code gave), "window"
@@ -1105,7 +1125,7 @@ func liftRests(agent, user string, vendorTill bool) {
 	defer restingUntil.Unlock()
 	now := time.Now()
 	for k, r := range restingUntil.note {
-		if r.agent != agent || !strings.EqualFold(r.user, user) || !(r.Why == failQuota || r.By == "window" || r.Why == failCredit && agent == "codex") {
+		if !r.DurableAt.IsZero() || r.agent != agent || !strings.EqualFold(r.user, user) || !(r.Why == failQuota || r.By == "window" || r.Why == failCredit && agent == "codex") {
 			continue
 		}
 		if timed := r.By == "resets" || r.By == "retry-after"; vendorTill != timed {
@@ -1184,6 +1204,7 @@ func init() {
 	provider.OnRenewed(renewed)
 	provider.OnStarted(restarted)
 	provider.OnCredits(creditsKnown)
+	provider.OnCheckinBalance(liftReplenished)
 }
 
 // staleAllowance is provider.StaleAllowance, swapped in tests.
@@ -1278,7 +1299,7 @@ func RestsUnder(prefix string) []Rest {
 func (s *Server) Unrest(key string) bool {
 	restingUntil.Lock()
 	_, ok := restingUntil.m[key]
-	kept := ladderRest(restingUntil.note[key])
+	kept := persistedRest(restingUntil.note[key])
 	delete(restingUntil.m, key)
 	delete(restingUntil.note, key)
 	liftedLocked(key, time.Now())
@@ -1301,7 +1322,7 @@ func (s *Server) UnrestAll(key string) int {
 	n, now, kept := 0, time.Now(), false
 	for k := range restingUntil.m {
 		if k == key || strings.HasPrefix(k, key+"/") {
-			kept = kept || ladderRest(restingUntil.note[k])
+			kept = kept || persistedRest(restingUntil.note[k])
 			delete(restingUntil.m, k)
 			delete(restingUntil.note, k)
 			liftedLocked(k, now)
@@ -2161,6 +2182,9 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 	} else if a == nil && why != failOther && why != failVerify && why != failRestricted && why != failSuspended {
 		staleKeyAllowance(c.p) // a key that reads its windows, too
 	}
+	if !c.p.IsRemoteMagpie() && !remoteModelRest(c, why, header) && durableRefusal(r, header, body, now) {
+		d, r.DurableAt, guessed = max(d, durableCooldown), now, false
+	}
 	r.Until = onWall(now.Add(d))
 	if a := c.p.Account; a != nil {
 		r.agent, r.user = a.UsageAgent(), a.User
@@ -2246,7 +2270,7 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			r.askAt = now.Add(fallbackCooldown)
 		}
 	}
-	kept := ladderRest(r) || ladderRest(restingUntil.note[id])
+	kept := persistedRest(r) || persistedRest(restingUntil.note[id])
 	// a failure answering while a longer rest still stands doesn't shorten
 	// it (#3289, wjq990112): a 429 resting for the minute it starts at used
 	// to replace the half-hour rest a 402 out of credit had taken a moment
@@ -2542,7 +2566,7 @@ func restSlow(c candidate, now time.Time) (Rest, bool) {
 		restingUntil.Unlock()
 		return kept, true
 	}
-	ladder := ladderRest(restingUntil.note[id])
+	ladder := persistedRest(restingUntil.note[id])
 	restingUntil.m[id] = r.Until
 	restingUntil.note[id] = r
 	restingUntil.Unlock()
@@ -2651,6 +2675,79 @@ func (c candidate) full(now time.Time) time.Time {
 	return full
 }
 
+// modelAllowance preserves WorkBuddy's account gate even for a zero-rate model.
+func (c candidate) modelAllowance(a provider.Allowance, free bool) provider.Allowance {
+	if free && !isWorkBuddy(c.p) {
+		return a.ForFreeModel()
+	}
+	return a
+}
+
+// creditHold rejects a known empty wallet and durable refusals even when
+// this is the last candidate. Temporary rests still use upstream retry rules.
+func (c candidate) creditHold(now time.Time) (Rest, bool) {
+	if r, ok := restingOf(c); ok && !r.DurableAt.IsZero() {
+		if r.Why == failCredit && c.p.Account != nil {
+			c.allowance() // a check-in/usage refresh can lift it
+			if r, ok := restingOf(c); ok && !r.DurableAt.IsZero() {
+				return r, true
+			}
+		} else {
+			return r, true
+		}
+	}
+	a, _ := c.allowance()
+	if left, known := a.CreditBalance(c.model, now); known && left <= 0 {
+		return Rest{Why: failCredit, Status: http.StatusPaymentRequired,
+			Until: a.Full(c.model, 100, now), By: "balance"}, true
+	}
+	return Rest{}, false
+}
+
+func (r Rest) creditHoldMessage() string {
+	return cmp.Or(r.said, r.Error, "The account has no credits for this model.")
+}
+
+// creditReady keeps the media candidates that may be sent to the vendor.
+// It returns the first held refusal for the case where none can be sent.
+func creditReady(cs []candidate, now time.Time) ([]candidate, Rest) {
+	var first Rest
+	ready := slices.DeleteFunc(slices.Clone(cs), func(c candidate) bool {
+		if c.rest == "" {
+			c = candidateOf(c.p, c.model)
+		}
+		r, held := c.creditHold(now)
+		if held && first.Status == 0 {
+			first = r
+		}
+		return held
+	})
+	return ready, first
+}
+
+func liftReplenished(agent, user string, allowance provider.Allowance, readAt time.Time) {
+	changed := false
+	func() {
+		restingUntil.Lock()
+		defer restingUntil.Unlock()
+		for k, r := range restingUntil.note {
+			if r.Why != failCredit || r.DurableAt.IsZero() || !readAt.After(r.DurableAt) || r.agent != agent || !strings.EqualFold(r.user, user) {
+				continue
+			}
+			if left, known := allowance.CreditBalance(r.Model, readAt); known && left > 0 {
+				delete(restingUntil.m, k)
+				delete(restingUntil.note, k)
+				liftedLocked(k, readAt)
+				changed = true
+			}
+		}
+	}()
+	if changed {
+		saveRests()
+		saveDropped()
+	}
+}
+
 // onCredits: c is a Codex account that goes on past its allowance on its
 // credits, as its last reading says, and the user lets it spend them
 // (provider.CodexCredits): its allowance used up, the vendor spends the
@@ -2747,9 +2844,10 @@ func behindOthers(cs []candidate, now time.Time) ([]candidate, map[string]bool) 
 func (c candidate) allowance() (provider.Allowance, bool) {
 	if a := c.p.Account; a != nil {
 		al, ok := allowances(a.UsageAgent())[a.User]
-		return al, ok
+		return c.modelAllowance(al, len(al) > 0 && c.p.ModelFree(c.model)), ok
 	}
-	return keyAllowance(c.p)
+	a, ok := keyAllowance(c.p)
+	return c.modelAllowance(a, len(a) > 0 && c.p.ModelFree(c.model)), ok
 }
 
 // keepRetry passes on, with a vendor's error, what it said about when to
@@ -2927,13 +3025,16 @@ type weighing struct {
 
 	// free is each seat's model costing nothing there, by rest key: filled
 	// only when the routing weighs by it (routes.Strategy.ByFree)
-	free map[string]bool
+	modelFree    map[allowanceKey]bool
+	freePlan     map[allowanceKey]bool
+	decision     allowanceKey
+	decidingRule string
 
 	// expires is when each free seat's quota is first lost (routes.Expires),
 	// by rest key: filled only when the routing weighs by plan
 	// (routes.Strategy.ByPlan, Free quota by expiry), a paid seat's too
 	// when it weighs by price as well (Free, then cheapest)
-	expires map[string]time.Time
+	expires map[allowanceKey]time.Time
 
 	// speed is each seat's speed lately, by restID (a group's heads can
 	// be two models on one key): filled only when the routing weighs by
@@ -2973,11 +3074,8 @@ func (c candidate) allowanceKey() allowanceKey {
 }
 
 type left struct {
-	used float64
-	// freePlan: a Remote magpie's member whose card is of an account
-	// signed in to a free plan there (provider.RemoteSeat); this
-	// magpie's own accounts are told by Account.Plan
-	freePlan bool
+	used      float64
+	exhausted bool
 	// weekLow: used is at lowShare or more for its budget windows alone,
 	// no rate cap of it near full (Allowance.CapUsed, routes.Seat.WeekLow)
 	weekLow bool
@@ -2993,6 +3091,7 @@ type left struct {
 	unreached int
 	lapsing   float64   // points of used lost soon unspent (Allowance.Lapsing)
 	lapse     time.Time // when the soonest of what is left is lost (Allowance.Lapse)
+	expiry    time.Time // next active loss for the stack expiry rule
 	pace      float64   // weekly pace: share of its week left per hour until it renews
 	due       time.Time // when the window that pace went by renews; zero when not known
 	// restarts: when an auto-used reset starts its windows again
@@ -3063,7 +3162,7 @@ func weigh(p provider.Provider, cs []candidate, model string, from provider.Prot
 // and a group's heads.
 func routingOf(routing string) string {
 	if routing == "" || routing == provider.Manual || routes.Served(routing) {
-		return routing
+		return provider.RoutingRule(routing)
 	}
 	return provider.Ordered
 }
@@ -3081,7 +3180,7 @@ func keepsWeek(routing string) bool {
 // so its first is marked as the turn's and the rate limited aren't sent
 // back.
 func goesRound(routing string) bool {
-	r := routingOf(routing)
+	r := provider.RoutingTerminal(routingOf(routing))
 	return r == provider.Rotate || r == provider.Weighted
 }
 
@@ -3096,7 +3195,11 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 	// told: the Routing page shows it (#1016)
 	known := map[string]map[string]provider.Allowance{}
 	now := time.Now()
+	st, served := routes.Find(p.Routing)
+	_, stack := provider.RoutingRules(p.Routing)
 	wg.lefts = map[allowanceKey]left{}
+	wg.modelFree = map[allowanceKey]bool{}
+	wg.freePlan = map[allowanceKey]bool{}
 	for _, c := range cs {
 		var a provider.Allowance
 		var ok, free bool
@@ -3120,7 +3223,12 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 			}
 			a, ok = known[ag][c.p.Account.User]
 		}
+		k := c.allowanceKey()
+		modelFree := c.p.ModelFree(c.model)
+		wg.modelFree[k] = modelFree
+		wg.freePlan[k] = free || c.p.Account != nil && provider.FreePlan(c.p.Account.Plan)
 		if ok {
+			a = c.modelAllowance(a, modelFree)
 			u, r := a.For(m, now)
 			pc, due := a.Pace(m, now)
 			amt, of, unit := a.Count(m, now)
@@ -3135,17 +3243,16 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 				// provider's in the same unit (routes.Seat.LeftIn)
 				l.bal, l.balUnit, l.balIn = b, bu, whose+"\x00"+bu
 			}
-			l.freePlan = free
-			wg.lefts[c.allowanceKey()] = l
+			balance, hasBalance := a.CreditBalance(m, now)
+			l.exhausted = hasBalance && balance <= 0
+			if st.ByExpiry {
+				l.expiry = a.ActiveExpiry(m, now)
+			}
+			wg.lefts[k] = l
 		}
 	}
-	if len(cs) < 2 {
-		return cs, wg
-	}
-	// the routing's strategy orders them (internal/routes): Smart, or one
-	// a plugin registered; one not registered leaves them in their order
-	st, ok := routes.Find(p.Routing)
-	if !ok {
+	// A routing with no registered strategy leaves candidates in their order.
+	if len(cs) < 2 || !served {
 		return cs, wg
 	}
 	seats := make([]routes.Seat, len(cs))
@@ -3157,9 +3264,9 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 			pace = provider.FreshPace
 		}
 		seats[i] = routes.Seat{Key: c.rest, Account: c.p.Account != nil, Known: known, Learns: learns(c, wg.lefts),
-			Used: l.used, WeekLow: l.weekLow, Soon: l.soon, Unreached: l.unreached, Lapse: l.lapse, Lapsing: l.lapsing, Pace: pace, Weight: keyWeight(c), Resting: resting(c), Tokens: routed.used[c.restKey()].now(now), Credits: l.credits, First: l.first,
+			Used: l.used, WeekLow: l.weekLow, Soon: l.soon, Unreached: l.unreached, Lapse: l.lapse, Expiry: &l.expiry, Lapsing: l.lapsing, Pace: pace, Weight: keyWeight(c), Resting: resting(c), Tokens: routed.used[c.restKey()].now(now), Credits: l.credits, First: l.first,
 			Trial: l.credits && c.p.Account != nil && strings.HasPrefix(c.p.Account.UsageAgent(), "plugin:"),
-			Left:  l.bal, LeftIn: l.balIn, Spent: spentRest(c), Lead: c.p.UseFirst}
+			Left:  l.bal, LeftIn: l.balIn, Spent: l.exhausted || spentRest(c), Free: wg.modelFree[c.allowanceKey()] || (!stack && c.p.CountFree), FreePlan: wg.freePlan[c.allowanceKey()], Lead: c.p.UseFirst}
 	}
 	routed.Unlock()
 	if st.ByUse {
@@ -3168,33 +3275,16 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 			wg.tokens[c.rest] = seats[i].Tokens
 		}
 	}
-	if st.ByFree {
-		// only a routing that weighs by it pays for working it out: it
-		// reads each candidate's provider list (provider.FreeModel)
-		wg.free = map[string]bool{}
+	if st.ByPlan || st.ByExpiry {
+		wg.expires = map[allowanceKey]time.Time{}
 		for i, c := range cs {
-			free := c.p.FreeModel(c.model)
-			seats[i].Free, wg.free[c.rest] = free, free
-		}
-	}
-	if st.ByPlan {
-		// an account's plan as its vendor or plugin named it
-		// (Account.Plan): a free one is spent before a paid one, and the
-		// trace tells it free with when its quota is first lost
-		if wg.free == nil {
-			wg.free = map[string]bool{}
-		}
-		wg.expires = map[string]time.Time{}
-		for i, c := range cs {
-			seats[i].FreePlan = c.p.Account != nil && provider.FreePlan(c.p.Account.Plan) || wg.lefts[c.allowanceKey()].freePlan
-			if seats[i].FreePlan {
-				wg.free[c.rest] = true
-			}
-			// and a paid one's too where its price is weighed with it
-			// (Free, then cheapest: of two alike, the soonest lost first)
-			if wg.free[c.rest] || st.ByPrice {
-				if t := routes.Expires(seats[i]); !t.IsZero() {
-					wg.expires[c.rest] = t
+			if seats[i].Free || seats[i].FreePlan || st.ByPrice || st.ByExpiry {
+				t := routes.Expires(seats[i])
+				if st.ByExpiry {
+					t = *seats[i].Expiry
+				}
+				if !t.IsZero() {
+					wg.expires[c.allowanceKey()] = t
 				}
 			}
 		}
@@ -3215,7 +3305,18 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 		wg.price = map[string]seatPrice{}
 		for i, c := range cs {
 			pr, ok := c.p.PriceAt(set, c.model, at)
-			if _, credit := c.p.CreditModelRate(c.model); credit && !c.p.CountFree {
+			rate, credit := c.p.PlanCreditRate(c.model)
+			if st.ByCreditValue {
+				switch {
+				case wg.modelFree[c.allowanceKey()]:
+					seats[i].EffectivePriced = true
+				case credit && rate > 0:
+					seats[i].EffectiveCost, seats[i].EffectivePriced = usage.EffectiveCreditCost(c.p, c.model, at)
+				case c.p.Account == nil && ok:
+					seats[i].EffectiveCost, seats[i].EffectivePriced = usage.WeightedUSDPerMillion(pr, at), true
+				}
+			}
+			if credit && !c.p.CountFree {
 				var setByUser bool
 				if len(set.ModelPrices) > 0 {
 					_, setByUser, _ = provider.UserBasePriceIn(set, c.p.ID, c.model)
@@ -3248,7 +3349,10 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 			wg.window[c.restID()] = seats[i].Window
 		}
 	}
-	order := routes.Apply(st, p.ID, seats)
+	order, rule := routes.ApplyAt(st, p.ID, seats, now)
+	if rule != "" {
+		wg.decision, wg.decidingRule = cs[order[0]].allowanceKey(), rule
+	}
 	out := make([]candidate, 0, len(cs))
 	for _, i := range order {
 		out = append(out, cs[i])

@@ -5007,7 +5007,18 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// were refused (#256)
 		autoPicked := func() []provider.AutoPick { return nil }
 		entryOf := func() (string, string) { return "", "" }
-		if said, ok := verifyHeld(c); ok && last {
+		if refused, ok := c.creditHold(time.Now()); ok {
+			if !last {
+				try := Try{ID: c.rest, Model: c.model, Fail: refused.Why, Status: refused.Status, Rest: &refused, Start: began}
+				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+				continue
+			}
+			said := refused.creditHoldMessage()
+			held, heldBack, call.Status, call.Error = true, refused.Until, refused.Status, said
+			heldRestricted = refused.Why == failRestricted
+			noteMember(hw, r, c.p, c.model)
+			writeError(hw, from, call.Status, said)
+		} else if said, ok := verifyHeld(c); ok && last {
 			// the account must be verified first (#152): the agent's
 			// reconnects are told so again, not sent on to a vendor that
 			// just refused it

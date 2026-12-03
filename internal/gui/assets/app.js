@@ -12045,7 +12045,6 @@ const drawRotFig = (b, on, a) => (b.hidden = !on) ? b.replaceChildren() : (drawR
 // (plugins/rotation): off, their options leave the page (data-feature),
 // and Smart is left — one in use keeps it on. A group's own ones are
 // added by the routing plugin (routing/client.js GROUP_ROUTE_OPTS).
-const ROTATION = new Set(["order", "drain", "pace-drain", "rotate", "usage", "pace", "weight", "free", "fast"]);
 // jsRoutings: the routings JS gateway plugins serve now ("<plugin>/<name>",
 // plugins/middleware's: the state's jsRoutings, which the Routing and
 // Plugins pages' own reads bring up to date too), and saved, a routing
@@ -12055,7 +12054,7 @@ const ROTATION = new Set(["order", "drain", "pace-drain", "rotate", "usage", "pa
 function jsRoutings(saved) {
   const out = (state.jsRoutings || []).map((r) => [r.id, r.id,
     t("Routed by {name}, a routing of the gateway plugin {plugin}: it orders the accounts or keys for each request. If it fails or takes too long, they are tried in their listed order.", { name: r.name, plugin: r.plugin }), true]);
-  if (saved && !ROUTINGS.some(([id]) => id === saved) && !out.some(([id]) => id === saved))
+  if (saved && !routingRules.parse(saved) && !out.some(([id]) => id === saved))
     out.push([saved, saved, t("No plugin serves this routing now, so requests go to the accounts or keys in their listed order. Turn on the gateway plugin that serves it on the Plugins page.")]);
   return out;
 }
@@ -12064,12 +12063,12 @@ function jsRoutings(saved) {
 function routingSegs(items, current, onPick) {
   const box = segs(items, current, onPick);
   [...box.querySelectorAll(".opt")].forEach((b, i) => {
-    if (ROTATION.has(items[i][0])) b.dataset.feature = "rotation";
+    if (routingRules.feature(items[i][0])) b.dataset.feature = "rotation";
     else if (items[i][3]) b.dataset.feature = "middleware";
   });
   return box;
 }
-const routingsOf = (p) => [...ROUTINGS, ...jsRoutings(p.routing || "")];
+const routingsOf = (p) => [...ROUTINGS, ...routingRules.providerOptions(p.routing), ...jsRoutings(p.routing)];
 // as on the Routing page's list of these (routing/client.js AFF_OPTS)
 const STAYS = [
   ["", "Auto", "A conversation stays with the account or key that answered it while what the vendor cached of it is worth keeping — within a turn always, across turns while it's fresh."],
@@ -12138,14 +12137,14 @@ function renderRouting(p) {
   };
   const rHint = el("div", "hint expl"), rUnsaved = unsaved(), rSay = (r) => (ROUTINGS.includes(r) ? t(r[2]) : r[2]) + own(r[0]);
   // In turn drawn under its words, as Stays has it
-  const rFig = el("div", "rot-wrap"), drawFig = () => drawRotFig(rFig, routingNow() === "rotate", affinityNow());
+  const rFig = el("div", "rot-wrap"), drawFig = () => drawRotFig(rFig, routingRules.last(routingNow()) === "rotate", affinityNow());
   const drawRouting = () => {
     const cur = routingsOf(p).find(([id]) => id === routingNow()) || ROUTINGS[0];
     rHint.textContent = rSay(cur);
     drawFig();
     rUnsaved.hidden = routingNow() === (p.routing || "");
     // in turn and by weight go round already
-    kLabel.hidden = kWrap.hidden = routingNow() === "rotate" || routingNow() === "weight";
+    kLabel.hidden = kWrap.hidden = !routingRules.sinkable(routingNow());
     // each key's or account's weight shows beside it while by weight
     for (const l of document.querySelectorAll(".accts")) if (l.dataset.provider === p.id) l.classList.toggle("weighted", routingNow() === "weight"), l.onrouting?.();
   };

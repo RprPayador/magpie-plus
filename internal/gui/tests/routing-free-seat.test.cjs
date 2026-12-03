@@ -79,6 +79,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             await page.goto("http://magpie.test/?view=routing");
             const row = (w) => page.locator(`.rt-accts > li[title^="${w.id}"]`).first();
             await row(paid).locator("em").filter({ hasText: /\S/ }).waitFor();
+            await page.locator(".rt-accts > li.rt-fold").click();
             const look = (w) => row(w).evaluate((li) => ({ st: li.querySelector("em").textContent, bar: getComputedStyle(li.querySelector(".bar")).display !== "none", low: li.classList.contains("low") }));
             const [costsNothing, share] = words[lang];
             const f = await look(free);

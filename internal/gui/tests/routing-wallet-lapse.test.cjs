@@ -89,6 +89,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             const req = page.locator(".rt-req").first();
             await req.waitFor();
             if (await req.getAttribute("aria-pressed") !== "true") await req.click();
+            await page.locator(".rt-accts > li.rt-fold").click();
+            await page.locator(".rt-acts .rt-keys").click();
             const tr = (key, vars) => page.evaluate(([lang, key, vars]) => {
               const s = (lang !== "en" && I18N[lang]?.[key]) || key;
               return s.replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? `{${k}}`);

@@ -976,6 +976,15 @@ all-provider limits, explicit region input declarations and fetched limits.
 `TestPlanCatalogUserOverrideOffersOnlyItsModels` covers a user replacing
 the region's catalog list, including with another plan's catalog.
 
+### Account-specific model rates
+
+Plugin listings can provide a rate for each exact model on each account.
+An explicit zero means the model spends no credits on that account. A free
+or trial plan can still charge credits per model. Older listings retain the
+rate for the first account that contributed a model. Other accounts need
+their own rate before routing can treat that model as zero-cost.
+See [`PlanCreditRate`](../../internal/provider/plugins.go).
+
 ### Calibrating credit wallets
 
 [`quota_history.go`](../../internal/provider/quota_history.go) stores a

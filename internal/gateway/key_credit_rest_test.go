@@ -65,7 +65,12 @@ func TestKeyOutOfCreditRestsLongerEachTime(t *testing.T) {
 			key := candidate{p: provider.Provider{ID: "openai", Key: "sk-x"}, model: "gpt-x", rest: "openai#k"}
 			id := key.restKey()
 			refuse := func() Rest { return s.restAfter(key, tc.status, http.Header{}, []byte(tc.body)) }
+			minimum := creditRest
+			if tc.status == http.StatusPaymentRequired && tc.body != "" {
+				minimum = durableCooldown
+			}
 			for i, want := range creditLadder {
+				want = max(want, minimum)
 				r := refuse()
 				if r.Why != failCredit || r.By != "credit" || r.Failures != i+1 || !near(time.Until(r.Until), want) {
 					t.Fatalf("refusal %d: rests %v (%s, by %s, failures %d), want %v", i+1, time.Until(r.Until).Round(time.Second), r.Why, r.By, r.Failures, want)
@@ -88,14 +93,14 @@ func TestKeyOutOfCreditRestsLongerEachTime(t *testing.T) {
 			if _, ok := restOf(id); ok {
 				t.Fatal("still resting after Try now")
 			}
-			if r := refuse(); r.Failures != 1 || !near(time.Until(r.Until), creditRest) {
+			if r := refuse(); r.Failures != 1 || !near(time.Until(r.Until), minimum) {
 				t.Fatalf("after Try now: %v, failures %d", time.Until(r.Until).Round(time.Second), r.Failures)
 			}
 			expire(id)
 			refuse() // 2h
 			// an answer clears the count
 			servedCandidate(key, 1)
-			if r := refuse(); r.Failures != 1 || !near(time.Until(r.Until), creditRest) {
+			if r := refuse(); r.Failures != 1 || !near(time.Until(r.Until), minimum) {
 				t.Fatalf("after an answer: %v, failures %d", time.Until(r.Until).Round(time.Second), r.Failures)
 			}
 		})

@@ -65,8 +65,8 @@ func TestRemoteMagpieFreePlanSpentFirst(t *testing.T) {
 	if got[0].p.ID != "mac-free" {
 		t.Errorf("%s first, want the Remote magpie on a free plan", got[0].p.ID)
 	}
-	if !wg.free[b.rest] || wg.free[a.rest] {
-		t.Errorf("free %v, want mac-free's alone", wg.free)
+	if !wg.freePlan[b.allowanceKey()] || wg.freePlan[a.allowanceKey()] {
+		t.Errorf("free %v, want mac-free's alone", wg.freePlan)
 	}
 	if _, _, isFree, ok := provider.RemoteSeat(a.p, a.model, false); !ok || isFree {
 		t.Errorf("the Pro card: ok %v free %v, want known and paid", ok, isFree)

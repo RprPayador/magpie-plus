@@ -183,6 +183,7 @@ const SpentShare = 98
 // tried in its turn (#530); Until used up, and Before expiry, one by one,
 // stay on one until then too.
 func SpentShareOf(routing string) float64 {
+	routing = RoutingTerminal(routing)
 	if routing == Ordered || routing == Drain || routing == PaceDrain {
 		return 100
 	}

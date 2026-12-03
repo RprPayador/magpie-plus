@@ -875,7 +875,7 @@ func planLevel(g provider.Group, ms []provider.Member, depth int, from provider.
 		}
 		// a group routed by weight weighs its members, each whole: a
 		// model's keys in its provider's order, a group in it in its own
-		byWeight := routingOf(g.Routing) == provider.Weighted
+		byWeight := provider.RoutingTerminal(routingOf(g.Routing)) == provider.Weighted
 		var units []unit
 		var heads []candidate
 		at := map[string][]int{} // a head's seat → its units, in turn
@@ -959,6 +959,14 @@ func planLevel(g provider.Group, ms []provider.Member, depth int, from provider.
 			at[c.seat()] = at[c.seat()][1:]
 			u := units[k]
 			if u.cs != nil {
+				if wg.decision == c.allowanceKey() {
+					for j, own := range u.cs {
+						if own.seat() == c.seat() {
+							u.order[j].StackRouting, u.order[j].DecidingRule = routing, wg.decidingRule
+							break
+						}
+					}
+				}
 				out = append(out, u.cs...)
 				pl.order = append(pl.order, u.order...)
 				continue
@@ -966,7 +974,7 @@ func planLevel(g provider.Group, ms []provider.Member, depth int, from provider.
 			w := weighed(c, u.m.Provider, wg, false, from)
 			w.Routing, w.Via = g.Routing, u.m.Groups()
 			w.Sunk = nil // weighed as the group's, whose own Sink tells
-			w.Turn = i == 0 && routingOf(g.Routing) == provider.Rotate && len(weighedHeads) > 1
+			w.Turn = i == 0 && provider.RoutingTerminal(routingOf(g.Routing)) == provider.Rotate && len(weighedHeads) > 1
 			pl.order = append(pl.order, w)
 			out = append(out, c)
 		}
@@ -1020,11 +1028,13 @@ func sinkOwn(sub provider.Group, cs []candidate, order []Weighed) ([]candidate, 
 // firstAwake is the first of cs that isn't resting, else the first: what
 // a group in a group, or a provider routed its own way, is weighed by.
 func firstAwake(cs []candidate) candidate {
+	now := time.Now()
 	for _, c := range cs {
-		if _, resting := restOf(c.restKey()); !resting {
-			if _, resting = restOf(c.restID()); !resting {
-				return c
-			}
+		if _, resting := candidateRest(c); resting {
+			continue
+		}
+		if _, blocked := c.creditHold(now); !blocked {
+			return c
 		}
 	}
 	return cs[0]
@@ -1512,20 +1522,20 @@ func probeLeft(cs []candidate) (asked, left []candidate) {
 	rests := 0
 	rest := make([]bool, len(cs))
 	for i, c := range cs {
-		r, ok := restOf(c.restKey())
-		if !ok && c.restID() != c.restKey() {
-			r, ok = restOf(c.restID())
-		}
+		r, ok := candidateRest(c)
 		if !ok {
 			continue
 		}
 		rests, rest[i] = rests+1, true
-		if soonest < 0 || r.Until.Before(until) {
+		if r.DurableAt.IsZero() && (soonest < 0 || r.Until.Before(until)) {
 			soonest, until = i, r.Until
 		}
 	}
 	if rests < 2 {
 		return cs, nil
+	}
+	if soonest < 0 && rests == len(cs) {
+		soonest = 0 // return the held error when every candidate is durably rested
 	}
 	out := make([]candidate, 0, len(cs)-rests+1)
 	for i, c := range cs {
@@ -1558,10 +1568,7 @@ func briefLeftOf(left []candidate) []candidate {
 	}
 	var hs []held
 	for _, c := range left {
-		r, ok := restOf(c.restKey())
-		if !ok && c.restID() != c.restKey() {
-			r, ok = restOf(c.restID())
-		}
+		r, ok := candidateRest(c)
 		if !ok || r.Why != failRate && r.Why != failOther && r.Why != failSlow || r.there || vendorTimed(c, r) {
 			continue
 		}
@@ -1581,12 +1588,20 @@ func briefLeftOf(left []candidate) []candidate {
 // group weighs nothing by them, and a reading that finds them full no
 // more is what brings it back (renewed).
 func restingOf(c candidate) (Rest, bool) {
-	r, ok := restOf(c.restKey())
-	if !ok && c.restID() != c.restKey() {
-		r, ok = restOf(c.restID())
-	}
+	r, ok := candidateRest(c)
 	if ok && r.agent == "" && r.user != "" {
 		keyAllowance(c.p)
+	}
+	return r, ok
+}
+
+func candidateRest(c candidate) (Rest, bool) {
+	r, ok := restOf(c.restKey())
+	if ok && r.Why == failCredit && !isWorkBuddy(c.p) && c.p.ModelFree(c.model) {
+		ok = false
+	}
+	if !ok && c.restID() != c.restKey() {
+		r, ok = restOf(c.restID())
 	}
 	return r, ok
 }
@@ -1705,10 +1720,7 @@ func soonestBack(cs []candidate) (time.Time, bool) {
 // run out: none of them is likely to answer.
 func spentAfter(cs []candidate) bool {
 	for _, c := range cs {
-		r, ok := restOf(c.restKey())
-		if !ok && c.restID() != c.restKey() {
-			r, ok = restOf(c.restID())
-		}
+		r, ok := candidateRest(c)
 		if !ok || r.Why != failQuota && r.Why != failCredit {
 			return false
 		}
@@ -1741,6 +1753,10 @@ func spentModel(p provider.Provider, model string, from provider.Protocol, now t
 	for _, c := range append(out, aside...) {
 		if r, ok := restingOf(c); ok && (r.Why == failQuota || r.Why == failCredit) {
 			soonest(r.Until)
+			continue
+		}
+		if held, ok := c.creditHold(now); ok {
+			soonest(held.Until)
 			continue
 		}
 		if t := c.full(now); !t.IsZero() {
@@ -5432,10 +5448,7 @@ func pinTo(raw string, cands []candidate, pl planned, from provider.Protocol, of
 		if i >= len(pl.order) || !match(pl.order[i], &c) {
 			continue
 		}
-		r, ok := restOf(c.restKey())
-		if !ok && c.restID() != c.restKey() {
-			r, ok = restOf(c.restID())
-		}
+		r, ok := candidateRest(c)
 		if ok {
 			rests = append(rests, fmt.Sprintf("%s rests until %s (%s)", c.label(), r.Until.Format(time.RFC3339), r.Why))
 			continue

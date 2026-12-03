@@ -35,20 +35,14 @@ func keyWeight(c candidate) int {
 // spentRest says whether c rests out of its quota or its credit, not for
 // a rate limit or a failure: routes.Seat.Spent, what Drain goes on from.
 func spentRest(c candidate) bool {
-	r, ok := restingOf(c)
+	r, ok := candidateRest(c)
 	return ok && (r.Why == failQuota || r.Why == failCredit)
 }
 
 // resting says whether c rests now, as restLast will find.
 func resting(c candidate) bool {
-	if _, ok := restOf(c.restKey()); ok {
-		return true
-	}
-	if c.restID() != c.restKey() {
-		_, ok := restOf(c.restID())
-		return ok
-	}
-	return false
+	_, ok := candidateRest(c)
+	return ok
 }
 
 // weightedKept moves the pick of picked's round to kept, when affinity
@@ -57,7 +51,7 @@ func resting(c candidate) bool {
 // in: the round counts the requests each key, and each member, really
 // took.
 func weightedKept(picked, kept candidate) {
-	if routingOf(picked.p.Routing) == provider.Weighted && picked.p.ID == kept.p.ID && picked.rest != kept.rest {
+	if provider.RoutingTerminal(routingOf(picked.p.Routing)) == provider.Weighted && picked.p.ID == kept.p.ID && picked.rest != kept.rest {
 		routes.MoveRound(picked.p.ID, picked.rest, kept.rest)
 	}
 	for _, s := range picked.seats {
