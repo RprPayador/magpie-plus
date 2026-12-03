@@ -32,6 +32,7 @@ function fixture() {
       windowOf("7 days", 168, 50, 20, { aside: true, pool: "Claude & GPT" }),
     ] },
     { provider: "workbuddy-ai", name: "WorkBuddy AI", user: "WB", plan: "Pro", windows: [balance(30, [{ left: 30, permanent: true }])], ...checkin("workbuddy-ai", "claimed", { credit: 30 }) },
+    { provider: "workbuddy-ai", name: "WorkBuddy AI", user: "WB2", plan: "Pro", windows: [balance(10, [{ left: 10, permanent: true }])], checkins: true, checkinBy: "plugin:workbuddy-ai", checkinKey: "workbuddy-ai|account2" },
     { provider: "trae-cn", name: "Trae CN", user: "Trae", windows: [balance(0)], ...checkin("trae-cn", "own-app") },
     { provider: "raccoon", name: "Raccoon", user: "Raccoon", plan: "Pro", windows: [balance(1e8 + 27.214, [
       { left: 1, expiresAt: at(hour) }, { left: 2, expiresAt: at(hour + 1000) }, { left: .2, expiresAt: at(hour + 1000) },
@@ -149,6 +150,7 @@ for (const engine of [process.env.BROWSER || "chromium"]) {
 
         assert.equal(await card("qoder-cn").locator(".allowance-lead .allowance-value").innerText(), "$0");
         assert.equal(await card("qoder-cn").locator(".wb-checkin .ci-auto").count(), 1);
+        assert.equal(await card("qoder-cn").locator(".wb-checkin .ci-now").count(), 1, "check-in now button stays visible");
         assert.match(await card("kiro").locator(".allowance-lead").innerText(), /^剩余积分\s+50 积分$/);
         const error = card("qoder").locator(".wb-checkin");
         const summary = error.locator(".ci-say > span");
@@ -168,7 +170,13 @@ for (const engine of [process.env.BROWSER || "chromium"]) {
           await error.locator(".ci-now").click();
           assert.deepEqual(requests.find(([name]) => name === "/api/usage/plugin-checkin"), ["/api/usage/plugin-checkin", "qoder"]);
         }
-        assert.equal(await card("workbuddy-ai").locator(".wb-checkin[data-state=ok]").count(), 1);
+        assert.equal(await card("workbuddy-ai").locator(".wb-checkin[data-state=wait]").count(), 1);
+        assert.match(await card("workbuddy-ai").locator(".wb-checkin .ci-say").innerText(), /1\/2/);
+        assert.match(await card("workbuddy-ai").locator(".wb-checkin .ci-now").innerText(), /立即签到 \(1\)/);
+        await card("workbuddy-ai").locator(".allowance-details").click();
+        assert.equal(await card("workbuddy-ai").locator(".allowance-accounts .allowance-checkin-status").count(), 1);
+        assert.equal(await card("workbuddy-ai").locator(".allowance-accounts .allowance-checkin").count(), 1);
+        await card("workbuddy-ai").locator(".allowance-details").click();
         assert.equal(await card("workbuddy-ai").locator(".allowance-decay-line").count(), 1);
         assert.equal(await card("workbuddy-ai").locator(".allowance-decay-area").count(), 0);
         assert.equal(await card("workbuddy-ai").locator(".allowance-summary > .allowance-track.allowance-segmented").count(), 1);
@@ -215,7 +223,13 @@ for (const engine of [process.env.BROWSER || "chromium"]) {
         assert.equal(await raccoon.locator(`[data-expiry="${BigInt(now + hour + 1000) * 1000000n}"] .allowance-value`).textContent(), "2.2 积分");
         await card("dated").locator(".allowance-details").click();
         await card("dated").locator(".allowance-expiry summary").click();
-        assert.equal(await card("dated").locator(`[data-expiry="${BigInt(now + 65 * day) * 1000000n}"] .allowance-value`).textContent(), "$10");
+        assert.equal(await card("dated").locator(`[data-expiry="${BigInt(now + 65 * day) * 1000000n}"] .allowance-value`).textContent(), "5 积分");
+        // Top-bar unit toggle switches cards and comparison in sync between Credits, Tokens, and USD
+        assert.equal(await page.locator("#quotaUnit button").count(), 3);
+        await page.locator("#quotaUnit button").nth(2).click();
+        assert.equal(await card("dated").locator(".allowance-lead .allowance-value").innerText(), "≈$10");
+        await page.locator("#quotaUnit button").nth(0).click();
+        assert.equal(await card("dated").locator(".allowance-lead .allowance-value").innerText(), "5 积分");
         // Multi-account provider expands into stacked layers + 1 segmented bar per account
         await card("rates").locator(".allowance-details").click();
         assert.equal(await card("rates").locator(".allowance-accounts .allowance-account").count(), 6);

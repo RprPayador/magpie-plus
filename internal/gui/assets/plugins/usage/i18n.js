@@ -5,6 +5,8 @@ magpie.strings({
     "Check in": "立即签到",
     "Check-in diagnostic": "签到诊断详情",
     "Checked in today": "今日已签到",
+    "Checked in {done}/{total}": "今日已签到 {done}/{total}",
+    "{n} pending": "{n} 待签到",
     "Could not read credit charges": "无法读取积分消耗",
     "Credit expiry details ({n})": "积分到期明细（{n} 笔）",
     "Credit spend": "积分消耗",
