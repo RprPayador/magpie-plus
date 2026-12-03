@@ -23,7 +23,7 @@ const expandedCalls = new Set(); // recent-call ids whose wire bodies are open
 const callBodies = new Map(); // callRow → its bodies, read when it is opened (#1521)
 // Show request content as the bodies were read (llxth1 on X): switched
 // in Settings › Privacy, the bodies read before go
-let hidRead = !!prefs?.hideRequestText;
+let hidRead = false;
 const wireOpen = new Set(); // recent-call ids whose HTTP headers are open
 // recent calls drawn a page at a time, as many as the plugin's setting
 // says (callsPage)

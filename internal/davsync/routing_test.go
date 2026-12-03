@@ -103,16 +103,13 @@ func TestShareRoutingRoundTrip(t *testing.T) {
 }
 
 func TestRoutingSharesLocalContext(t *testing.T) {
-	setHome := func() {
-		home := t.TempDir()
-		t.Setenv("HOME", home)
-		t.Setenv("USERPROFILE", home)
-		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
-	}
-	setHome()
-	at := time.Now().Truncate(time.Second)
-	old := usage.LogCalls
-	t.Cleanup(func() { usage.LogCalls = old })
+	owner, peer := newComputer(t), newComputer(t)
+	owner.use(t)
+	id, _ := usage.Computer()
+	at := time.Date(2026, 10, 1, 12, 0, 0, 0, time.Local)
+	clock, reader := usage.Clock, usage.LogCalls
+	t.Cleanup(func() { usage.Clock, usage.LogCalls = clock, reader })
+	usage.Clock = func() time.Time { return at }
 	usage.LogCalls = func(time.Time) []sessions.Call {
 		return []sessions.Call{{
 			Agent: "stepcode", Session: "step-local", Time: at, Model: "gpt-5.4",
@@ -121,21 +118,47 @@ func TestRoutingSharesLocalContext(t *testing.T) {
 	}
 	mem := &routingMemFiles{blobs: map[string][]byte{}}
 	cfg := Config{URL: "http://example.invalid/dav", Passphrase: "secret", Usage: true}
-	if err := shareRoutingWith(t.Context(), cfg, &routingState{}, mem); err != nil {
-		t.Fatal(err)
+	ownerState, peerState := &routingState{}, &routingState{}
+	sync := func(state *routingState) {
+		t.Helper()
+		if err := shareRoutingWith(t.Context(), cfg, state, mem); err != nil {
+			t.Fatal(err)
+		}
+		state.At = at
 	}
-	setHome()
+	sync(ownerState)
+	day := at.Format(time.DateOnly)
+	shard := id + "-" + day + routingExt
+	if len(mem.blobs[shard]) == 0 || ownerState.Sent[day] == "" {
+		t.Fatal("owner did not publish the context day")
+	}
+	peer.use(t)
 	usage.LogCalls = func(time.Time) []sessions.Call { return nil }
-	if err := shareRoutingWith(t.Context(), cfg, &routingState{}, mem); err != nil {
-		t.Fatal(err)
-	}
-	_, routes, _ := gateway.History(at.Local().Format(time.DateOnly))
+	sync(peerState)
+	_, routes, _ := gateway.History(day)
+	found := false
 	for _, r := range routes {
 		if r.Session == "step-local" && r.Prompt != nil && r.Prompt.Tokens == 300 && r.ID < 1<<53 {
-			return
+			found = true
 		}
 	}
-	t.Fatalf("peer history missing the local context: %+v", routes)
+	if !found {
+		t.Fatalf("peer history missing the local context: %+v", routes)
+	}
+
+	owner.use(t)
+	sync(ownerState)
+	if _, exists := mem.blobs[shard]; exists {
+		t.Fatal("WebDAV retained the owner's empty context shard")
+	}
+	if _, exists := ownerState.Sent[day]; exists {
+		t.Fatal("sync kept the hash for the removed context shard")
+	}
+	peer.use(t)
+	sync(peerState)
+	if got := gateway.SharedRoutingKept(); len(got) != 0 {
+		t.Fatalf("peer retained the deleted context day: %v", got)
+	}
 }
 
 func (m *routingMemFiles) names() []string {

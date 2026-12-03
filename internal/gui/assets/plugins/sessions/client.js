@@ -2112,7 +2112,8 @@ magpie.plugin("sessions", (ctx) => {
   // askPurge asks in magpie's dialog before trashed sessions are erased for
   // good: the ones listed, or the whole trash (all)
   function askPurge(list, all) {
-    if (!list.length) return;
+    const n = list.length;
+    if (!n) return;
     const ed = el("div", "editor sm-ask sm-ask-purge");
     const h = el("div", "ehead");
     h.append(svg(TRASH, 15, 1.4), el("b", "", all ? t("Empty magpie's trash?") : t("Delete this session forever?")));
