@@ -178,6 +178,16 @@ function allowanceSubscription(q, now) {
   return groups;
 }
 
+const allowanceUnitPref = () => {
+  const unit = kept("allowanceUnit", "credits");
+  return ["credits", "tokens", "usd"].includes(unit) ? unit : "credits";
+};
+const setAllowanceUnit = (unit) => {
+  if (!["credits", "tokens", "usd"].includes(unit) || unit === allowanceUnitPref()) return;
+  keep("allowanceUnit", unit);
+  if (unit === "tokens") allowanceReadComparison();
+  renderQuotas();
+};
 const allowanceOpen = new Set(kept("allowanceDetailsOpen", []));
 const allowanceDetailsOpen = (id) => allowanceOpen.has(id);
 function setAllowanceDetailsOpen(id, open) {
@@ -188,6 +198,11 @@ function setAllowanceDetailsOpen(id, open) {
   return true;
 }
 addEventListener("storage", (e) => {
+  if (e.key === "magpie.allowanceUnit") {
+    if (allowanceUnitPref() === "tokens") allowanceReadComparison();
+    renderQuotas();
+    return;
+  }
   if (e.key !== "magpie.allowanceDetailsOpen") return;
   allowanceOpen.clear();
   for (const id of kept("allowanceDetailsOpen", [])) allowanceOpen.add(id);
@@ -507,7 +522,8 @@ function allowanceAccountLabel(q) {
 function allowanceCreditView(subs, walletMap, now, open) {
   const wallets = subs.map((q) => walletMap.get(q)).filter(Boolean);
   const { count, usd, unpriced } = allowanceWalletTotal(wallets);
-  const requested = kept("allowanceUnit", "usd"), reference = allowanceReference();
+  const requested = allowanceUnitPref(), reference = allowanceReference();
+  if (requested === "tokens" && !reference) allowanceReadComparison();
   const convert = !unpriced && usd != null && requested !== "credits" && (requested !== "tokens" || reference);
   const unit = convert ? requested : "credits";
   const factor = unit === "tokens" ? 1e6 / reference.usdPerMillion : 1;
@@ -564,23 +580,38 @@ function allowanceAccountRow(q, series, wallet, subGroups, unit, factor, now) {
   if (q.user) who.append(...quotaWho(q));
   else who.append(el("span", "user", allowanceAccountLabel(q)));
   if (typeof q.proxyEnabled === "boolean" && typeof proxyToggleBtn === "function") who.append(proxyToggleBtn(q));
-  if (q.checkinKey && !q.from && typeof checkinDue === "function" && checkinDue({ ...q, checkins: true, checkinOff: false })) {
-    const btn = el("button", "text allowance-checkin", t("Check in"));
-    btn.type = "button";
-    btn.onclick = async (e) => {
-      e.stopPropagation();
-      btn.disabled = true;
-      try {
-        if (!window.ciNowSend) await import("../../checkinnow.js");
-        await ciNowSend({ key: q.checkinKey, user: q.user }, q.checkinBy || "", () => {});
-      } catch (err) {
-        statusErr(err);
-      } finally {
-        btn.disabled = false;
-      }
-    };
-    who.append(btn);
-  } else if (q.checkinKey && !q.from && q.checkin?.day === wbToday() && ["claimed", "done"].includes(q.checkin.outcome)) {
+  const ciToday = typeof wbToday === "function" ? wbToday() : "";
+  const ciDone = q.checkin?.day === ciToday && ["claimed", "done"].includes(q.checkin.outcome) && !q.checkin.again;
+  if (!q.from && (q.checkinKey || q.checkins || q.checkinBy)) {
+    if (ciDone) {
+      who.append(el("span", "allowance-checkin-status", t("Checked in today") + (q.checkin.credit ? " +" + q.checkin.credit : "")));
+    } else {
+      const btn = el("button", "text allowance-checkin", t("Check in"));
+      btn.type = "button";
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        btn.disabled = true;
+        try {
+          if (q.checkinKey) {
+            if (!window.ciNowSend) await import("../../checkinnow.js");
+            await ciNowSend({ key: q.checkinKey, user: q.user }, q.checkinBy || "", () => {});
+          } else {
+            const by = q.checkinBy || "";
+            const vendor = by.startsWith("plugin:") ? pluginCheckin(by.slice(7), q.name || by.slice(7)) : CHECKINS[by] || CHECKINS[""];
+            const rs = await api("usage/" + vendor.api, vendor.plugin ? { provider: vendor.plugin } : {});
+            const said = checkinPressSaid(rs);
+            status(said.text, said.bad ? "err" : "ok");
+          }
+        } catch (err) {
+          statusErr(err);
+        } finally {
+          btn.disabled = false;
+          loadQuotas();
+        }
+      };
+      who.append(btn);
+    }
+  } else if (q.from && ciDone) {
     who.append(el("span", "allowance-checkin-status", t("Checked in today") + (q.checkin.credit ? " +" + q.checkin.credit : "")));
   }
   entry.append(who);
@@ -624,6 +655,58 @@ function allowanceAccountRow(q, series, wallet, subGroups, unit, factor, now) {
   return entry;
 }
 
+function allowanceCheckinSummaryRow(subs) {
+  if (typeof checkinRow !== "function") return null;
+  const ciSubs = subs.filter((q) => q.checkins || q.checkinBy || q.checkinKey || q.checkin);
+  if (!ciSubs.length) return null;
+  const today = wbToday();
+  const isDone = (q) => q.checkin?.day === today && (q.checkin.outcome === "claimed" || q.checkin.outcome === "done") && !q.checkin.again;
+  const isFailed = (q) => q.checkin?.day === today && !isDone(q) && !q.checkin.again && !["inactive", "ineligible", "own-app", "captcha"].includes(q.checkin.outcome);
+  const localSubs = ciSubs.filter((q) => !q.from);
+  const rep = localSubs.find((q) => !isDone(q) && typeof checkinDue === "function" && checkinDue({ ...q, checkins: true, checkinOff: false }, today)) ||
+    localSubs.find((q) => !isDone(q)) || localSubs[0] || ciSubs.find((q) => q.checkin) || ciSubs[0];
+  const row = checkinRow(rep, !rep.from, subs);
+  if (ciSubs.length <= 1) return row;
+  let done = 0, failed = 0, credits = 0, unavailable = 0;
+  const lines = [];
+  for (const q of ciSubs) {
+    const who = allowanceAccountLabel(q);
+    if (isDone(q)) {
+      done++;
+      credits += q.checkin.credit || 0;
+      lines.push(`${who}: ${t("Checked in today")}${q.checkin.credit ? " +" + q.checkin.credit : ""}`);
+    } else if (isFailed(q)) {
+      failed++;
+      lines.push(`${who}: ${t("Check-in failed")}${q.checkin.msg ? " · " + q.checkin.msg : ""}`);
+    } else if (q.checkin?.day === today && ["inactive", "ineligible", "own-app", "captcha"].includes(q.checkin.outcome)) {
+      unavailable++;
+      lines.push(`${who}: ${q.checkin.outcome}`);
+    } else {
+      lines.push(`${who}: ${t("Not checked in yet today")}`);
+    }
+  }
+  const total = ciSubs.length;
+  const pending = Math.max(0, total - done - failed - unavailable);
+  const parts = [t("Checked in {done}/{total}", { done, total })];
+  if (credits > 0) parts.push("+" + allowanceCompact(credits));
+  if (failed > 0) parts.push(t("{n} failed", { n: failed }));
+  if (pending > 0) parts.push(t("{n} pending", { n: pending }));
+  const state = done === total ? "ok" : failed > 0 ? "bad" : pending > 0 ? "wait" : "none";
+  row.dataset.state = state;
+  const say = row.querySelector(".ci-say");
+  if (say) {
+    const dot = say.querySelector(".ci-dot");
+    if (dot) dot.className = "ci-dot" + (state !== "none" ? " " + state : "");
+    const span = say.querySelector("span");
+    if (span) span.textContent = parts.join(" · ");
+    say.title = lines.join("\n");
+  }
+  const nowBtn = row.querySelector(".ci-now");
+  const rem = localSubs.filter((q) => !isDone(q)).length;
+  if (nowBtn && rem > 0) nowBtn.textContent = `${t("Check in now")} (${rem})`;
+  return row;
+}
+
 function renderAllowanceCard(card, subs, wallets, now) {
   if (subs[0]?.spend) return false;
   const credits = subs.map((q) => wallets.get(q)).filter(Boolean);
@@ -634,7 +717,7 @@ function renderAllowanceCard(card, subs, wallets, now) {
     return gs.map((group) => ({ q, group }));
   });
   const cash = subs.map((q) => allowanceCash(q, now)).filter((n) => n != null);
-  const hasCheckin = subs.some((q) => q.checkinBy || q.checkins || (q.from && q.checkin));
+  const hasCheckin = subs.some((q) => q.checkinBy || q.checkins || q.checkinKey || (q.from && q.checkin));
   if (!credits.length && !groups.length && !cash.length && !hasCheckin) return false;
   const id = subs[0].provider, open = allowanceDetailsOpen(id);
   card.classList.add("allowance-card");
@@ -663,14 +746,8 @@ function renderAllowanceCard(card, subs, wallets, now) {
       summary.append(allowanceLimitView(group, aggregated.length > 1 ? group.label : ""));
     }
   }
-  const ci = subs.find((q) => (q.checkins || q.checkinBy) && !q.from && typeof checkinDue === "function" && checkinDue(q)) ||
-    subs.find((q) => (q.checkins || q.checkinBy) && !q.from);
-  if (ci && typeof checkinRow === "function") {
-    summary.append(checkinRow(ci, true, subs));
-  } else {
-    const rci = subs.find((q) => q.from && q.checkin);
-    if (rci && typeof checkinRow === "function") summary.append(checkinRow(rci, false, subs));
-  }
+  const ciRow = allowanceCheckinSummaryRow(subs);
+  if (ciRow) summary.append(ciRow);
   const actions = el("div", "allowance-actions");
   const detailsBtn = el("button", "text allowance-details", t(open ? "Hide account details" : "Show account details ({n})", { n: subs.length }));
   detailsBtn.type = "button";
@@ -719,8 +796,26 @@ function checkinDiagnostic(q, row, msg) {
   return " · " + t("Device runtime is unavailable");
 }
 
-// The quota view and direction controls belong to the Usage page.
+// The quota unit, view and direction controls belong to the Usage page.
 function renderAllowanceControls(cards) {
+  const units = $("#quotaUnit");
+  if (units) {
+    units.hidden = !cards?.length;
+    if (!units.hidden) {
+      const cur = allowanceUnitPref();
+      units.replaceChildren(...[["credits", "Credits"], ["tokens", "Tokens"], ["usd", "USD"]].map(([id, name]) => {
+        const b = el("button", "opt" + (id === cur ? " on" : ""), t(name));
+        b.type = "button";
+        b.setAttribute("aria-pressed", String(id === cur));
+        b.onclick = () => {
+          setAllowanceUnit(id);
+          $("#quotaUnit .on")?.focus(NO_SCROLL);
+        };
+        return b;
+      }));
+      slide(units, "quotaUnit");
+    }
+  }
   const pick = $("#quotaMode");
   pick.hidden = !quotas?.some((q) => !q.error && q.windows?.length);
   if (!pick.hidden) {
@@ -821,7 +916,7 @@ function renderAllowanceComparison() {
     if (!byProvider.has(q.provider)) byProvider.set(q.provider, { name: quotaName(q), cards: [] });
     byProvider.get(q.provider).cards.push(q);
   }
-  const unit = kept("allowanceUnit", "credits"), reference = allowanceReference();
+  const unit = allowanceUnitPref(), reference = allowanceReference();
   const title = el("h3", "", t("Normalized allowance comparison"));
   const units = el("div", "allowance-units");
   for (const [id, label] of [["credits", "Credits"], ["tokens", "Tokens"], ["usd", "USD"]]) {
@@ -829,8 +924,7 @@ function renderAllowanceComparison() {
     button.type = "button";
     button.setAttribute("aria-pressed", String(unit === id));
     button.onclick = () => {
-      keep("allowanceUnit", id);
-      renderQuotas();
+      setAllowanceUnit(id);
       $("#quotaComparison .allowance-units")?.children[["credits", "tokens", "usd"].indexOf(id)]?.focus();
     };
     units.append(button);

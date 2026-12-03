@@ -1936,7 +1936,7 @@ function renderQuotaOff() {
 // how far a press has got
 function renderCheckinAll() {
   const b = $("#usageCheckinAll");
-  b.hidden = ![...(quotas || []), ...offCards].some((q) => q.checkins && !q.from);
+  b.hidden = ![...(quotas || []), ...offCards].some((q) => (q.checkins || q.checkinBy || q.checkinKey) && !q.from);
   b.textContent = ciAllAt || t("Check in all");
   b.disabled = !!ciAllAt;
   b.classList.toggle("busy", !!ciAllAt);

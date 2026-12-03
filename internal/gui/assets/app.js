@@ -17903,8 +17903,12 @@ function checkinRow(q, first, subs) {
     }
   };
   row.append(auto);
-  const due = subs.filter((x) => (x.checkinBy || "") === by && checkinDue(x, today));
-  if (due.length) {
+  const due = subs.filter((x) => (x.checkinBy || "") === by && !x.from &&
+    checkinDue({ ...x, checkins: !!(x.checkins || x.checkinBy || x.checkinKey), checkinOff: false }, today));
+  const undone = subs.filter((x) => (x.checkinBy || "") === by && !x.from &&
+    (x.checkins || x.checkinBy || x.checkinKey) &&
+    !(x.checkin?.day === today && (x.checkin.outcome === "claimed" || x.checkin.outcome === "done") && !x.checkin.again));
+  if (due.length || undone.length) {
     const now = el("button", "text ci-now", t("Check in now"));
     now.type = "button";
     now.title = t("Check in now for the accounts not checked in today");
