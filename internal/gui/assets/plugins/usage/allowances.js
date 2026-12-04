@@ -132,8 +132,8 @@ function allowanceWallets(cards, now) {
 
 function allowanceDuration(w) {
   if (w.period > 0) return w.period;
-  if (/^(5\s*(h|hours?)|five hours)$/i.test(w.name)) return 18000;
-  if (/^(7\s*(d|days?)|weekly|week)$/i.test(w.name)) return 604800;
+  if (/(?:^|·\s*)(5\s*(h|hours?)|five hours)$/i.test(w.name)) return 18000;
+  if (/(?:^|·\s*)(7\s*(d|days?)|weekly|week)$/i.test(w.name)) return 604800;
   return 0;
 }
 
