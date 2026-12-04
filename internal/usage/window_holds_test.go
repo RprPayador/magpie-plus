@@ -766,3 +766,52 @@ func TestWindowHoldsPricesLocalAgyWithoutCountingTheGatewayTwice(t *testing.T) {
 		t.Fatalf("native coverage should not be attributed when two local accounts are present: %+v", w)
 	}
 }
+
+func TestWindowHoldsAntigravityFractionalFloor(t *testing.T) {
+	now := time.Date(2026, 12, 4, 3, 0, 0, 0, time.UTC)
+	reset := now.Add(6 * 24 * time.Hour)
+	priceOf := func(Record) *catalog.Price { return &catalog.Price{Input: 1} }
+	makeCalls := func(prov, user, model string, n int) []Record {
+		recs := make([]Record, 0, n)
+		for i := range n {
+			recs = append(recs, Record{
+				Time: now.Add(-time.Duration(i+1) * time.Minute), Provider: prov, ProviderAccount: user,
+				Model: model, Input: 1_000_000, Status: 200,
+			})
+		}
+		return recs
+	}
+	run := func(q provider.SubscriptionQuota, recs []Record) provider.QuotaWindow {
+		got := windowHolds([]provider.SubscriptionQuota{q}, now, now.Add(-30*24*time.Hour), priceOf, provider.Renames{}, nil, nil, func(fn func(Record)) {
+			for _, r := range recs {
+				fn(r)
+			}
+		})
+		return got[0].Windows[len(got[0].Windows)-1]
+	}
+	agy := func(used float64) provider.SubscriptionQuota {
+		return provider.SubscriptionQuota{Provider: "antigravity", User: "ultra@example.com", ReadAt: &now, Windows: []provider.QuotaWindow{
+			{Name: "Gemini 4 Neon (High)", Model: "gemini-4-neon", Family: "Gemini", Pool: "Gemini", Used: 10},
+			{Name: "7 days", Pool: "Gemini", Span: 7 * 24 * time.Hour, Aside: true, Used: used, ResetsAt: &reset},
+		}}
+	}
+	// 2.5% with >= 10 calls ($10 routed) scales cleanly to $400 weekly capacity.
+	if w := run(agy(2.5), makeCalls("antigravity", "ultra@example.com", "gemini-4-neon", 10)); w.Holds == nil || !w.Holds.Priced || !near(w.Holds.Cost, 400) {
+		t.Fatalf("antigravity 2.5%% with 10 calls: %+v why %q, want $400", w.Holds, w.HoldsWhy)
+	}
+	// 2.5% with fewer than 10 calls remains HoldsLow.
+	if w := run(agy(2.5), makeCalls("antigravity", "ultra@example.com", "gemini-4-neon", 5)); w.Holds != nil || w.HoldsWhy != provider.HoldsLow {
+		t.Fatalf("antigravity 2.5%% with 5 calls: %+v why %q, want HoldsLow", w.Holds, w.HoldsWhy)
+	}
+	// Below 1% remains HoldsLow even with many calls.
+	if w := run(agy(0.8), makeCalls("antigravity", "ultra@example.com", "gemini-4-neon", 20)); w.Holds != nil || w.HoldsWhy != provider.HoldsLow {
+		t.Fatalf("antigravity 0.8%% with 20 calls: %+v why %q, want HoldsLow", w.Holds, w.HoldsWhy)
+	}
+	// Integer-rounded meters like Codex still require the 5% floor.
+	codex := provider.SubscriptionQuota{Provider: "codex", User: "u@example.com", ReadAt: &now, Windows: []provider.QuotaWindow{
+		{Name: "7 days", Span: 7 * 24 * time.Hour, Used: 2.5, ResetsAt: &reset},
+	}}
+	if w := run(codex, makeCalls("codex", "u@example.com", "gpt-6", 20)); w.Holds != nil || w.HoldsWhy != provider.HoldsLow {
+		t.Fatalf("codex 2.5%% with 20 calls: %+v why %q, want HoldsLow", w.Holds, w.HoldsWhy)
+	}
+}

@@ -83,6 +83,22 @@ func agyWindowProvider(id string) bool {
 	return id == "antigravity" || id == "agy-cli" || id == "agy-cli-plugin"
 }
 
+// Antigravity pool meters report exact floating-point remainingFraction rather
+// than rounded integer percentages, so high-capacity plans (e.g. Ultra) have
+// reliable precision well below the 5% integer-rounding floor once enough real
+// calls have been observed.
+const (
+	agyFractionalHoldsFloor = 1.0
+	agyLowUsedMinCalls      = 10
+)
+
+func windowHoldsFloor(q provider.SubscriptionQuota, pool bool) float64 {
+	if agyWindowProvider(q.Provider) && pool {
+		return agyFractionalHoldsFloor
+	}
+	return provider.HoldsFloor
+}
+
 // Native AGY transcripts do not identify an account. Attribute them only
 // when there is one local AGY identity and a pool whose window we can value.
 func localAgyCalls(qs []provider.SubscriptionQuota, now time.Time) (provider.SubscriptionQuota, time.Time, []sessions.Call) {
@@ -214,7 +230,7 @@ func holdsBounds(q provider.SubscriptionQuota, w provider.QuotaWindow, at time.T
 	if w.Unlimited || w.Aside && !pool || w.Family != "" || w.Pool != "" && !pool || w.Balance != nil || math.IsNaN(w.Used) {
 		return time.Time{}, time.Time{}, "-"
 	}
-	if w.Used < provider.HoldsFloor {
+	if w.Used < windowHoldsFloor(q, pool) {
 		return time.Time{}, time.Time{}, provider.HoldsLow
 	}
 	start, end, ok := w.Bounds(at)
@@ -459,9 +475,12 @@ func windowHoldsWithCoverage(qs []provider.SubscriptionQuota, now time.Time, fir
 	}
 	for s := range want {
 		h := sums[s]
+		w := qs[s.q].Windows[s.w]
 		switch {
 		case h == nil || h.Routed.Tokens <= 0:
 			why[s] = provider.HoldsNoneRouted
+		case w.Used < provider.HoldsFloor && h.Routed.Calls < agyLowUsedMinCalls:
+			why[s] = provider.HoldsLow
 		case slices.ContainsFunc(inRun[s], func(k runKey) bool { return paidOtherwise[k] }):
 			why[s] = provider.HoldsCredits
 		}
