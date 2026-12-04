@@ -1522,6 +1522,13 @@ func (g googleAccount) pools(ctx context.Context, ws []QuotaWindow) []QuotaWindo
 					ws[i].Pool = gr.pool
 				} else if j := slices.IndexFunc(gr.all, func(k int) bool { return k != gr.five && sameReading(ws[i], out[k]) }); j >= 0 {
 					ws[i].Pool, ws[i].Span = gr.pool, out[gr.all[j]].Span
+				} else if untrackedFiveHour(ws[i]) {
+					// fetchAvailableModels returns remainingFraction=1 with a rolling ~5h
+					// reset for models whose usage is only tracked on the group's summary
+					// buckets (e.g. Claude Opus/Sonnet 5.5 under "Claude & GPT"). Keep
+					// them in the family pool instead of spawning fake 100%-left pools
+					// and leaving the real pool with no members for window-hold reckoning.
+					ws[i].Pool = gr.pool
 				} else if name := modelPool(ws[i]); name != "" {
 					ws[i].Pool = name
 					// its reading's span as its reset tells: Argon's,
@@ -1557,6 +1564,15 @@ func sameReading(m, p QuotaWindow) bool {
 	}
 	d := m.ResetsAt.Sub(*p.ResetsAt)
 	return d < time.Minute && d > -time.Minute
+}
+
+// untrackedFiveHour reports a per-model reading at 0% used with an unstarted
+// ~5-hour rolling clock (not a multi-day weekly-only model like Gemini 4 Argon).
+func untrackedFiveHour(w QuotaWindow) bool {
+	if w.Used > 0.5 {
+		return false
+	}
+	return w.ResetsAt == nil || time.Until(*w.ResetsAt) <= modelSpan+5*time.Minute
 }
 
 // modelPool is the name of a pool of one model's own: its name as Google

@@ -1050,3 +1050,56 @@ func TestAntigravityQuotaModelsReadAsGroupWeek(t *testing.T) {
 		t.Errorf("allowance has %d limits, want the 7 models'", len(a))
 	}
 }
+
+// Google's fetchAvailableModels reports remainingFraction=1 with a rolling 5h
+// reset for Claude Opus/Sonnet 5.5 even while retrieveUserQuotaSummary tracks
+// real consumption on "Claude & GPT". Those models must fold into "Claude & GPT"
+// so no bogus 100%-left per-model bars appear and PoolMembers retains them for
+// window-hold valuation.
+func TestAntigravityQuotaUntrackedClaudeModelsFoldIntoGroup(t *testing.T) {
+	t.Cleanup(AntigravityBuiltinForTest())
+	at := func(d time.Duration) string { return time.Now().Add(d).UTC().Format(time.RFC3339) }
+	fiveUsed, fiveRolling, week := at(2*time.Hour), at(5*time.Hour), at(6*24*time.Hour)
+	f := &fakeGoogle{
+		load:    `{"allowedTiers":[{"id":"free-tier","name":"Antigravity","isDefault":true}]}`,
+		onboard: `{"done":true,"response":{"cloudaicompanionProject":"ag-proj"}}`,
+		models: `{"models":{
+			"claude-opus-5-5-high":{"displayName":"Claude Opus 5.5 (High)","quotaInfo":{"remainingFraction":1,"resetTime":"` + fiveRolling + `"}},
+			"claude-sonnet-5-5-medium":{"displayName":"Claude Sonnet 5.5 (Medium)","quotaInfo":{"remainingFraction":1,"resetTime":"` + fiveRolling + `"}},
+			"gemini-4-neon-high":{"displayName":"Gemini 4 Neon (High)","quotaInfo":{"remainingFraction":0.92,"resetTime":"` + fiveUsed + `"}}}}`,
+		summary: `{"groups":[
+			{"displayName":"Gemini Models","description":"Models within this group: Gemini Flash, Gemini Pro","buckets":[
+				{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.86,"resetTime":"` + week + `"},
+				{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.92,"resetTime":"` + fiveUsed + `"}]},
+			{"displayName":"Claude and GPT models","description":"Models within this group: Claude Opus, Claude Sonnet, GPT-OSS","buckets":[
+				{"bucketId":"3p-weekly","window":"weekly","remainingFraction":0.78,"resetTime":"` + week + `"},
+				{"bucketId":"3p-5h","window":"5h","remainingFraction":0.56,"resetTime":"` + fiveUsed + `"}]}]}`,
+	}
+	googleSandbox(t, f)
+	auth := googleAuth{AccessToken: "tok", RefreshToken: "rt-ag", Expiry: time.Now().Add(time.Hour).UnixMilli()}
+	if err := addGoogleLogin("antigravity", "ag@example.com", "", auth); err != nil {
+		t.Fatal(err)
+	}
+	q := googleLogins("antigravity")[0].acct.quota(context.Background(), "")
+	var names []string
+	for _, w := range PooledWindows(q.Windows) {
+		names = append(names, w.Name)
+	}
+	if got, want := strings.Join(names, ","), "Gemini · 7 days,Gemini · 5 hours,Claude & GPT · 7 days,Claude & GPT · 5 hours"; got != want {
+		t.Fatalf("pooled = %q, want %q", got, want)
+	}
+	var claudePool QuotaWindow
+	for _, w := range q.Windows {
+		if w.Pool == "Claude & GPT" && w.Model == "" && w.Name == "7 days" {
+			claudePool = w
+			break
+		}
+	}
+	members := PoolMembers(q.Windows, claudePool)
+	if len(members) != 2 {
+		t.Fatalf("Claude & GPT PoolMembers = %d (%+v), want 2", len(members), members)
+	}
+	if !claudePool.CountsIn(q.Windows, "claude-opus-5-5-high") || !claudePool.CountsIn(q.Windows, "claude-sonnet-5-5-medium") {
+		t.Fatalf("Claude & GPT pool does not count Claude 5.5 calls: %+v", members)
+	}
+}
