@@ -370,6 +370,7 @@ const pngIcons = new Set(["aigocode", "crush", "zcode", "alma", "hanako", "cindy
 
 // lazy: a picture in a long list (Plugins' rows) is asked for near the
 // screen: each SVG an <img> draws is a ~0.6 MB webview document, kept (#909)
+pngIcons.add("qwenwork");
 function icon(name, lazy) {
   const kept = keptIcons?.get(name || "")?.shift();
   if (kept) { kept.removeAttribute("title"); return kept; }
@@ -3313,9 +3314,6 @@ let agentModels = null;
 // supersedes it — each fetch that came back drew a box of its own, and the
 // one agentModels no longer held stayed on the screen, nothing closing it
 let agentModelsLoading = null;
-// the model lists' trees opened at a click, by model key, kept from one
-// opening to the next
-let amOpenKeys = null;
 function closeAgentModels() {
   agentModelsLoading?.drop();
   const m = agentModels;
@@ -3661,6 +3659,7 @@ async function openAgentModels(a, anchor, ev) {
     list.scrollTop = top;
     unorder.disabled = !ordered;
   };
+  const openRoutes = new Map();
   const draw = () => {
     if (ordering) return drawOrder();
     const top = list.scrollTop;
@@ -3674,13 +3673,16 @@ async function openAgentModels(a, anchor, ev) {
     // query shows matches directly.
     const shownRows = (g) => g.models.filter((m) => (!onlyShown || !m.hidden || kept.has(m.id)) &&
       (!words || [m.name, m.id, g.name].some((s) => s.toLowerCase().includes(words))));
-    const keyCount = new Map();
-    if (!words) for (const g of groups) for (const m of shownRows(g)) if (m.modelKey) keyCount.set(m.modelKey, (keyCount.get(m.modelKey) || 0) + 1);
-    const foldedKeys = new Set([...keyCount].filter(([, n]) => n > 1).map(([k]) => k));
+    const routesByModel = new Map();
+    if (!words) for (const g of groups) {
+      if (pick && g.name !== pick) continue;
+      for (const m of shownRows(g)) {
+        if (!m.modelKey) continue;
+        if (!routesByModel.has(m.modelKey)) routesByModel.set(m.modelKey, []);
+        routesByModel.get(m.modelKey).push(m);
+      }
+    }
     const drawn = new Set();
-    // the trees opened at a click, by model, for the list's life; one
-    // holding the model in use is open, so that row is kept
-    amOpenKeys ||= new Set();
     for (const g of groups) {
       if (pick && !words && g.name !== pick) continue;
       const rows = shownRows(g);
@@ -3714,43 +3716,28 @@ async function openAgentModels(a, anchor, ev) {
       sec.append(gh);
       if (!folded) {
         const body = el("div", "am-rows");
-        // the same model on more than one route (a routing group and a
-        // provider's own, or two providers') folds under one row named for
-        // the model, its maker's icon at it, as the Agents page's picker
-        // does; a click opens the routes, each ticked on its own
         for (const m of rows) {
-          if (!foldedKeys.has(m.modelKey)) { body.append(modelRow(m, g.name === ROUTING_GROUPS, false)); continue; }
+          const routes = routesByModel.get(m.modelKey);
+          if (!routes) { body.append(modelRow(m, g.name === ROUTING_GROUPS, false)); continue; }
           if (drawn.has(m.modelKey)) continue;
           drawn.add(m.modelKey);
-          const routes = groups.flatMap((x) => shownRows(x)).filter((x) => x.modelKey === m.modelKey);
-          const name = routes.map((x) => x.name).sort((a, b) => a.length - b.length)[0];
-          const free = routes.filter((x) => !x.inUse);
-          const on = routes.filter((x) => !x.hidden).length;
-          const full = free.length && free.every((x) => !x.hidden);
-          const open = !!words || amOpenKeys.has(m.modelKey) || routes.some((x) => x.inUse);
-          const tr = el("button", "am-mr am-tree" + (open ? " open" : "") + (on ? "" : " off"));
+          const name = m.name.split(" · ")[0];
+          const open = openRoutes.get(m.modelKey) ?? routes.some((x) => x.inUse);
+          const tr = el("button", "am-mr am-tree" + (open ? " open" : "") + (routes.some((x) => !x.hidden) ? "" : " off"));
           tr.type = "button";
           tr.setAttribute("role", "button");
           tr.setAttribute("aria-expanded", String(open));
-          tr.title = open ? t("Fold the routes away") : t("The same model on {n} routes: click to choose one", { n: routes.length });
-          const tl = icon(m.maker || "generic");
+          const tl = icon(m.maker || m.logo || "generic");
           tl.classList.add("lg");
           const tw = el("span", "tw");
           tw.append(svg(CHEV, 10, 1.7));
-          const ck = el("span", "ck");
-          if (full) ck.append(svg("m3.5 8.5 3 3 6-7", 12, 1.9));
-          else if (on) ck.append(svg("M4 8h8", 12, 1.9));
-          tr.append(tw, tl, el("span", "n", name), el("span", "x", t("{n} routes", { n: routes.length })), ck);
-          tr.onclick = (ev) => {
-            // a click on the tick shows or hides every route; one on the
-            // row opens or folds them
-            const tick = ev.target.closest(".ck");
-            if (tick && free.length) {
-              for (const x of free) { x.hidden = full; if (full) kept.add(x.id); }
-              save();
-            } else amOpenKeys.has(m.modelKey) ? amOpenKeys.delete(m.modelKey) : amOpenKeys.add(m.modelKey);
+          tr.append(tw, tl, el("span", "n", name));
+          tr.onclick = () => {
+            openRoutes.set(m.modelKey, !open);
             draw();
+            list.querySelector(`.am-tree[data-model-key="${CSS.escape(m.modelKey)}"]`)?.focus(NO_SCROLL);
           };
+          tr.dataset.modelKey = m.modelKey;
           body.append(tr);
           if (open) for (const x of routes) body.append(modelRow(x, x.group === ROUTING_GROUPS, true));
           continue;
@@ -3766,17 +3753,13 @@ async function openAgentModels(a, anchor, ev) {
     reset.disabled = !models.some((m) => m.hidden);
     hideAll.disabled = !models.some((m) => !m.hidden && !m.inUse);
   };
-  // modelRow is one model's row, ticked to show it in the agent's list or
-  // unticked to take it out; in a tree, its route (the group's name) is
-  // said beside the name, as the picker's tree does
   const modelRow = (m, isRoute, inTree) => {
     const r = el("button", "am-mr" + (m.hidden ? " off" : "") + (m.inUse ? " lock" : "") + (inTree ? " tree-route" : ""));
     r.type = "button";
     r.setAttribute("role", "menuitemcheckbox");
     r.setAttribute("aria-checked", String(!m.hidden));
     r.title = m.inUse ? t("{agent} is set to it, so it stays", { agent: a.name }) : m.id;
-    const n = el("span", "n", m.name);
-    if (inTree) n.append(el("span", "am-via", isRoute ? t(ROUTING_GROUPS) : m.group));
+    const n = el("span", "n", inTree ? m.id : m.name);
     if (m.inUse) n.append(el("span", "am-tag", t("Current")));
     const ck = el("span", "ck");
     if (!m.hidden) ck.append(svg("m3.5 8.5 3 3 6-7", 12, 1.9));
@@ -3784,14 +3767,15 @@ async function openAgentModels(a, anchor, ev) {
     // else, a lone one in a disc like them; a model: its maker's
     // logo, or an empty slot, so the names line up
     let lg;
-    if (isRoute && m.icons?.length > 1) lg = stackIcon(m.icons);
+    if (inTree) lg = icon(m.routeIcon || m.icon || "generic");
+    else if (isRoute && m.icons?.length > 1) lg = stackIcon(m.icons);
     else if (isRoute && m.icons?.length) {
       const d = el("span", "disc");
       d.append(icon(m.icons[0] || "generic"));
       lg = el("span", "ic-stack");
       lg.append(d);
     } else lg = m.logo && !isRoute ? icon(m.logo) : el("span", "ic");
-    if (isRoute && !m.icons?.length) lg.append(svg(FAN, 14, 1.5));
+    if (!inTree && isRoute && !m.icons?.length) lg.append(svg(FAN, 14, 1.5));
     lg.classList.add("lg");
     r.append(lg, n, el("span", "x", ctxShort(m.context)), ck);
     if (m.inUse) r.setAttribute("aria-disabled", "true");
@@ -18665,7 +18649,45 @@ function balanceRow(sub, why, when = true) {
   const parts = balanceShown(sub);
   const b = el("div", "quota-balance" + (parts?.length ? " parts" : ""));
   b.title = t(why);
-  if (!parts?.length) b.append(el("span", "", t("Balance")), el("b", "", sub.balance));
+  if (!parts?.length) {
+    const wallet = sub.provider?.split("/").at(-1) === "qwenwork" && /^(\S+ credits)(?: \(([^()]+)\))?$/.exec(sub.balance);
+    b.append(el("span", "", t("Balance")), el("b", "", wallet ? wallet[1] : sub.balance));
+    if (wallet && (wallet[2] || wallet[1] === "0 credits")) {
+      const detail = el("div", "quota-balance-detail", wallet[2] || "");
+      const parts = (wallet[2]?.split(" · ") || []).map((text) => /^(daily|monthly|long-term) (\d[\d,]*(?:\.\d+)?)$/.exec(text));
+      if (parts.every(Boolean)) {
+        const amounts = new Map(parts.map((part) => [part[1], Number(part[2].replaceAll(",", ""))]));
+        const pools = [["daily", t("Daily refresh credits")], ["monthly", t("Monthly subscription credits")], ["long-term", t("Other credits")]];
+        const total = [...amounts.values()].reduce((sum, amount) => sum + amount, 0);
+        if (Number.isFinite(total)) {
+          const label = t("Balance breakdown");
+          const format = new Intl.NumberFormat(intlLang(), { maximumFractionDigits: 2 });
+          const amountsText = [];
+          detail.replaceChildren();
+          const bar = el("div", "quota-track quota-wallet-bar");
+          bar.setAttribute("role", "img");
+          for (const [pool, name] of pools) {
+            const amount = amounts.get(pool) ?? 0;
+            const value = format.format(amount);
+            const line = el("div", "quota-wallet-item " + pool);
+            line.append(el("span", "", name), el("span", "", value));
+            detail.append(line);
+            amountsText.push(`${name} ${value}`);
+            if (amount > 0) {
+              const segment = el("span", pool);
+              segment.style.width = `${100 * amount / total}%`;
+              segment.title = `${name} ${value}`;
+              bar.append(segment);
+            }
+          }
+          bar.setAttribute("aria-label", `${label} · ${amountsText.join(" · ")}`);
+          detail.prepend(el("span", "quota-wallet-label", label));
+          if (total > 0) detail.children[0].after(bar);
+        }
+      }
+      b.append(detail);
+    }
+  }
   for (const [i, p] of (parts || []).entries()) {
     const row = el("div", "bal-part" + (i ? "" : " lead") + (p.soon ? " soon" : ""));
     row.append(el("span", "", p.label || (i ? "" : t("Balance"))), el("b", "", balanceText(p)));

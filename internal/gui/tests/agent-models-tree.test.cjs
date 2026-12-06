@@ -4,8 +4,7 @@
 // Magpie three times (its routing group, WorkBuddy AI, Qoder CN). Routes of
 // one model (model.modelKey) now fold under one row named for the model
 // with its maker's icon; a click opens the routes, each ticked on its own,
-// and the tree's tick shows or hides every route at once. A model on one
-// route alone stays a plain row. No backend: the API is faked here.
+// including models on a single route. The API is faked here.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -17,7 +16,7 @@ const ROUTING = "Routing groups";
 const list = [
   { id: "remote-magpie/auto/glm-5.4", name: "GLM-5.4", group: "Remote Magpie", icons: ["zai"], context: 1e6, modelKey: "glm-5-4", maker: "zai", group2: ROUTING },
   { id: "remote-magpie/auto/hy4", name: "Hy4", group: "Remote Magpie", icons: ["hunyuan-color"], context: 960e3, modelKey: "hy4", maker: "hunyuan-color", group2: ROUTING },
-  { id: "remote-magpie/auto/glm-5.3-flash", name: "GLM-5.3-Flash", group: "Remote Magpie", icons: ["zai"], context: 1e6, modelKey: "glm-5-3-flash", maker: "zai", group2: ROUTING },
+  { id: "remote-magpie/auto/glm-5.3-flash", name: "GLM-5.3-Flash · routing group", group: ROUTING, routeIcon: "magpie", context: 1e6, modelKey: "glm-5-3-flash", maker: "zai" },
   { id: "remote-magpie/workbuddy-ai/glm-5.3-flash", name: "GLM-5.3-Flash", group: "Remote Magpie", icon: "workbuddy-color", logo: "zai", context: 1e6, modelKey: "glm-5-3-flash", maker: "zai" },
   { id: "remote-magpie/qoder-cn/gfmodel", name: "GLM-5.3-Flash", group: "Remote Magpie", icon: "qoder", logo: "zai", context: 1e6, modelKey: "glm-5-3-flash", maker: "zai" },
   { id: "remote-magpie/trae-cn/glm-5.3-flash", name: "GLM-5.3-Flash", group: "Remote Magpie", icon: "trae", logo: "zai", context: 1e6, modelKey: "glm-5-3-flash", maker: "zai" },
@@ -67,8 +66,7 @@ const serve = async (route) => {
 // ticks, in order
 const drawn = (page) => page.locator(".am-pop:not(.leaving) .am-list .am-mr").evaluateAll((rs) => rs.map((r) => ({
   tree: r.classList.contains("am-tree"), open: r.classList.contains("open"), route: r.classList.contains("tree-route"),
-  n: r.querySelector(".n")?.textContent || "", via: r.querySelector(".am-via")?.textContent || "",
-  off: r.classList.contains("off"), routes: r.querySelector(".x")?.textContent || "",
+  n: r.querySelector(".n")?.textContent || "", icon: r.querySelector("[data-icon]")?.dataset.icon,
 })));
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
@@ -86,40 +84,31 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const pop = page.locator(".am-pop:not(.leaving)");
     await pop.waitFor();
 
-    await t.test("GLM-5.3-Flash is one closed tree; the others stay plain rows", async () => {
+    await t.test("each model has one closed tree, even with a single route", async () => {
       const rows = await drawn(page);
       const tree = rows.filter((r) => r.tree);
-      assert.equal(tree.length, 1, "one tree");
-      assert.equal(tree[0].n, "GLM-5.3-Flash");
-      assert.equal(tree[0].routes, "4 routes");
-      assert.equal(tree[0].open, false);
+      assert.deepEqual(tree.map((r) => r.n), ["GLM-5.4", "Hy4", "GLM-5.3-Flash", "HungerG"]);
+      assert.ok(tree.every((r) => !r.open));
       assert.equal(rows.filter((r) => r.route).length, 0, "no route shown while folded");
-      for (const name of ["GLM-5.4", "Hy4", "HungerG"]) assert.ok(rows.some((r) => !r.tree && r.n.startsWith(name)), name);
+      await pop.locator('.am-tree[data-model-key="hy4"]').click();
+      assert.deepEqual((await drawn(page)).filter((r) => r.route).map((r) => r.n), ["remote-magpie/auto/hy4"]);
+      await pop.locator('.am-tree[data-model-key="hy4"]').click();
     });
 
-    await t.test("a click on the tree opens its four routes across the groups; the tick shows or hides them all", async () => {
-      const tree = pop.locator(".am-tree");
+    await t.test("the tree opens routes from different providers and saves a single route's visibility", async () => {
+      const tree = pop.locator('.am-tree[data-model-key="glm-5-3-flash"]');
       await tree.click();
-      let rows = await drawn(page);
-      const routes = rows.filter((r) => r.route);
-      assert.equal(routes.length, 4);
-      assert.ok(routes.every((r) => r.n.startsWith("GLM-5.3-Flash")));
-      assert.ok(routes.some((r) => r.via === ROUTING), "the routing group's route named");
-      assert.ok(routes.some((r) => r.via === "Remote Magpie"), "the provider's route named");
-      assert.equal(rows.find((r) => r.tree).open, true);
-      // the tick: every route off in one click, and on again
-      await tree.locator(".ck").dispatchEvent("click");
-      rows = await drawn(page);
-      assert.ok(rows.filter((r) => r.route).every((r) => r.off), "all off");
-      assert.equal(list.filter((m) => m.hidden).length, 4);
-      await tree.locator(".ck").dispatchEvent("click");
-      await page.waitForTimeout(100);
-      assert.equal(list.filter((m) => m.hidden).length, 0, "all on again: " + JSON.stringify(await drawn(page)));
-      // one route on its own
-      await pop.locator(".am-mr.tree-route").nth(1).click();
-      assert.equal(list.filter((m) => m.hidden).length, 1);
-      await pop.locator(".am-mr.tree-route").nth(1).click();
-      // a click on the name folds them away
+      const routes = (await drawn(page)).filter((r) => r.route);
+      assert.deepEqual(routes.map((r) => r.n), list.filter((m) => m.modelKey === "glm-5-3-flash").map((m) => m.id));
+      assert.deepEqual(routes.map((r) => r.icon), ["magpie", "workbuddy-color", "qoder", "trae"]);
+      const supplierId = "remote-magpie/qoder-cn/gfmodel";
+      const saved = page.waitForResponse((res) => res.url().includes("/api/agent-models/") && res.request().method() === "POST");
+      const supplier = pop.getByRole("menuitemcheckbox", { name: new RegExp(supplierId) });
+      await supplier.click();
+      assert.deepEqual((await (await saved).json()).models.filter((m) => m.hidden).map((m) => m.id), [supplierId]);
+      const restored = page.waitForResponse((res) => res.url().includes("/api/agent-models/") && res.request().method() === "POST");
+      await supplier.click();
+      assert.ok((await (await restored).json()).models.every((m) => !m.hidden));
       await tree.locator(".n").click();
       assert.equal((await drawn(page)).filter((r) => r.route).length, 0);
     });

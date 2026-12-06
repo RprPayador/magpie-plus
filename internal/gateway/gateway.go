@@ -1902,6 +1902,10 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			// for Claude Code's Gateway Model Discovery: an id it keeps
 			// (claude_discovery.go)
 			discovers, who := !magpie && claudeCodeDiscovers(r), access.Caller(r.Context())
+			var modelSameAs map[string]string
+			if magpie {
+				modelSameAs = settings.Shared().ModelSameAs
+			}
 			for i, e := range rows {
 				m := modelObject(e)
 				toolsTold(m, e)
@@ -1928,6 +1932,13 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 					// (provider.UpstreamNames, lcc580 on X)
 					m["magpie_by"] = e.ServedBy()
 					m["magpie_provider_icon"] = e.RouteIcon()
+					if e.Group == "" {
+						name := cmp.Or(e.Plain, e.Default, e.Name)
+						key := provider.ModelGroupKey(*e.Provider, e.Model, name, modelSameAs[e.Provider.ID+"/"+e.Model], e.UpstreamModelKey)
+						if key != "" {
+							m["magpie_model_key"] = key
+						}
+					}
 				}
 				if ts := tiers[e.ID]; len(ts) > 0 {
 					m["service_tiers"] = ts

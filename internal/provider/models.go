@@ -3435,15 +3435,16 @@ type Entry struct {
 	Plain string `json:"-"`
 	// By is the provider a remote magpie's list names as serving the
 	// model there, the first in a chain of magpies (catalog.Model's)
-	By         string    `json:"-"`
-	ByIcon     string    `json:"-"`
-	Efforts    []string  `json:"efforts,omitempty"`
-	Provider   *Provider `json:"-"`                // a group's: its first member's; shared, read only
-	Group      string    `json:"group,omitempty"`  // set on a routing group (group.go)
-	Named      bool      `json:"-"`                // a routing group the user made or changed: its name is theirs (Labels)
-	Icons      []string  `json:"-"`                // a group's: its providers' icons, one per provider
-	Images     bool      `json:"images,omitempty"` // takes images as input (a group's: a member does)
-	ImageInput *bool     `json:"-"`                // explicit answer, nil when unknown
+	By               string    `json:"-"`
+	ByIcon           string    `json:"-"`
+	UpstreamModelKey string    `json:"-"`
+	Efforts          []string  `json:"efforts,omitempty"`
+	Provider         *Provider `json:"-"`                // a group's: its first member's; shared, read only
+	Group            string    `json:"group,omitempty"`  // set on a routing group (group.go)
+	Named            bool      `json:"-"`                // a routing group the user made or changed: its name is theirs (Labels)
+	Icons            []string  `json:"-"`                // a group's: its providers' icons, one per provider
+	Images           bool      `json:"images,omitempty"` // takes images as input (a group's: a member does)
+	ImageInput       *bool     `json:"-"`                // explicit answer, nil when unknown
 	// Inputs and Outputs are what the model's source listed it takes and
 	// gives (catalog.Model's InputModalities, OutputModalities); see
 	// Modalities
@@ -3806,6 +3807,7 @@ func sharedEntry(p *Provider, m catalog.Model, s settings.Settings) Entry {
 	if p.IsRemoteMagpie() {
 		e.By = m.By
 		e.ByIcon = m.ByIcon
+		e.UpstreamModelKey = m.UpstreamModelKey
 	}
 	// a model that thinks still does with the levels the user kept or
 	// none at all; one its source says nothing of thinks as most of the

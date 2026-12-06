@@ -68,8 +68,9 @@ type agentModelJSON struct {
 	Kept bool `json:"kept,omitempty"`
 	// ModelKey and Maker are the model's identity across providers (agent.
 	// PickerIdentity): routes of one model fold into one row of the list
-	ModelKey string `json:"modelKey,omitempty"`
-	Maker    string `json:"maker,omitempty"`
+	ModelKey  string `json:"modelKey,omitempty"`
+	Maker     string `json:"maker,omitempty"`
+	RouteIcon string `json:"routeIcon,omitempty"`
 }
 
 // takesCatalog reports whether an agent picks among magpie's catalog: some
@@ -227,6 +228,7 @@ func agentModelList(a *agent.Agent) []agentModelJSON {
 	id := a.ListsFor()
 	listed, kept := provider.ListedFor(id)
 	off := provider.ModelOff(id)
+	same := settings.Shared().ModelSameAs
 	vals := a.Values()
 	out := []agentModelJSON{}
 	// the ones its visibility keeps after the rest, off, so a provider
@@ -242,7 +244,8 @@ func agentModelList(a *agent.Agent) []agentModelJSON {
 			m.Name = e.Model
 		}
 		m.Logo = agent.ModelIcon(e.Model)
-		m.ModelKey, m.Maker = agent.PickerIdentity(e, settings.Shared().ModelSameAs)
+		m.ModelKey, m.Maker = agent.PickerIdentity(e, same)
+		m.RouteIcon = e.RouteIcon()
 		if e.Group != "" {
 			// a group shows its providers' icons, as it does everywhere else
 			m.Group, m.Icons, m.Logo = agent.RoutingGroups, e.Icons, ""

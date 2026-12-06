@@ -203,6 +203,66 @@ const heldWords = {
   de: { held: "3 davon können ihren Rest erst nach dem Neustart eines aufgebrauchten längeren Fensters nutzen: als leer gezählt" },
 };
 const pct = (s) => Number(/([\d.]+)%/.exec(s)?.[1]);
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  test(`${engine}: overview keeps long balances and aggregate credit bars aligned`, async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const balances = ["598.88 credits (monthly 598.88)", "913.21 credits (monthly 700 · long-term 213.21)"];
+    const cards = () => [
+      ...balances.map((balance, i) => ({
+        provider: "remote-magpie/qwenwork", name: "QwenWork · Remote magpie", kind: "subscription",
+        user: ["rpr", "雨点"][i], plan: "个人基础版", readAt: iso(now), windows: [], balance,
+      })),
+      ...["a", "b", "c"].map((user) => ({
+        provider: "qoder-cn", name: "Qoder CN", kind: "subscription", user, readAt: iso(now),
+        windows: [
+          { name: "Credits", amount: 500, limit: 500, unit: "credits", used: 100 },
+          { name: "Add-on credits", amount: 1584.7633, limit: 2019.3333, unit: "credits", used: 78.5 },
+          { name: "Total credits", amount: 2084.7633, limit: 2519.3333, unit: "credits", used: 82.8 },
+        ],
+      })),
+    ];
+    const { page, errors } = await open(browser, "zh", "dark", "window", "http://magpie.test/?view=usage", 960, 900, cards);
+    const card = '#subscriptionUsage > [data-key="remote-magpie/qwenwork"]';
+    const summary = '#subscriptionUsage > [data-key="qoder-cn"] .quota-all';
+    await page.locator(summary).waitFor();
+    await page.addStyleTag({ content: `${card}, #subscriptionUsage > [data-key="qoder-cn"] { width: 365px; box-sizing: border-box; }` });
+    await page.locator("#quotaMode .opt").nth(1).click();
+    await page.waitForFunction((selector) => document.querySelector(selector)?.textContent.includes("剩余"), summary);
+
+    const balanceRows = page.locator(card + " .quota-balance");
+    assert.deepEqual(await balanceRows.locator("b").allTextContents(), ["598.88 credits", "913.21 credits"]);
+    const bars = balanceRows.getByRole("img", { name: /余额构成/ });
+    const poolRows = await balanceRows.locator(".quota-wallet-item").evaluateAll((rows) =>
+      rows.map((row) => [...row.children].map((cell) => cell.textContent)));
+    assert.deepEqual(poolRows, [
+      ["每日刷新积分", "0"], ["每月订阅积分", "598.88"], ["其他积分", "0"],
+      ["每日刷新积分", "0"], ["每月订阅积分", "700"], ["其他积分", "213.21"],
+    ]);
+    const segments = await bars.evaluateAll((rows) => rows.map((row) =>
+      [...row.children].map((segment) => [segment.className, Math.round(parseFloat(segment.style.width))])));
+    assert.deepEqual(segments, [[["monthly", 100]], [["monthly", 77], ["long-term", 23]]]);
+    const balanceFits = await balanceRows.evaluateAll((rows) => rows.map((row) => {
+      const value = row.querySelector("b"), label = row.querySelector("span");
+      const a = label.getBoundingClientRect(), b = value.getBoundingClientRect(), box = row.getBoundingClientRect();
+      return a.top < b.top + (parseFloat(getComputedStyle(value).lineHeight) || 19)
+        && a.bottom > b.top && a.right <= b.left + 0.5 && b.right <= box.right + 0.5
+        && value.scrollWidth <= value.clientWidth + 1;
+    }));
+    const geometry = await page.locator(summary + " .quota-all-w").evaluateAll((items) => items.map((item) => [
+      item.getBoundingClientRect().top, item.querySelector(".quota-all-n").getBoundingClientRect().top,
+      item.querySelector(".quota-all-bar").getBoundingClientRect().top,
+    ]));
+    const [first, second] = geometry;
+    assert.ok(Math.abs(first[0] - second[0]) < 1, "the first two groups share a row");
+    assert.deepEqual({ balanceFits, valuesAlign: Math.abs(first[1] - second[1]) < 1,
+      barsAlign: Math.abs(first[2] - second[2]) < 1 },
+    { balanceFits: [true, true], valuesAlign: true, barsAlign: true });
+    assert.deepEqual(await fits(page, summary), []);
+    assert.deepEqual(errors, []);
+  });
+}
+
 const heldCards = () => [["a", 0, 100, true], ["b", 0, 100, true], ["c", 0, 100, true], ["d", 100, 78, false]].map(([u, five, week, held]) => ({
   provider: "codex", name: "Codex", kind: "subscription", icon: "openai", plan: "Plus", user: u + "@example.com", readAt: iso(now),
   windows: [{ name: "5 hours", used: five, resetsAt: iso(now + 4 * 3600e3), ...(held ? { heldBy: "7 days" } : {}) }, { name: "7 days", used: week, resetsAt: iso(now + 3 * 24 * 3600e3) }],

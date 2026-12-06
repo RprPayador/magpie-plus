@@ -13,6 +13,7 @@ func TestRemoteModelRouteIcon(t *testing.T) {
 		{"office/workbuddy-ai/vendor/glm-5.4", "generic", "workbuddy-color"},
 		{"office/qoder-cn/gmodel_latest", "trae", "trae"},
 		{"office/team-7/vendor/model", "qoder", "qoder"},
+		{"office/qwenwork/deepseek-flash", "file:remote.png", "qwenwork"},
 		{"office/qoder-cn/vendor/grouped", "magpie", "magpie"},
 		{"office/team-7/model", "../qoder", "generic"},
 		{"bare-model", "", "generic"},

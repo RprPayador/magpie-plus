@@ -25,6 +25,8 @@ func (p Provider) RouteIcon(id, upstream string) string {
 			return "qoder"
 		case "workbuddy", "workbuddy-ai":
 			return "workbuddy-color"
+		case "qwenwork", "qwenwork-enterprise":
+			return "qwenwork"
 		case "trae", "trae-cn":
 			return "trae"
 		case "codex":

@@ -17,6 +17,7 @@ var byFamily = []struct{ prefix, icon string }{
 	{"gpt", "openai"}, {"o1", "openai"}, {"o3", "openai"}, {"o4", "openai"}, {"codex", "openai"},
 	{"gemini", "gemini-color"}, {"gemma", "gemini-color"},
 	{"grok", "xai"},
+	{"hy4", "hunyuan-color"}, {"hunyuan", "hunyuan-color"},
 	{"mistral", "mistral-color"}, {"codestral", "mistral-color"}, {"devstral", "mistral-color"}, {"magistral", "mistral-color"},
 }
 
