@@ -49,9 +49,9 @@ git rebase upstream/main
 
 ## Local Workspace & Archives
 
-- Main checkout: `magpie-plus\unified`
+- Main checkout: `magpie-plus`
 - Windows/Linux build and deployment: `magpie-plus\scripts\deploy-magpie.ps1`
-- Community plugins: `magpie-plus\plugins`
+- Community plugins: `magpie-plus\plugins-local`
 - Build products: `magpie-plus\release` (not committed)
 - The former linked worktrees are retained as `archive/sessionfix-v2`,
   `archive/agy-domestic-models`, and `archive/magpie-model-groups`.
