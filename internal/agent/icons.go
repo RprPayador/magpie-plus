@@ -19,11 +19,17 @@ var byFamily = []struct{ prefix, icon string }{
 	{"deepseek", "deepseek-color"},
 	{"grok", "xai"},
 	{"kimi", "kimi"}, {"moonshot", "kimi"},
-	{"glm", "zhipu-color"},
+	{"glm", "zai"},
 	{"qwen", "qwen-color"}, {"qwq", "qwen-color"},
 	{"mistral", "mistral-color"}, {"codestral", "mistral-color"}, {"devstral", "mistral-color"}, {"magistral", "mistral-color"},
 	{"minimax", "minimax-color"},
+	{"hunyuan", "hunyuan-color"}, {"hy", "hunyuan-color"}, {"qoder", "qoder"},
+	{"doubao", "doubao-color"}, {"seed", "doubao-color"},
 	{"mimo", "mimocode"}, {"xiaomi", "mimocode"},
+	{"baichuan", "baichuan-color"},
+	{"spark", "spark-color"},
+	{"ernie", "wenxin-color"}, {"wenxin", "wenxin-color"},
+	{"yi", "yi"},
 	{"step", "stepfun"},
 }
 

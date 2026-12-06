@@ -53,6 +53,7 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/jsonc"
 
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
@@ -480,7 +481,7 @@ func agyIn(at place) *Agent {
 				if c := cur["model"]; c != "" && !usesMagpie(c) && custom[c] == nil {
 					own = append([]Option{{Value: c, Icon: modelIcon("", c), Direct: "Google"}}, own...)
 				}
-				return withVia(group("Antigravity CLI", own), "agy", magpieID+"/")
+				return agyDomestic(group("Antigravity CLI", own), "agy", magpieID+"/")
 			},
 		}, agyEffortField(func() bool { return !at.cold && usesMagpie(get()) })},
 	}
@@ -539,6 +540,95 @@ func agyConnectWas() string {
 
 // agyEffortField is effortField for agy.
 func agyEffortField(on func() bool) Field { return effortField("agy", on) }
+
+// agyDomestic is the models agy's picker offers through magpie: the
+// Chinese-vendor families alone. A model on more than one provider is one
+// row, its magpie-found routing group when there is one, so a bare provider
+// row doesn't stand beside the auto/<model> that already routes it. Direct
+// models of agy's own are kept, whether or not they are on the list.
+func agyDomestic(own []Option, agent, prefix string) []Option {
+	return agyDomesticList(withVia(own, agent, prefix))
+}
+
+func agyDomesticList(opts []Option) []Option {
+	type candidate struct {
+		option Option
+		auto   bool
+	}
+	var candidates []candidate
+	seen := map[string]int{}
+	for _, o := range opts {
+		if o.Ref == "" {
+			candidates = append(candidates, candidate{option: o})
+			continue
+		}
+		if !agyChineseVendor(o.Ref) {
+			continue
+		}
+		ref := strings.TrimPrefix(o.Ref, magpieID+"/")
+		auto := strings.HasPrefix(ref, provider.AutoPrefix) ||
+			strings.HasPrefix(ref, provider.GroupPrefix+"auto-")
+		key := agyModelKey(o.Ref)
+		if i, ok := seen[key]; ok {
+			if auto && !candidates[i].auto {
+				candidates[i] = candidate{option: o, auto: true}
+			}
+			continue
+		}
+		seen[key] = len(candidates)
+		candidates = append(candidates, candidate{option: o, auto: auto})
+	}
+	out := make([]Option, 0, len(candidates))
+	for _, c := range candidates {
+		o := c.option
+		if name := agyModelName(o.Ref); name != "" {
+			if ic := modelIcon("", name); ic != "" {
+				o.Icon = ic
+			}
+		}
+		out = append(out, o)
+	}
+	return out
+}
+
+func agyModelName(ref string) string {
+	ref = strings.TrimPrefix(ref, magpieID+"/")
+	if i := strings.LastIndex(ref, "/"); i >= 0 {
+		ref = ref[i+1:]
+	}
+	return ref
+}
+
+// agyChineseVendor says whether a magpie catalog ref names a model family
+// from a Chinese vendor. The family is read from the model id, not the
+// provider, so a relay's foreign models don't come in by its provider.
+func agyChineseVendor(ref string) bool {
+	_, model, _ := strings.Cut(strings.TrimPrefix(ref, magpieID+"/"), "/")
+	model, _ = provider.MemberEffort(model)
+	if i := strings.LastIndex(model, "/"); i >= 0 {
+		model = model[i+1:]
+	}
+	model = strings.ToLower(model)
+	for _, family := range agyChineseFamilies {
+		if strings.HasPrefix(model, family) {
+			return true
+		}
+	}
+	return false
+}
+
+var agyChineseFamilies = []string{
+	"deepseek", "glm", "qwen", "qwq", "kimi", "moonshot", "minimax",
+	"hunyuan", "hy", "doubao", "seed", "step", "mimo", "xiaomi",
+	"yi", "baichuan", "spark", "ernie", "wenxin", "qoder",
+}
+
+// agyModelKey is the model two provider rows fold into when it is the same
+// model: what vendors agree on, its effort fixed at by a member taken off.
+func agyModelKey(ref string) string {
+	_, model, _ := strings.Cut(strings.TrimPrefix(ref, magpieID+"/"), "/")
+	return catalog.SameModel(model)
+}
 
 // effortField is how hard agy's models reason, picked in its row. agy
 // 1.5 has --effort (low, medium, high) and /effort for one session only;
