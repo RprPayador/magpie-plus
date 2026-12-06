@@ -3732,6 +3732,9 @@ type keptAlive struct {
 	// Only opted-in Claude cache reporting can defer initial keepalives.
 	// Selection releases it before process startup; expiry keeps the stream alive.
 	cacheReportUntil time.Time
+	// forwardID is this route's X-Magpie-Forward-Id when another magpie asked,
+	// so keepAlive still emits it even during pauseAlive between tries.
+	forwardID string
 }
 
 // agentQuietMost is the longest a streaming Responses agent goes with no
@@ -3823,9 +3826,15 @@ func (h *holdWriter) keepAlive() {
 		}
 		dst := h.w.Header()
 		for k, v := range src {
+			if h.tierStamp == nil && (k == forwardIDHeader || k == supplierHeader) {
+				continue
+			}
 			if k != resetsHeader && k != refusedHeader && k != zdrHeader && k != answeredThereHeader && k != keyLimitThereHeader && k != namedStatusHeader && k != "Content-Length" {
 				dst[k] = slices.Clone(v)
 			}
+		}
+		if a.forwardID != "" && dst.Get(forwardIDHeader) == "" {
+			dst.Set(forwardIDHeader, a.forwardID)
 		}
 		dst.Set("Content-Type", "text/event-stream; charset=utf-8")
 		h.w.WriteHeader(http.StatusOK)

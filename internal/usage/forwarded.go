@@ -50,6 +50,25 @@ func forwardedComputer(computer, owner string) string {
 	return computer
 }
 
+// canonicalForwardedResponseID strips protocol prefixes that magpie's
+// translators add or rewrite across API boundaries (msg_, chatcmpl-, resp_),
+// returning "" when no ID body remains.
+func canonicalForwardedResponseID(id string) string {
+	id = strings.TrimSpace(id)
+	for {
+		switch {
+		case strings.HasPrefix(id, "msg_"):
+			id = id[len("msg_"):]
+		case strings.HasPrefix(id, "chatcmpl-"):
+			id = id[len("chatcmpl-"):]
+		case strings.HasPrefix(id, "resp_"):
+			id = id[len("resp_"):]
+		default:
+			return id
+		}
+	}
+}
+
 // forwardedPairs joins only gateway rows of the same origin computer and
 // request. An ambiguous ID, unrelated reported call or incomplete try is
 // left independent. A serving gateway's ID survives protocol translation.
@@ -98,8 +117,8 @@ func forwardedPairs[K comparable](readLocal func(func(K, Row)), readShared func(
 		if r.ForwardID != "" {
 			ids[identity{computer, r.ForwardID, true}] = nil
 		}
-		if r.ResponseID != "" {
-			ids[identity{computer, r.ResponseID, false}] = nil
+		if rid := canonicalForwardedResponseID(r.ResponseID); rid != "" {
+			ids[identity{computer, rid, false}] = nil
 		}
 		local = append(local, forwarded{candidate{k, r}, computer})
 	})
@@ -107,15 +126,30 @@ func forwardedPairs[K comparable](readLocal func(func(K, Row)), readShared func(
 		return nil
 	}
 	wants := func(computer, response, forward string) bool {
-		_, exact := ids[identity{computer, forward, true}]
-		_, legacy := ids[identity{computer, response, false}]
-		return exact || legacy
+		if forward != "" {
+			if _, exact := ids[identity{computer, forward, true}]; exact {
+				return true
+			}
+		}
+		if rid := canonicalForwardedResponseID(response); rid != "" {
+			if _, legacy := ids[identity{computer, rid, false}]; legacy {
+				return true
+			}
+		}
+		return false
 	}
 	readShared(wants, func(k K, r Row) {
 		computer := forwardedComputer(r.Computer, r.shardOwner)
-		exact, legacy := identity{computer, r.ForwardID, true}, identity{computer, r.ResponseID, false}
+		rid := canonicalForwardedResponseID(r.ResponseID)
+		exact, legacy := identity{computer, r.ForwardID, true}, identity{computer, rid, false}
 		_, wantExact := ids[exact]
 		_, wantLegacy := ids[legacy]
+		if r.ForwardID == "" {
+			wantExact = false
+		}
+		if rid == "" {
+			wantLegacy = false
+		}
 		if r.Computer == "" || !wantExact && !wantLegacy || !eligible(r) {
 			return
 		}
@@ -131,10 +165,15 @@ func forwardedPairs[K comparable](readLocal func(func(K, Row)), readShared func(
 	repeated := map[K]bool{}
 	for _, l := range local {
 		k, r, computer := l.key, l.row, l.computer
-		candidates := ids[identity{computer, r.ForwardID, true}]
+		var candidates []candidate
+		if r.ForwardID != "" {
+			candidates = ids[identity{computer, r.ForwardID, true}]
+		}
 		exact := len(candidates) != 0
 		if !exact {
-			candidates = ids[identity{computer, r.ResponseID, false}]
+			if rid := canonicalForwardedResponseID(r.ResponseID); rid != "" {
+				candidates = ids[identity{computer, rid, false}]
+			}
 		}
 		var match K
 		n := 0

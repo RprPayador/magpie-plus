@@ -4173,6 +4173,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// Codex's own sign-in waited for first, with Codex kept alive
 		kept = k
 	}
+	if magpieAsks(r) {
+		kept.forwardID = strconv.FormatInt(tr.ID, 10)
+	}
 	var sentMs int64 // ms from the request to its answering try going to the vendor
 	// of it, magpie's own, the tries that failed first and the wait for a
 	// slot (usage.Record.Own, Retried, Queued: #1532)
@@ -5100,8 +5103,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			hw.stop, hw.name = stop, c.p.Name
 			if magpieAsks(r) {
 				// another magpie asked: its log is told the tier this
-				// one sent (stampTier)
+				// one sent (stampTier), and forward headers are noted
+				// up front so keepAlive does not drop them on slow streams
 				p := c.p
+				hw.note(forwardIDHeader, strconv.FormatInt(tr.ID, 10))
+				if !p.IsRemoteMagpie() {
+					hw.note(supplierHeader, p.ID)
+				}
 				hw.tierStamp = func(h http.Header) {
 					stampTier(h, p, at.tier)
 					stampForward(h, p, tr.ID)
