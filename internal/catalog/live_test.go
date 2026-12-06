@@ -55,6 +55,7 @@ func TestFetchMagpieFields(t *testing.T) {
 		rw.Write([]byte(`{"object":"list","data":[
 		  {"id":"anthropic/claude-opus-4-8","native_endpoints":["/v1/messages"],"max_output_tokens":128000,"supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]},
 		  {"id":"group/fast","supported_reasoning_levels":[]},
+		  {"id":"trae-cn/DeepSeek-V4-Pro-Official","magpie_model_key":"deepseek-v4-pro"},
 		  {"id":"codex/gpt-6","supported_endpoints":["/responses","/chat/completions"],"supported_reasoning_levels":["low","medium"]},
 		  {"id":"odd","max_output_tokens":"lots","supported_reasoning_levels":{"low":true}}]}`))
 	}))
@@ -66,10 +67,14 @@ func TestFetchMagpieFields(t *testing.T) {
 	got := map[string]string{}
 	for _, m := range ms {
 		got[m.ID] = fmt.Sprint(m.APIs, m.Output, m.Efforts)
+		if m.ID == "trae-cn/DeepSeek-V4-Pro-Official" && m.UpstreamModelKey != "deepseek-v4-pro" {
+			t.Errorf("remote model key = %q", m.UpstreamModelKey)
+		}
 	}
 	want := map[string]string{
 		"anthropic/claude-opus-4-8": "[anthropic] 128000 [low high]",
 		"group/fast":                "[] 0 []",
+		"trae-cn/DeepSeek-V4-Pro-Official": "[] 0 []",
 		"codex/gpt-6":               "[responses chat] 0 [low medium]",
 		"odd":                       "[] 0 []",
 	}

@@ -208,7 +208,7 @@ func PickerIdentity(e provider.Entry, same map[string]string) (key, maker string
 			key = catalog.SameModel(model)
 		}
 	} else {
-		key = provider.ModelGroupKey(*e.Provider, e.Model, cmp.Or(e.Plain, e.Default, e.Name), same[e.Provider.ID+"/"+e.Model])
+		key = provider.ModelGroupKey(*e.Provider, e.Model, cmp.Or(e.Plain, e.Default, e.Name), same[e.Provider.ID+"/"+e.Model], e.UpstreamModelKey)
 	}
 	maker = ModelIcon(key)
 	return key, maker

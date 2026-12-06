@@ -18,6 +18,7 @@ var byFamily = []struct{ prefix, icon string }{
 	{"gemini", "gemini-color"}, {"gemma", "gemini-color"},
 	{"deepseek", "deepseek-color"},
 	{"grok", "xai"},
+	{"hy4", "hunyuan-color"}, {"hunyuan", "hunyuan-color"},
 	{"kimi", "kimi"}, {"moonshot", "kimi"},
 	{"qwen", "qwen-color"}, {"qwq", "qwen-color"},
 	{"mistral", "mistral-color"}, {"codestral", "mistral-color"}, {"devstral", "mistral-color"}, {"magistral", "mistral-color"},

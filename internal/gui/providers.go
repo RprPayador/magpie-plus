@@ -1444,10 +1444,10 @@ func providerInfoWith(p provider.Provider, ls provider.Listing, agents []agentUs
 		// set their own, and most models merge by their own id
 		published := cmp.Or(m.Plain, m.Name)
 		j.RouteIcon = p.RouteIcon(m.ID, m.ByIcon)
-		j.Merge = provider.ModelGroupKey(p, m.ID, published, "")
+		j.Merge = provider.ModelGroupKey(p, m.ID, published, "", m.UpstreamModelKey)
 		j.ModelKey = j.Merge
 		if j.Same != "" {
-			j.ModelKey = provider.ModelGroupKey(p, m.ID, published, j.Same)
+			j.ModelKey = provider.ModelGroupKey(p, m.ID, published, j.Same, m.UpstreamModelKey)
 		}
 		if agent.ModelIcon(j.ModelKey) == "zai" {
 			j.Maker = "zai"
@@ -1830,6 +1830,12 @@ func providersState() providersJSON {
 			s.Gateway.PublicURL, s.Gateway.PublicKind = u, gateway.URLKind(u)
 		}
 	}
+	modelKeys := make(map[string]string)
+	for _, p := range s.Providers {
+		for _, m := range p.Models {
+			modelKeys[p.ID+"/"+m.ID] = m.ModelKey
+		}
+	}
 	for _, e := range cat {
 		if e.Group == "" {
 			continue
@@ -1837,18 +1843,20 @@ func providersState() providersJSON {
 		// its lists are [] when empty, never null, which the page can't
 		// read as a list (#1585)
 		g := gwGroupJSON{ID: e.ID, Name: e.Name, Icons: append([]string{}, e.Icons...), Providers: []string{}, Efforts: e.Efforts, Images: e.Images, Inputs: mediaInputs(e.Inputs), Context: e.Context, Output: e.PublishedOutput()}
-		if !e.Named {
-			if model, ok := strings.CutPrefix(e.ID, provider.AutoPrefix); ok {
-				g.ModelKey = catalog.SameModel(model)
-			} else if model, ok := strings.CutPrefix(e.Group, "auto-"); ok {
-				g.ModelKey = model
+		g.RouteIcon = e.RouteIcon()
+		if group, ms, ok := findGroup(e.ID); ok {
+			if model, found := strings.CutPrefix(e.ID, provider.AutoPrefix); found {
+				key := provider.AutoModelKey(model)
+				if !e.Named || len(group.Match) == 0 && len(group.Members) > 0 &&
+					!slices.ContainsFunc(group.Members, func(member string) bool {
+						id, _ := provider.MemberEffort(member)
+						return modelKeys[id] != key
+					}) {
+					g.ModelKey = key
+				}
+			} else if model, found := strings.CutPrefix(e.Group, "auto-"); found && !e.Named {
+				g.ModelKey = provider.AutoModelKey(model)
 			}
-		}
-		if strings.HasPrefix(e.Group, "auto-") {
-			g.RouteIcon = "magpie"
-			g.Maker = agent.ModelIcon(g.ModelKey)
-		}
-		if _, ms, ok := findGroup(e.ID); ok {
 			if g.ModelKey != "" && len(ms) == 1 && ms[0].Provider.IsRemoteMagpie() {
 				m := ms[0]
 				if strings.HasPrefix(m.Model, provider.AutoPrefix) || strings.HasPrefix(m.Model, provider.GroupPrefix+"auto-") {
@@ -1863,6 +1871,14 @@ func providersState() providersJSON {
 					g.Providers = append(g.Providers, m.Provider.Name)
 				}
 			}
+		}
+		switch e.Group {
+		case "pi-active":
+			g.Maker = "pi"
+		case "claude-active":
+			g.Maker = "claude-color"
+		default:
+			g.Maker = modelMaker(g.ModelKey, g.Name)
 		}
 		s.Gateway.Groups = append(s.Gateway.Groups, g)
 	}

@@ -376,6 +376,7 @@ const pngIcons = new Set(["aigocode", "crush", "zcode", "alma", "hanako", "cindy
 
 // lazy: a picture in a long list (Plugins' rows) is asked for near the
 // screen: each SVG an <img> draws is a ~0.6 MB webview document, kept (#909)
+pngIcons.add("qwenwork");
 function icon(name, lazy) {
   const kept = keptIcons?.get(name || "")?.shift();
   if (kept) { kept.removeAttribute("title"); return kept; }
@@ -18947,7 +18948,45 @@ function balanceRow(sub, why, when = true) {
   const parts = balanceShown(sub);
   const b = el("div", "quota-balance" + (parts?.length ? " parts" : ""));
   b.title = t(why);
-  if (!parts?.length) b.append(el("span", "", t("Balance")), el("b", "", sub.balance));
+  if (!parts?.length) {
+    const wallet = sub.provider?.split("/").at(-1) === "qwenwork" && /^(\S+ credits)(?: \(([^()]+)\))?$/.exec(sub.balance);
+    b.append(el("span", "", t("Balance")), el("b", "", wallet ? wallet[1] : sub.balance));
+    if (wallet && (wallet[2] || wallet[1] === "0 credits")) {
+      const detail = el("div", "quota-balance-detail", wallet[2] || "");
+      const parts = (wallet[2]?.split(" · ") || []).map((text) => /^(daily|monthly|long-term) (\d[\d,]*(?:\.\d+)?)$/.exec(text));
+      if (parts.every(Boolean)) {
+        const amounts = new Map(parts.map((part) => [part[1], Number(part[2].replaceAll(",", ""))]));
+        const pools = [["daily", t("Daily refresh credits")], ["monthly", t("Monthly subscription credits")], ["long-term", t("Other credits")]];
+        const total = [...amounts.values()].reduce((sum, amount) => sum + amount, 0);
+        if (Number.isFinite(total)) {
+          const label = t("Balance breakdown");
+          const format = new Intl.NumberFormat(intlLang(), { maximumFractionDigits: 2 });
+          const amountsText = [];
+          detail.replaceChildren();
+          const bar = el("div", "quota-track quota-wallet-bar");
+          bar.setAttribute("role", "img");
+          for (const [pool, name] of pools) {
+            const amount = amounts.get(pool) ?? 0;
+            const value = format.format(amount);
+            const line = el("div", "quota-wallet-item " + pool);
+            line.append(el("span", "", name), el("span", "", value));
+            detail.append(line);
+            amountsText.push(`${name} ${value}`);
+            if (amount > 0) {
+              const segment = el("span", pool);
+              segment.style.width = `${100 * amount / total}%`;
+              segment.title = `${name} ${value}`;
+              bar.append(segment);
+            }
+          }
+          bar.setAttribute("aria-label", `${label} · ${amountsText.join(" · ")}`);
+          detail.prepend(el("span", "quota-wallet-label", label));
+          if (total > 0) detail.children[0].after(bar);
+        }
+      }
+      b.append(detail);
+    }
+  }
   for (const [i, p] of (parts || []).entries()) {
     const row = el("div", "bal-part" + (i ? "" : " lead") + (p.soon ? " soon" : ""));
     row.append(el("span", "", p.label || (i ? "" : t("Balance"))), el("b", "", balanceText(p)));
