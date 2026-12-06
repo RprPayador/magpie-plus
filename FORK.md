@@ -47,4 +47,16 @@ git fetch upstream
 git rebase upstream/main
 ```
 
+## Local Workspace & Archives
+
+- Main checkout: `D:\magpie-plus\unified`
+- Windows/Linux build and deployment: `D:\magpie-plus\scripts\deploy-magpie.ps1`
+- Community plugins: `D:\magpie-plus\plugins`
+- Build products: `D:\magpie-plus\release` (not committed)
+- The former linked worktrees are retained as `archive/sessionfix-v2`,
+  `archive/agy-domestic-models`, and `archive/magpie-model-groups`.
+- Their uncommitted working trees were archived separately in the matching
+  `archive/*-worktree` branches. These branches are historical snapshots,
+  not current development branches.
+
 All original design, core gateway, UI, and license belong to [`yetone/magpie`](https://github.com/yetone/magpie).
