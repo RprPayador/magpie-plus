@@ -67,8 +67,13 @@ func (c *RequestModelCatalog) Face(pid, model string) (key, name, icon string) {
 		return face.key, face.name, face.icon
 	}
 	key, name, icon = c.face(pid, model)
-	c.faces.Store(route, requestModelFace{key, name, icon})
-	return
+	// pid and model may be lent strings backed by lentRows()'s reused buffer;
+	// clone keys and values before caching so buffer reuse cannot corrupt
+	// sync.Map's HashTrieMap or returned strings.
+	owned := [2]string{strings.Clone(pid), strings.Clone(model)}
+	face := requestModelFace{strings.Clone(key), strings.Clone(name), strings.Clone(icon)}
+	c.faces.Store(owned, face)
+	return face.key, face.name, face.icon
 }
 
 func (c *RequestModelCatalog) face(pid, model string) (key, name, icon string) {
