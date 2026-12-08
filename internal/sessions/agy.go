@@ -246,8 +246,21 @@ func agyTranscripts(dir string) []file {
 
 // agyFiles are agy's conversations on this computer, each with its row of
 // conversation_summaries.db: rev is that row, so a title agy writes after
-// the transcript reads the conversation again, and only that one.
-func agyFiles() []file { return agyFold(agyFilesIn(AgyDir(), runtime.GOOS)) }
+// the transcript reads the conversation again, and only that one. Orca's
+// per-session agy-sessions slots are included read-only: plain `agy
+// --conversation` would not pass Orca's --app-data-dir, and magpie must not
+// delete files inside Orca's managed slots.
+func agyFiles() []file {
+	out := agyFilesIn(AgyDir(), runtime.GOOS)
+	for _, d := range orcaAgyDirs() {
+		fs := agyFilesIn(d, runtime.GOOS)
+		for i := range fs {
+			fs[i].readOnly = true
+		}
+		out = append(out, fs...)
+	}
+	return agyFold(dedupeAgyFiles(out))
+}
 
 // agyFold files each subagent's conversation under the conversation at
 // the top of it (JohnRee97129809 on X: every subagent agy ran was listed
@@ -346,15 +359,24 @@ func agyFilesIn(dir, goos string) []file {
 			out[i].w().rev = rev
 		}
 	}
-	for id, r := range rows {
-		if has[id] || !safeID.MatchString(id) {
-			continue
-		}
-		f := file{agent: "agy", key: "agy:" + id, path: filepath.Join(dir, "conversations", id+".db"), main: true}
-		if stat(&f) {
-			m := f.w()
-			m.agy, m.rev = &r, agyRev(r)
-			out = append(out, f)
+	if len(rows) > 0 {
+		convDir := filepath.Join(dir, "conversations")
+		entries, _ := os.ReadDir(convDir)
+		for _, e := range entries {
+			id, ok := strings.CutSuffix(e.Name(), ".db")
+			if !ok || has[id] || !safeID.MatchString(id) || dirent.IsFolder(convDir, e) {
+				continue
+			}
+			r, ok := rows[id]
+			if !ok {
+				continue
+			}
+			f := file{agent: "agy", key: "agy:" + id, path: filepath.Join(convDir, e.Name()), main: true}
+			if stat(&f) {
+				m := f.w()
+				m.agy, m.rev = &r, agyRev(r)
+				out = append(out, f)
+			}
 		}
 	}
 	return out

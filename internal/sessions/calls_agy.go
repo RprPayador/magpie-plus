@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -93,14 +94,110 @@ func t3AgyDirsIn(base string) []string {
 	return out
 }
 
+// Orca (orca.dev, v1.4.297+) isolates each Antigravity CLI (agy) ACP session
+// in its own app-data slot: `agy acp --gemini-dir <geminiDir> --app-data-dir
+// <slot>`, where <slot> is <orcaUserData>/agy-sessions/<hash> (or, on Windows
+// when userData and geminiDir are on different drives so path.relative is
+// absolute, <geminiDir>/sessions/<hash>). Each slot has the standard agy
+// layout (brain/<id>/.system_generated/logs/transcript_full.jsonl,
+// conversations/<id>.db, conversation_summaries.db), and requests go directly
+// to Google rather than through magpie's HTTP gateway.
+func orcaAgyRoots() []string {
+	home, _ := os.UserHomeDir()
+	return orcaAgyRootsIn(appdir.OrcaDirs(home), filepath.Join(home, ".gemini"))
+}
+
+// orcaAgyRootsIn are the parent folders holding Orca's per-session agy slots:
+// each existing <orcaUserData>/agy-sessions folder, plus <geminiDir>/sessions
+// when it holds at least one agy slot (brain/).
+func orcaAgyRootsIn(orcaDataDirs []string, geminiDir string) []string {
+	var out []string
+	add := func(dir string) {
+		if dir == "" || slices.ContainsFunc(out, func(o string) bool { return sameDir(o, dir) }) {
+			return
+		}
+		out = append(out, dir)
+	}
+	for _, base := range orcaDataDirs {
+		root := filepath.Join(base, "agy-sessions")
+		if fi, err := os.Stat(root); err == nil && fi.IsDir() {
+			add(root)
+		}
+	}
+	if geminiDir != "" {
+		fb := filepath.Join(geminiDir, "sessions")
+		if dirs, err := os.ReadDir(fb); err == nil {
+			for _, d := range dirs {
+				if !dirent.IsFolder(fb, d) {
+					continue
+				}
+				if fi, err := os.Stat(filepath.Join(fb, d.Name(), "brain")); err == nil && fi.IsDir() {
+					add(fb)
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+func orcaAgyDirs() []string {
+	home, _ := os.UserHomeDir()
+	return orcaAgyDirsIn(appdir.OrcaDirs(home), filepath.Join(home, ".gemini"))
+}
+
+// orcaAgyDirsIn are the per-session agy app-data slots inside Orca's userData
+// folders (<base>/agy-sessions/<slot>) and Windows' cross-drive fallback
+// (<geminiDir>/sessions/<slot> when it contains a brain/ subfolder).
+func orcaAgyDirsIn(orcaDataDirs []string, geminiDir string) []string {
+	var out []string
+	add := func(dir string) {
+		if slices.ContainsFunc(out, func(o string) bool { return sameDir(o, dir) }) {
+			return
+		}
+		out = append(out, dir)
+	}
+	for _, base := range orcaDataDirs {
+		root := filepath.Join(base, "agy-sessions")
+		dirs, _ := os.ReadDir(root)
+		for _, d := range dirs {
+			if dirent.IsFolder(root, d) {
+				add(filepath.Join(root, d.Name()))
+			}
+		}
+	}
+	if geminiDir != "" {
+		fb := filepath.Join(geminiDir, "sessions")
+		dirs, _ := os.ReadDir(fb)
+		for _, d := range dirs {
+			if !dirent.IsFolder(fb, d) {
+				continue
+			}
+			slot := filepath.Join(fb, d.Name())
+			if fi, err := os.Stat(filepath.Join(slot, "brain")); err == nil && fi.IsDir() {
+				add(slot)
+			}
+		}
+	}
+	return out
+}
+
 // agyDataDirs are the folders agy keeps conversations in on this computer:
-// its own (AgyDir) and each T3 Code profile's (t3AgyDirs).
-func agyDataDirs() []string { return append([]string{AgyDir()}, t3AgyDirs()...) }
+// its own (AgyDir), each T3 Code profile's (t3AgyDirs), and each Orca session
+// slot's (orcaAgyDirs).
+func agyDataDirs() []string {
+	out := []string{AgyDir()}
+	out = append(out, t3AgyDirs()...)
+	out = append(out, orcaAgyDirs()...)
+	return out
+}
 
 // agyCallFiles are each conversation's transcript_full.jsonl, in every
 // folder agy keeps them in (agyDataDirs). A file's size and time take in
 // its conversation's database and write-ahead log, so a model agy writes
-// there after the step is read still reads the calls again.
+// there after the step is read still reads the calls again. When the same
+// conversation id appears in more than one folder (e.g. copied or migrated
+// into an Orca slot), the freshest copy stands so its steps are counted once.
 func agyCallFiles() []file {
 	if !Reads("agy") {
 		return nil
@@ -112,7 +209,42 @@ func agyCallFiles() []file {
 	for i := range out {
 		agyCallStat(&out[i])
 	}
+	return dedupeAgyFiles(out)
+}
+
+// dedupeAgyFiles keeps at most one file per conversation key when the same
+// conversation id exists in multiple agy data folders, preferring a real
+// transcript over a database-only row, then the newest modification time, then
+// the larger file.
+func dedupeAgyFiles(fs []file) []file {
+	if len(fs) < 2 {
+		return fs
+	}
+	byKey := make(map[string]int, len(fs))
+	out := make([]file, 0, len(fs))
+	for _, f := range fs {
+		i, seen := byKey[f.key]
+		if !seen {
+			byKey[f.key] = len(out)
+			out = append(out, f)
+			continue
+		}
+		if agyFileBetter(f, out[i]) {
+			out[i] = f
+		}
+	}
 	return out
+}
+
+func agyFileBetter(a, b file) bool {
+	ar, br := agyRowOnly(a.path), agyRowOnly(b.path)
+	if ar != br {
+		return !ar
+	}
+	if a.mod != b.mod {
+		return a.mod > b.mod
+	}
+	return a.size > b.size
 }
 
 // agyCallStat adds the transcript f's conversation database and its

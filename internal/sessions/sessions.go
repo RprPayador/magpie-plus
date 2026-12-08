@@ -1234,6 +1234,17 @@ func Dirs() []string {
 			out = append(out, d)
 		}
 	}
+	// Orca's per-session agy-sessions root(s), listed once per root rather than
+	// once per slot hash.
+	for _, d := range orcaAgyRoots() {
+		if fi, err := os.Stat(d); err == nil {
+			if slices.ContainsFunc(named, func(o os.FileInfo) bool { return os.SameFile(o, fi) }) {
+				continue
+			}
+			named = append(named, fi)
+			out = append(out, d)
+		}
+	}
 	out = append(out, HermesDirs()...)
 	out = append(out, wslDirs()...)
 	return out

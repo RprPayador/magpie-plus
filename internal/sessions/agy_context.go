@@ -83,21 +83,48 @@ var (
 	agyCtxCache = map[string]agyCachedFile{}
 )
 
+type agyContextSource struct {
+	dir    string
+	agent  string
+	prefix string
+}
+
 // AgyContextTurnsForDays returns live Antigravity/agy context turns from
-// ~/.gemini/antigravity, antigravity-insiders, and antigravity-cli for the
+// ~/.gemini/antigravity, antigravity-insiders, and every agy data folder
+// (antigravity-cli, T3 Code profiles, and Orca agy-sessions slots) for the
 // given local YYYY-MM-DD days, plus a stable cache stamp across those files.
 func AgyContextTurnsForDays(days []string) ([]AgyContextTurn, string) {
-	var dirs []string
+	var sources []agyContextSource
 	if Reads("antigravity") {
-		dirs = append(dirs, AntigravityAppDir(), AntigravityInsidersDir())
+		sources = append(sources,
+			agyContextSource{dir: AntigravityAppDir(), agent: "antigravity"},
+			agyContextSource{dir: AntigravityInsidersDir(), agent: "antigravity", prefix: "insiders-"},
+		)
 	}
 	if Reads("agy") {
-		dirs = append(dirs, AgyDir())
+		for _, d := range agyDataDirs() {
+			sources = append(sources, agyContextSource{dir: d, agent: "agy"})
+		}
 	}
-	return agyContextTurnsIn(dirs, days, runtime.GOOS)
+	return agyContextTurnsInSources(sources, days, runtime.GOOS)
 }
 
 func agyContextTurnsIn(dirs, days []string, goos string) ([]AgyContextTurn, string) {
+	sources := make([]agyContextSource, 0, len(dirs))
+	for _, base := range dirs {
+		src := agyContextSource{dir: base, agent: "antigravity"}
+		switch filepath.Base(base) {
+		case "antigravity-cli":
+			src.agent = "agy"
+		case "antigravity-insiders":
+			src.prefix = "insiders-"
+		}
+		sources = append(sources, src)
+	}
+	return agyContextTurnsInSources(sources, days, goos)
+}
+
+func agyContextTurnsInSources(sources []agyContextSource, days []string, goos string) ([]AgyContextTurn, string) {
 	if len(days) == 0 {
 		return nil, ""
 	}
@@ -115,17 +142,22 @@ func agyContextTurnsIn(dirs, days []string, goos string) ([]AgyContextTurn, stri
 		cutoff = parsed.Add(-24 * time.Hour)
 	}
 
-	var out []AgyContextTurn
-	stampHash := sha256.New()
+	type convEntry struct {
+		src     agyContextSource
+		convID  string
+		trPath  string
+		dbPath  string
+		size    int64
+		modNano int64
+		dbMod   int64
+		title   string
+		parent  string
+	}
+	picked := make(map[string]convEntry)
+	var order []string
 
-	for _, base := range dirs {
-		agent, prefix := "antigravity", ""
-		switch filepath.Base(base) {
-		case "antigravity-cli":
-			agent = "agy"
-		case "antigravity-insiders":
-			prefix = "insiders-"
-		}
+	for _, src := range sources {
+		base := src.dir
 		brain := filepath.Join(base, "brain")
 		entries, err := os.ReadDir(brain)
 		if err != nil || len(entries) == 0 {
@@ -164,7 +196,7 @@ func agyContextTurnsIn(dirs, days []string, goos string) ([]AgyContextTurn, stri
 			title, parent := "", ""
 			if s, ok := summaries[convID]; ok {
 				if safeID.MatchString(s.Parent) && s.Parent != convID {
-					parent = prefix + s.Parent
+					parent = src.prefix + s.Parent
 				}
 				title = strings.TrimSpace(s.Title)
 				if title == "" {
@@ -172,43 +204,70 @@ func agyContextTurnsIn(dirs, days []string, goos string) ([]AgyContextTurn, stri
 				}
 			}
 
-			key := agyCacheKey{
-				path:    trPath,
+			entry := convEntry{
+				src:     src,
+				convID:  convID,
+				trPath:  trPath,
+				dbPath:  dbPath,
 				size:    fi.Size(),
 				modNano: fi.ModTime().UnixNano(),
 				dbMod:   dbMod,
 				title:   title,
+				parent:  parent,
 			}
-
-			stampHash.Write([]byte(trPath))
-			stampHash.Write([]byte{0})
-			stampHash.Write([]byte(strconv.FormatInt(key.size, 10)))
-			stampHash.Write([]byte{0})
-			stampHash.Write([]byte(strconv.FormatInt(key.modNano, 10)))
-			stampHash.Write([]byte{0})
-			stampHash.Write([]byte(strconv.FormatInt(key.dbMod, 10)))
-			stampHash.Write([]byte{0})
-			stampHash.Write([]byte(title))
-			stampHash.Write([]byte{'\n'})
-
-			agyCtxMu.Lock()
-			cached, ok := agyCtxCache[trPath]
-			agyCtxMu.Unlock()
-			var byDay map[string][]AgyContextTurn
-			if ok && cached.key == key {
-				byDay = cached.byDay
+			dedupKey := src.agent + "\x00" + src.prefix + convID
+			if prev, exists := picked[dedupKey]; exists {
+				if entry.modNano > prev.modNano || (entry.modNano == prev.modNano && entry.size > prev.size) {
+					picked[dedupKey] = entry
+				}
 			} else {
-				byDay = parseAgyTranscriptTurns(trPath, dbPath, convID, title)
-				agyCtxMu.Lock()
-				agyCtxCache[trPath] = agyCachedFile{key: key, byDay: byDay}
-				agyCtxMu.Unlock()
+				picked[dedupKey] = entry
+				order = append(order, dedupKey)
 			}
-			for day, list := range byDay {
-				if wantDays[day] {
-					for _, turn := range list {
-						turn.Agent, turn.ConvID, turn.Parent = agent, prefix+convID, parent
-						out = append(out, turn)
-					}
+		}
+	}
+
+	var out []AgyContextTurn
+	stampHash := sha256.New()
+
+	for _, dk := range order {
+		entry := picked[dk]
+		key := agyCacheKey{
+			path:    entry.trPath,
+			size:    entry.size,
+			modNano: entry.modNano,
+			dbMod:   entry.dbMod,
+			title:   entry.title,
+		}
+
+		stampHash.Write([]byte(entry.trPath))
+		stampHash.Write([]byte{0})
+		stampHash.Write([]byte(strconv.FormatInt(key.size, 10)))
+		stampHash.Write([]byte{0})
+		stampHash.Write([]byte(strconv.FormatInt(key.modNano, 10)))
+		stampHash.Write([]byte{0})
+		stampHash.Write([]byte(strconv.FormatInt(key.dbMod, 10)))
+		stampHash.Write([]byte{0})
+		stampHash.Write([]byte(entry.title))
+		stampHash.Write([]byte{'\n'})
+
+		agyCtxMu.Lock()
+		cached, ok := agyCtxCache[entry.trPath]
+		agyCtxMu.Unlock()
+		var byDay map[string][]AgyContextTurn
+		if ok && cached.key == key {
+			byDay = cached.byDay
+		} else {
+			byDay = parseAgyTranscriptTurns(entry.trPath, entry.dbPath, entry.convID, entry.title)
+			agyCtxMu.Lock()
+			agyCtxCache[entry.trPath] = agyCachedFile{key: key, byDay: byDay}
+			agyCtxMu.Unlock()
+		}
+		for day, list := range byDay {
+			if wantDays[day] {
+				for _, turn := range list {
+					turn.Agent, turn.ConvID, turn.Parent = entry.src.agent, entry.src.prefix+entry.convID, entry.parent
+					out = append(out, turn)
 				}
 			}
 		}

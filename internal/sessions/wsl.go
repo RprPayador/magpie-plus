@@ -156,6 +156,33 @@ func wslT3Agy(h WSLHome) []file {
 	return out
 }
 
+// wslOrcaAgy are the transcripts of agy run by Orca inside a WSL distro
+// (~/.config/orca/agy-sessions/*, ~/.config/Orca/agy-sessions/*, or
+// ~/.gemini/sessions/*).
+func wslOrcaAgy(h WSLHome) []file {
+	open := func(p string) string {
+		if h.Open != nil {
+			return h.Open(p)
+		}
+		return p
+	}
+	orcaBases := []string{
+		open(filepath.Join(h.Home, ".config", "orca")),
+		open(filepath.Join(h.Home, ".config", "Orca")),
+		open(filepath.Join(h.Home, ".config", "orca-dev")),
+	}
+	gemini := open(filepath.Join(h.Home, ".gemini"))
+	own := orcaAgyDirs()
+	var out []file
+	for _, d := range orcaAgyDirsIn(orcaBases, gemini) {
+		if slices.ContainsFunc(own, func(o string) bool { return sameDir(d, o) }) {
+			continue
+		}
+		out = append(out, agyTranscripts(d)...)
+	}
+	return out
+}
+
 // wslEntry is a file of a distro's listing, as kept on disk.
 type wslEntry struct {
 	Agent string    `json:"agent"`
@@ -352,6 +379,11 @@ func wslList(gen uint64, done chan struct{}) {
 			l.Files = append(l.Files, wslEntryOf(f))
 		}
 		for _, f := range wslT3Agy(h) {
+			e := wslEntryOf(f)
+			e.CallsOnly = true
+			l.Files = append(l.Files, e)
+		}
+		for _, f := range wslOrcaAgy(h) {
 			e := wslEntryOf(f)
 			e.CallsOnly = true
 			l.Files = append(l.Files, e)

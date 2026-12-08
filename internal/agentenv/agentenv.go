@@ -148,6 +148,8 @@ var Vars = []string{
 	"MISTER_MORPH_CONFIG",
 	// T3 Code's base folder (its settings in userdata/)
 	"T3CODE_HOME",
+	// Orca's Electron userData folder overrides (its per-session agy-sessions/ slots live there)
+	"ORCA_USER_DATA_PATH", "ORCA_DEV_USER_DATA_PATH",
 	// AtomCode's config folder
 	"ATOMCODE_HOME",
 	// Snow CLI's config folder, ~/.snow without it
