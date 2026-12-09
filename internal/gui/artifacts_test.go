@@ -209,3 +209,47 @@ func TestArtifactsShareAPI(t *testing.T) {
 		t.Fatalf("still shared: %+v, link up %v", r, live)
 	}
 }
+
+// Local callers (desktop window and loopback magpie web) receive each
+// artifact's embed token so Work › Artifacts previews it in-app with the full
+// viewer shell; remote browsers and ?recent= (tray panel) do not.
+func TestArtifactsEmbedToken(t *testing.T) {
+	dir := t.TempDir()
+	was := artifact.Dir
+	artifact.Dir = func() string { return dir }
+	t.Cleanup(func() { artifact.CloseDBs(); artifact.Dir = was })
+	a, err := artifact.PublishPage(artifact.Publish{Page: []byte("<title>Monitor</title><p>ok")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(h http.Handler, path, remote string) artifactJSON {
+		t.Helper()
+		req := httptest.NewRequest("GET", path, nil)
+		if remote != "" {
+			req.RemoteAddr = remote
+		}
+		rw := httptest.NewRecorder()
+		h.ServeHTTP(rw, req)
+		var out struct{ Artifacts []artifactJSON }
+		if rw.Code != http.StatusOK || json.Unmarshal(rw.Body.Bytes(), &out) != nil || len(out.Artifacts) != 1 {
+			t.Fatalf("%s (%s): %d %s", path, remote, rw.Code, rw.Body)
+		}
+		return out.Artifacts[0]
+	}
+
+	desktop := Handler(nil, nil)
+	if got := read(desktop, "/api/artifacts", ""); !artifact.EmbedTokenOK(a.ID, got.Embed) {
+		t.Fatalf("desktop window missing valid embed token: %+v", got)
+	}
+	if got := read(desktop, "/api/artifacts?recent=5", ""); got.Embed != "" {
+		t.Fatalf("?recent=5 should omit embed token: %+v", got)
+	}
+
+	web := webPageHandler(t, webHost{func() {}}, nil)
+	if got := read(web, "/api/artifacts", "127.0.0.1:50000"); !artifact.EmbedTokenOK(a.ID, got.Embed) {
+		t.Fatalf("local magpie web missing valid embed token: %+v", got)
+	}
+	if got := read(web, "/api/artifacts", "198.51.100.7:50000"); got.Embed != "" {
+		t.Fatalf("remote magpie web leaked embed token: %+v", got)
+	}
+}

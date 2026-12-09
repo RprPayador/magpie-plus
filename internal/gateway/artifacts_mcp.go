@@ -981,11 +981,15 @@ func serveArtifact(s *Server, w http.ResponseWriter, r *http.Request, base, ref,
 		return
 	}
 	page := name == "" || name == artifact.Page
-	if page && !reader && r.Header.Get("Sec-Fetch-Dest") == "document" {
-		// a tab gets the viewer shell, which frames the page (served
-		// below, to the frame) and draws its comments; another
-		// computer's tab reads the page alone, as a shared copy
-		s.artifactShell(w, r, art, ref, n)
+	dest := r.Header.Get("Sec-Fetch-Dest")
+	embed := page && !reader && artifactRuntimeFor(r) && dest == "iframe" && artifact.EmbedTokenOK(art.ID, r.URL.Query().Get(artifact.EmbedParam))
+	if page && !reader && (dest == "document" || embed) {
+		// a tab (or Magpie's own in-app preview frame with a valid embed
+		// token) gets the viewer shell, which frames the page (served below,
+		// to the frame) and draws its comments and bridges shell-only
+		// capabilities; another computer's tab reads the page alone, as a
+		// shared copy
+		s.artifactShell(w, r, art, ref, n, embed)
 		return
 	}
 	ct := artifactType(name)
@@ -1034,8 +1038,9 @@ func serveArtifact(s *Server, w http.ResponseWriter, r *http.Request, base, ref,
 // artifactShell serves the viewer shell for the page at ref
 // (docs/subsystems/artifacts.md, "Comments"). It runs at magpie's own
 // origin, so it takes no other origin's reads (no
-// Access-Control-Allow-Origin) and no frame around it.
-func (s *Server) artifactShell(w http.ResponseWriter, r *http.Request, art *artifact.Artifact, ref string, n int) {
+// Access-Control-Allow-Origin) and no frame around it — except when
+// embedded by Magpie's own local window with a valid EmbedToken (embed).
+func (s *Server) artifactShell(w http.ResponseWriter, r *http.Request, art *artifact.Artifact, ref string, n int, embed bool) {
 	tok, err := artifact.ShellToken(art.ID)
 	if err != nil {
 		http.Error(w, "the artifact's viewer can't be made: "+err.Error(), http.StatusInternalServerError)
@@ -1047,7 +1052,15 @@ func (s *Server) artifactShell(w http.ResponseWriter, r *http.Request, art *arti
 	}
 	src := ArtifactPagePath + ref + "/"
 	if r.URL.RawQuery != "" {
-		src += "?" + r.URL.RawQuery
+		q := r.URL.Query()
+		if q.Has(artifact.EmbedParam) {
+			q.Del(artifact.EmbedParam)
+			if enc := q.Encode(); enc != "" {
+				src += "?" + enc
+			}
+		} else {
+			src += "?" + r.URL.RawQuery
+		}
 	}
 	page, nonce := artifact.ShellPage(artifact.ShellConfig{
 		API:     ArtifactPagePath + ref + "/" + strings.TrimSuffix(artifactAPIDir, "/"),
@@ -1065,7 +1078,11 @@ func (s *Server) artifactShell(w http.ResponseWriter, r *http.Request, art *arti
 	h.Add("Vary", "Sec-Fetch-Mode")
 	h.Add("Vary", "Sec-Fetch-Dest")
 	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Content-Security-Policy", artifact.ShellCSP(nonce))
+	if embed {
+		h.Set("Content-Security-Policy", artifact.ShellEmbedCSP(nonce))
+	} else {
+		h.Set("Content-Security-Policy", artifact.ShellCSP(nonce))
+	}
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Cache-Control", "no-store")

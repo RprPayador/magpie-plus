@@ -1164,9 +1164,11 @@ input.lib-memq:focus, input.lib-memtags:focus, input.lib-memwhy:focus { border-c
 .lib-plpin { display: grid; gap: 6px; }
 .lib-plpintags { display: flex; gap: 6px; flex-wrap: wrap; }
 
-/* Work › Artifacts (artifacts.js): a list of the pages agents made */
+/* Work › Artifacts (artifacts.js): a list of the pages agents made, and
+   the in-app preview stage when one is opened */
 #view-artifacts { gap: 10px; padding-top: 12px; }
-.art-head[hidden] { display: none; }
+body.window #view-artifacts.art-previewing, #view-artifacts.art-previewing { padding: 0; gap: 0; overflow: hidden; }
+.art-head[hidden], .art-list[hidden], .art-view[hidden] { display: none; }
 .art-row { cursor: pointer; transition: background-color .15s ease; }
 @media (hover: hover) and (pointer: fine) { .art-row:hover { background: var(--card-2); } }
 .art-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -1179,6 +1181,49 @@ input.lib-memq:focus, input.lib-memtags:focus, input.lib-memwhy:focus { border-c
 .art-ask:active { transform: scale(.97); }
 .art-ask:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .art-who { margin-top: 16px; font-size: 12px; }
+.art-view { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.art-bar {
+  flex: none; display: flex; align-items: center; gap: 8px; min-width: 0;
+  min-height: 40px; padding: 5px 12px;
+  border-bottom: 1px solid var(--line-2); background: var(--bg);
+}
+.art-back, .art-ext { display: inline-flex; align-items: center; gap: 5px; flex: none; white-space: nowrap; }
+.art-back svg, .art-ext svg { flex: none; }
+.art-meta { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 8px; }
+.art-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: calc(600 + var(--ui-shift, 0)); color: var(--fg); }
+.art-ver {
+  flex: none; display: inline-flex; align-items: center; gap: 4px;
+  height: 22px; padding: 0 8px; border-radius: 6px;
+  font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap;
+  color: var(--fg-2); background: var(--pill); border: 0;
+}
+.art-ver.pick { cursor: pointer; transition: background-color .15s ease, color .15s ease; }
+@media (hover: hover) and (pointer: fine) { .art-ver.pick:hover { background: var(--pill-hover); color: var(--fg); } }
+.art-ver.pick:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.art-ver.quiet { color: var(--muted); }
+.art-acts { flex: none; margin-left: auto; display: flex; align-items: center; gap: 4px; }
+.art-btn { flex: none; width: 28px; height: 28px; padding: 0; display: inline-grid; place-items: center; border-radius: 7px; }
+.art-stage { position: relative; flex: 1; min-height: 0; min-width: 0; display: flex; background: var(--card); }
+.art-frame { flex: 1; width: 100%; height: 100%; border: 0; display: block; background: var(--bg); }
+.art-loadbar {
+  position: absolute; top: 0; left: 0; right: 0; height: 2px; pointer-events: none;
+  background: var(--accent); opacity: 0; transform-origin: left center;
+  transition: opacity .18s ease;
+}
+.art-stage.loading .art-loadbar { opacity: .8; animation: art-load 1.2s ease-in-out infinite; }
+@keyframes art-load {
+  0% { transform: scaleX(.12) translateX(0); }
+  50% { transform: scaleX(.45) translateX(80%); }
+  100% { transform: scaleX(.12) translateX(740%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .art-stage.loading .art-loadbar { animation: none; opacity: .5; transform: none; }
+}
+@media (max-width: 560px) {
+  .art-bar { padding: 5px 8px; gap: 6px; }
+  .art-back > span, .art-ext > span { display: none; }
+  .art-back, .art-ext { width: 28px; height: 28px; padding: 0; justify-content: center; }
+}
 
 /* MCP calls (the owner, 11-27). A server's week on its row: its bars and
    count, quiet until hovered; a click opens the view on that server */
