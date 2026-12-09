@@ -59,14 +59,20 @@ type artifactJSON struct {
 	// shows; "" when it isn't shared
 	Shared        string `json:"shared,omitempty"`
 	SharedVersion int    `json:"sharedVersion,omitempty"`
+	// Embed is the HMAC token for Magpie's local window to frame the
+	// viewer shell (artifact.EmbedToken); omitted for ?recent= and remote
+	// browsers.
+	Embed string `json:"embed,omitempty"`
 }
 
 // artifactsJSON is the artifacts as the Library's page lists them, at
 // this computer's address wherever agents' links point (SetArtifactsAt):
 // the app opens them here, and artifacts.js moves them to the page's own
 // address in a browser on another computer. A limit over 0 keeps only
-// that many, the newest.
-func artifactsJSON(limit int) ([]artifactJSON, error) {
+// that many, the newest. withEmbed attaches the local window's embed
+// token so the Artifacts page can preview each item in-app with the full
+// viewer shell.
+func artifactsJSON(limit int, withEmbed bool) ([]artifactJSON, error) {
 	list, err := artifact.List()
 	if err != nil {
 		return nil, err
@@ -101,6 +107,11 @@ func artifactsJSON(limit int) ([]artifactJSON, error) {
 		if sh, err := artifact.Shared(a.ID); err == nil && sh != nil {
 			j.Shared, j.SharedVersion = sh.URL, sh.Version
 		}
+		if withEmbed {
+			if tok, err := artifact.EmbedToken(a.ID); err == nil {
+				j.Embed = tok
+			}
+		}
 		out = append(out, j)
 	}
 	return out, nil
@@ -134,13 +145,14 @@ func artifactsAgentNames() []string {
 	return out
 }
 
-func artifactRoutes(mux *http.ServeMux) {
+func artifactRoutes(mux *http.ServeMux, web bool) {
 	mux.HandleFunc("GET /api/artifacts", func(rw http.ResponseWriter, r *http.Request) {
 		// the panel's few (panelart.js): at most recentMax, and nothing
 		// the page alone draws
 		recent, _ := strconv.Atoi(r.URL.Query().Get("recent"))
 		recent = min(max(recent, 0), recentMax)
-		list, err := artifactsJSON(recent)
+		withEmbed := recent == 0 && (!web || gateway.FromThisComputer(r))
+		list, err := artifactsJSON(recent, withEmbed)
 		if err != nil {
 			fail(rw, err)
 			return

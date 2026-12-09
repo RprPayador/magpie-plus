@@ -594,11 +594,18 @@
   var GRANT = "magpie.artifact." + C.id + ".dictation";
   var DMAX = 60 * 60 * 1000, PHRASE_MAX = 30000, QUIET = 800, GUESS_EVERY = 2500;
   var dict = null, dAsk = null, listenBar = null;
-  function grantOf() {
-    try { return localStorage.getItem(GRANT) || "prompt"; } catch (e) { return "prompt"; }
+  // in-memory fallback when an embedded frame's webview blocks third-party localStorage
+  var memGrants = {};
+  function readGrant(k) {
+    try { return localStorage.getItem(k) || memGrants[k] || "prompt"; } catch (e) { return memGrants[k] || "prompt"; }
   }
+  function writeGrant(k, g) {
+    if (g === "prompt") delete memGrants[k]; else memGrants[k] = g;
+    try { if (g === "prompt") localStorage.removeItem(k); else localStorage.setItem(k, g); } catch (e) {}
+  }
+  function grantOf() { return readGrant(GRANT); }
   function setGrant(g) {
-    try { if (g === "prompt") localStorage.removeItem(GRANT); else localStorage.setItem(GRANT, g); } catch (e) {}
+    writeGrant(GRANT, g);
     toPage({ type: "grants", grants: grantsOf() });
   }
   // the question: "granted", "denied", or "dismissed" when closed unanswered
@@ -806,15 +813,14 @@
   // checks the manifest again.
   var MGRANT = "magpie.artifact." + C.id + ".mcp:";
   var mAsk = null, mcalls = {};
-  function mGrantOf(server) {
-    try { return localStorage.getItem(MGRANT + server) || "prompt"; } catch (e) { return "prompt"; }
-  }
-  function setMGrant(server, g) {
-    try { if (g === "prompt") localStorage.removeItem(MGRANT + server); else localStorage.setItem(MGRANT + server, g); } catch (e) {}
-  }
+  function mGrantOf(server) { return readGrant(MGRANT + server); }
+  function setMGrant(server, g) { writeGrant(MGRANT + server, g); }
   // every decision kept for this artifact: what the page reads without asking
   function grantsOf() {
     var g = { dictation: grantOf(), files: fGrantOf(), comments: cGrantOf(), mcp: {} };
+    Object.keys(memGrants).forEach(function (k) {
+      if (k.indexOf(MGRANT) === 0) g.mcp[k.slice(MGRANT.length)] = memGrants[k];
+    });
     try {
       for (var i = 0; i < localStorage.length; i++) {
         var k = localStorage.key(i);
@@ -962,12 +968,8 @@
   // and a download is asked about here, file by file, like the page's own.
   var FGRANT = "magpie.artifact." + C.id + ".files";
   var fAsk = null, fWhere = null, fCool = 0;
-  function fGrantOf() {
-    try { return localStorage.getItem(FGRANT) || "prompt"; } catch (e) { return "prompt"; }
-  }
-  function setFGrant(g) {
-    try { if (g === "prompt") localStorage.removeItem(FGRANT); else localStorage.setItem(FGRANT, g); } catch (e) {}
-  }
+  function fGrantOf() { return readGrant(FGRANT); }
+  function setFGrant(g) { writeGrant(FGRANT, g); }
   function fErr(code, message, more) {
     return { error: Object.assign({ code: code, message: message }, more || {}) };
   }
@@ -1096,12 +1098,8 @@
   // the shell's token; the page's own token writes nothing
   var CGRANT = "magpie.artifact." + C.id + ".comments";
   var cAsk = null, cCool = 0;
-  function cGrantOf() {
-    try { return localStorage.getItem(CGRANT) || "prompt"; } catch (e) { return "prompt"; }
-  }
-  function setCGrant(g) {
-    try { if (g === "prompt") localStorage.removeItem(CGRANT); else localStorage.setItem(CGRANT, g); } catch (e) {}
-  }
+  function cGrantOf() { return readGrant(CGRANT); }
+  function setCGrant(g) { writeGrant(CGRANT, g); }
   // the question: "granted", "denied", or "dismissed" when closed
   // unanswered or another question is open
   function askComments() {
@@ -1393,7 +1391,7 @@
   var wantInstall = location.hash === "#install";
   if (wantInstall) history.replaceState(null, "", location.pathname + location.search);
   var standalone = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
-  if (!C.pinned && C.app) {
+  if (!C.pinned && C.app && window.parent === window) {
     if (navigator.serviceWorker) navigator.serviceWorker.register(C.app + "/app-sw.js", { scope: C.app.replace(/_api$/, "") }).catch(function () {});
     addEventListener("beforeinstallprompt", function (e) {
       e.preventDefault();
