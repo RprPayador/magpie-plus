@@ -1,0 +1,180 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"golang.org/x/sys/windows"
+)
+
+func panel(address, key string, folder string, commands chan<- action) http.Handler {
+	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		headers := writer.Header()
+		headers.Set("Cache-Control", "no-store")
+		headers.Set("Referrer-Policy", "no-referrer")
+		headers.Set("X-Content-Type-Options", "nosniff")
+		headers.Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src http://"+address+"; base-uri 'none'; form-action 'none'; frame-ancestors http://127.0.0.1:* http://localhost:* http://wails.localhost:* http://wails.localhost")
+		if request.Host != address || request.URL.RawQuery != "" || request.URL.ForceQuery {
+			writer.WriteHeader(403)
+			return
+		}
+		if request.Method == "GET" && request.URL.Path == "/" {
+			body, err := readFile(filepath.Join(folder, "panel.html"), 128<<10)
+			if err != nil {
+				writer.WriteHeader(503)
+				return
+			}
+			headers.Set("Content-Type", "text/html; charset=utf-8")
+			writer.Write(body)
+			return
+		}
+		if request.URL.Path != "/member" || request.Header.Get("Origin") != "null" {
+			writer.WriteHeader(403)
+			return
+		}
+		headers.Set("Access-Control-Allow-Origin", "null")
+		headers.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		headers.Set("Access-Control-Allow-Methods", "POST")
+		if request.Method == "OPTIONS" {
+			writer.WriteHeader(204)
+			return
+		}
+		if request.Method != "POST" || request.Header.Get("Content-Type") != "application/json" ||
+			!hmac.Equal([]byte(request.Header.Get("Authorization")), []byte("Bearer "+key)) {
+			writer.WriteHeader(403)
+			return
+		}
+		var input action
+		body, err := io.ReadAll(http.MaxBytesReader(writer, request.Body, 4096))
+		if err != nil || !strict(body, &input) {
+			writer.WriteHeader(400)
+			return
+		}
+		input.reply = make(chan status, 1)
+		select {
+		case commands <- input:
+		case <-request.Context().Done():
+			return
+		case <-time.After(4 * time.Second):
+			writer.WriteHeader(503)
+			return
+		}
+		select {
+		case state := <-input.reply:
+			headers.Set("Content-Type", "application/json")
+			json.NewEncoder(writer).Encode(state)
+		case <-request.Context().Done():
+		}
+	})
+}
+
+func supervise(ctx context.Context, cancel context.CancelFunc, dirs paths, ready chan<- struct{}) {
+	beats := make(chan struct{})
+	go func() {
+		defer close(beats)
+		input := bufio.NewScanner(os.Stdin)
+		for input.Scan() && input.Text() == "alive" {
+			select {
+			case beats <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	defer cancel()
+	timer := time.NewTimer(9 * time.Second)
+	defer timer.Stop()
+	enabled := time.NewTicker(time.Second)
+	defer enabled.Stop()
+	for {
+		select {
+		case _, ok := <-beats:
+			if !ok {
+				return
+			}
+			if ready != nil {
+				close(ready)
+				ready = nil
+			}
+			timer.Reset(9 * time.Second)
+		case <-enabled.C:
+			if !dirs.enabled() {
+				return
+			}
+		case <-timer.C:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func serve(dirs paths) int {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ready := make(chan struct{})
+	go supervise(ctx, cancel, dirs, ready)
+	select {
+	case <-ctx.Done():
+		return 0
+	case <-ready:
+	}
+	if !dirs.enabled() {
+		return 0
+	}
+	if os.MkdirAll(dirs.data, 0700) != nil {
+		return 1
+	}
+	lock, err := dirs.lock()
+	if err != nil {
+		return 1
+	}
+	defer windows.CloseHandle(lock)
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return 1
+	}
+	defer listener.Close()
+	address := listener.Addr().String()
+	var secret [32]byte
+	rand.Read(secret[:])
+	key := hex.EncodeToString(secret[:])
+	commands := make(chan action)
+	server := http.Server{Handler: panel(address, key, dirs.folder, commands), ReadTimeout: 6 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 8192}
+	defer server.Close()
+	pageFile := filepath.Join(dirs.folder, "page", "endpoint.js")
+	bootstrap := `globalThis.familyPanel="http://` + address + `/#` + key + `";`
+	if writeAtomic(pageFile, []byte(bootstrap)) != nil {
+		return 1
+	}
+	defer os.Remove(pageFile)
+	go func() { server.Serve(listener); cancel() }()
+	worker := controller{dirs: dirs}
+	worker.run(ctx, commands)
+	return 0
+}
+
+func main() {
+	if len(os.Args) != 2 {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	dirs, err := layout(os.Args[1], filepath.Dir(exe))
+	if err != nil {
+		return
+	}
+	os.Exit(serve(dirs))
+}

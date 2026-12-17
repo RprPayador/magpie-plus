@@ -1,0 +1,246 @@
+package main
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const account = "a@example.invalid"
+
+func testPermit(now time.Time) permit {
+	salt := digest(strings.Repeat("a", 64))
+	return permit{Salt: salt, Code: proof(salt, account)[:16], From: now.Add(-time.Hour).UnixMilli(), Until: now.Add(time.Hour).UnixMilli()}
+}
+
+func TestInviteAndBinding(test *testing.T) {
+	grant := testPermit(time.Now())
+	secret := strings.Repeat("a", 64)
+	invite := secret + grant.Code
+	upload := strings.Repeat("b", 64)
+	var hits atomic.Int32
+	remote := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		hits.Add(1)
+		body, _ := io.ReadAll(request.Body)
+		if request.Method != "POST" || len(body) > 0 || request.URL.RawQuery != "" {
+			test.Error("unexpected data")
+		}
+		token := strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer ")
+		switch request.URL.Path {
+		case "/v1/redeem":
+			if token != proof(secret, account) {
+				test.Error("unexpected proof")
+			}
+			json.NewEncoder(writer).Encode(redemption{Permit: grant, Upload: upload})
+		case "/v1/check":
+			if token != upload {
+				test.Error("unexpected upload authorization")
+			}
+			changed := grant
+			changed.Until++
+			json.NewEncoder(writer).Encode(changed)
+		default:
+			test.Error("unexpected route")
+		}
+	}))
+	defer remote.Close()
+	member, code, err := parseInvite(remote.URL+"#"+invite, scope{CLI: true})
+	if err != nil {
+		test.Fatal(err)
+	}
+	if member.redeem(test.Context(), code, "b@example.invalid") != identityMissing || hits.Load() != 0 {
+		test.Fatal("wrong account reached the service")
+	}
+	if err := member.redeem(test.Context(), code, account); err != nil {
+		test.Fatal(err)
+	}
+	if member.check(test.Context()) != denied {
+		test.Fatal("permit changed without a fresh invitation")
+	}
+	if grant.matches(account, grant.Until) || grant.matches("", grant.From) || grant.matches(account, grant.From-1) {
+		test.Fatal("invalid grant accepted")
+	}
+	for _, server := range []string{"http://example.invalid", "https://one.invalid@two.invalid", "https://example.invalid/path", "https://example.invalid?mail=x", "https://example.invalid:70000", "http://localhost:4321", "https://bad.invalid\\path"} {
+		if _, _, err := parseInvite(server+"#"+invite, scope{CLI: true}); err == nil {
+			test.Errorf("accepted %q", server)
+		}
+	}
+	if _, _, err := parseInvite(remote.URL+"#"+invite, scope{}); err == nil {
+		test.Fatal("empty scope accepted")
+	}
+}
+
+func TestPinnedLeafAndRedirect(test *testing.T) {
+	pub, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		test.Fatal(err)
+	}
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, KeyUsage: x509.KeyUsageDigitalSignature}
+	der, err := x509.CreateCertificate(rand.Reader, leaf, leaf, pub, private)
+	if err != nil {
+		test.Fatal(err)
+	}
+	var redirected atomic.Bool
+	remote := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/v1/usage":
+			writer.WriteHeader(204)
+		case "/v1/check":
+			http.Redirect(writer, request, "/other", 307)
+		default:
+			redirected.Store(true)
+		}
+	}))
+	remote.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: private}}}
+	remote.StartTLS()
+	defer remote.Close()
+	member := membership{Server: remote.URL, Cert: base64.RawURLEncoding.EncodeToString(der), redemption: redemption{Upload: strings.Repeat("a", 64)}}
+	if err := member.post(test.Context(), "/v1/usage", member.Upload, &snapshot{}, nil); err != nil {
+		test.Fatal(err)
+	}
+	if member.check(test.Context()) == nil || redirected.Load() {
+		test.Fatal("followed redirect")
+	}
+	member.Server = "https://example.invalid"
+	if _, err := member.transport(); err == nil {
+		test.Fatal("wrong certificate hostname accepted")
+	}
+	member.Server = remote.URL
+	member.Cert = ""
+	if member.post(test.Context(), "/v1/usage", member.Upload, &snapshot{}, nil) == nil {
+		test.Fatal("untrusted certificate accepted")
+	}
+}
+
+func TestCredentialAndStorage(test *testing.T) {
+	id := "header." + base64.RawURLEncoding.EncodeToString([]byte(`{"email":"a@example.invalid"}`)) + ".signature"
+	raw := []byte(`{"token":{"refresh_token":"synthetic"},"id_token":"` + id + `","auth_method":"consumer"}`)
+	if parseLogin(raw) != account {
+		test.Fatal("missing JWT email")
+	}
+	for _, bad := range [][]byte{
+		bytes.Replace(raw, []byte("consumer"), []byte("enterprise"), 1),
+		bytes.Replace(raw, []byte("synthetic"), nil, 1),
+		bytes.Replace(raw, []byte(`"token":`), []byte(`"id_token_email":"other@example.invalid","token":`), 1),
+		[]byte(`{"id_token_email":"a@example.invalid"}`),
+	} {
+		if parseLogin(bad) != "" {
+			test.Fatal("ambiguous login accepted")
+		}
+	}
+	dirs := paths{data: test.TempDir(), config: test.TempDir()}
+	original := membership{Server: "https://example.invalid", Scope: scope{Desktop: true}, redemption: redemption{Permit: testPermit(time.Now()), Upload: strings.Repeat("e", 64)}}
+	if err := dirs.save(authorizationFile, original); err != nil {
+		test.Fatal(err)
+	}
+	path := filepath.Join(dirs.data, authorizationFile)
+	sealed, err := os.ReadFile(path)
+	if err != nil || bytes.Contains(sealed, []byte(original.Upload)) || bytes.Contains(sealed, []byte(original.Server)) {
+		test.Fatal("exposed enrollment")
+	}
+	var restored membership
+	if dirs.load(authorizationFile, &restored) != nil || restored != original {
+		test.Fatal("enrollment failed to round trip")
+	}
+	sealed[len(sealed)-1] ^= 1
+	if os.WriteFile(path, sealed, 0600) != nil || dirs.load(authorizationFile, &restored) == nil {
+		test.Fatal("tamper accepted")
+	}
+	worker := controller{dirs: dirs}
+	worker.restore()
+	if worker.status.State != "storage" || worker.member.Upload != "" {
+		test.Fatal("broken storage accepted")
+	}
+	worker.stop("off")
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		test.Fatal("stop left permit")
+	}
+	test.Setenv("GEMINI_API_KEY", "synthetic")
+	if dirs.allowed() {
+		test.Fatal("environment override accepted")
+	}
+}
+
+func TestPanelRequiresLocalCapability(test *testing.T) {
+	address := "127.0.0.1:48661"
+	handler := panel(address, "test", test.TempDir(), nil)
+	for _, testCase := range []struct{ host, origin, token string }{
+		{"example.invalid", "null", "test"}, {address, "null", ""}, {address, "https://example.invalid", "test"}, {address, "", "test"},
+	} {
+		req := httptest.NewRequest("POST", "http://"+testCase.host+"/member", strings.NewReader(`{"op":"stop","consent":true}`))
+		req.Header.Set("Origin", testCase.origin)
+		req.Header.Set("Authorization", "Bearer "+testCase.token)
+		req.Header.Set("Content-Type", "application/json")
+		output := httptest.NewRecorder()
+		handler.ServeHTTP(output, req)
+		if output.Code != 403 {
+			test.Fatal("untrusted page reached member API")
+		}
+	}
+}
+
+func TestConsentAndExpiry(test *testing.T) {
+	test.Setenv("MAGPIE_NO_ACCOUNTS", "1")
+	dirs := testPaths(test)
+	fixture(test, filepath.Join(dirs.folder, "host.mjs"), "")
+	list := filepath.Join(dirs.config, "plugins.json")
+	entry := map[string]any{"spec": dirs.folder}
+	fixture(test, list, map[string]any{"plugins": []any{entry}})
+	if !dirs.enabled() {
+		test.Fatal("enabled local plugin not found")
+	}
+	grant := testPermit(time.Now())
+	join := action{Op: "join", Server: "https://example.invalid", Scope: scope{CLI: true}}
+	join.Invite = join.Server + "#" + strings.Repeat("a", 64) + grant.Code
+	if dirs.join(test.Context(), join).err != invalidInvite {
+		test.Fatal("accepted invitation without consent")
+	}
+	join.Consent = true
+	join.Server = "https://other.invalid"
+	if dirs.join(test.Context(), join).err != invalidInvite {
+		test.Fatal("accepted a different service from the confirmed one")
+	}
+	member := membership{Server: "https://example.invalid", Scope: join.Scope, redemption: redemption{Permit: grant, Upload: strings.Repeat("e", 64)}}
+	if dirs.save(authorizationFile, member) != nil {
+		test.Fatal("could not save test authorization")
+	}
+	worker := controller{dirs: dirs}
+	worker.restore()
+	worker.persist()
+	if worker.status.State != "waiting" {
+		test.Fatal("did not restore the encrypted authorization")
+	}
+	worker.sample(test.Context(), time.UnixMilli(grant.Until))
+	if worker.status.State != "expired" || worker.running != nil || worker.member.Upload != "" {
+		test.Fatal("expired enrollment remained active")
+	}
+	for _, name := range []string{authorizationFile, historyFile} {
+		if _, err := os.Stat(filepath.Join(dirs.data, name)); !os.IsNotExist(err) {
+			test.Fatal("expired enrollment left local data")
+		}
+	}
+	entry["off"] = true
+	fixture(test, list, map[string]any{"plugins": []any{entry}})
+	if dirs.enabled() {
+		test.Fatal("disabled plugin remained enabled")
+	}
+	fixture(test, list, `{"plugins":[`)
+	if dirs.enabled() {
+		test.Fatal("incomplete plugin list allowed collection")
+	}
+}

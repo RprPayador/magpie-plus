@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>家庭组用量</title>
+<style>
+:root { color-scheme: light dark; --fg:light-dark(#192930,#e9f3f7); --muted:light-dark(#50636d,#aebfc8); --line:light-dark(#dce4e8,#374851); --accent:light-dark(#006e66,#64d8c4); --surface:light-dark(#f5f8f9,#202c31); }
+* { box-sizing:border-box }
+body { margin:0; padding:clamp(16px,4vw,44px); font:14px/1.65 "Segoe UI","Microsoft YaHei",sans-serif; color:var(--fg); background:light-dark(white,#152026) }
+main { max-width:700px; margin:auto }
+h1,h2,p { margin:0 0 8px }
+h1 { font-size:25px; font-weight:620 }
+h2 { font-size:16px }
+small,p { color:var(--muted); overflow-wrap:anywhere }
+small { font-size:12px }
+.label { letter-spacing:.09em; font-weight:600; color:var(--accent) }
+section { margin:20px 0; padding:20px; border:1px solid var(--line); border-radius:14px }
+.bar { padding:13px 16px; background:var(--surface); border-radius:10px; margin:18px 0; overflow-wrap:anywhere }
+#state[data-ok=true] { color:var(--accent) }
+input,button { font:inherit; color:inherit; accent-color:var(--accent) }
+input[type=password] { padding:10px 12px; width:100%; background:transparent; border:1px solid var(--line); border-radius:8px; margin:4px 0 8px }
+input[type=checkbox] { margin:0 9px 0 0; width:16px; height:16px; vertical-align:middle }
+label { display:block; margin:10px 0; cursor:pointer }
+button { padding:7px 15px; cursor:pointer; border:1px solid var(--line); background:transparent; border-radius:8px }
+button.primary { background:var(--accent); color:light-dark(white,#082b29); border-color:transparent }
+button.danger,.spent { color:light-dark(#a42c33,#ff9999) }
+button:disabled { opacity:.5; cursor:default }
+.row { display:flex; gap:10px; flex-wrap:wrap; margin-top:16px }
+hr { border:0; border-top:1px solid var(--line); margin:16px 0 }
+#pools div { border-top:1px solid var(--line); margin-top:14px; padding-top:14px }
+</style>
+<main>
+  <small class="label">AGY · 成员端</small>
+  <h1>家庭组用量</h1>
+  <p>按共享池的实际周截止时间汇总。模型请求仍由你原来的应用发送。</p>
+  <div class="bar" role="status" id="state">正在核对本机授权…</div>
+  <section id="setup" hidden>
+    <h2>加入家庭组</h2>
+    <label for="invite">管理员发给你的完整邀请</label>
+    <input type="password" autocomplete="off" autocapitalize="off" spellcheck="false" id="invite" maxlength="1900" placeholder="服务地址#一次性邀请码">
+    <p id="server">请通过可信渠道核对服务地址和邀请来源。</p>
+    <hr>
+    <h2>允许读取哪些本机记录</h2>
+    <label><input type="checkbox" id="cli">AGY CLI 与 Orca 的登录事件、响应编号及用量元数据</label>
+    <label><input type="checkbox" id="desktop">Antigravity 桌面版的登录状态、响应日志及用量元数据</label>
+    <label><input type="checkbox" id="gateway">原版 Magpie 的本机网关用量账本</label>
+    <p>只统计邀请签发后、能匹配登记账号的记录。桌面端仅计连续观察到的调用，独立 IDE 暂不支持。</p>
+    <hr>
+    <p>本机核对 Windows 中的 AGY 登录、额度缓存和模型价格。向上方服务提交匿名账号指纹、共享池、周读数及时间、分项美元、缺价笔数和覆盖标记。不会上传邮箱、模型凭据、对话、响应编号或文件。</p>
+    <label><input type="checkbox" id="consent">我已核对服务地址，同意读取所选范围并自动上报家庭周用量。</label>
+    <button class="primary" id="join" disabled>确认加入</button>
+  </section>
+  <section id="member" hidden>
+    <h2 id="remote"></h2>
+    <p id="until"></p><p id="scope"></p><p id="sent"></p>
+    <div id="pools"></div>
+    <div class="row"><button class="primary" id="sync">立即同步</button><button id="refresh">刷新 AGY 额度并同步</button></div>
+    <p>立即同步使用本机缓存。刷新会运行一次已安装的 AGY CLI 额度命令，需要 1.5.22 或更高的受支持版本。也可先在 Magpie 的用量页刷新对应账号。</p>
+    <small>关闭本页后，插件宿主运行时继续同步。所有统计均标记为部分覆盖，金额为按本机目录价折算的估算值。</small>
+  </section>
+  <div id="stopBox" hidden>
+    <button class="danger" id="stop">停止上报</button>
+    <div hidden id="confirm">
+      <p>将删除本机授权和插件的本地记录。服务端历史保留，再次加入需要新邀请。</p>
+      <button id="cancel">取消</button> <button class="danger" id="remove">确认停报并删除授权</button>
+    </div>
+  </div>
+</main>
+<script>
+const get = id => document.getElementById(id)
+const messages = {
+  off:"尚未开启上报", waiting:"正在等待首次同步", syncing:"正在核验授权并同步…",
+  sent:"同步成功 · 仅含已核验记录", identity:"已暂停。请确认 AGY 登录的是邀请登记账号，已允许账号发现，且没有环境变量覆盖。",
+  invite:"请检查邀请、服务地址、证书、读取范围和同意选项。", denied:"邀请失效、授权已撤销或绑定发生变化。请向管理员索取新邀请。",
+  expired:"授权已到期，请重新申请邀请。", storage:"本机加密记录无法读写，请检查目录权限。需要重新加入时可先清除授权。",
+  quota:"缺少签发后取得、尚未到期的共享周额度。请刷新 AGY 额度。", evidence:"没有能同时核验账号、响应、时间与额度池的用量，未上报。",
+  refresh:"未能刷新周额度。请检查标准目录中的 AGY CLI，或在原版用量页刷新后点立即同步。",
+  offline:"未收到服务确认。请检查网络和证书，已有授权会自动重试。"
+}
+const token = location.hash.slice(1)
+const date = value => new Date(value).toLocaleString("zh-CN", {hour12:false})
+let busy = false, sending = false
+const selected = () => ({cli:get("cli").checked,desktop:get("desktop").checked,gateway:get("gateway").checked})
+function preview() {
+  const parts = get("invite").value.trim().split("#")
+  const server = parts[0].replace(/\/$/, "")
+  const valid = parts.length === 2 && /^(https:\/\/[a-zA-Z0-9.-]+(:\d+)?|http:\/\/127\.0\.0\.1:\d+)$/.test(server) && /^[\da-f]{80}(\.[\w-]{1,1400})?$/i.test(parts[1])
+  get("server").textContent = valid ? "上报至 " + server + (parts[1].includes(".") ? " · 邀请内含指定证书" : "") : "请粘贴完整邀请并核对服务地址。"
+  get("join").disabled = busy || !valid || !get("consent").checked || !Object.values(selected()).some(Boolean)
+  return server
+}
+function render(data) {
+  busy = data.busy
+  get("state").textContent = messages[data.state] || "状态未知，已暂停。"
+  get("state").dataset.ok = data.state === "sent"
+  get("member").hidden = !data.server
+  get("setup").hidden = !!data.server || data.state === "storage"
+  get("stopBox").hidden = !data.server && data.state !== "storage"
+  get("sync").disabled = get("refresh").disabled = busy
+  preview()
+  if (!data.server) return
+  get("remote").textContent = data.server
+  get("until").textContent = "授权截止 " + date(data.until)
+  get("scope").textContent = [data.scope.cli && "CLI / Orca", data.scope.desktop && (data.observing ? "桌面观察中" : "桌面缺少连续登录证据"), data.scope.gateway && "本机网关"].filter(Boolean).join(" · ")
+  get("sent").textContent = data.sent ? "最近成功同步 " + date(data.sent) : "尚无成功同步记录"
+  get("pools").replaceChildren()
+  for (const pool of data.windows || []) {
+    const item = document.createElement("div")
+    const title = document.createElement("strong")
+    const stale = Date.now() >= pool.reset
+    const left = 100 - pool.used
+    const quota = stale ? "已过周截止，等待新读数" : left <= 0 ? "周额度已耗尽" : "读数时剩余 " + (left < .01 ? "不足 0.01" : left.toFixed(2)) + "%"
+    title.textContent = `${pool.pool} · ${quota}`
+    if (left <= 0) title.className = "spent"
+    const detail = document.createElement("p")
+    detail.textContent = `读数 ${date(pool.read)} · 周截止 ${date(pool.reset)}`
+    const costs = document.createElement("p")
+    costs.textContent = `已计价 $${(pool.input+pool.output+pool.cache).toFixed(4)} · 未计价 ${pool.unpriced} 笔` + (pool.overlap ? " · 可能重叠" : "") + (pool.recovered ? " · 本周额度曾恢复" : "")
+    item.append(title,detail,costs)
+    get("pools").append(item)
+  }
+}
+async function act(op,extra={}) {
+  if (sending && op === "status") return
+  sending = true
+  try {
+    const response = await fetch("/member",{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},body:JSON.stringify({op,...extra}),credentials:"omit",redirect:"error"})
+    if (!response.ok) throw Error()
+    render(await response.json())
+  } catch {
+    get("state").textContent = "无法连接本机插件。请确认插件已启用并重新打开本页。"
+  } finally { sending = false }
+}
+get("setup").oninput = event => {
+  if (event.target.id !== "consent") get("consent").checked = false
+  preview()
+}
+get("join").onclick = () => {
+  const server = preview()
+  if (get("join").disabled) return
+  act("join",{invite:get("invite").value.trim(),server,scope:selected(),consent:true})
+  get("invite").value = ""
+  get("consent").checked = false
+  preview()
+}
+get("sync").onclick = () => act("sync")
+get("refresh").onclick = () => act("refresh")
+get("stop").onclick = () => {get("stop").hidden=true;get("confirm").hidden=false}
+get("cancel").onclick = () => {get("stop").hidden=false;get("confirm").hidden=true}
+get("remove").onclick = () => {get("cancel").click();act("stop",{consent:true})}
+act("status")
+setInterval(() => {if (!document.hidden) act("status")},1700)
+</script>
+</html>
