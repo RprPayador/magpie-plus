@@ -133,6 +133,82 @@ func TestArtifactShell(t *testing.T) {
 	}
 }
 
+// Magpie's local window frames an artifact's viewer shell with its embed
+// token so shell-only capabilities (comments, files, mcp, downloads, tts,
+// dictation) work in-app while external sites remain blocked by both the
+// HMAC token and ShellEmbedCSP's frame-ancestors.
+func TestArtifactShellEmbed(t *testing.T) {
+	noAgents(t)
+	h := artifacts(t)
+	id := publishFor(t, h, map[string]any{"db": map[string]any{}})
+	page := ArtifactPagePath + id + "/"
+	embed, err := artifact.EmbedToken(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid embed token in an iframe navigation gets the viewer shell with
+	// ShellEmbedCSP, and strips _magpie_embed from the inner page's src so
+	// the inner frame loads the sandboxed page without recursing.
+	w := pageGet(h, page+"?tab=2&"+artifact.EmbedParam+"="+embed, "Sec-Fetch-Dest", "iframe", "Sec-Fetch-Mode", "navigate")
+	body, hd := w.Body.String(), w.Header()
+	csp := hd.Get("Content-Security-Policy")
+	nonce := regexp.MustCompile(`script-src 'nonce-([^']+)'`).FindStringSubmatch(csp)
+	if w.Code != 200 || nonce == nil || !strings.Contains(body, `<iframe id="page"`) || strings.Contains(body, "<h1") {
+		t.Fatalf("embed shell: %d %v %.300s", w.Code, hd, body)
+	}
+	if csp != artifact.ShellEmbedCSP(nonce[1]) {
+		t.Fatalf("embed CSP = %q, want %q", csp, artifact.ShellEmbedCSP(nonce[1]))
+	}
+	if hd.Get("Access-Control-Allow-Origin") != "" || hd.Get("Cache-Control") != "no-store" || hd.Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("embed headers: %v", hd)
+	}
+	if !strings.Contains(body, `"src":"`+page+`?tab=2"`) || strings.Contains(body, artifact.EmbedParam) {
+		t.Fatalf("inner src kept embed param or dropped query: %.2000s", body)
+	}
+	if m := shellTokenRe.FindStringSubmatch(body); m == nil || !artifact.ShellTokenOK(id, m[1]) {
+		t.Fatalf("embed shell token: %v", m)
+	}
+
+	// Missing, wrong, page, or shell token in an iframe never gets the shell.
+	shellTok, _ := artifact.ShellToken(id)
+	pageTok := pageToken(t, h, page)
+	for name, q := range map[string]string{
+		"missing":    "",
+		"wrong":      "?" + artifact.EmbedParam + "=deadbeef",
+		"page token": "?" + artifact.EmbedParam + "=" + pageTok,
+		"shell tok":  "?" + artifact.EmbedParam + "=" + shellTok,
+	} {
+		w := pageGet(h, page+q, "Sec-Fetch-Dest", "iframe", "Sec-Fetch-Mode", "navigate")
+		if w.Code != 200 || strings.Contains(w.Body.String(), `<iframe id="page"`) || !strings.HasPrefix(w.Header().Get("Content-Security-Policy"), "sandbox ") {
+			t.Errorf("%s got shell: %d %s", name, w.Code, w.Header().Get("Content-Security-Policy"))
+		}
+	}
+
+	// A script fetch (Sec-Fetch-Mode: cors) with a valid embed token gets
+	// neither the shell nor the page runtime.
+	w = pageGet(h, page+"?"+artifact.EmbedParam+"="+embed, "Sec-Fetch-Dest", "iframe", "Sec-Fetch-Mode", "cors")
+	if strings.Contains(w.Body.String(), `<iframe id="page"`) || tokenRe.FindStringSubmatch(w.Body.String()) != nil {
+		t.Fatalf("cors fetch with embed token leaked shell or runtime: %.300s", w.Body.String())
+	}
+
+	// Remote caller or rebound host never gets the embedded shell.
+	for _, tc := range []struct{ remote, host string }{
+		{"192.168.1.9:50001", "127.0.0.1:3425"},
+		{"127.0.0.1:50001", "evil.example:3425"},
+	} {
+		r := httptest.NewRequest(http.MethodGet, page+"?"+artifact.EmbedParam+"="+embed, nil)
+		r.RemoteAddr, r.Host = tc.remote, tc.host
+		r.Header.Set("Sec-Fetch-Dest", "iframe")
+		r.Header.Set("Sec-Fetch-Mode", "navigate")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if rec.Code == 200 {
+			t.Fatalf("%+v got embed shell", tc)
+		}
+	}
+}
+
 // The shell's token does everything; a page's own writes only, and only
 // from a version declaring comments in full; it never lists, never sends
 // to the agent itself, and a composer_only page writes nothing.

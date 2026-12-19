@@ -2,9 +2,12 @@ package artifact
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"html"
 )
@@ -73,9 +76,47 @@ func ShellPage(c ShellConfig) (page []byte, nonce string) {
 	return p.Bytes(), nonce
 }
 
+// EmbedParam is the query parameter Magpie's own window passes to load the
+// viewer shell inside its in-app preview frame. The shell strips it from the
+// inner page's address so the framed page stays clean and never recurses.
+const EmbedParam = "_magpie_embed"
+
+// EmbedToken is the HMAC token that allows Magpie's local window to frame
+// artifact id's viewer shell. It is separate from PageToken and ShellToken so
+// one never stands in for another.
+func EmbedToken(id string) (string, error) {
+	k, err := pageSecret()
+	if err != nil {
+		return "", err
+	}
+	m := hmac.New(sha256.New, k)
+	m.Write([]byte("artifact-embed\x00" + id))
+	return hex.EncodeToString(m.Sum(nil)), nil
+}
+
+// EmbedTokenOK is whether t is artifact id's embed token.
+func EmbedTokenOK(id, t string) bool {
+	want, err := EmbedToken(id)
+	return err == nil && t != "" && hmac.Equal([]byte(want), []byte(t))
+}
+
+// shellBaseCSP is the viewer shell's Content-Security-Policy without its
+// frame-ancestors directive.
+func shellBaseCSP(nonce string) string {
+	return "default-src 'none'; script-src 'nonce-" + nonce + "'; style-src 'nonce-" + nonce + "'; frame-src 'self'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; "
+}
+
 // ShellCSP is the shell's Content-Security-Policy: its own script and
 // style alone, the page in a frame from magpie's address, and nothing
 // framing it.
 func ShellCSP(nonce string) string {
-	return "default-src 'none'; script-src 'nonce-" + nonce + "'; style-src 'nonce-" + nonce + "'; frame-src 'self'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+	return shellBaseCSP(nonce) + "frame-ancestors 'none'"
+}
+
+// ShellEmbedCSP is the shell's Content-Security-Policy when Magpie's own local
+// desktop window or local web UI embeds it for in-app preview. Only Wails'
+// local origins and loopback origins may frame it; external sites remain
+// blocked.
+func ShellEmbedCSP(nonce string) string {
+	return shellBaseCSP(nonce) + "frame-ancestors 'self' http://wails.localhost wails://localhost wails://wails.localhost http://127.0.0.1:* https://127.0.0.1:* http://localhost:* https://localhost:*"
 }

@@ -159,3 +159,42 @@ func TestCommentsCapability(t *testing.T) {
 		t.Fatal("composer_only: \"yes\"")
 	}
 }
+
+func TestEmbedTokenAndCSP(t *testing.T) {
+	sandbox(t)
+	a, err := PublishPage(Publish{Page: []byte("<!doctype html><title>A</title><p>a")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := PublishPage(Publish{Page: []byte("<!doctype html><title>B</title><p>b")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	embed, err := EmbedToken(a.ID)
+	if err != nil || embed == "" {
+		t.Fatalf("EmbedToken: %q %v", embed, err)
+	}
+	if !EmbedTokenOK(a.ID, embed) {
+		t.Fatal("EmbedTokenOK rejected its own token")
+	}
+	if EmbedTokenOK(b.ID, embed) || EmbedTokenOK(a.ID, "") || EmbedTokenOK(a.ID, "x"+embed[1:]) {
+		t.Fatal("EmbedTokenOK accepted a wrong token or artifact")
+	}
+	page, _ := PageToken(a.ID)
+	shell, _ := ShellToken(a.ID)
+	if EmbedTokenOK(a.ID, page) || EmbedTokenOK(a.ID, shell) || PageTokenOK(a.ID, embed) || ShellTokenOK(a.ID, embed) {
+		t.Fatal("embed, page and shell tokens overlapped")
+	}
+	if csp := ShellCSP("abc"); !strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Fatalf("ShellCSP lost frame-ancestors 'none': %s", csp)
+	}
+	ecsp := ShellEmbedCSP("abc")
+	for _, want := range []string{"script-src 'nonce-abc'", "frame-ancestors 'self'", "http://wails.localhost", "wails://localhost", "http://127.0.0.1:*", "http://localhost:*"} {
+		if !strings.Contains(ecsp, want) {
+			t.Errorf("ShellEmbedCSP missing %q: %s", want, ecsp)
+		}
+	}
+	if strings.Contains(ecsp, "frame-ancestors 'none'") || strings.Contains(ecsp, "*.localhost") || strings.Contains(ecsp, "frame-ancestors *") {
+		t.Errorf("ShellEmbedCSP has unsafe frame-ancestors: %s", ecsp)
+	}
+}
