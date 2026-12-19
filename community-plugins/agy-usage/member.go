@@ -50,6 +50,11 @@ type reportStatus struct {
 }
 
 func (dirs paths) currentStatus() reportStatus {
+	_, status := dirs.loadStatus()
+	return status
+}
+
+func (dirs paths) loadStatus() (membership, reportStatus) {
 	st := reportStatus{}
 	var member membership
 	if err := dirs.load(authorizationFile, &member); err != nil {
@@ -58,7 +63,7 @@ func (dirs paths) currentStatus() reportStatus {
 		} else {
 			st.State = "off"
 		}
-		return st
+		return membership{}, st
 	}
 	st.Server, st.Until, st.Scope = member.Server, member.Permit.Until, member.Scope
 	st.HistoryFrom = member.Permit.HistoryFrom
@@ -81,7 +86,7 @@ func (dirs paths) currentStatus() reportStatus {
 	if member.Scope == (scope{}) {
 		st.State = readOnly.Error()
 	}
-	return st
+	return member, st
 }
 
 func (dirs paths) join(inviteText string, selected scope) (reportStatus, error) {
@@ -116,11 +121,12 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 	// A fresh invitation starts a clean schedule; anchors are kept only when
 	// they already belong to the same signed-in account.
 	_ = os.Remove(filepath.Join(dirs.data, stateFile))
+	_ = os.Remove(filepath.Join(dirs.data, personalFile))
 	return dirs.currentStatus(), nil
 }
 
 func (dirs paths) stop(reason string) reportStatus {
-	for _, name := range []string{authorizationFile, stateFile, anchorFile, historyFile, quotaCacheFile} {
+	for _, name := range []string{authorizationFile, stateFile, anchorFile, historyFile, quotaCacheFile, personalFile} {
 		_ = os.Remove(filepath.Join(dirs.data, name))
 	}
 	return reportStatus{State: reason}
@@ -252,7 +258,7 @@ func (dirs paths) syncRun(force bool) reportStatus {
 		return dirs.sent(&saved, st, time.Now())
 	}
 	saved.Pending = nil
-	quota := dirs.quota(ctx, member.Permit.From)
+	quota := dirs.quota(ctx, member, login)
 	now = time.Now()
 	pools := choosePools(parseUsage([]byte(quota.Raw), login, member.Permit, quota.At), member.Permit, now.UnixMilli())
 	if len(pools) == 0 {
@@ -262,14 +268,26 @@ func (dirs paths) syncRun(force bool) reportStatus {
 	calls, skips := dirs.evidence(ctx, member.Scope, login, dirs.loadAnchors(), time.UnixMilli(member.Permit.usageFrom()), now)
 	st.Skipped = skips
 	saved.Skipped = skips
-	report, err := dirs.collect(member, login, pools, calls, book, now)
+	report, personal, err := dirs.collect(member, login, pools, calls, book, now)
+	if len(skips) > 0 {
+		for index := range personal.Samples {
+			personal.Samples[index].Partial = true
+		}
+	}
 	if err != nil {
+		if errors.Is(err, noEvidence) && ctx.Err() == nil && dirs.guard(member, login, time.Now()) == nil {
+			_ = dirs.save(personalFile, personal)
+		}
 		return dirs.fail(&saved, st, err, now)
 	}
 	if err := verify(); err != nil {
 		return dirs.fail(&saved, st, err, now)
 	}
-	if err := member.post(ctx, "/v1/usage", member.Upload, &report, nil); err != nil {
+	err = member.post(ctx, "/v1/usage", member.Upload, &report, nil)
+	if err == nil || errors.Is(err, offline) {
+		_ = dirs.save(personalFile, personal)
+	}
+	if err != nil {
 		if errors.Is(err, offline) {
 			saved.Pending = &report
 		}
@@ -351,24 +369,26 @@ func spawnWatch() {
 }
 
 type quotaCache struct {
-	At  int64  `json:"at"`
-	Raw string `json:"raw"`
+	At      int64  `json:"at"`
+	Raw     string `json:"raw"`
+	Binding string `json:"binding"`
 }
 
 // quota returns the weekly quota document from `agy usage`, cached for two
 // minutes so repeated hooks do not re-run the CLI.
-func (dirs paths) quota(ctx context.Context, since int64) quotaCache {
+func (dirs paths) quota(ctx context.Context, member membership, login string) quotaCache {
+	binding := member.localBinding(login)
 	var cached quotaCache
-	if readJSON(filepath.Join(dirs.data, quotaCacheFile), 2<<20, &cached) && cached.Raw != "" {
-		if age := time.Now().UnixMilli() - cached.At; cached.At >= since && age >= 0 && age <= 2*60*1000 {
+	if readJSON(filepath.Join(dirs.data, quotaCacheFile), 2<<20, &cached) && cached.Binding == binding && cached.Raw != "" {
+		if age := time.Now().UnixMilli() - cached.At; cached.At >= member.Permit.From && age >= 0 && age <= 2*60*1000 {
 			return cached
 		}
 	}
 	raw := dirs.runUsage(ctx)
-	if raw == nil {
+	if raw == nil || dirs.guard(member, login, time.Now()) != nil {
 		return quotaCache{}
 	}
-	cached = quotaCache{At: time.Now().UnixMilli(), Raw: string(raw)}
+	cached = quotaCache{At: time.Now().UnixMilli(), Raw: string(raw), Binding: binding}
 	if os.MkdirAll(dirs.data, 0700) == nil {
 		_ = writeJSON(filepath.Join(dirs.data, quotaCacheFile), cached)
 	}

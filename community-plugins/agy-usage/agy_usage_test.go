@@ -45,6 +45,7 @@ func testPaths(t *testing.T) paths {
 	t.Helper()
 	t.Setenv("ORCA_USER_DATA_PATH", "")
 	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+	t.Setenv("PATH", "")
 	home := t.TempDir()
 	return paths{
 		home:    home,
@@ -52,6 +53,7 @@ func testPaths(t *testing.T) paths {
 		local:   t.TempDir(),
 		data:    t.TempDir(),
 		cache:   t.TempDir(),
+		config:  t.TempDir(),
 	}
 }
 
@@ -138,10 +140,17 @@ func quotaDocument(now time.Time) []byte {
 
 func cacheQuota(t *testing.T, dirs paths, now time.Time) {
 	t.Helper()
-	if os.MkdirAll(dirs.data, 0700) != nil {
-		t.Fatal("mkdir")
+	cacheQuotaDocument(t, dirs, now, quotaDocument(now))
+}
+
+func cacheQuotaDocument(t *testing.T, dirs paths, now time.Time, document []byte) {
+	t.Helper()
+	var member membership
+	if err := dirs.load(authorizationFile, &member); err != nil {
+		t.Fatal(err)
 	}
-	if err := writeJSON(filepath.Join(dirs.data, quotaCacheFile), quotaCache{At: now.UnixMilli(), Raw: string(quotaDocument(now))}); err != nil {
+	cached := quotaCache{At: now.UnixMilli(), Raw: string(document), Binding: member.localBinding(account)}
+	if err := writeJSON(filepath.Join(dirs.data, quotaCacheFile), cached); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -228,7 +237,7 @@ func TestCollectBuildsServerValidSnapshot(t *testing.T) {
 		t.Fatalf("unexpected pools: %+v", pools)
 	}
 	calls, _ := dirs.evidence(t.Context(), member.Scope, account, dirs.loadAnchors(), time.UnixMilli(grant.From), now)
-	report, err := dirs.collect(member, account, pools, calls, book, now)
+	report, _, err := dirs.collect(member, account, pools, calls, book, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +288,7 @@ func TestClosedWindowRescanDoesNotCountSavedUsageTwice(t *testing.T) {
 
 	calls := map[string]call{"first": prior}
 	for _, expected := range []float64{saved.total(), 2 * saved.total()} {
-		report, err := dirs.collect(member, account, pools, calls, dirs.loadBook(member), now)
+		report, _, err := dirs.collect(member, account, pools, calls, dirs.loadBook(member), now)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -409,8 +418,21 @@ func (family *fakeFamily) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		}
 		json.NewEncoder(rw).Encode(redemption{Permit: family.permit, Upload: family.upload})
 	case "/v1/check":
-		if token != family.upload {
+		if token != family.upload || req.ContentLength != 0 || req.URL.RawQuery != "" {
 			rw.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if req.Header.Get("Accept") == reportMediaType {
+			report := familyReport{Group: "Group", UploadAllowed: true, Now: time.Now().UnixMilli(), Members: []memberRow{{Name: "Other"}, {Name: "Alice", You: true}}}
+			if len(family.uploads) > 0 {
+				latest := family.uploads[len(family.uploads)-1]
+				for _, line := range latest.Windows {
+					report.Pools = append(report.Pools, memberPool{Name: line.Pool, Read: line.Read, Reset: line.Reset, Used: &line.Used})
+					report.Members[1].Usage = append(report.Members[1].Usage, memberUse{Pool: line.Pool, At: latest.At, amount: line.amount})
+				}
+			}
+			rw.Header().Set("Content-Type", reportMediaType)
+			json.NewEncoder(rw).Encode(report)
 			return
 		}
 		json.NewEncoder(rw).Encode(family.permit)
@@ -463,12 +485,12 @@ func TestSyncLifecycle(t *testing.T) {
 	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
 	writeLog(t, cli, account, "response-00001")
 	writeStep(t, cli, "conv-1", "response-00001", "gemini-4-neon-d", now.Add(-10*time.Minute), tokens{Input: 100000, Output: 30000, Read: 1000000})
-	cacheQuota(t, dirs, now)
 	invite := server.URL + "#" + family.secret + family.permit.Code
 	st, err := dirs.join(invite, scope{CLI: true})
 	if err != nil || st.State != "waiting" {
 		t.Fatalf("join failed: %v %+v", err, st)
 	}
+	cacheQuota(t, dirs, now)
 	if st := dirs.syncRun(false); st.State != "sent" || len(family.uploads) != 1 {
 		t.Fatalf("first sync failed: %+v uploads=%d", st, len(family.uploads))
 	}
@@ -498,7 +520,7 @@ func TestSyncLifecycle(t *testing.T) {
 	if st := dirs.syncRun(true); st.State != "denied" {
 		t.Fatalf("revocation not honoured: %+v", st)
 	}
-	for _, name := range []string{authorizationFile, stateFile, anchorFile, historyFile, quotaCacheFile} {
+	for _, name := range []string{authorizationFile, stateFile, anchorFile, historyFile, quotaCacheFile, personalFile} {
 		if _, err := os.Stat(filepath.Join(dirs.data, name)); !os.IsNotExist(err) {
 			t.Fatalf("revocation left %s behind", name)
 		}
@@ -515,11 +537,11 @@ func TestIdentitySwitchAndStop(t *testing.T) {
 	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
 	writeLog(t, cli, account, "response-00001")
 	writeStep(t, cli, "conv-1", "response-00001", "gemini-4-neon-d", now.Add(-10*time.Minute), tokens{Input: 100000, Output: 30000, Read: 1000000})
-	cacheQuota(t, dirs, now)
 	invite := server.URL + "#" + family.secret + family.permit.Code
 	if _, err := dirs.join(invite, scope{CLI: true}); err != nil {
 		t.Fatal(err)
 	}
+	cacheQuota(t, dirs, now)
 	identitySource = func() string { return "b@example.invalid" }
 	if st := dirs.syncRun(true); st.State != "identity" || len(family.uploads) != 0 {
 		t.Fatalf("wrong account uploaded: %+v", st)

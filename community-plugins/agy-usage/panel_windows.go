@@ -15,16 +15,29 @@ var familyPanel string
 const panelURI = "ui://agy-usage/family.html"
 const panelMIME = "text/html;profile=mcp-app"
 
-type panelResult struct {
+type commandReport struct {
 	Local       reportStatus  `json:"local"`
 	Report      *familyReport `json:"report,omitempty"`
 	ReportState string        `json:"reportState,omitempty"`
 }
 
+type panelResult struct {
+	commandReport
+	Personal []personalWindow `json:"personal"`
+}
+
+func localResult(status reportStatus) panelResult {
+	return panelResult{commandReport: commandReport{Local: status}, Personal: []personalWindow{}}
+}
+
 func (dirs paths) panelStatus() panelResult {
-	result := panelResult{Local: dirs.currentStatus()}
-	var member membership
-	if dirs.load(authorizationFile, &member) != nil {
+	return dirs.readReport(true)
+}
+
+func (dirs paths) readReport(withPersonal bool) panelResult {
+	member, status := dirs.loadStatus()
+	result := localResult(status)
+	if member == (membership{}) {
 		return result
 	}
 	login := dirs.login()
@@ -38,10 +51,14 @@ func (dirs paths) panelStatus() panelResult {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	report, err := member.report(ctx)
+	if err == nil && withPersonal {
+		result.Personal = dirs.personal(member, login, &report, time.Now().UnixMilli(), result.Local.Interval)
+	}
 	if err == nil {
 		err = dirs.guard(member, login, time.Now())
 	}
 	if err != nil {
+		result.Personal = []personalWindow{}
 		result.ReportState = err.Error()
 		return result
 	}
@@ -68,7 +85,7 @@ func (dirs paths) panelAction(input panelAction) panelResult {
 		return result
 	case "join":
 		if input.Scope.Gateway {
-			return panelResult{Local: reportStatus{State: "invite"}}
+			return localResult(reportStatus{State: "invite"})
 		}
 		selection := input.Scope
 		if selection == (scope{}) {
@@ -77,14 +94,14 @@ func (dirs paths) panelAction(input panelAction) panelResult {
 		status, err := dirs.join(input.Invite, selection)
 		if err != nil {
 			status.State = err.Error()
-			return panelResult{Local: status}
+			return localResult(status)
 		}
 		dirs.startWatch()
 		return dirs.panelStatus()
 	case "leave":
-		return panelResult{Local: dirs.stopWithConsent(input.Consent)}
+		return localResult(dirs.stopWithConsent(input.Consent))
 	default:
-		return panelResult{Local: reportStatus{State: "invite"}}
+		return localResult(reportStatus{State: "invite"})
 	}
 }
 

@@ -267,15 +267,18 @@ func rememberWindow(list []bookWindow, entry bookWindow) []bookWindow {
 	return append(list, entry)
 }
 
-func (dirs paths) collect(member membership, login string, pools []reading, calls map[string]call, book *bookFile, now time.Time) (snapshot, error) {
+func (dirs paths) collect(member membership, login string, pools []reading, calls map[string]call, book *bookFile, now time.Time) (snapshot, personalCache, error) {
 	report := snapshot{Basis: basis, At: now.UnixMilli()}
 	if !member.Permit.matches(login, report.At) {
-		return report, identityMissing
+		return report, personalCache{}, identityMissing
 	}
+	personal := personalCache{Binding: member.localBinding(login), At: report.At}
+	remaining := maxPersonalBuckets
 	prices := loadPrices(dirs.cache)
 	var verified bool
 	for _, pool := range pools {
 		line := window{Pool: poolID(pool.Pool), Read: pool.Read, Reset: pool.Reset, Used: pool.Used, Codes: []string{member.Permit.Code}, Recovered: pool.Recovered}
+		bins := personalBins{}
 		start := pool.Reset - week
 		line.Incomplete = start < member.Permit.usageFrom()
 		current := start
@@ -302,7 +305,10 @@ func (dirs paths) collect(member membership, login string, pools []reading, call
 			}
 			if at >= start {
 				before := line.total()
-				line.add(row, prices)
+				usd := line.add(row, prices)
+				if len(bins) <= remaining {
+					bins.add(row, model, max(start, member.Permit.usageFrom()), usd)
+				}
 				line.Last = max(line.Last, at)
 				if at <= line.Read {
 					line.AtRead += line.total() - before
@@ -317,6 +323,11 @@ func (dirs paths) collect(member membership, login string, pools []reading, call
 				}
 			}
 		}
+		if len(bins) > remaining {
+			bins = nil
+		}
+		remaining -= len(bins)
+		personal.Samples = append(personal.Samples, bins.sample(line))
 		for index := range line.Previous {
 			prior := &line.Previous[index]
 			prior.amount = observedAmount(prior.amount, cached[index])
@@ -328,7 +339,7 @@ func (dirs paths) collect(member membership, login string, pools []reading, call
 		}
 	}
 	if !verified {
-		return report, noEvidence
+		return report, personal, noEvidence
 	}
-	return report, nil
+	return report, personal, nil
 }
