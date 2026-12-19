@@ -167,6 +167,8 @@ func (p Provider) ids() localIDs {
 // lists it by another (SetModelID).
 func (p Provider) OwnModelID(model string) string { return p.ids().ownOf(model) }
 
+func OwnModelIDs(pid string) func(string) string { return modelIDsOf(pid).ownOf }
+
 // ListedModelID is the id p lists its model of its own id own by: the one
 // the user gave it, else own.
 func (p Provider) ListedModelID(own string) string {

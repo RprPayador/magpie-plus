@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -14,10 +16,23 @@ import (
 	"path/filepath"
 	"time"
 
+	familyupdate "github.com/RprPayador/magpie-plus/community-plugins/family-update"
 	"golang.org/x/sys/windows"
 )
 
-func panel(address, key string, folder string, commands chan<- action) http.Handler {
+const clientKind = "magpie"
+
+var version = "1.2.1"
+var releasePublicKey string
+
+//go:embed panel.html
+var familyPanel string
+
+func (dirs paths) engine() familyupdate.Engine {
+	return familyupdate.Engine{Data: dirs.data, Client: clientKind, Version: version, Key: releasePublicKey}
+}
+
+func panel(address, key string, dirs paths, commands chan<- action) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		headers := writer.Header()
 		headers.Set("Cache-Control", "no-store")
@@ -29,13 +44,8 @@ func panel(address, key string, folder string, commands chan<- action) http.Hand
 			return
 		}
 		if request.Method == "GET" && request.URL.Path == "/" {
-			body, err := readFile(filepath.Join(folder, "panel.html"), 128<<10)
-			if err != nil {
-				writer.WriteHeader(503)
-				return
-			}
 			headers.Set("Content-Type", "text/html; charset=utf-8")
-			writer.Write(body)
+			io.WriteString(writer, familyPanel)
 			return
 		}
 		if request.URL.Path != "/member" || request.Header.Get("Origin") != "null" {
@@ -58,6 +68,31 @@ func panel(address, key string, folder string, commands chan<- action) http.Hand
 		body, err := io.ReadAll(http.MaxBytesReader(writer, request.Body, 4096))
 		if err != nil || !strict(body, &input) {
 			writer.WriteHeader(400)
+			return
+		}
+		if input.Op == "report" {
+			headers.Set("Content-Type", "application/json")
+			var member membership
+			login := dirs.login()
+			if dirs.load(authorizationFile, &member) != nil {
+				json.NewEncoder(writer).Encode(map[string]string{"state": "off"})
+				return
+			}
+			ctx, cancel := context.WithTimeout(request.Context(), 8*time.Second)
+			defer cancel()
+			if err := dirs.guard(ctx, member, login); err != nil {
+				json.NewEncoder(writer).Encode(map[string]string{"state": err.Error()})
+				return
+			}
+			report, err := member.report(ctx)
+			if err == nil {
+				err = dirs.guard(ctx, member, login)
+			}
+			if err != nil {
+				json.NewEncoder(writer).Encode(map[string]string{"state": err.Error()})
+				return
+			}
+			json.NewEncoder(writer).Encode(report)
 			return
 		}
 		input.reply = make(chan status, 1)
@@ -150,7 +185,7 @@ func serve(dirs paths) int {
 	rand.Read(secret[:])
 	key := hex.EncodeToString(secret[:])
 	commands := make(chan action)
-	server := http.Server{Handler: panel(address, key, dirs.folder, commands), ReadTimeout: 6 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 8192}
+	server := http.Server{Handler: panel(address, key, dirs, commands), ReadTimeout: 6 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 8192}
 	defer server.Close()
 	pageFile := filepath.Join(dirs.folder, "page", "endpoint.js")
 	bootstrap := `globalThis.familyPanel="http://` + address + `/#` + key + `";`
@@ -161,20 +196,37 @@ func serve(dirs paths) int {
 	go func() { server.Serve(listener); cancel() }()
 	worker := controller{dirs: dirs}
 	worker.run(ctx, commands)
+	if worker.restart {
+		return familyupdate.Restart
+	}
 	return 0
 }
 
 func main() {
-	if len(os.Args) != 2 {
+	args := os.Args[1:]
+	if len(args) == 1 && args[0] == "--update-version" {
+		fmt.Println(version)
+		return
+	}
+	if len(args) < 1 || len(args) > 2 {
 		return
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		return
 	}
-	dirs, err := layout(os.Args[1], filepath.Dir(exe))
+	folder := filepath.Dir(exe)
+	if len(args) == 2 {
+		folder = args[1]
+	}
+	dirs, err := layout(args[0], folder)
 	if err != nil {
 		return
+	}
+	if dirs.enabled() {
+		if code, running := dirs.engine().Run([]string{args[0], folder}); running {
+			os.Exit(code)
+		}
 	}
 	os.Exit(serve(dirs))
 }

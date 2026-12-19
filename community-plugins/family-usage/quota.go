@@ -6,7 +6,6 @@ import (
 	"maps"
 	"math"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -248,7 +247,7 @@ func (item bucket) deadline() int64 {
 	return num
 }
 
-var modelName = regexp.MustCompile(`(?i)\b(gemini|claude|gpt)[ -]+(?:[a-z]+[ -]+)?\d+(?:\.\d+)?(?:[ -]+(?:neon|argon|carbon|hydrogen|flash(?:[ -]+lite)?|pro|opus|sonnet|haiku|oss))?\b`)
+var modelName = lazyPattern(`(?i)\b(?:(?:gemini|claude|gpt)[ -]+(?:[a-z]+[ -]+)?\d+(?:\.\d+)?(?:[ -]+(?:neon|argon|carbon|helium|hydrogen|flash(?:[ -]+lite)?|pro|opus|sonnet|haiku|oss))?|gemini[ -]+(?:neon|argon|carbon|helium|hydrogen))\b`)
 
 func parseUsage(raw []byte, login string, grant permit, now int64) []reading {
 	var report struct {
@@ -283,12 +282,16 @@ func parseUsage(raw []byte, login string, grant permit, now int64) []reading {
 			name = group.Name
 		}
 		pool := strings.ReplaceAll(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(name), " models"), " Models"), " and ", " & ")
-		models := modelName.FindAllString(group.Description, -1)
+		models := modelName().FindAllString(group.Description, -1)
 		if len(models) == 0 {
-			models = modelName.FindAllString(pool, -1)
+			models = modelName().FindAllString(pool, -1)
 		}
 		for index, model := range models {
 			models[index] = strings.ReplaceAll(normalize(model), " ", "-")
+			if name, found := strings.CutPrefix(models[index], "gemini-"); found &&
+				slices.Contains([]string{"neon", "argon", "carbon", "helium", "hydrogen"}, name) {
+				models[index] = "gemini-4-" + name
+			}
 			if strings.HasPrefix(models[index], "claude-") {
 				models[index] = strings.ReplaceAll(models[index], ".", "-")
 			}
@@ -334,7 +337,7 @@ func (dirs paths) collect(ctx context.Context, member membership, login string, 
 	if len(pools) == 0 {
 		return report, noQuota
 	}
-	since := time.UnixMilli(member.Permit.From)
+	since := time.UnixMilli(member.Permit.usageFrom())
 	native := dirs.native(ctx, member.Scope, login, since, now, ledger)
 	var routed []transaction
 	if member.Scope.Gateway {
@@ -349,6 +352,9 @@ func (dirs paths) collect(ctx context.Context, member membership, login string, 
 		start := pool.Reset - week
 		end := start
 		for _, prior := range pool.Past {
+			if prior < since.UnixMilli() {
+				break
+			}
 			line.Previous = append(line.Previous, closed{prior, end, amount{Incomplete: true}})
 			end = prior
 		}
@@ -358,14 +364,15 @@ func (dirs paths) collect(ctx context.Context, member membership, login string, 
 				continue
 			}
 			at := row.At.UnixMilli()
-			if at < member.Permit.From || at > report.At || at >= pool.Reset {
+			if at < since.UnixMilli() || at > report.At || at >= pool.Reset {
 				continue
 			}
 			if at >= start {
+				before := line.total()
 				line.add(row, prices)
 				line.Last = max(line.Last, at)
 				if at <= line.Read {
-					line.AtRead = line.total()
+					line.AtRead += line.total() - before
 				}
 				verified = true
 			} else {

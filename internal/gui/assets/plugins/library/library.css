@@ -1169,6 +1169,73 @@ input.lib-memq:focus, input.lib-memtags:focus, input.lib-memwhy:focus { border-c
 #view-artifacts { gap: 10px; padding-top: 12px; }
 body.window #view-artifacts.art-previewing, #view-artifacts.art-previewing { padding: 0; gap: 0; overflow: hidden; }
 .art-head[hidden], .art-list[hidden], .art-view[hidden] { display: none; }
+.art-family { font-size: 13px; color: var(--muted); flex: none; }
+#familyOffice { align-self: flex-start; margin: 6px 0; }
+#familyOffice[hidden], #familyLocked[hidden], #artFamily[hidden] { display: none !important; }
+.art-previewing #familyOffice { margin: 10px 16px 0; }
+#familyLocked { margin: 8px 0; font-size: 13px; color: var(--muted); }
+#familyDesk { width: min(1120px,94vw); max-width: 96vw; max-height: 88vh; box-sizing: border-box; margin: auto; padding: clamp(14px,2vw,28px); border-radius: 18px; border: 1px solid var(--line); background: var(--card-2,#1d2228); color: var(--fg); font-size: 13px; overflow: auto; }
+#familyDesk::backdrop { background: #08122080; }
+#familyDesk [hidden], #familyDesk:not([open]) { display: none !important; }
+#familyDesk :is(header,form,.fd-tools,.fd-ticket,.fd-confirm,.fd-totals) { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 16px; }
+#familyDesk header { justify-content: space-between; }
+#familyDesk h2 { margin: 3px 0 0; font-size: 23px; }
+#familyDesk :is(small,.fd-history,[role=status]) { display: block; color: var(--muted); font-size: 12px; line-height: 1.75; }
+#familyDesk [role=status]:not(:empty) { margin-bottom: 12px; color: inherit; }
+#familyDesk :is(button,input:not([type=radio])) { border: 1px solid var(--line); color: inherit; background: var(--card,#8881); border-radius: 8px; padding: 8px 10px; font: inherit; min-width: 0; box-sizing: border-box; }
+#familyDesk button { cursor: pointer; }
+#familyDesk button:hover { background: #5289bb26; }
+#familyDesk button.primary { background: #11685e; color: white; }
+#familyDesk button:disabled { opacity: .5; cursor: default; }
+#familyDesk label { display: grid; gap: 5px; flex: 1 1 210px; min-width: 0; }
+#familyDesk :is(.fd-waive,.fd-history-opt) { display: flex; align-items: center; }
+#familyDesk .fd-picker-label { display: grid; gap: 5px; flex: 1 1 210px; min-width: 0; }
+#familyDesk .fd-picker summary { cursor: pointer; border: 1px solid var(--line); padding: 8px 10px; border-radius: 8px; }
+#familyDesk .fd-picker div { display: grid; max-height: 175px; overflow-y: auto; gap: 4px; padding-top: 5px; }
+#familyDesk .fd-picker button { text-align: left; }
+#familyDesk .fd-move { flex-basis: 100%; color: var(--muted); margin: 0; }
+#familyDesk :is(.fd-title,.fd-history) { width: 100%; }
+#familyDesk form { align-items: end; }
+#familyDesk .fd-editor { border-block: 1px solid var(--line); padding: 16px 0; }
+#familyDesk .fd-intent { display: flex; flex-wrap: wrap; gap: 4px 14px; flex: 1 1 360px; min-width: 0; border: 0; margin: 0; padding: 0; }
+#familyDesk .fd-intent label { display: flex; flex: none; align-items: center; cursor: pointer; min-height: 32px; }
+#familyDesk .fd-intent input { margin: 0; accent-color: var(--accent); }
+#familyDesk :is(.fd-ticket,.fd-tools) input { flex: 1 1 220px; }
+#familyDesk .fd-totals div { flex: 1 1 125px; background: #509e9515; border-radius: 12px; padding: 14px; color: var(--muted); }
+#familyDesk .fd-policy { margin: 4px 0 16px; padding: 14px; border: 1px solid var(--line); border-radius: 12px; }
+#familyDesk .fd-policy-head { display: grid; gap: 4px; margin-bottom: 10px; }
+#familyDesk .fd-policy-head strong { font-size: 15px; margin: 0; }
+#familyDesk .fd-policy-controls { display: flex; align-items: end; gap: 10px; flex-wrap: wrap; }
+#familyDesk .fd-policy-controls > label { flex: 0 1 210px; }
+#familyDesk .fd-policy-controls > label:nth-child(2) { display: flex; align-items: center; gap: 7px; min-height: 38px; }
+#familyDesk .fd-policy-controls > label:nth-child(2) input { width: auto; }
+#familyDesk .fd-release-pickers { display: flex; flex: 1 1 360px; gap: 10px; flex-wrap: wrap; }
+#familyDesk .fd-release-row { display: grid; gap: 4px; flex: 1 1 170px; min-width: 0; }
+#familyDesk .fd-release-row > span { color: var(--muted); font-size: 12px; }
+#familyDesk strong { display: block; color: var(--fg); font-size: 20px; margin-top: 6px; font-variant-numeric: tabular-nums; }
+#familyDesk .fd-scroll { overflow: auto; margin-bottom: 14px; }
+#familyDesk table { width: 100%; white-space: nowrap; text-align: left; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+#familyDesk :is(th,td) { text-align: left; padding: 12px 8px; border-bottom: 1px solid var(--line); }
+#familyDesk td button { padding: 5px 7px; margin-right: 3px; }
+#familyDesk .fd-due small { color: #cd7528; font-weight: bold; }
+#familyDesk .fd-warning { overflow-wrap: anywhere; }
+.art-family summary { cursor: pointer; width: fit-content; }
+.art-family p { margin: 8px 0; line-height: 1.6; }
+.art-family[open] > summary { color: var(--fg); font-weight: 600; }
+.family-card { box-sizing: border-box; width: min(100%, 680px); padding: 16px; margin-top: 10px; border: 1px solid var(--line); border-radius: 14px; overflow-wrap: anywhere; }
+.family-card [hidden] { display: none !important; }
+.family-card strong, .family-card label, .family-card [role=status] { color: var(--fg); }
+.family-account, #artFamilyManage:not([hidden]) { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.family-account { justify-content: space-between; }
+.family-card [role=status]:not(:empty) { display: block; margin-top: 10px; }
+#familyInvite { display: grid; gap: 10px; margin: 14px 0; grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); }
+#familyInvite input { display: block; box-sizing: border-box; width: 100%; margin-top: 6px; padding: 8px 10px; font: inherit; background: var(--card-2); color: var(--fg); border: 1px solid var(--line); border-radius: 8px; }
+#familySources { border-block: 1px solid var(--line); margin: 12px 0; padding: 12px 0 4px; }
+#familySources label, #familyConsent label { display: flex; align-items: baseline; gap: 6px; line-height: 1.5; margin: 8px 0; }
+.family-card input[type=checkbox] { flex: none; appearance: auto; width: 14px; height: 14px; margin: 0; accent-color: var(--accent); }
+.family-card button:disabled { opacity: .55; cursor: default; }
+#familyConsent button, .family-card button[data-action=refresh] { font-weight: 600; background: var(--fg); color: var(--bg); }
+#familyProgress, #artFamilyManage details[open] { flex-basis: 100%; }
 .art-row { cursor: pointer; transition: background-color .15s ease; }
 @media (hover: hover) and (pointer: fine) { .art-row:hover { background: var(--card-2); } }
 .art-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }

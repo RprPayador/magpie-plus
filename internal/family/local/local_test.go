@@ -1,0 +1,373 @@
+package local
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/family"
+	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/testenv"
+	"github.com/yetone/magpie/internal/usage"
+)
+
+func TestMain(main *testing.M) { testenv.Main(main) }
+
+func TestFamilyAutomaticRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		wake := make(chan struct{}, 1)
+		const failures = 7
+		var attempts atomic.Int32
+		go schedule(ctx, wake, func() error {
+			if attempts.Add(1) <= failures {
+				return errors.New("offline")
+			}
+			return nil
+		})
+		time.Sleep(time.Hour)
+		if attempts.Load() != 0 {
+			t.Fatal("attempt before enrollment")
+		}
+		wake <- struct{}{}
+		synctest.Wait()
+		for index, seconds := range []int{15, 30, 60, 120, 240, 300, 300, 900} {
+			time.Sleep(time.Duration(seconds)*time.Second - time.Millisecond)
+			synctest.Wait()
+			if got := attempts.Load(); got != int32(index+1) {
+				t.Fatalf("wrong attempt count before %ds: %d", seconds, got)
+			}
+			time.Sleep(time.Millisecond)
+			synctest.Wait()
+			if attempts.Load() != int32(index+2) {
+				t.Fatalf("missed retry after %ds", seconds)
+			}
+		}
+		wake <- struct{}{}
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		time.Sleep(time.Hour)
+		if got := attempts.Load(); got != 10 {
+			t.Fatalf("expected one exit sync and no activity after cancel, got %d", got)
+		}
+	})
+}
+
+func TestFamilyPoolCoverage(t *testing.T) {
+	now := time.Now()
+	start := now.Add(-time.Hour)
+	costs := []usage.AgyCost{
+		{Time: start.Add(-time.Second), Pool: "Gemini", Input: 100},
+		{Time: start, Pool: "Gemini", Input: 20},
+		{Time: start.Add(time.Second), Pool: "Claude", Input: 3},
+		{Time: now, Pool: "Claude", Input: 7},
+	}
+	total, cut, _ := sum(costs, "Claude", start.UnixMilli(), now.UnixMilli(), now.UnixMilli())
+	if !total.Incomplete || total.Input != 3 || cut != 3 {
+		t.Fatal("wrong pool or end boundary")
+	}
+	total, cut, _ = sum(costs, "Gemini", start.UnixMilli(), now.UnixMilli(), now.UnixMilli())
+	if total.Incomplete || total.Input != 20 || cut != 20 {
+		t.Fatal("did not include exact reset")
+	}
+	costs[1].Overlap = true
+	total, cut, _ = sum(costs, "Gemini", start.UnixMilli(), now.UnixMilli(), now.UnixMilli())
+	if !total.Overlap || !total.Incomplete || total.Input != 20 || cut != 20 {
+		t.Fatal("an otherwise complete period must disclose uncertain overlap")
+	}
+}
+
+func TestFamilyScheduler(t *testing.T) {
+	testenv.SetHome(t, t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("ORCA_USER_DATA_PATH", "")
+	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+	catalog.Reset()
+	t.Cleanup(catalog.Reset)
+	if err := os.MkdirAll(filepath.Dir(catalog.CachePath()), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(catalog.CachePath(), []byte(`{"anthropic":{"id":"anthropic","models":{"claude-sonnet-4-6":{"id":"claude-sonnet-4-6","cost":{"input":3,"output":15,"cache_read":0.3}}}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	makeKey := func() (string, string) {
+		var random [32]byte
+		rand.Read(random[:])
+		token := hex.EncodeToString(random[:])
+		sum := sha256.Sum256([]byte(token))
+		return token, hex.EncodeToString(sum[:])
+	}
+	view, viewHash := makeKey()
+	service, err := family.NewServer([]byte(`[{"name":"home","members":[{"name":"one"}],"viewers":["`+viewHash+`"]}]`), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const login = "one@example.invalid"
+	const other = "private@example.invalid"
+	const model = "claude-sonnet-4-6"
+	now := time.Now().Truncate(time.Second)
+	start := now.Add(-time.Hour)
+	early := now.Add(-20 * time.Minute)
+	former := start.Add(family.Week)
+	current := early.Add(family.Week)
+	var issued atomic.Bool
+	service.Now = func() time.Time {
+		if issued.Load() {
+			return time.Now()
+		}
+		return start.Add(-time.Hour)
+	}
+	invite, err := service.Invite("home", "one", login, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var offline, lost atomic.Bool
+	var uploads atomic.Int32
+	received := make(chan struct{}, 12)
+	awaitUpload := func() {
+		t.Helper()
+		select {
+		case <-received:
+		case <-time.After(5 * time.Second):
+			t.Fatal("no upload")
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if offline.Load() {
+			rw.WriteHeader(503)
+			return
+		}
+		if req.Method == "POST" {
+			data, err := io.ReadAll(req.Body)
+			if err != nil || bytes.Contains(data, []byte("private")) || bytes.Contains(data, []byte(login)) || bytes.Contains(data, []byte(view)) ||
+				bytes.Contains(data, []byte(model)) || bytes.Contains(data, []byte(invite)) || req.URL.RawQuery != "" {
+				t.Error("unexpected upload metadata")
+			}
+			req.Body = io.NopCloser(bytes.NewReader(data))
+			if req.URL.Path == "/v1/usage" {
+				uploads.Add(1)
+				defer func() { received <- struct{}{} }()
+				if lost.Swap(false) {
+					result := httptest.NewRecorder()
+					service.ServeHTTP(result, req)
+					if result.Code != 204 {
+						t.Error("lost ack not committed")
+					}
+					rw.WriteHeader(503)
+					return
+				}
+			}
+		}
+		service.ServeHTTP(rw, req)
+	}))
+	defer srv.Close()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".magpie-family.json"), []byte(`{"server":"`+srv.URL+`","view":"`+view+`"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := family.Join(t.Context(), srv.URL, invite, login); err != nil {
+		t.Fatal(err)
+	}
+	issued.Store(true)
+	client, err := family.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := func() string { return login }
+	var seen activity
+	active := login
+	var ids []int
+	inspect := func() bool {
+		t.Helper()
+		return seen.sample(t.Context(), "", func() string { return active }, func(context.Context, bool, bool) ([]int, error) {
+			if active != login {
+				t.Fatal("looked for processes on an unrelated account")
+			}
+			return ids, nil
+		})
+	}
+	if !inspect() || inspect() {
+		t.Fatal("expected just one enrollment wake")
+	}
+	for _, next := range [][]int{{11}, {11, 12}, {12}, {13}, nil} {
+		ids = next
+		if !inspect() || inspect() {
+			t.Fatal("missed or repeated a process start, exit or restart")
+		}
+	}
+	active = other
+	if inspect() {
+		t.Fatal("private switch woke the uploader")
+	}
+	active = login
+	if !inspect() {
+		t.Fatal("no catch-up on return to the authorized account")
+	}
+	card := func(at, reset time.Time, share float64) []provider.SubscriptionQuota {
+		return []provider.SubscriptionQuota{
+			{Provider: "agy-cli", User: login, ReadAt: &at, Windows: []provider.QuotaWindow{
+				{Name: "7 days", Pool: "Claude", Used: share, ResetsAt: &reset},
+				{Family: "Claude", Pool: "Claude", Model: model},
+				{Family: "Claude", Pool: "Claude", Model: "private-model"},
+			}},
+			{Provider: "agy-cli", User: other, ReadAt: &at, Windows: []provider.QuotaWindow{{Name: "7 days", Pool: "Gemini", Used: 95, ResetsAt: &reset}}},
+		}
+	}
+	cards := func(user string, at time.Time) []provider.SubscriptionQuota {
+		if user != login {
+			t.Error("unverified account queried")
+		}
+		if at.Before(early) {
+			return card(at, former, 80)
+		}
+		return card(at, current, 20)
+	}
+	add := func(at time.Time, id int64, user, served string, millions int) {
+		usage.Append(usage.Record{Time: at, ClientIP: "127.0.0.1", RouteID: id, Status: 200, Agent: "private-agent", Provider: "agy-cli", ProviderAccount: user, Model: served, Input: millions * 1000000})
+	}
+	add(start.Add(-3*time.Hour), 1, login, model, 50)
+	add(start.Add(-time.Minute), 2, login, model, 1)
+	add(start, 3, login, model, 1)
+	add(start.Add(time.Minute), 4, other, model, 500)
+	add(start.Add(time.Minute), 5, other, "private-model", 500)
+	add(start.Add(time.Minute), 6, "", model, 500)
+	add(start.Add(time.Minute), 7, "", "private-model", 500)
+	check := func(want float64) family.Pool {
+		t.Helper()
+		report, err := client.Report(t.Context())
+		if err != nil || len(report.Pools) != 1 || report.Pools[0].Total.USD() != want || report.Pools[0].Total.Unpriced != 0 ||
+			want > 0 && (len(report.Pools[0].Members) != 1 || len(report.Pools[0].Members[0].Codes) != 1) {
+			t.Fatalf("unexpected report %+v %v", report, err)
+		}
+		return report.Pools[0]
+	}
+	if err := send(t.Context(), client, start.Add(2*time.Minute), account, cards); err != nil {
+		t.Fatal(err)
+	}
+	awaitUpload()
+	check(3)
+	offline.Store(true)
+	add(start.Add(4*time.Minute), 8, login, model, 2)
+	if err := send(t.Context(), client, start.Add(5*time.Minute), account, cards); err == nil {
+		t.Fatal("offline")
+	}
+	offline.Store(false)
+	client, err = family.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lost.Store(true)
+	if err := send(t.Context(), client, start.Add(6*time.Minute), account, cards); err == nil {
+		t.Fatal("lost ack")
+	}
+	awaitUpload()
+	check(9)
+	if err := send(t.Context(), client, start.Add(7*time.Minute), account, cards); err != nil {
+		t.Fatal(err)
+	}
+	awaitUpload()
+	check(9)
+	offline.Store(true)
+	add(early.Add(-time.Second), 9, login, model, 1)
+	add(early, 10, login, model, 2)
+	history, _ := json.Marshal(map[string]map[string][]provider.QuotaPoint{"agy-cli|" + login: {
+		(provider.QuotaWindow{Name: "7 days", Pool: "Claude"}).LineName(): {{At: early.Add(-time.Minute), ResetsAt: &former, Left: 20}},
+	}})
+	if err := provider.MergeQuotaHistory(history, now); err != nil {
+		t.Fatal(err)
+	}
+	offline.Store(false)
+	if err := send(t.Context(), client, early.Add(time.Minute), account, cards); err != nil {
+		t.Fatal(err)
+	}
+	awaitUpload()
+	if check(0).Reason != "boundary" {
+		t.Fatal("unconfirmed reset")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); run(ctx, account, cards) }()
+	select {
+	case <-received:
+	case <-ctx.Done():
+		t.Error("no scheduled upload")
+	}
+	cancel()
+	<-done
+	pool := check(6)
+	if len(pool.History) != 1 || pool.History[0].USD() != 12 || pool.History[0].Incomplete {
+		t.Fatalf("offline close %+v", pool)
+	}
+	history, _ = json.Marshal(map[string]map[string][]provider.QuotaPoint{"agy-cli|" + login: {
+		(provider.QuotaWindow{Name: "7 days", Pool: "Claude"}).LineName(): {
+			{At: early.Add(3 * time.Minute), ResetsAt: &current, Left: 20},
+			{At: early.Add(10 * time.Minute), ResetsAt: &current, Left: 100},
+		},
+	}})
+	if err := provider.MergeQuotaHistory(history, now); err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now()
+	if err := send(t.Context(), client, later, account, cards); err != nil {
+		t.Fatal(err)
+	}
+	awaitUpload()
+	if pool := check(6); pool.Reason != "recovered" || pool.Estimate != 0 || len(pool.History) != 1 {
+		t.Fatal("missed offline recovery")
+	}
+	before := uploads.Load()
+	count := 0
+	switchLogin := func() string {
+		count++
+		if count == 1 {
+			return login
+		}
+		return other
+	}
+	if send(t.Context(), client, now, switchLogin, cards) == nil || send(t.Context(), client, now, func() string { return other }, cards) == nil {
+		t.Fatal("personal login accepted")
+	}
+	if err := send(t.Context(), client, now, account, func(string, time.Time) []provider.SubscriptionQuota { return nil }); err != ErrNoQuota {
+		t.Fatal("missing quota did not surface")
+	}
+	if err := family.StopUploads(); err != nil {
+		t.Fatal(err)
+	}
+	if inspect() || seen.matched {
+		t.Fatal("process observer still active after stopping")
+	}
+	if err := send(t.Context(), client, now, account, cards); err != family.ErrDenied || uploads.Load() != before {
+		t.Fatal("a previously loaded client uploaded after opt out")
+	}
+	if current, err := family.Load(); err != nil || current.CanUpload() || !current.CanView() {
+		t.Fatal("stopping should preserve only viewing permission")
+	}
+	if err := service.Revoke("home", "one"); err != nil {
+		t.Fatal(err)
+	}
+	if send(t.Context(), client, now, account, cards) == nil || uploads.Load() != before {
+		t.Fatal("unauthorized upload")
+	}
+	t.Log("offline $3 -> $9, lost ack and retry $9, prior $12 after early reset, restart $6, switched or revoked uploads 0")
+}

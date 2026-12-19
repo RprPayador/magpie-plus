@@ -74,7 +74,7 @@ func (watch *desktopWatch) sample(root, login string, now time.Time, ledger evid
 			return false
 		}
 		for line := range bytes.Lines(lines) {
-			match := direct.FindSubmatch(bytes.TrimSpace(bytes.TrimPrefix(line, []byte("ERROR: logging before google.Init: "))))
+			match := direct().FindSubmatch(bytes.TrimSpace(bytes.TrimPrefix(line, []byte("ERROR: logging before google.Init: "))))
 			if match == nil {
 				continue
 			}

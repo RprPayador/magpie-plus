@@ -1,0 +1,305 @@
+package family
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/yetone/magpie/internal/steady"
+)
+
+const (
+	defaultSyncSeconds = 300
+	minSyncSeconds     = 60
+	maxSyncSeconds     = 3600
+	maxUpdateSize      = 64 << 20
+)
+
+type updateRelease struct {
+	Client    string `json:"client"`
+	Version   string `json:"version"`
+	SHA256    string `json:"sha256"`
+	Size      int64  `json:"size"`
+	Signature string `json:"signature"`
+}
+
+type clientHello struct {
+	Client  string `json:"client"`
+	Version string `json:"version"`
+	State   string `json:"state"`
+}
+
+func (hello clientHello) valid() bool {
+	if !validUpdateClient(hello.Client) || !validUpdateVersion(hello.Version) {
+		return false
+	}
+	switch hello.State {
+	case "", "waiting", "sent", "offline", "view-only", "quota", "evidence", "refresh", "update-failed", "storage", "identity":
+		return true
+	}
+	return false
+}
+
+type clientPolicy struct {
+	IntervalSeconds int            `json:"intervalSeconds"`
+	UploadAllowed   bool           `json:"uploadAllowed"`
+	Update          *updateRelease `json:"update,omitempty"`
+}
+
+type ClientStatus struct {
+	Client         string `json:"client,omitempty"`
+	Version        string `json:"version,omitempty"`
+	State          string `json:"state,omitempty"`
+	LastSeen       int64  `json:"lastSeen,omitempty"`
+	Available      string `json:"available,omitempty"`
+	TargetVersion  string `json:"targetVersion,omitempty"`
+	ManualTarget   bool   `json:"manualTarget,omitempty"`
+	UpgradePending bool   `json:"upgradePending,omitempty"`
+}
+
+type PolicyStatus struct {
+	IntervalSeconds int                 `json:"intervalSeconds"`
+	AutoUpgrade     bool                `json:"autoUpgrade"`
+	Releases        map[string][]string `json:"releases"`
+	Selected        map[string]string   `json:"selected"`
+	Latest          map[string]string   `json:"latest"`
+}
+
+type policyTarget struct {
+	Client  string `json:"client"`
+	Version string `json:"version"`
+}
+
+type storedPolicy struct {
+	IntervalSeconds int                     `json:"intervalSeconds"`
+	AutoUpgrade     bool                    `json:"autoUpgrade"`
+	Selected        map[string]string       `json:"selected"`
+	Targets         map[string]policyTarget `json:"targets"`
+	releases        map[string][]updateRelease
+}
+
+func validUpdateClient(client string) bool {
+	return client == "agy" || client == "magpie"
+}
+
+func updateVersionParts(value string) (parts [3]int, valid bool) {
+	fields := strings.Split(value, ".")
+	if len(fields) != len(parts) {
+		return parts, false
+	}
+	for index, field := range fields {
+		if len(field) == 0 || len(field) > 6 {
+			return parts, false
+		}
+		number, err := strconv.Atoi(field)
+		if err != nil || number < 0 || strconv.Itoa(number) != field {
+			return parts, false
+		}
+		parts[index] = number
+	}
+	return parts, true
+}
+
+func validUpdateVersion(version string) bool {
+	_, valid := updateVersionParts(version)
+	return valid
+}
+
+func compareUpdateVersions(left, right string) int {
+	leftParts, _ := updateVersionParts(left)
+	rightParts, _ := updateVersionParts(right)
+	return slices.Compare(leftParts[:], rightParts[:])
+}
+
+func updateSize(path string) int64 {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return 0
+	}
+	return info.Size()
+}
+
+func (srv *Server) readPolicy() (storedPolicy, error) {
+	policy := storedPolicy{IntervalSeconds: defaultSyncSeconds, AutoUpgrade: true,
+		Selected: map[string]string{}, Targets: map[string]policyTarget{}, releases: map[string][]updateRelease{}}
+	raw, err := os.ReadFile(filepath.Join(srv.dir, "policy.json"))
+	if !errors.Is(err, os.ErrNotExist) && (err != nil || decode(raw, &policy) != nil) {
+		return policy, errUnavailable
+	}
+	if policy.IntervalSeconds < minSyncSeconds || policy.IntervalSeconds > maxSyncSeconds ||
+		policy.Selected == nil || policy.Targets == nil {
+		return policy, errUnavailable
+	}
+	for _, client := range []string{"agy", "magpie"} {
+		dir := filepath.Join(srv.dir, "updates", client)
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return policy, errUnavailable
+		}
+		for _, entry := range entries {
+			version, isDescriptor := strings.CutSuffix(entry.Name(), ".json")
+			if !isDescriptor || !validUpdateVersion(version) {
+				continue
+			}
+			path := filepath.Join(dir, entry.Name())
+			if size := updateSize(path); size <= 0 || size > 4096 {
+				continue
+			}
+			data, err := os.ReadFile(path)
+			var release updateRelease
+			if err != nil || decode(data, &release) != nil || release.Client != client || release.Version != version ||
+				!validHex(release.SHA256, 64) || !validHex(release.Signature, 128) || release.Size <= 0 ||
+				release.Size > maxUpdateSize || updateSize(filepath.Join(dir, version+".exe")) != release.Size {
+				continue
+			}
+			policy.releases[client] = append(policy.releases[client], release)
+		}
+		slices.SortFunc(policy.releases[client], func(left, right updateRelease) int {
+			return compareUpdateVersions(right.Version, left.Version)
+		})
+	}
+	return policy, nil
+}
+
+func (srv *Server) writePolicy(policy storedPolicy) error {
+	data, err := json.Marshal(policy)
+	if err != nil {
+		return err
+	}
+	return steady.WriteFile(filepath.Join(srv.dir, "policy.json"), data, 0600)
+}
+
+func (policy storedPolicy) release(client, version string) *updateRelease {
+	for _, release := range policy.releases[client] {
+		if release.Version == version {
+			return &release
+		}
+	}
+	return nil
+}
+
+func (policy storedPolicy) latest(client string) string {
+	if releases := policy.releases[client]; len(releases) != 0 {
+		return releases[0].Version
+	}
+	return ""
+}
+
+func (policy storedPolicy) selected(client string) string {
+	if current := policy.Selected[client]; current != "" {
+		return current
+	}
+	return policy.latest(client)
+}
+
+func (policy storedPolicy) manual(id string, record authorization) bool {
+	target := policy.Targets[id]
+	return target.Client == record.Client && compareUpdateVersions(target.Version, record.Version) > 0 &&
+		policy.release(target.Client, target.Version) != nil
+}
+
+func (policy storedPolicy) target(id string, record authorization) string {
+	if policy.manual(id, record) {
+		target := policy.Targets[id]
+		return target.Version
+	}
+	if policy.AutoUpgrade {
+		return policy.selected(record.Client)
+	}
+	return ""
+}
+
+func (policy storedPolicy) offer(id string, record authorization) *updateRelease {
+	target := policy.target(id, record)
+	if !validUpdateVersion(record.Version) || compareUpdateVersions(target, record.Version) <= 0 {
+		return nil
+	}
+	return policy.release(record.Client, target)
+}
+
+func (policy storedPolicy) status() PolicyStatus {
+	result := PolicyStatus{IntervalSeconds: policy.IntervalSeconds, AutoUpgrade: policy.AutoUpgrade,
+		Releases: map[string][]string{}, Selected: policy.Selected, Latest: map[string]string{}}
+	for client, releases := range policy.releases {
+		for _, release := range releases {
+			result.Releases[client] = append(result.Releases[client], release.Version)
+		}
+		result.Latest[client] = policy.latest(client)
+	}
+	return result
+}
+
+func (srv *Server) recordHello(rw http.ResponseWriter, input []byte, records map[string]authorization, id string, access grant, now time.Time) {
+	var hello clientHello
+	if decode(input, &hello) != nil || !hello.valid() {
+		rw.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	record := records[id]
+	record.Client, record.Version, record.State, record.LastSeen = hello.Client, hello.Version, hello.State, now.UnixMilli()
+	records[id] = record
+	policy, err := srv.readPolicy()
+	if err != nil || srv.storeAccess(records) != nil {
+		rw.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	result := clientPolicy{IntervalSeconds: policy.IntervalSeconds, UploadAllowed: !access.viewOnly, Update: policy.offer(id, record)}
+	rw.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(rw).Encode(result)
+}
+
+func (srv *Server) openUpdate(rw http.ResponseWriter, req *http.Request) (*os.File, time.Time) {
+	token, status := requestToken(req)
+	if status != 0 {
+		rw.WriteHeader(status)
+		return nil, time.Time{}
+	}
+	records, unlock, err := srv.lockAccess()
+	if err != nil {
+		rw.WriteHeader(http.StatusServiceUnavailable)
+		return nil, time.Time{}
+	}
+	defer unlock()
+	access, id := srv.memberAccess(records, token, srv.Now())
+	if access.group == nil {
+		rw.WriteHeader(http.StatusUnauthorized)
+		return nil, time.Time{}
+	}
+	policy, err := srv.readPolicy()
+	if err != nil {
+		rw.WriteHeader(http.StatusServiceUnavailable)
+		return nil, time.Time{}
+	}
+	if offer := policy.offer(id, records[id]); offer != nil {
+		path := filepath.Join(srv.dir, "updates", offer.Client, offer.Version+".exe")
+		if file, err := os.Open(path); err == nil {
+			info, err := file.Stat()
+			if err == nil && info.Mode().IsRegular() && info.Size() == offer.Size {
+				rw.Header().Set("X-Magpie-Update-Version", offer.Version)
+				return file, info.ModTime()
+			}
+			file.Close()
+		}
+	}
+	rw.WriteHeader(http.StatusNotFound)
+	return nil, time.Time{}
+}
+
+func sendUpdate(rw http.ResponseWriter, req *http.Request, file *os.File, modified time.Time) {
+	if file == nil {
+		return
+	}
+	defer file.Close()
+	rw.Header().Set("Content-Type", "application/octet-stream")
+	_ = http.NewResponseController(rw).SetWriteDeadline(time.Now().Add(time.Minute))
+	http.ServeContent(rw, req, "family-plugin.exe", modified, file)
+}

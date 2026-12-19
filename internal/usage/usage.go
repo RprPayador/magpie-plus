@@ -638,6 +638,11 @@ func (r Record) CostAt(p catalog.Price) float64 {
 // changes the cost and preserves the tier's whole prompt.
 func pricedTokens(p catalog.Price, at time.Time, unknown bool, in, out, read, write, write1h int) float64 {
 	p = p.In(at)
+	in, read = pricedInput(p, unknown, in, read, write)
+	return p.CostSplit(in, out, read, write, write1h)
+}
+
+func pricedInput(p catalog.Price, unknown bool, in, read, write int) (int, int) {
 	if unknown && read == 0 && write == 0 {
 		tier := p.At(in)
 		if tier.CacheRead > 0 && tier.CacheRead < tier.Input {
@@ -646,7 +651,7 @@ func pricedTokens(p catalog.Price, at time.Time, unknown bool, in, out, read, wr
 			in -= read
 		}
 	}
-	return p.CostSplit(in, out, read, write, write1h)
+	return in, read
 }
 
 func (r Record) creditCharge() *float64 {

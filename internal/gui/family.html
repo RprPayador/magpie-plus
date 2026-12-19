@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>家庭组用量</title>
+<style>
+:root {
+  color-scheme:light dark;
+  --bg:#f5f5f7; --card:white; --ink:#22232b; --muted:#686976; --rule:#e6e6ed;
+  --accent:#5147cf; --tint:#efeeff; --warn:#a55910;
+  --input:#7064dc; --output:#159c8c; --cache:#eda44a;
+}
+@media (prefers-color-scheme:dark) {
+  :root {
+    --bg:#19191c; --card:#242428; --ink:#f4f4f6; --muted:#b0b0bc; --rule:#3b3b43;
+    --accent:#b4b0ff; --tint:#38364f; --warn:#ffc180;
+    --input:#a39aff; --output:#47c7ae; --cache:#f6b96a;
+  }
+}
+* { box-sizing:border-box }
+body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif; font-variant-numeric:tabular-nums }
+main { max-width:1040px; margin:auto; padding:24px clamp(14px,3vw,36px) 32px }
+h1,h2,p { margin:0 }
+h1 { font-size:22px; letter-spacing:-.5px; overflow-wrap:anywhere }
+h2 { font-size:15px }
+small,.note,footer,code { font-size:12px; color:var(--muted) }
+header,.row,.identity,.legend,.breakdown { display:flex; align-items:center; flex-wrap:wrap; gap:8px }
+header,.row { justify-content:space-between }
+.badge { color:var(--accent); font-weight:600; font-size:12px; background:var(--tint); padding:3px 9px; border-radius:7px }
+select { max-width:100%; padding:6px 10px; color:var(--ink); background:var(--card); border:1px solid var(--rule); border-radius:8px; font:inherit }
+section { margin-top:14px; border-radius:16px; padding:20px 24px; background:var(--card); border:1px solid var(--rule) }
+.metrics { display:grid; grid-template-columns:1fr 1fr 1.1fr; gap:18px; margin:20px 0 6px }
+.metrics strong { display:block; font-size:clamp(23px,3vw,32px); line-height:1.35; letter-spacing:-.03em; overflow-wrap:anywhere }
+.metrics div + div { border-left:1px solid var(--rule); padding-left:22px }
+#amount { color:var(--accent) }
+.track,.gauge { background:var(--rule); display:flex; overflow:hidden; border-radius:8px }
+.gauge { height:6px; margin:8px 0 4px }
+.gauge i { background:var(--input); border-radius:8px }
+.track { height:12px; margin:10px 0 8px }
+.track i { background:var(--color); flex:none }
+.legend { gap:15px; font-size:12px; color:var(--muted) }
+.legend span:before,.breakdown small:before { content:""; display:inline-block; width:8px; height:8px; border-radius:3px; background:var(--color); margin-right:5px }
+.person { margin-top:16px }
+.person + .person { padding-top:16px; border-top:1px solid var(--rule) }
+.identity { min-width:0; overflow-wrap:anywhere }
+.person strong { font-size:18px; letter-spacing:-.02em }
+.person .row:first-child { flex-wrap:nowrap }
+.breakdown { gap:18px }
+.breakdown b { margin-left:5px; font-size:12px; font-weight:500 }
+.ratio { font-size:12px; color:var(--muted) }
+.warning { color:var(--warn); font-size:12px; margin-top:8px }
+.past { border-top:1px solid var(--rule); padding-top:10px; margin-top:10px; font-size:13px }
+.past .warning { margin:0 }
+.state { text-align:center; padding:48px 12px }
+.state p { margin-top:8px }
+footer { margin-top:12px; text-align:center }
+@media (max-width:640px) {
+  main { padding:16px 12px }
+  section { padding:15px; border-radius:13px; margin-top:10px }
+  h1 { font-size:19px }
+  .metrics { grid-template-columns:1fr 1fr; gap:12px; margin-top:14px }
+  .metrics div + div { padding-left:12px }
+  .metrics div:last-child { grid-column:1/-1; border:0; padding:0 }
+  .metrics div:last-child strong { display:inline; font-size:15px; margin-left:8px }
+  .breakdown { gap:4px 10px }
+  .breakdown b { margin-left:3px }
+  .identity { gap:5px }
+  .person strong { font-size:16px }
+  .legend { gap:9px }
+}
+</style>
+<main></main>
+<script>
+const report = __REPORT__;
+const root = document.querySelector("main");
+const fields = [["input","输入"],["output","输出"],["cache","缓存"]];
+const reasons = {
+  stale:"共享读数已过期，请刷新本机 AGY 额度",
+  conflict:"成员的共享额度读数冲突，等待一致的读数",
+  cutoff:"成员用量无法对齐到同一读数时刻",
+  unpriced:"部分调用缺少 API 价格",
+  coverage:"金额仅含已核验的调用。未上报的设备、缺少归属证据的历史和免报成员可能影响覆盖范围。",
+  recovered:"本周已用比例曾回落，无法确认恢复的额度",
+  low:"已用比例不足 5% 或尚无已计价用量",
+  boundary:"重置时间待确认，暂不合并前后用量",
+  expired:"上期已结束，等待新的周额度读数"
+};
+function add(parent,tag,text="",style="") {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (style) node.className = style;
+  parent.append(node);
+  return node;
+}
+function state(title,message) {
+  const box = add(root,"section","","state");
+  add(box,"h2",title);
+  add(box,"p",message,"note");
+}
+const usd = amount => amount.input + amount.output + amount.cache;
+const money = value => value > 0 && value < .005 ? "<$0.01" : "$" + value.toFixed(2);
+const date = at => new Date(at+8*3600000).toISOString().slice(5,16).replace("-","/").replace("T"," ");
+const partial = amount => [
+  amount.unpriced ? `${amount.unpriced} 笔未计价` : "",
+  amount.incomplete ? "部分覆盖" : "",
+  amount.overlap ? "原生与网关可能重叠，暂按较多一侧计入" : "",
+  amount.retained ? "本周期累计曾减少，保留较高快照" : ""
+].filter(Boolean).join(" · ");
+const known = amount => !usd(amount) && partial(amount) ? "—" : money(usd(amount));
+const poolLabel = name => /^[a-f0-9]{16}$/i.test(name) ? "额度池 " + name.slice(0,8) : name;
+function overview(pool) {
+  const box = add(root,"section");
+  const title = add(box,"div","","row");
+  add(title,"h2","共享周额度");
+  add(title,"span",`${date(pool.start)} 起 · ${date(pool.reset)} 重置`,"note");
+  const metrics = add(box,"div","","metrics");
+  const metric = (id,label,value) => {
+    const cell = add(metrics,"div");
+    add(cell,"small",label);
+    add(cell,"strong",value).id=id;
+    return cell;
+  };
+  const amount = metric("amount",partial(pool.total) ? "本期已计价" : "本期用量",known(pool.total));
+  add(amount,"small","AGY · API 美元等值");
+  const estimate = metric("estimate","整周估值",pool.estimate ? "≈ " + money(pool.estimate) : "—");
+  const percent = pool.used == null ? "—" : +pool.used.toFixed(2) + "%";
+  if (pool.estimate) add(estimate,"small",`${money(pool.atRead)} ÷ ${percent}`);
+  const share = metric("share","家庭已用",percent);
+  if (pool.used != null) add(add(share,"div","","gauge"),"i").style.width = pool.used + "%";
+  if (pool.read) add(share,"small","额度读数 " + date(pool.read));
+  if (pool.reason) add(box,"p",`${reasons[pool.reason] || "缺少有效读数"}，暂无法估值。`,"warning");
+}
+function contributions(pool) {
+  const box = add(root,"section");
+  const title = add(box,"div","","row");
+  add(title,"h2","成员贡献");
+  const legend = add(title,"div","","legend");
+  for (const [key,label] of fields) add(legend,"span",label).style.setProperty("--color",`var(--${key})`);
+  const people = [...pool.members].sort((left,right)=>usd(right)-usd(left));
+  const max = Math.max(0,...people.map(usd));
+  for (const member of people) {
+    const person = add(box,"article","","person");
+    const row = add(person,"div","","row");
+    const id = add(row,"div","","identity");
+    add(id,"b",member.name);
+    for (const code of member.codes || []) add(id,"code","指纹 " + code.slice(0,8)).title = code;
+    add(row,"strong",member.at ? known(member) : "待上报");
+    if (!member.at) continue;
+    const track = add(person,"div","","track");
+    const bottom = add(person,"div","","row");
+    const breakdown = add(bottom,"div","","breakdown");
+    for (const [key,label] of fields) {
+      const part = add(track,"i");
+      part.style.width = (max ? member[key]/max*100 : 0) + "%";
+      const group = add(breakdown,"span");
+      const tag = add(group,"small",label);
+      add(group,"b",known(member)==="—" ? "—" : money(member[key]));
+      for (const node of [part,tag]) node.style.setProperty("--color",`var(--${key})`);
+    }
+    add(bottom,"span","相对用量 " + (max && known(member)!=="—" ? (usd(member)/max).toFixed(2) : "—"),"ratio");
+    if (partial(member)) add(person,"p",partial(member),"warning");
+  }
+}
+function draw(index) {
+  root.replaceChildren();
+  const head = add(root,"header");
+  const name = add(head,"div","","identity");
+  add(name,"h1",report.group || "AGY 家庭组用量");
+  if (report.setup === "group") {
+    state("还没有创建家庭组","点击上方「家庭管理 · 客户台账」创建家庭组，再按 AGY 邮箱添加客户并发送邀请。");
+    return;
+  }
+  if (report.setup === "members") {
+    state("家庭组已创建，等待添加成员","点击上方「家庭管理 · 客户台账」新增客户。成员加入并首次同步后，这里会显示本周用量。");
+    return;
+  }
+  if (!report.pools.length) {
+    state("等待成员首次上报","需要本机 AGY 的周额度和重置时间。请在「用量」刷新后稍候。");
+    return;
+  }
+  const pool = report.pools[index];
+  if (report.pools.length>1) {
+    const select = add(name,"select");
+    select.setAttribute("aria-label","额度池");
+    for (const entry of report.pools) add(select,"option",poolLabel(entry.name));
+    select.selectedIndex=index;
+    select.onchange=()=>draw(select.selectedIndex);
+  } else add(name,"span",poolLabel(pool.name),"badge");
+  const latest = Math.max(0,...pool.members.map(member=>member.at));
+  if (latest) add(head,"small","最近上报 " + date(latest));
+  if (pool.start) {
+    overview(pool);
+    contributions(pool);
+  } else state("当前周期不完整",reasons[pool.reason]);
+  if (pool.history.length) {
+    const past = add(root,"section");
+    add(past,"h2","最近周期");
+    for (const closed of pool.history) {
+      const line = add(past,"div","","row past");
+      add(line,"span",`${date(closed.start)} – ${date(closed.end)}`);
+      const result = add(line,"div","","identity");
+      if (closed.end-closed.start < 7*86400000) add(result,"small","提前重置");
+      if (partial(closed)) add(result,"span",partial(closed),"warning");
+      add(result,"b",known(closed));
+    }
+  }
+  add(root,"footer","北京时间 · 仅统计可核验的 AGY 用量 · 估值按共享读数时的全组金额计算");
+}
+if (report.error==="denied") state("没有家庭组查看权限","请检查本机的查看凭据和家庭组授权。");
+else if (report.error) state("家庭组报表暂不可用","请检查服务连接后刷新。");
+else draw(0);
+</script>
+</html>

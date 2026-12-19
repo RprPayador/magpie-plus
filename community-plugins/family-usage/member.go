@@ -13,21 +13,27 @@ const authorizationFile = "membership.dat"
 const historyFile = "readings.dat"
 
 type localHistory struct {
-	Binding string
-	Manual  []reading
-	Desktop evidence
-	Sent    int64
+	Binding  string
+	Manual   []reading
+	Desktop  evidence
+	Sent     int64
+	Interval int64
+	Update   string
+	State    string
 }
 
 type status struct {
-	State   string   `json:"state"`
-	Server  string   `json:"server,omitempty"`
-	Until   int64    `json:"until,omitempty"`
-	Scope   scope    `json:"scope"`
-	Sent    int64    `json:"sent,omitempty"`
-	Busy    bool     `json:"busy"`
-	Desktop bool     `json:"observing"`
-	Windows []window `json:"windows,omitempty"`
+	State    string   `json:"state"`
+	Server   string   `json:"server,omitempty"`
+	Until    int64    `json:"until,omitempty"`
+	Scope    scope    `json:"scope"`
+	Sent     int64    `json:"sent,omitempty"`
+	Interval int      `json:"intervalSeconds,omitempty"`
+	Version  string   `json:"version,omitempty"`
+	Update   string   `json:"update,omitempty"`
+	Busy     bool     `json:"busy"`
+	Desktop  bool     `json:"observing"`
+	Windows  []window `json:"windows,omitempty"`
 }
 
 type action struct {
@@ -35,27 +41,34 @@ type action struct {
 	Invite  string `json:"invite"`
 	Server  string `json:"server"`
 	Consent bool   `json:"consent"`
+	History bool   `json:"history"`
 	Scope   scope  `json:"scope"`
 	reply   chan status
 }
 
 type result struct {
-	member membership
-	report snapshot
-	manual []reading
-	err    error
+	member   membership
+	report   snapshot
+	manual   []reading
+	interval time.Duration
+	update   string
+	err      error
 }
 
 func (dirs paths) join(ctx context.Context, input action) result {
-	member, invite, err := parseInvite(input.Invite, input.Scope)
-	if err != nil || !input.Consent || input.Server != member.Server || !dirs.enabled() {
+	selected := input.Scope
+	if selected == (scope{}) {
+		selected = scope{CLI: true, Desktop: true, Gateway: true}
+	}
+	member, invite, err := parseInvite(input.Invite, selected)
+	if err != nil || input.Server != member.Server || !dirs.enabled() {
 		return result{err: invalidInvite}
 	}
 	login := dirs.login()
 	if login == "" {
 		return result{err: identityMissing}
 	}
-	if err := member.redeem(ctx, invite, login); err != nil {
+	if err := member.redeemHistory(ctx, invite, login, true); err != nil {
 		return result{err: err}
 	}
 	if ctx.Err() != nil || !dirs.enabled() || dirs.login() != login {
@@ -81,6 +94,38 @@ func (dirs paths) guard(ctx context.Context, member membership, login string) er
 
 func (dirs paths) sync(ctx context.Context, member membership, history localHistory, refresh bool) (out result) {
 	login := dirs.login()
+	if out.err = dirs.guard(ctx, member, login); out.err != nil {
+		return
+	}
+	state := history.State
+	if history.Update == "failed" {
+		state = "update-failed"
+	}
+	plan, policyErr := member.policy(ctx, clientKind, version, state)
+	if policyErr == nil {
+		out.interval = time.Duration(plan.IntervalSeconds) * time.Second
+		if plan.Update != nil && releasePublicKey != "" {
+			out.update = "failed"
+			if err := member.installUpdate(ctx, dirs.engine(), *plan.Update); err == nil {
+				out.update = plan.Update.Version
+			}
+		}
+		if !plan.UploadAllowed {
+			out.err = readOnly
+			return
+		}
+	}
+	if member.Scope == (scope{}) {
+		if errors.Is(policyErr, denied) {
+			_, policyErr = member.report(ctx)
+		}
+		if policyErr != nil {
+			out.err = policyErr
+			return
+		}
+		out.err = readOnly
+		return
+	}
 	verify := func() error {
 		if err := dirs.guard(ctx, member, login); err != nil {
 			return err
@@ -93,10 +138,18 @@ func (dirs paths) sync(ctx context.Context, member membership, history localHist
 	if out.err = verify(); out.err != nil {
 		return
 	}
-	if refresh {
+	collect := func() {
+		out.report, out.err = dirs.collect(ctx, member, login, history.Manual, history.Desktop, time.Now())
+	}
+	if !refresh {
+		collect()
+	}
+	if refresh || out.err == noQuota {
 		out.manual = dirs.refresh(ctx, login, member.Permit)
 		if len(out.manual) == 0 {
-			out.err = refreshFailed
+			if refresh {
+				out.err = refreshFailed
+			}
 			return
 		}
 		for index, fresh := range out.manual {
@@ -110,8 +163,8 @@ func (dirs paths) sync(ctx context.Context, member membership, history localHist
 		if out.err = dirs.guard(ctx, member, login); out.err != nil {
 			return
 		}
+		collect()
 	}
-	out.report, out.err = dirs.collect(ctx, member, login, history.Manual, history.Desktop, time.Now())
 	if out.err != nil {
 		return
 	}
@@ -135,12 +188,11 @@ type controller struct {
 	history     localHistory
 	watch       desktopWatch
 	next, saved time.Time
+	interval    time.Duration
 	retry       time.Duration
 	running     chan result
 	cancel      context.CancelFunc
-	quotaStamp  time.Time
-	processes   []uint32
-	pending     bool
+	restart     bool
 }
 
 func (worker *controller) restore() {
@@ -150,7 +202,7 @@ func (worker *controller) restore() {
 	if errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	if err != nil || member.Scope == (scope{}) || !isHex(member.Upload, 64) {
+	if err != nil || !isHex(member.Upload, 64) {
 		worker.status.State = "storage"
 		return
 	}
@@ -161,12 +213,24 @@ func (worker *controller) restore() {
 		worker.history = cached
 	}
 	worker.status = status{State: "waiting", Server: member.Server, Until: member.Permit.Until, Scope: member.Scope, Sent: worker.history.Sent}
+	worker.interval = time.Duration(worker.history.Interval) * time.Second
+	if worker.interval < time.Minute || worker.interval > time.Hour {
+		worker.interval = 5 * time.Minute
+	}
+	worker.status.Interval = int(worker.interval / time.Second)
+	worker.status.Version = version
+	worker.status.Update = worker.history.Update
+	if member.Scope == (scope{}) {
+		worker.status.State = readOnly.Error()
+	}
 }
 
 func (worker *controller) persist() {
 	if worker.member.Upload == "" {
 		return
 	}
+	worker.history.Interval = int64(worker.interval / time.Second)
+	worker.history.State = worker.status.State
 	if worker.dirs.save(historyFile, worker.history) != nil {
 		worker.status.State = "storage"
 	}
@@ -233,7 +297,18 @@ func (worker *controller) finish(ctx context.Context, out result) {
 	if len(out.manual) > 0 {
 		worker.history.Manual = out.manual
 	}
-	delay := 15 * time.Minute
+	if out.interval >= time.Minute && out.interval <= time.Hour {
+		worker.interval = out.interval
+		worker.status.Interval = int(out.interval / time.Second)
+	}
+	if out.interval > 0 {
+		worker.history.Update = out.update
+		worker.status.Update = out.update
+	}
+	if worker.interval < time.Minute || worker.interval > time.Hour {
+		worker.interval = 5 * time.Minute
+	}
+	delay := worker.interval
 	if out.err != offline {
 		worker.retry = 0
 	}
@@ -245,7 +320,7 @@ func (worker *controller) finish(ctx context.Context, out result) {
 			worker.retry = min(5*time.Minute, max(15*time.Second, worker.retry*2))
 			delay = worker.retry
 		case noEvidence, noQuota, refreshFailed:
-			delay = time.Minute
+			delay = min(worker.interval, time.Minute)
 		}
 	} else {
 		worker.status.State = "sent"
@@ -257,11 +332,8 @@ func (worker *controller) finish(ctx context.Context, out result) {
 		worker.status.Windows = out.report.Windows
 	}
 	worker.persist()
+	worker.restart = out.update != "" && out.update != "failed"
 	worker.next = time.Now().Add(delay)
-	if worker.pending && worker.retry == 0 {
-		worker.next = time.Now().Add(3 * time.Second)
-	}
-	worker.pending = false
 }
 
 func (worker *controller) sample(ctx context.Context, now time.Time) {
@@ -287,32 +359,28 @@ func (worker *controller) sample(ctx context.Context, now time.Time) {
 			worker.cancel()
 		}
 		worker.watch = desktopWatch{}
-		worker.processes = nil
 		worker.status.State, worker.status.Desktop, worker.status.Windows = "identity", false, nil
 		worker.next = time.Time{}
 		return
 	}
-	wake := worker.status.State == "identity"
-	if member.Scope.Desktop {
+	if member.Scope == (scope{}) {
+		worker.status.State = readOnly.Error()
+		if worker.running == nil && !now.Before(worker.next) {
+			worker.begin(ctx, action{Op: "sync"})
+		}
+		return
+	}
+	if member.Scope.Desktop && worker.status.State != readOnly.Error() {
 		added := worker.watch.sample(filepath.Join(worker.dirs.roaming, "Antigravity"), login, now, worker.history.Desktop)
 		worker.status.Desktop = worker.watch.file != nil
 		if added || len(worker.watch.pending) > 0 && now.Sub(worker.saved) >= 30*time.Second {
 			worker.persist()
 		}
-		wake = wake || added
-	}
-	if info, err := os.Stat(filepath.Join(worker.dirs.config, "quotas.json")); err == nil {
-		wake = wake || worker.quotaStamp != info.ModTime()
-		worker.quotaStamp = info.ModTime()
-	}
-	if member.Scope.CLI || member.Scope.Desktop {
-		wake = worker.activity(member.Scope) || wake
 	}
 	if worker.running != nil {
-		worker.pending = worker.pending || wake
 		return
 	}
-	if !now.Before(worker.next) || wake && worker.retry == 0 {
+	if !now.Before(worker.next) {
 		worker.begin(ctx, action{Op: "sync"})
 	}
 }
@@ -334,6 +402,9 @@ func (worker *controller) run(ctx context.Context, commands <-chan action) {
 			worker.sample(ctx, now)
 		case out := <-worker.running:
 			worker.finish(ctx, out)
+			if worker.restart {
+				return
+			}
 		case input := <-commands:
 			switch input.Op {
 			case "join", "sync", "refresh":

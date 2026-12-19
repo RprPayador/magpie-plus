@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>家庭组用量</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#f4f6f7,#14191d); --card: light-dark(#fff,#1d242a);
+  --text: light-dark(#172728,#edf2f1); --mute: light-dark(#52646a,#a6b8bd);
+  --line: light-dark(#d6dfe0,#374449); --accent: light-dark(#08796d,#7cddc6);
+}
+* { box-sizing:border-box }
+body { margin:0; background:var(--paper); color:var(--text); font:14px/1.55 "Segoe UI","Microsoft YaHei",sans-serif }
+main { width:min(950px,100%); padding:clamp(14px,4vw,38px); margin:auto }
+header { display:flex; align-items:start; justify-content:space-between; gap:14px; flex-wrap:wrap }
+h1,h2,p { margin:0 }
+h1 { font-size:clamp(23px,4vw,32px); letter-spacing:-.025em; line-height:1.25 }
+h2 { font-size:17px; margin-bottom:12px }
+small,.detail { color:var(--mute) }
+header p { color:var(--mute); margin-top:7px }
+section { margin:17px 0; padding:clamp(14px,3vw,24px); background:var(--card); border:1px solid var(--line); border-radius:15px }
+button, input { font:inherit; color:inherit }
+button { min-height:34px; border:1px solid var(--line); border-radius:8px; background:var(--card); padding:6px 13px; cursor:pointer }
+button:disabled { opacity:.55; cursor:default }
+button.primary { background:var(--accent); border-color:var(--accent); color:light-dark(#fff,#142823); font-weight:650 }
+button:focus-visible,input:focus-visible { outline:2px solid var(--accent); outline-offset:3px }
+input[type=password] { display:block; width:100%; margin:5px 0 12px; padding:9px 10px; border:1px solid var(--line); border-radius:8px; background:var(--paper) }
+label { display:block; margin:9px 0 }
+.controls { display:flex; gap:7px; flex-wrap:wrap }
+.pool-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(195px,100%),1fr)); gap:12px }
+.pool { background:var(--paper); border:1px solid var(--line); border-radius:10px; padding:12px }
+.pool strong,.pool small { display:block }
+meter { width:100%; height:10px; margin:7px 0 1px; accent-color:var(--accent) }
+ol { list-style:none; padding:0; margin:0 }
+li { display:grid; grid-template-columns:minmax(100px,1fr) minmax(95px,auto); gap:3px 14px; border-top:1px solid var(--line); padding:11px 0 }
+li:first-child { border-top:0; padding-top:0 }
+li:last-child { padding-bottom:0 }
+li strong { overflow-wrap:anywhere }
+li span { text-align:right; font-weight:600; font-variant-numeric:tabular-nums }
+li small { grid-column:1/-1 }
+#state { margin-top:13px; color:var(--mute); overflow-wrap:anywhere }
+footer { display:flex; gap:10px; justify-content:space-between; align-items:start; flex-wrap:wrap }
+</style>
+<main>
+  <header>
+    <div><h1 id="group">家庭组用量</h1><p id="subtitle">查看本家庭成员的已核验用量</p></div>
+    <div class="controls"><button id="refresh" type="button">刷新家庭报表</button></div>
+  </header>
+  <p id="state" role="status">正在连接插件…</p>
+  <section id="setup" hidden>
+    <h2>加入家庭</h2>
+    <form id="joinForm" autocomplete="off">
+      <label for="invite">管理员发来的完整邀请</label>
+      <input id="invite" type="password" required spellcheck="false" maxlength="1800" placeholder="服务地址#一次性邀请码">
+      <p id="address" class="detail">粘贴后会显示服务地址，供你核对。</p>
+      <p class="detail">加入后自动同步用量汇总。会话内容和项目文件保留在本机。</p>
+      <button class="primary" id="join" type="submit">加入家庭</button>
+    </form>
+  </section>
+  <section id="quotas" hidden><h2>共享周额度</h2><div class="pool-grid" id="pools"></div></section>
+  <section id="roster" hidden><h2>本家庭成员</h2><ol id="members"></ol></section>
+  <footer id="membership" hidden>
+    <small id="coverage">金额按 API 价格折算。缺少对应账号的用量证据时，部分历史可能无法补录。</small>
+    <button id="leave" type="button">退出本机家庭</button>
+    <div id="leaveConfirm" hidden><small>本机查看及上报授权将被移除。</small> <button id="leaveYes">确认退出</button> <button id="leaveNo">取消</button></div>
+  </footer>
+</main>
+<script>
+"use strict";
+const node = name => document.getElementById(name);
+const make = (tag, text, className) => {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  if (className) element.className = className;
+  return element;
+};
+const dates = new Intl.DateTimeFormat("zh-CN", {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit",hour12:false});
+const showDate = time => dates.format(new Date(time));
+const poolName = name => /^[a-f0-9]{16}$/.test(name) ? "其他模型" : name;
+const money = amount => "$" + Number(amount).toFixed(amount && amount < .01 ? 4 : 2);
+const messages = {
+  off:"尚未加入家庭。", waiting:"已授权，等待首次同步。", sent:"本机用量已同步。",
+  offline:"家庭服务暂时无法连接。", evidence:"本机暂时没有符合授权和周周期的可核验调用。",
+  quota:"目前没有可核验的共享周额度读数。", invite:"邀请无效。请核对完整地址和邀请码。",
+  identity:"当前 AGY 登录账号与家庭授权不匹配。", denied:"家庭授权已撤销或失效，请向管理员索取新邀请。",
+  expired:"家庭授权已到期。", storage:"无法读取本机授权。", busy:"插件正在同步，请稍后刷新。",
+  "view-only":"已加入家庭，可以查看组内用量。",
+  "report-unavailable":"已连接的家庭服务还没有开启成员报表。"
+};
+let busy = false;
+let sequence = 0;
+let parentOrigin = "*";
+const requests = new Map();
+const send = message => parent.postMessage({jsonrpc:"2.0",...message}, parentOrigin);
+function request(method, params) {
+  const id = ++sequence;
+  return new Promise((resolve,reject) => {
+    const timer = setTimeout(() => {
+      requests.delete(id);
+      reject(Error("家庭页面连接超时"));
+    }, 130000);
+    requests.set(id, {resolve,reject,timer});
+    send({id,method,params});
+  });
+}
+addEventListener("message", event => {
+  if (event.source !== parent || parentOrigin !== "*" && event.origin !== parentOrigin || event.data?.jsonrpc !== "2.0") return;
+  const message = event.data;
+  if (message.method === "ui/resource-teardown" && Object.hasOwn(message,"id")) send({id:message.id,result:{}});
+  const pending = requests.get(message.id);
+  if (!pending || !Object.hasOwn(message,"result") && !Object.hasOwn(message,"error")) return;
+  if (event.origin && event.origin !== "null") parentOrigin = event.origin;
+  clearTimeout(pending.timer);
+  requests.delete(message.id);
+  if (message.error) pending.reject(Error("连接失败"));
+  else pending.resolve(message.result);
+});
+function draw(result) {
+  const local = result.local || {};
+  const family = result.report;
+  const enrolled = !!local.server;
+  const localAllowed = !!(local.scope?.cli || local.scope?.desktop);
+  const canJoin = !enrolled || ["denied","expired","identity"].includes(result.reportState || local.state);
+  node("setup").hidden = !canJoin;
+  node("membership").hidden = !enrolled;
+  node("group").textContent = family?.group || "家庭组用量";
+  node("subtitle").textContent = family ? `${family.members.length} 位组内成员 · ${family.uploadAllowed && localAllowed ? `每 ${Math.max(1, Math.round((local.intervalSeconds || 300) / 60))} 分钟自动同步` : "仅查看"}` : "查看本家庭成员的已核验用量";
+  node("state").textContent = (messages[result.reportState || local.state] || (enrolled ? "已连接。" : "请加入家庭。")) +
+    (local.version ? `　插件 ${local.version}${local.update === "failed" ? " · 升级失败，将重试" : local.update ? ` · 已下载 ${local.update}` : ""}` : "");
+  node("coverage").textContent = local.historyFrom ? `授权回填起点 ${showDate(local.historyFrom)}。只统计可核验记录，金额按 API 价格折算。` : "金额按 API 价格折算。未核验到的调用、其他设备与缺失历史会造成部分覆盖。";
+  node("quotas").hidden = !family?.pools?.length;
+  node("roster").hidden = !family;
+  node("pools").replaceChildren();
+  node("members").replaceChildren();
+  if (!family) return;
+  for (const pool of family.pools) {
+    const item = make("div","","pool");
+    const quota = Number.isFinite(pool.used) ? `已用 ${pool.used.toFixed(2)}%` : "等待读数";
+    item.append(make("strong", `${poolName(pool.name)} · ${quota}`));
+    if (Number.isFinite(pool.used)) {
+      const meter = document.createElement("meter");
+      meter.max = 100;
+      meter.value = pool.used;
+      meter.setAttribute("aria-label", poolName(pool.name) + " 本周已用百分比");
+      item.append(meter);
+    }
+    if (pool.reset) item.append(make("small", `周截止 ${showDate(pool.reset)}`));
+    node("pools").append(item);
+  }
+  for (const member of family.members) {
+    const row = document.createElement("li");
+    const amount = member.usage.reduce((sum, part) => sum + part.input + part.output + part.cache, 0);
+    const detail = member.usage.map(part => `${poolName(part.pool)} ${money(part.input+part.output+part.cache)} · ${showDate(part.at)}` + (part.incomplete ? " · 部分覆盖" : "") + (part.unpriced ? ` · ${part.unpriced} 笔待计价` : ""));
+    if (member.viewOnly) detail.push("无需上报");
+    if (!detail.length) detail.push("本周暂未收到可核验用量");
+    row.append(make("strong", member.name + (member.you ? "（你）" : "")), make("span", member.usage.length ? money(amount) : "—"), make("small", detail.join("　|　")));
+    node("members").append(row);
+  }
+}
+async function act(op, extra={}) {
+  if (busy) return;
+  busy = true;
+  for (const id of ["refresh","join","leaveYes"]) node(id).disabled = true;
+  node("state").textContent = "正在读取家庭授权…";
+  try {
+    const result = await request("tools/call",{name:"family_panel_action",arguments:{op,...extra}});
+    const data = result?.structuredContent;
+    if (!data?.local) throw Error("没有收到报表");
+    draw(data);
+  } catch {
+    node("roster").hidden = node("quotas").hidden = true;
+    node("state").textContent = "无法读取插件。请确认 AGY Family Usage 已启用，再刷新。";
+  } finally {
+    busy = false;
+    for (const id of ["refresh","join","leaveYes"]) node(id).disabled = false;
+  }
+}
+node("invite").addEventListener("input", () => {
+  const address = node("invite").value.trim().split("#")[0];
+  node("address").textContent = /^(https:\/\/[a-z0-9.-]+(:\d+)?|http:\/\/127\.0\.0\.1:\d+)\/?$/i.test(address) ? `服务地址 ${address}` : "请粘贴完整邀请并核对地址。";
+});
+node("joinForm").addEventListener("submit", event => {
+  event.preventDefault();
+  if (busy) return;
+  const invite = node("invite").value.trim();
+  node("invite").value = "";
+  act("join", {invite});
+});
+node("refresh").onclick = () => act("status");
+node("leave").onclick = () => { node("leaveConfirm").hidden = false; };
+node("leaveNo").onclick = () => { node("leaveConfirm").hidden = true; };
+node("leaveYes").onclick = () => { node("leaveConfirm").hidden = true; act("leave",{consent:true}); };
+(async () => {
+  try {
+    await request("ui/initialize",{appInfo:{name:"家庭组用量",version:"0.3.1"},appCapabilities:{},protocolVersion:"2026-01-26"});
+    send({method:"ui/notifications/initialized"});
+    new ResizeObserver(() => send({method:"ui/notifications/size-changed",params:{height:document.documentElement.scrollHeight,width:document.documentElement.clientWidth}})).observe(document.body);
+    await act("status");
+  } catch {
+    node("state").textContent = "家庭面板无法连接到 Antigravity。";
+  }
+})();
+</script>
+</html>

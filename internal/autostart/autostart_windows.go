@@ -2,6 +2,7 @@ package autostart
 
 import (
 	"errors"
+	"strings"
 
 	"golang.org/x/sys/windows/registry"
 )
@@ -30,6 +31,26 @@ var openApprovedKey = registry.OpenKey
 var readRunValue = func(k registry.Key) (string, error) {
 	s, _, err := k.GetStringValue(name)
 	return s, err
+}
+
+func TrayOwner() (ours, available bool) {
+	exe, err := self()
+	if err != nil {
+		return false, false
+	}
+	key, err := openRunKey(registry.CURRENT_USER, runKey, registry.QUERY_VALUE)
+	if err != nil {
+		return false, errors.Is(err, registry.ErrNotExist)
+	}
+	defer key.Close()
+	command, err := readRunValue(key)
+	if err != nil {
+		return false, errors.Is(err, registry.ErrNotExist)
+	}
+	if !strings.EqualFold(command, `"`+exe+`" `+Arg) {
+		return false, false
+	}
+	return !switchedOff(), true
 }
 
 func enabled() bool {

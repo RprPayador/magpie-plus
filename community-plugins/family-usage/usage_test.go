@@ -58,7 +58,7 @@ func makeStep(test *testing.T, dir, id string, at time.Time) {
 	}
 	exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY,metadata BLOB)")
 	exec("CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY,data BLOB)")
-	exec("INSERT INTO gen_metadata VALUES(1,?)", field(1, field(19, []byte("gemini-4-neon-d"))))
+	exec("INSERT INTO gen_metadata VALUES(0,?)", field(1, field(19, []byte("gemini-4-neon-d"))))
 	counts := binary.AppendUvarint([]byte{16}, 100000)
 	counts = binary.AppendUvarint(append(counts, 24), 30000)
 	counts = binary.AppendUvarint(append(counts, 40), 1000000)
@@ -66,7 +66,7 @@ func makeStep(test *testing.T, dir, id string, at time.Time) {
 	raw := field(1, binary.AppendUvarint([]byte{8}, uint64(at.Unix())))
 	raw = append(raw, field(8, binary.AppendUvarint([]byte{8}, uint64(at.Unix()+1)))...)
 	raw = append(raw, field(9, counts)...)
-	raw = append(raw, field(20, []byte{24, 1})...)
+	raw = append(raw, field(20, []byte{16, 1})...)
 	exec("INSERT INTO steps VALUES(1,?)", raw)
 	exec("INSERT INTO steps VALUES(2,?)", raw)
 }
@@ -89,6 +89,9 @@ func TestVerifiedCLIAndOrca(test *testing.T) {
 		}
 		id := []string{"response-terminal", "response-first", "response-second", "response-private"}[index]
 		log := authentication + prefix + endpointLog + id + "\r\n"
+		if index == 0 {
+			log = authentication + strings.Replace(prefix, "7340", "1855", 1) + endpointLog + id + "\r\n"
+		}
 		if index == 3 {
 			log = strings.Replace(log, account, "b@example.invalid", 1)
 		}
@@ -157,7 +160,7 @@ func TestLogOwnership(test *testing.T) {
 	path := filepath.Join(test.TempDir(), "cli.log")
 	for _, text := range []string{owned, owned + authentication, authentication + owned + authentication,
 		strings.Replace(authentication, "quotaProject=", "quotaProject=x", 1) + owned,
-		authentication + strings.Replace(owned, "7340", "7341", 1),
+		strings.Replace(authentication, account, "b@example.invalid", 1) + owned,
 		authentication + strings.Replace(owned, ".googleapis.com", ".googleapis.com.invalid", 1),
 		authentication + owned + "partial"} {
 		fixture(test, path, text)
@@ -252,9 +255,10 @@ func TestWeeklyQuota(test *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	at := now.UnixMilli()
 	grant := testPermit(now)
-	raw := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"displayName":"Gemini Models","description":"Models within this group: Gemini 4 Neon, Gemini 3.8 Flash","buckets":[{"bucketId":"gemini-5h","remainingFraction":1},{"bucket_id":"gemini-weekly","window":"weekly","remaining_fraction":0,"reset_time":"` + now.Add(time.Hour).Format(time.RFC3339) + `"}]}]}}}`
+	raw := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"displayName":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini 3.8 Flash, Orchestrator (Neon)","buckets":[{"bucketId":"gemini-5h","remainingFraction":1},{"bucket_id":"gemini-weekly","window":"weekly","remaining_fraction":0,"reset_time":"` + now.Add(time.Hour).Format(time.RFC3339) + `"}]}]}}}`
 	result := parseUsage([]byte(raw), account, grant, at)
-	if len(result) != 1 || result[0].Used != 100 || result[0].Pool != "Gemini" || !slices.Contains(result[0].Models, "gemini-4-neon") {
+	if len(result) != 1 || result[0].Used != 100 || result[0].Pool != "Gemini" ||
+		!slices.Equal(result[0].Models, []string{"gemini-4-neon", "gemini-3.8-flash"}) {
 		test.Fatalf("spent week lost: %+v", result)
 	}
 	for _, change := range []string{strings.Replace(raw, `"remaining_fraction":0,`, "", 1), strings.Replace(raw, `"weekly"`, `"5h"`, 1), strings.Replace(raw, `"data":{`, `"data":{"email":"b@example.invalid",`, 1)} {

@@ -6,13 +6,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"syscall"
 	"time"
 )
 
-var usageVersion = regexp.MustCompile(`\b1\.(\d+)\.(\d+)\b`)
+var usageVersion = lazyPattern(`\b1\.(\d+)\.(\d+)\b`)
 
 type boundedBuffer struct{ bytes.Buffer }
 
@@ -49,7 +48,7 @@ func (dirs paths) refresh(ctx context.Context, login string, grant permit) []rea
 	exe := filepath.Join(base, "agy", "bin", "agy.exe")
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	version := usageVersion.FindSubmatch(agyCommand(ctx, exe, dirs.data, "--version"))
+	version := usageVersion().FindSubmatch(agyCommand(ctx, exe, dirs.data, "--version"))
 	if version == nil {
 		return nil
 	}

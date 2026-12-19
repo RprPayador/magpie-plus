@@ -1,0 +1,20 @@
+[Unit]
+Description=Magpie family usage
+After=network.target
+
+[Service]
+User=magpie-family
+Group=magpie-family
+StateDirectory=magpie-family
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/magpie-family
+ExecStart=/usr/local/bin/family-usage serve /var/lib/magpie-family/managed
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

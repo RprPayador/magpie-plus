@@ -46,7 +46,7 @@ var serveLatest = update.Latest
 func serveUpdateAsked(follow *serveFollow) func(want string) provider.RemoteUpdate {
 	return func(want string) provider.RemoteUpdate {
 		switch {
-		case !update.Released(version):
+		case !update.Updates(version):
 			return provider.RemoteUpdate{State: "unsupported", Why: "source"}
 		case !update.Newer(want, version):
 			return provider.RemoteUpdate{State: "current"}

@@ -146,6 +146,7 @@ func artifactsAgentNames() []string {
 }
 
 func artifactRoutes(mux *http.ServeMux, web bool) {
+	familyArtifact(mux, web)
 	mux.HandleFunc("GET /api/artifacts", func(rw http.ResponseWriter, r *http.Request) {
 		// the panel's few (panelart.js): at most recentMax, and nothing
 		// the page alone draws
@@ -158,6 +159,10 @@ func artifactRoutes(mux *http.ServeMux, web bool) {
 			return
 		}
 		out := map[string]any{"artifacts": list}
+		if recent == 0 {
+			rw.Header().Set("Cache-Control", "no-store")
+			familyEntries(out, r, web)
+		}
 		// with none yet, the page says which agents can make one
 		if len(list) == 0 && recent == 0 {
 			out["agents"] = artifactsAgentNames()

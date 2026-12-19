@@ -1,0 +1,193 @@
+package local
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/yetone/magpie/internal/family"
+	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/usage"
+)
+
+var ErrNoQuota = errors.New("family: no eligible weekly allowance")
+
+func send(ctx context.Context, client family.Client, now time.Time, identity func() string, cards func(string, time.Time) []provider.SubscriptionQuota) error {
+	login := identity()
+	if login == "" {
+		return family.ErrDenied
+	}
+	permit, err := client.Check(ctx, login, now)
+	if err != nil {
+		return err
+	}
+	snap := Collect(permit, login, now, cards(login, now))
+	if len(snap.Windows) == 0 {
+		return ErrNoQuota
+	}
+	fresh, err := client.Check(ctx, identity(), now)
+	if err != nil {
+		return err
+	}
+	if fresh != permit || !permit.Matches(identity(), now) {
+		return family.ErrDenied
+	}
+	return client.UploadIfEnrolled(ctx, snap)
+}
+
+func poolID(name string) string {
+	switch name {
+	case "Gemini", "Claude & GPT", "Claude", "GPT":
+		return name
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(name))))
+	return hex.EncodeToString(sum[:8])
+}
+
+func sum(costs []usage.AgyCost, pool string, start, end, read int64) (family.Amount, float64, int64) {
+	var total, cut family.Amount
+	var last int64
+	covered := false
+	for _, cost := range costs {
+		at := cost.Time.UnixMilli()
+		if at <= start && cost.Pool == pool {
+			covered = true
+		}
+		if at < start || at >= end {
+			continue
+		}
+		if cost.Pool == "" {
+			total.Incomplete = true
+		}
+		if cost.Pool != pool {
+			continue
+		}
+		last = max(last, at)
+		total.Overlap = total.Overlap || cost.Overlap
+		total.Incomplete = total.Incomplete || cost.Uncertain || cost.Overlap
+		if cost.Unpriced {
+			total.Unpriced++
+		}
+		total.Input += cost.Input
+		total.Output += cost.Output
+		total.Cache += cost.Cache
+		if at <= read {
+			cut.Input += cost.Input
+			cut.Output += cost.Output
+			cut.Cache += cost.Cache
+		}
+	}
+	total.Incomplete = total.Incomplete || !covered
+	return total, cut.USD(), last
+}
+
+func previousStart(histories []provider.QuotaHistory, card provider.SubscriptionQuota, quota provider.QuotaWindow, start time.Time) time.Time {
+	for _, history := range histories {
+		if history.Provider != card.Provider || !strings.EqualFold(history.User, card.User) {
+			continue
+		}
+		for _, line := range history.Lines {
+			if line.Name != quota.LineName() {
+				continue
+			}
+			for _, point := range slices.Backward(line.Points) {
+				if !point.At.Before(start) || point.ResetsAt == nil || point.ResetsAt.Before(start) {
+					continue
+				}
+				before := point.ResetsAt.Add(-family.Week)
+				if !before.After(point.At) && point.At.Before(*point.ResetsAt) {
+					return before
+				}
+			}
+		}
+	}
+	return time.Time{}
+}
+
+func recovered(histories []provider.QuotaHistory, card provider.SubscriptionQuota, quota provider.QuotaWindow, reset, since time.Time) bool {
+	for _, history := range histories {
+		if history.Provider != card.Provider || !strings.EqualFold(history.User, card.User) {
+			continue
+		}
+		for _, line := range history.Lines {
+			if line.Name != quota.LineName() {
+				continue
+			}
+			left := 100.0
+			for _, point := range line.Points {
+				if point.ResetsAt == nil || point.ResetsAt.Unix() != reset.Unix() || point.At.Before(since) || point.At.Before(reset.Add(-family.Week)) || point.At.After(*card.ReadAt) {
+					continue
+				}
+				if point.Left > left+1e-6 {
+					return true
+				}
+				left = point.Left
+			}
+			return 100-quota.Used > left+.005
+		}
+	}
+	return false
+}
+
+func Collect(permit family.Permit, login string, now time.Time, cards []provider.SubscriptionQuota) family.Snapshot {
+	snap := family.NewSnapshot(now)
+	if len(cards) == 0 || !permit.Matches(login, now) {
+		return snap
+	}
+	since := time.UnixMilli(permit.From)
+	costs, local := usage.OwnAgyUsage(since, now, cards, login)
+	histories := provider.QuotaHistories(since, "", login)
+	windows := map[string]family.Window{}
+	for _, card := range local {
+		if card.Error != "" || card.ReadAt == nil || card.ReadAt.Before(since) {
+			continue
+		}
+		code := permit.Code
+		read := card.ReadAt.UnixMilli()
+		for _, quota := range card.Windows {
+			if !quota.PoolWindow() || provider.WindowSpan(quota) != family.Week || !quota.HasMeasuredShare() {
+				continue
+			}
+			start, reset, ok := quota.Bounds(*card.ReadAt)
+			if !ok || start.After(*card.ReadAt) || !now.Before(reset) {
+				continue
+			}
+			name := quota.Pool
+			entry, exists := windows[name]
+			if !slices.Contains(entry.Codes, code) {
+				entry.Codes = append(entry.Codes, code)
+			}
+			if exists && (entry.Reset != reset.UnixMilli() || entry.Read == read && *entry.Used != quota.Used ||
+				entry.Read < read && *entry.Used > quota.Used+5 || entry.Read > read && quota.Used > *entry.Used+5) {
+				entry.Conflict = true
+			}
+			if read > entry.Read {
+				entry.Pool, entry.Read, entry.Reset, entry.Used = poolID(name), read, reset.UnixMilli(), &quota.Used
+				entry.Recovered = recovered(histories, card, quota, reset, since)
+				entry.Amount, entry.AtRead, entry.Last = sum(costs, name, start.UnixMilli(), snap.At+1, read)
+				entry.Incomplete = entry.Incomplete || start.Before(since) || !permit.FullLedger
+				entry.Previous = nil
+				for end := start; len(entry.Previous) < 4; {
+					previous := previousStart(histories, card, quota, end)
+					if previous.Before(since) || !previous.Before(end) {
+						break
+					}
+					amount, _, _ := sum(costs, name, previous.UnixMilli(), end.UnixMilli(), 0)
+					amount.Incomplete = amount.Incomplete || !permit.FullLedger
+					entry.Previous = append(entry.Previous, family.Closed{Start: previous.UnixMilli(), End: end.UnixMilli(), Amount: amount})
+					end = previous
+				}
+			}
+			windows[name] = entry
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(windows)) {
+		snap.Windows = append(snap.Windows, windows[name])
+	}
+	return snap
+}

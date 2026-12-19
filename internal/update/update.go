@@ -217,6 +217,16 @@ func latestFrom(ctx context.Context, feed, lang string) (*Release, error) {
 	return &r, nil
 }
 
+// Pinned says this build must not take an upstream release: a customized
+// build (a family client, say) whose changes an official release would
+// replace. Its version is a release number, so the feed would otherwise
+// offer one; Updates reports it as following none, which no update path
+// asks, and Settings and `magpie update` say so in its own words. What
+// isn't an update still works as for a release: taking the gateway over
+// from an older copy, and following one an installer put in its place.
+// A build sets it with -X main.pinned=true.
+var Pinned bool
+
 // Released reports whether v is a release version rather than a build from
 // source ("dev", "0bcb2cc-dirty", git describe's "v0.1.0-3-g0bcb2cc");
 // only releases update themselves.
@@ -224,6 +234,11 @@ func Released(v string) bool {
 	s := parse(v)
 	return s != nil && !describe.MatchString(s.pre) && !strings.Contains(s.pre, "dirty")
 }
+
+// Updates reports whether this build follows upstream releases: a release
+// version, and not Pinned. Every path that would ask the feed, download or
+// install one asks this; Released alone answers what the version string is.
+func Updates(v string) bool { return !Pinned && Released(v) }
 
 // describe matches what git describe adds after a tag: commits since, hash.
 var describe = lazyre.New(`^\d+-g[0-9a-f]+`)

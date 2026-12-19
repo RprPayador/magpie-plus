@@ -18,7 +18,7 @@ import (
 // write, a build from source).
 func (u *updater) updateAsked(want string) provider.RemoteUpdate {
 	switch {
-	case !update.Released(Version):
+	case !update.Updates(Version):
 		return provider.RemoteUpdate{State: "unsupported", Why: "source"}
 	case !update.Newer(want, Version):
 		return provider.RemoteUpdate{State: "current"}

@@ -1,8 +1,8 @@
 # Magpie Plus
 
-> Forked from [`yetone/magpie`](https://github.com/yetone/magpie) (base commit `d47046bc`).
+Magpie Plus is maintained at [`RprPayador/magpie-plus`](https://github.com/RprPayador/magpie-plus). It is based on [`yetone/magpie`](https://github.com/yetone/magpie), with shared history beginning at Plus's original base commit `d47046bc`.
 
-`magpie-plus` is a clean, architecture-consistent fork of **Magpie** adding enhanced model grouping, composable routing rule stacks, unified credit & allowance analytics, multi-machine synchronization, and desktop/WSL workflow upgrades — while preserving upstream compatibility and keeping `README.md` untouched for low-conflict upstream sync.
+`magpie-plus` adds enhanced model grouping, composable routing rule stacks, unified credit and allowance analytics, multi-machine synchronization, desktop and WSL workflow upgrades, and family usage reporting.
 
 ## Key Enhancements
 
@@ -40,12 +40,18 @@
 - Local non-gateway & Antigravity prompt context reconstruction wired into cross-machine routing sync.
 - Source-qualified Windows vs WSL session grouping, multi-origin disclosure, preferred workspaces setting, CLI `queued` provider test status, and `cmd/direct-install`.
 
+### 7. Family Usage
+
+- Administrators manage families, customer orders, usage and member plugin updates from Magpie Plus. Members can use the [Magpie plugin](community-plugins/family-usage/INSTALL.md) or the [Antigravity plugin](community-plugins/agy-usage/INSTALL.md) with the same family service. See the [reporting and authorization guide](docs/subsystems/family-usage.md).
+- Plus builds default to their own distribution channel. They can be updated with a separately built Plus binary.
+
 ## Syncing with Upstream
 
 ```bash
 git fetch upstream
-git rebase upstream/main
 ```
+
+Use the `upstream` remote to review and integrate changes from the original Magpie source.
 
 ## Local Workspace & Archives
 
