@@ -168,8 +168,12 @@ func TestFamilyScheduler(t *testing.T) {
 		}
 		if req.Method == "POST" {
 			data, err := io.ReadAll(req.Body)
+			metadata := data
+			if req.URL.Path == "/v1/usage" {
+				metadata = bytes.ReplaceAll(data, []byte(`"model":"`+model+`"`), nil)
+			}
 			if err != nil || bytes.Contains(data, []byte("private")) || bytes.Contains(data, []byte(login)) || bytes.Contains(data, []byte(view)) ||
-				bytes.Contains(data, []byte(model)) || bytes.Contains(data, []byte(invite)) || req.URL.RawQuery != "" {
+				bytes.Contains(metadata, []byte(model)) || bytes.Contains(data, []byte(invite)) || req.URL.RawQuery != "" {
 				t.Error("unexpected upload metadata")
 			}
 			req.Body = io.NopCloser(bytes.NewReader(data))
@@ -270,6 +274,10 @@ func TestFamilyScheduler(t *testing.T) {
 		if err != nil || len(report.Pools) != 1 || report.Pools[0].Total.USD() != want || report.Pools[0].Total.Unpriced != 0 ||
 			want > 0 && (len(report.Pools[0].Members) != 1 || len(report.Pools[0].Members[0].Codes) != 1) {
 			t.Fatalf("unexpected report %+v %v", report, err)
+		}
+		models := report.Pools[0].Total.Models
+		if want > 0 && (len(models) != 1 || models[0].Model != model || models[0].USD() != want) {
+			t.Fatalf("unexpected model totals %+v, want %s at %v", models, model, want)
 		}
 		return report.Pools[0]
 	}
