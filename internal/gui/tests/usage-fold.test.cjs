@@ -76,6 +76,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       t.after(() => browser.close());
       const context = await browser.newContext({ viewport: { width: 900, height: 300 }, reducedMotion: "reduce" });
       const errors = [];
+      await context.addInitScript(() => localStorage.setItem("magpie.usageOpen", JSON.stringify(["workbuddy"])));
       const open = async (url) => {
         const page = await context.newPage();
         page.setDefaultTimeout(5000);
@@ -313,5 +314,27 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     assert.equal(s.shown, 29, "every account's bars are on the page, none behind a button");
     // before the curves (9ccabdfb^) 15 were; v0.1.752 showed 12, and 12 more only behind buttons
     assert.ok(s.onScreen >= 15, `as many accounts on the first screen as before the curves: ${s.onScreen} of 29`);
+  });
+
+  test(`${engine}: legacy provider expansion does not expand every account`, async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const context = await browser.newContext({ viewport: { width: 900, height: 700 }, reducedMotion: "reduce" });
+    await context.addInitScript(() => localStorage.setItem("magpie.usageOpen", JSON.stringify(["workbuddy"])));
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    page.setDefaultNavigationTimeout(60000);
+    await page.route("**/*", serve("en", false, () => [
+      wb("alpha@example.com", 10),
+      wb("bravo@example.com", 20, ago(2)),
+      wb("charlie@example.com", 30),
+      wb("delta@example.com", 40),
+    ]));
+    await page.goto("http://magpie.test/?view=usage");
+    await page.waitForFunction(() => document.querySelectorAll(".subscription-account .user").length === 4);
+    const card = await cards(page);
+    assert.deepEqual(card[0].full, ["bravo@example.com"]);
+    assert.deepEqual(card[0].brief, ["alpha@example.com", "charlie@example.com", "delta@example.com"]);
+    assert.equal(card[0].more, "Show 3 more accounts in full");
   });
 }

@@ -15713,11 +15713,11 @@ function renderQuotas(lazy) {
 // in brief (whqtian, ARNO); the panel leaves those out. Remembered per
 // account (magpie.usageAccounts), and what the card's button opened
 // (magpie.usageAcctsOpened) so its fold folds only those.
-let usageOpen, usageAccts, usageByMore;
-const usageFolds = () => { usageOpen = new Set(kept("usageOpen", [])); usageAccts = kept("usageAccounts", {}); usageByMore = new Set(kept("usageAcctsOpened", [])); };
+let usageAccts, usageByMore;
+const usageFolds = () => { usageAccts = kept("usageAccounts", {}); usageByMore = new Set(kept("usageAcctsOpened", [])); };
 usageFolds();
 addEventListener("storage", (e) => {
-  if (["magpie.usageOpen", "magpie.usageAccounts", "magpie.usageAcctsOpened"].includes(e.key)) { usageFolds(); renderQuotas(); }
+  if (["magpie.usageAccounts", "magpie.usageAcctsOpened"].includes(e.key)) { usageFolds(); renderQuotas(); }
 });
 function usageShown(subs) {
   let pick = subs[0];
@@ -15729,7 +15729,7 @@ const usageAcctKey = (q) => q.provider + "\n" + (q.user || "").toLowerCase();
 function usageAcctOpen(q, subs) {
   const v = usageAccts[usageAcctKey(q)];
   if (typeof v === "boolean") return v;
-  return usageOpen.has(q.provider) || q === usageShown(subs);
+  return q === usageShown(subs);
 }
 // setUsageAccts: the accounts in list in full (open true) or in brief;
 // byMore: true when the card's button opened them, false when it or
