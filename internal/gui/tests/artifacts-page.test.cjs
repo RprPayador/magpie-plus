@@ -24,25 +24,25 @@ const atGateway = (id, n) => `http://127.0.0.1:3425/a/${id}${n ? "@" + n : ""}/`
 const at = atGateway;
 const now = Date.now();
 const artifacts = [
-  { id: A, title: "Quarterly report", created: new Date(now - 3 * 864e5).toISOString(), updated: new Date(now - 2 * 36e5).toISOString(), url: at(A),
+  { id: A, title: "Quarterly report", created: new Date(now - 3 * 864e5).toISOString(), updated: new Date(now - 2 * 36e5).toISOString(), url: at(A), embed: "tok_a",
     versions: [
       { n: 2, at: new Date(now - 2 * 36e5).toISOString(), label: "fixed totals", agent: "page", files: 2, size: 900, url: at(A, 2) },
       { n: 1, at: new Date(now - 3 * 864e5).toISOString(), agent: "codex", agentName: "Codex", files: 1, size: 400, url: at(A, 1) },
     ] },
-  { id: B, title: "Launch plan", created: new Date(now - 5 * 864e5).toISOString(), updated: new Date(now - 5 * 864e5).toISOString(), url: at(B),
+  { id: B, title: "Launch plan", created: new Date(now - 5 * 864e5).toISOString(), updated: new Date(now - 5 * 864e5).toISOString(), url: at(B), embed: "tok_b",
     versions: [{ n: 1, at: new Date(now - 5 * 864e5).toISOString(), agent: "claude", agentName: "Claude Code", files: 0, size: 300, url: at(B, 1) }] },
 ];
 
 const words = {
-  en: { nav: "Artifacts", install: "Install as app", page: "Saved from the page", versions: "2 versions", empty: "No artifacts yet", copy: "Copy link", earlier: "Earlier versions", del: "Delete", v1: "Version 1",
+  en: { nav: "Artifacts", back: "Back", refresh: "Refresh", openBrowser: "Open in browser", install: "Install as app", page: "Saved from the page", versions: "2 versions", empty: "No artifacts yet", copy: "Copy link", earlier: "Earlier versions", del: "Delete", v1: "Version 1", v2: "Version 2",
     share: "Share…", shareGo: "Share", shared: "Shared", copyShared: "Copy shared link", openShared: "Open shared page", stop: "Stop sharing", ask: "Make a one-page report of this week's git commits, with a chart", can: "Agents that can make one: ", turnOn: "Turn it on in the Library", manage: "Manage", many: "25 agents can make one" },
-  zh: { nav: "Artifacts", install: "安装为应用", page: "由页面保存", versions: "2 个版本", empty: "还没有 Artifact", copy: "复制链接", earlier: "之前的版本", del: "删除", v1: "版本 1",
+  zh: { nav: "Artifacts", back: "返回", refresh: "刷新", openBrowser: "在浏览器中打开", install: "安装为应用", page: "由页面保存", versions: "2 个版本", empty: "还没有 Artifact", copy: "复制链接", earlier: "之前的版本", del: "删除", v1: "版本 1", v2: "版本 2",
     share: "分享…", shareGo: "分享", shared: "已分享", copyShared: "复制分享链接", openShared: "打开分享页", stop: "停止分享", ask: "把这周的 git 提交做成一页带图表的周报", can: "可以做 Artifact 的 Agent：", turnOn: "在资源库中开启", manage: "管理", many: "25 个 Agent 可以做 Artifact" },
-  "zh-TW": { nav: "Artifacts", install: "安裝為應用程式", page: "由頁面儲存", versions: "2 個版本", empty: "還沒有 Artifact", copy: "複製連結", earlier: "之前的版本", del: "刪除", v1: "版本 1",
+  "zh-TW": { nav: "Artifacts", back: "返回", refresh: "重新整理", openBrowser: "在瀏覽器中開啟", install: "安裝為應用程式", page: "由頁面儲存", versions: "2 個版本", empty: "還沒有 Artifact", copy: "複製連結", earlier: "之前的版本", del: "刪除", v1: "版本 1", v2: "版本 2",
     share: "分享…", shareGo: "分享", shared: "已分享", copyShared: "複製分享連結", openShared: "開啟分享頁", stop: "停止分享", ask: "把這週的 git 提交做成一頁帶圖表的週報", can: "可以做 Artifact 的 Agent：", turnOn: "在資源庫中開啟", manage: "管理", many: "25 個 Agent 可以做 Artifact" },
-  ja: { nav: "Artifacts", install: "アプリとしてインストール", page: "ページから保存", versions: "2 個のバージョン", empty: "Artifact はまだありません", copy: "リンクをコピー", earlier: "以前のバージョン", del: "削除", v1: "バージョン 1",
+  ja: { nav: "Artifacts", back: "戻る", refresh: "更新", openBrowser: "ブラウザで開く", install: "アプリとしてインストール", page: "ページから保存", versions: "2 個のバージョン", empty: "Artifact はまだありません", copy: "リンクをコピー", earlier: "以前のバージョン", del: "削除", v1: "バージョン 1", v2: "バージョン 2",
     share: "共有…", shareGo: "共有", shared: "共有中", copyShared: "共有リンクをコピー", openShared: "共有ページを開く", stop: "共有を停止", ask: "今週の git コミットをグラフ付きの 1 ページのレポートにして", can: "Artifact を作れるエージェント：", turnOn: "ライブラリでオンにする", manage: "管理", many: "25 個のエージェントが Artifact を作れます" },
-  de: { nav: "Artifacts", install: "Als App installieren", page: "Von der Seite gespeichert", versions: "2 Versionen", empty: "Noch keine Artifacts", copy: "Link kopieren", earlier: "Frühere Versionen", del: "Löschen", v1: "Version 1",
+  de: { nav: "Artifacts", back: "Zurück", refresh: "Aktualisieren", openBrowser: "Im Browser öffnen", install: "Als App installieren", page: "Von der Seite gespeichert", versions: "2 Versionen", empty: "Noch keine Artifacts", copy: "Link kopieren", earlier: "Frühere Versionen", del: "Löschen", v1: "Version 1", v2: "Version 2",
     share: "Teilen …", shareGo: "Teilen", shared: "Geteilt", copyShared: "Geteilten Link kopieren", openShared: "Geteilte Seite öffnen", stop: "Nicht mehr teilen", ask: "Mach aus den Git-Commits dieser Woche einen einseitigen Bericht mit Diagramm", can: "Agents, die eines erstellen können: ", turnOn: "In der Bibliothek einschalten", manage: "Verwalten", many: "25 Agents können eines erstellen" },
 };
 const LINK = "https://usemagpie.ai/a/abcdefghijklmnop";
@@ -64,6 +64,10 @@ function serve(lang, web, got, list, off) {
     if (url.pathname === "/api/artifacts/unshare") { got.unshared.push(req.postDataJSON().id); return json({ unshared: true }); }
     if (url.pathname === "/api/open") { got.opened.push(req.postDataJSON().url); return json({}); }
     if (url.pathname === "/api/copy") { got.copied.push(req.postDataJSON().text); return json({}); }
+    if (url.pathname.startsWith("/a/")) {
+      got.framed.push(req.url());
+      return route.fulfill({ contentType: "text/html; charset=utf-8", body: `<!doctype html><html><body><h1 id="art-doc">${url.pathname}</h1></body></html>` });
+    }
     if (url.pathname === "/api/providers") return json({ providers: [], gateway: { running: true } });
     if (url.pathname.startsWith("/api/")) return json({});
     const file = path.join(assets, url.pathname === "/" ? "index.html" : url.pathname);
@@ -86,7 +90,7 @@ async function openPage(browser, { lang, web, width, items, off = [], agents, ho
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   page.on("console", (m) => { if (m.type() === "error" || /scroll not asked for/.test(m.text())) errors.push(m.text()); });
-  const got = { opened: [], copied: [], deleted: [], shared: [], unshared: [], owned: [] };
+  const got = { opened: [], copied: [], deleted: [], shared: [], unshared: [], owned: [], framed: [] };
   const list = { items: structuredClone(items), agents };
   // in a browser an artifact opens in a new tab, not through /api/open
   await page.exposeFunction("__opened", (u) => { got.opened.push(u); });
@@ -126,16 +130,58 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${where}: scrolls sideways`);
         assert.ok(await page.locator("#view-artifacts .art-head").isHidden(), `${where}: a find field for two`);
 
-        await rows.nth(0).locator(".name").click();
-        await until(() => got.opened.length);
-        assert.deepEqual(got.opened, [at(A)], `${where}: the row opens the latest`);
+        const expectFrame = (id, n, tok) => away ? at(id, n) : at(id, n) + "?_magpie_embed=" + tok;
 
+        // clicking a row opens the in-app preview (does not launch external browser)
+        await rows.nth(0).locator(".name").click();
+        const view = page.locator("#view-artifacts #artView");
+        await view.waitFor();
+        assert.ok(await page.locator("#view-artifacts #artList").isHidden(), `${where}: list hidden while previewing`);
+        assert.equal(got.opened.length, 0, `${where}: row click opened external browser instead of in-app preview`);
+        assert.equal(await view.locator(".art-title").textContent(), "Quarterly report", where);
+        assert.equal(await view.locator(".art-ver").textContent(), w.v2, where);
+        assert.equal(await view.locator("iframe.art-frame").getAttribute("src"), expectFrame(A, 0, "tok_a"), `${where}: iframe src`);
+        await until(() => got.framed.length >= 1);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${where}: preview scrolls sideways`);
+
+        // toolbar: switch version, refresh, copy link, open in browser, back
+        await view.locator(".art-ver").click();
+        const verItems = page.locator(".proto-menu .pm-item");
+        assert.equal(await verItems.count(), 2, where);
+        assert.ok((await verItems.nth(1).locator(".pm-name").textContent()).startsWith(w.v1), where);
+        await verItems.nth(1).click();
+        assert.equal(await view.locator(".art-ver").textContent(), w.v1, `${where}: switched to v1`);
+        assert.equal(await view.locator("iframe.art-frame").getAttribute("src"), expectFrame(A, 1, "tok_a"), `${where}: iframe src v1`);
+        await until(() => got.framed.length >= 2);
+
+        await view.locator(".art-refresh").click();
+        await until(() => got.framed.length >= 3);
+
+        await view.locator(".art-copy").click();
+        await until(() => got.copied.length >= 1);
+        assert.deepEqual(got.copied, [at(A, 1)], `${where}: toolbar copies clean version URL`);
+
+        await view.locator(".art-ext").click();
+        await until(() => got.opened.length >= 1);
+        assert.deepEqual(got.opened, [at(A, 1)], `${where}: Open in browser uses clean URL`);
+
+        await view.locator(".art-back").click();
+        await rows.first().waitFor();
+        assert.ok(await view.isHidden(), `${where}: Back hides preview`);
+        assert.equal(await page.locator("#view-artifacts iframe.art-frame").count(), 0, `${where}: Back detaches iframe`);
+
+        // row menu: Open in browser, Copy link, Earlier versions (in-app), Install as app, Delete
         const more = rows.nth(0).locator(".art-more");
         await more.click();
+        await page.locator(".row-menu .rm-item", { hasText: w.openBrowser }).click();
+        await until(() => got.opened.length >= 2);
+        assert.deepEqual(got.opened.slice(1), [at(A)], `${where}: row menu opens in browser`);
+        assert.ok(await view.isHidden(), `${where}: row menu Open in browser stayed on list`);
+
+        await more.click();
         await page.locator(".row-menu .rm-item", { hasText: w.copy }).click();
-        await until(() => got.copied.length);
-        assert.deepEqual(got.copied, [at(A)], `${where}: copies the link`);
-        assert.equal(got.opened.length, 1, `${where}: the menu's click opened the row`);
+        await until(() => got.copied.length >= 2);
+        assert.deepEqual(got.copied.slice(1), [at(A)], `${where}: copies the link`);
 
         await more.click();
         await page.locator(".row-menu .rm-item", { hasText: w.earlier }).click();
@@ -145,8 +191,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.ok((await items.nth(0).locator(".pm-note").textContent()).startsWith(w.page + " · "), `${where}: version 2 was saved from the page`);
         assert.ok((await items.nth(1).locator(".pm-note").textContent()).startsWith("Codex · "), `${where}: version 1 by Codex`);
         await items.nth(1).click();
-        await until(() => got.opened.length >= 2);
-        assert.deepEqual(got.opened, [at(A), at(A, 1)], `${where}: opens version 1`);
+        await view.waitFor();
+        assert.equal(await view.locator("iframe.art-frame").getAttribute("src"), expectFrame(A, 1, "tok_a"), `${where}: Earlier versions previews v1 in-app`);
+        // Escape returns to list
+        await page.keyboard.press("Escape");
+        await rows.first().waitFor();
+        assert.ok(await view.isHidden(), `${where}: Escape closes preview`);
 
         // the newest, asked to install
         await more.click();

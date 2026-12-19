@@ -459,7 +459,14 @@ The viewer shell:
   'none'`), `no-store`, with no `Access-Control-Allow-Origin`, and frames
   the same address, query kept; its script adds the fragment, which the
   server never sees. The frame's request is served the page as before,
-  sandboxed, with the runtime.
+  sandboxed, with the runtime. Magpie's own local window (Work › Artifacts
+  in-app preview) frames the shell with `?_magpie_embed=<EmbedToken>`
+  (`EmbedToken`, an HMAC separate from `PageToken` and `ShellToken`), which
+  serves `ShellEmbedCSP` (`frame-ancestors` restricted to `'self'`, Wails'
+  local window origins and loopback) and strips `_magpie_embed` from the
+  inner frame's `src` so shell-only capabilities (`comments`, `files`,
+  `mcp`, `downloads`, `tts`, `dictation`) work in-app without letting
+  external sites frame the shell or causing recursion (`TestArtifactShellEmbed`).
 - It holds the shell's token (`ShellToken`, an HMAC apart from the
   page's), which lists and writes threads and sends them to the agent.
   The page's token never does what the shell's does, and the reverse.
@@ -797,11 +804,19 @@ deletes one; one gone already is gone as asked
 ([internal/gui/artifacts.go](../../internal/gui/artifacts.go)).
 
 A row says the title, who made it, when, how many versions it has, and
-"Shared" when it is. A click opens the newest in the browser. Its menu
-copies the link, lists Earlier versions (when it has any) in the app's
-menu to open one, installs it as an app ([Install as app](#install-as-app)), shares it after asking (`Share…`, then the shared link
-is copied) or copies the shared link and stops sharing it, and deletes it
-after asking. `POST /api/artifacts/share {id}` answers `{url, version}`
+"Shared" when it is. A click opens the newest inside Magpie's window in an
+in-app preview view (`#artView`, framing the gateway with `embed` locally
+so the viewer shell and all capabilities run, or the page's own address
+when viewed remotely in `magpie web`). Its toolbar gives Back (or Escape),
+title and version switcher (`openProtoMenu` when multiple versions exist),
+Refresh, Copy link, **Open in browser**, and a menu for Install as app,
+sharing and Delete; Copy link and Open in browser always use the clean URL
+without `_magpie_embed`. Each row's menu offers **Open in browser**, Copy
+link, Earlier versions (which previews the chosen version in-app), Install
+as app ([Install as app](#install-as-app)), sharing (`Share…`, Open shared
+page, Copy shared link, Stop sharing) and Delete. `GET /api/artifacts`
+attaches each artifact's `embed` token for local desktop/loopback callers
+only (omitted for `?recent=` and remote browsers, `TestArtifactsEmbedToken`). `POST /api/artifacts/share {id}` answers `{url, version}`
 and `POST /api/artifacts/unshare {id}` takes the link down; the list
 carries `shared` and `sharedVersion`. A find field shows once there are 8 or more. With
 none yet, the page says what one is, offers three things to ask an agent
