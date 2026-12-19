@@ -140,7 +140,7 @@ func main() {
 	case "status":
 		printStatus(dirs.currentStatus())
 	case "report":
-		_ = json.NewEncoder(os.Stdout).Encode(dirs.panelStatus())
+		_ = json.NewEncoder(os.Stdout).Encode(dirs.readReport(false).commandReport)
 	case "mcp":
 		dirs.startWatch()
 		servePanel(dirs, os.Stdin, os.Stdout)
