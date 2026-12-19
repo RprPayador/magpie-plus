@@ -10,12 +10,14 @@
   --bg:#f5f5f7; --card:white; --ink:#22232b; --muted:#686976; --rule:#e6e6ed;
   --accent:#5147cf; --tint:#efeeff; --warn:#a55910;
   --input:#7064dc; --output:#159c8c; --cache:#eda44a;
+  --soft:#f7f8fb; --ok:#137363; --cool:#428ad2; --warm:#fff5e6;
 }
 @media (prefers-color-scheme:dark) {
   :root {
     --bg:#19191c; --card:#242428; --ink:#f4f4f6; --muted:#b0b0bc; --rule:#3b3b43;
     --accent:#b4b0ff; --tint:#38364f; --warn:#ffc180;
     --input:#a39aff; --output:#47c7ae; --cache:#f6b96a;
+    --soft:#2d2d33; --ok:#68dac3; --cool:#70b9fc; --warm:#433426;
   }
 }
 * { box-sizing:border-box }
@@ -35,11 +37,6 @@ select { max-width:100%; padding:6px 10px; color:var(--ink); background:var(--ca
 button,input { padding:6px 10px; color:var(--ink); background:var(--card); border:1px solid var(--rule); border-radius:8px; font:inherit }
 button { cursor:pointer }
 button:disabled { cursor:default; opacity:.5 }
-.summary-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr)); gap:10px; margin-top:14px }
-.summary-grid section { margin:0; padding:15px 18px; min-width:0 }
-.summary-grid h2 { overflow-wrap:anywhere }
-.summary-grid .pool { border-top:1px solid var(--rule); margin-top:10px; padding-top:10px }
-.summary-grid .pool > div + div { margin-top:4px }
 .filters { display:flex; flex-wrap:wrap; align-items:end; gap:10px; margin:14px 0 }
 .filters label { color:var(--muted); display:grid; gap:4px; font-size:12px }
 .filters input { width:min(210px,68vw) }
@@ -83,11 +80,166 @@ section { margin-top:14px; border-radius:16px; padding:20px 24px; background:var
 .view-tabs button { border-radius:999px; padding:7px 13px }
 .view-tabs button.active { color:var(--accent); background:var(--tint); border-color:var(--accent) }
 .bar-list { display:grid; gap:10px; margin-top:12px }
-.bar-row { display:grid; grid-template-columns:minmax(120px,1fr) minmax(160px,3fr) auto; gap:10px; align-items:center }
+.bar-row { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,3fr) auto; gap:10px; align-items:center; overflow-wrap:anywhere }
 .bar-row .bar { height:10px; background:var(--rule); border-radius:999px; overflow:hidden }
 .bar-row .bar i { display:block; height:100%; background:var(--accent); border-radius:999px }
 .model-note { margin-top:10px; color:var(--muted); font-size:12px }
 footer { margin-top:12px; text-align:center }
+.admin { padding:16px clamp(12px,2vw,26px) 24px; overflow-wrap:anywhere }
+.admin :is(button,input,select,label) { min-width:0; max-width:100% }
+.admin :is(button,summary):hover { color:var(--accent) }
+.admin :focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+.admin h1 { font-size:20px }
+.admin h2 { font-size:17px }
+.admin h3 { font-size:14px; margin:0 }
+.admin section { padding:16px 20px; border-radius:13px }
+.admin .filters { margin:0; gap:8px }
+.admin .filters label { flex:0 1 auto }
+.admin header .filters label { display:block; font-size:0 }
+.admin header .filters { margin-right:auto; margin-left:10px }
+.admin header select { font-size:13px; max-width:190px; padding:6px 8px }
+.admin .view-tabs,.switch { display:flex; flex-wrap:wrap; padding:3px; gap:2px; margin:0; border-radius:9px; background:var(--rule) }
+.admin .view-tabs button,.switch button { font-size:13px; font-weight:500; background:transparent; border:none; border-radius:6px; padding:4px 13px; color:var(--muted) }
+.admin button[aria-pressed=true] { color:var(--accent); background:var(--card); box-shadow:0 1px 3px #1716311a }
+.admin .switch { background:var(--soft); border:1px solid var(--rule) }
+.switch button { padding:3px 9px; font-size:12px }
+.admin .track { height:7px; margin:6px 0 0 }
+.admin .track i { background:var(--color,var(--input)) }
+.compare .legend { gap:12px }
+.compare-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:14px 24px; margin-top:12px }
+.admin [hidden] { display:none }
+.compare-grid > div { min-width:0 }
+.compare-grid .row { font-size:13px; align-items:baseline }
+.compare-grid strong { font-size:16px }
+.compare-grid .row + .gauge { margin:4px 0 0 }
+.compare-grid .gauge + .row { margin-top:7px }
+.compare-grid .row small { overflow-wrap:anywhere }
+.compare-grid .row b { font-weight:600 }
+.compare-head { display:flex; align-items:center; gap:8px 14px; flex-wrap:wrap }
+.admin .incomplete { color:var(--warn) }
+.admin .muted { color:var(--muted) }
+.admin .ok { color:var(--ok) }
+.admin .review { color:var(--warn) }
+.admin .status { display:inline-flex; align-items:center; gap:5px; font-size:12px; font-weight:500 }
+.status::before { content:""; width:6px; height:6px; border-radius:50%; background:currentColor; flex:none }
+.admin .group-title { gap:10px }
+.group-title h2 { max-width:100% }
+.group-title small { font-size:13px }
+.group-title .switch button { display:flex; align-items:center; gap:6px; font-size:13px }
+.group-title .switch small { font-size:11px; color:inherit }
+.group-title .single { font-weight:600; color:var(--muted); font-size:13px }
+.quota { display:grid; grid-template-columns:1fr 1fr 1.35fr 1.1fr; background:var(--soft); border-radius:10px; margin-top:14px; padding:13px 0; row-gap:14px }
+.quota > div { min-width:0; padding:0 clamp(12px,1.6vw,22px) }
+.quota > div + div { border-left:1px solid var(--rule) }
+.quota strong { font-size:clamp(19px,2vw,25px); letter-spacing:-.03em; line-height:1.65; display:block }
+.quota > div:first-child strong { color:var(--accent) }
+.quota .reset { font-size:clamp(15px,1.7vw,21px); line-height:1.96 }
+.quota .gauge { margin:2px 0 4px }
+.quota .row { gap:2px 7px }
+.quota .edit { background:none; border:none; font-size:12px; color:var(--accent); padding:0 }
+.capacity { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:12px; font-size:13px }
+.capacity input { width:125px; margin:0 4px }
+.capacity button.primary { background:var(--accent); color:var(--card); border-color:var(--accent) }
+.capacity [role=status] { color:var(--warn) }
+.insights { display:grid; grid-template-columns:1.4fr 1.1fr 1fr; gap:20px; padding:18px 0 }
+.insights > div { min-width:0 }
+.insights > div + div { border-left:1px solid var(--rule); padding-left:20px }
+.insights .row { gap:4px 8px }
+.insights .note { margin-top:9px }
+.insights .legend { gap:5px 12px }
+.trend .legend { margin-top:6px }
+.insights .rank { margin-top:11px; font-size:13px }
+.rank .row { flex-wrap:nowrap }
+.rank .row > :first-child { min-width:0 }
+.rank .row > :last-child { flex:none; max-width:55%; text-align:right }
+.rank b { font-weight:600 }
+.rank small { margin-left:6px }
+.rank .status { margin-left:6px }
+.rank .track { height:5px; margin-top:5px }
+.rank .warning { margin:3px 0 0 }
+.admin .empty { display:grid; place-items:center; text-align:center; min-height:95px; font-size:13px; color:var(--muted) }
+.insights .empty { min-height:125px }
+.plot { margin:17px 6px 0 40px; height:110px; position:relative }
+.plot .rule { position:absolute; border-top:1px dashed var(--rule); width:100% }
+.plot .rule small { position:absolute; text-align:right; right:calc(100% + 7px); top:-9px; font-size:11px; white-space:nowrap }
+.columns { display:flex; position:absolute; inset:0; gap:2px }
+.columns button { display:flex; justify-content:center; align-items:end; flex:1; border:none; padding:0; border-radius:4px; background:none; gap:1px }
+.columns button:is(:hover,:focus-visible) { background:var(--tint) }
+.columns i { max-width:26px; width:72%; border-radius:3px 3px 0 0; background:var(--color) }
+.columns i:not(:only-child) { width:43% }
+.axis { display:flex; font-size:11px; color:var(--muted); justify-content:space-between; margin:5px 0 0 38px }
+.plot .tip { position:absolute; bottom:55%; z-index:1; background:var(--card); border:1px solid var(--rule); border-radius:8px; padding:8px 10px; pointer-events:none; font-size:12px; box-shadow:0 4px 18px #1716311c; white-space:pre-line }
+.plot svg { position:absolute; inset:0; width:100%; height:100%; overflow:visible }
+.plot .marker { background:var(--card); border:2px solid var(--input); height:9px; width:9px; border-radius:50%; position:absolute; transform:translate(-50%,50%); pointer-events:none }
+.plot .point-label { position:absolute; left:50%; font-size:13px; transform:translate(-50%,-8px); color:var(--accent) }
+.plot .point-label.below { transform:translate(-50%,calc(100% + 8px)) }
+.trend .switch:empty { display:none }
+.axis.single { justify-content:center }
+.trend .reading { display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; gap:4px; margin-top:8px }
+.trend .reading b { color:var(--accent); font-size:13px }
+.trend .reading small { font-size:11px }
+.audit .trend { max-width:720px }
+.audit .legend { margin-top:6px }
+.audit { border-top:1px solid var(--rule); padding-top:13px; font-size:13px }
+.audit summary { list-style:none; cursor:pointer; display:flex; align-items:center; gap:8px 16px; flex-wrap:wrap }
+.audit summary::-webkit-details-marker { display:none }
+.audit summary b { font-size:14px }
+.audit summary .more { color:var(--accent); margin-left:auto; font-size:12px }
+.audit summary .more::after { content:""; display:inline-block; width:6px; height:6px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(45deg); margin:0 3px 3px 9px }
+.audit[open] summary .more::after { transform:rotate(225deg); margin-bottom:0 }
+.audit .status { padding:2px 8px; border-radius:6px; background:var(--soft) }
+.audit .review { background:var(--warm) }
+.audit .note { margin-top:7px }
+.audit .signals { padding:10px 12px; background:var(--soft); margin-top:10px; border-radius:8px }
+.audit .evidence { display:grid; grid-template-columns:minmax(0,1.5fr) minmax(0,1fr); gap:22px }
+.audit .review-row { background:var(--warm); color:var(--warn) }
+.audit + .note { margin-top:6px }
+.audit .table-wrap { max-height:260px; margin-top:8px }
+.audit h3 { margin-top:16px }
+.audit td,.audit th { padding:6px 8px }
+.audit th { position:sticky; top:0; background:var(--card) }
+.admin .filters + .table-wrap { margin-top:12px }
+@media (max-width:960px) {
+  .insights { grid-template-columns:1fr 1fr }
+  .insights .trend { grid-column:1/-1 }
+  .insights > div:nth-child(2) { border:0; padding:0 }
+  .quota .reset { line-height:2.08 }
+  .audit .evidence { display:block }
+}
+@media (max-width:760px) {
+  .admin section { padding:14px }
+  .quota { grid-template-columns:1fr 1fr }
+  .quota > div:nth-child(3) { border:0 }
+  .admin header select { max-width:42vw }
+  .admin .view-tabs button { padding:5px 10px }
+  .compare-grid { gap:10px 16px }
+  .audit summary { gap:7px 11px }
+}
+@media (max-width:570px) {
+  .insights { display:block; padding:14px 0 }
+  .insights > div + div { border:0; padding:0; margin-top:18px }
+  .admin header .filters { flex:1 0 100%; margin:0 }
+  .admin header .filters label { flex:1 }
+  .admin header select { width:100%; max-width:100% }
+  .admin .view-tabs { flex:1 0 100% }
+  .admin .view-tabs button { flex:auto }
+  .compare .legend { display:none }
+  .compare-grid .track { margin-top:3px; height:5px }
+  .admin .switch { max-width:100% }
+  .group-title .switch button { flex:auto; justify-content:center }
+  .quota > div { padding:0 10px }
+  .quota .reset { font-size:14px }
+  .audit summary .more { margin-left:0 }
+  .audit .table-wrap { max-height:320px }
+  .audit td,.audit th { font-size:12px; padding:6px 4px; white-space:normal; min-width:0 }
+  .audit .intervals thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
+  .audit .intervals,.audit .intervals tbody { display:block }
+  .audit .intervals tbody tr { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); border-top:1px solid var(--rule); padding:8px 6px; gap:6px }
+  .audit .intervals td { padding:0; border:0; text-align:left }
+  .audit .intervals td:first-child { grid-column:span 3; font-weight:600 }
+  .audit .intervals td:last-child { grid-column:4; grid-row:1; text-align:right }
+  .audit .intervals td:not(:first-child,:last-child)::before { display:block; content:attr(data-label); color:var(--muted); font-size:11px }
+}
 @media (max-width:640px) {
   main { padding:16px 12px }
   section { padding:15px; border-radius:13px; margin-top:10px }
@@ -142,9 +294,13 @@ function state(title,message) {
   add(box,"h2",title);
   add(box,"p",message,"note");
 }
-const usd = amount => amount.input + amount.output + amount.cache;
-const money = value => value > 0 && value < .005 ? "<$0.01" : "$" + value.toFixed(2);
-const date = at => new Date(at+8*3600000).toISOString().slice(5,16).replace("-","/").replace("T"," ");
+const numeric = Number.isFinite;
+const usd = amount => fields.every(([key])=>numeric(amount?.[key])) ? amount.input + amount.output + amount.cache : null;
+const money = value => !numeric(value) ? "—" : value > 0 && value < .005 ? "<$0.01" : "$" + value.toFixed(2);
+const date = at => numeric(at) && at>0 ? new Date(at+8*3600000).toISOString().slice(5,16).replace("-","/").replace("T"," ") : "—";
+const decimal = value => +value.toFixed(3);
+const times = value => numeric(value) ? (value>0 && value<.001 ? "<0.001" : decimal(value))+"×" : "—";
+const percent = value => numeric(value) ? +value.toFixed(2)+"%" : "—";
 const partial = amount => [
   amount.unpriced ? `${amount.unpriced} 笔未计价` : "",
   amount.incomplete ? "部分覆盖" : "",
@@ -186,35 +342,511 @@ let group = "", poolKey = admin ? "" : payload.pools?.[0]?.name || "", timeRange
 function picker(parent, title, choices, value, apply) {
   const label = add(parent,"label",title);
   const select = add(label,"select");
+  select.setAttribute("aria-label",title);
   for (const [key,text] of choices) add(select,"option",text).value = key;
   select.value = value;
   select.onchange = () => apply(select.value);
   return select;
 }
-function summaries(target, selected) {
-  target.replaceChildren();
-  for (const report of selected) {
-    const item = add(target,"section");
-    add(item,"h2",report.group);
-    const pools = report.pools.filter(pool=>!poolKey || pool.name === poolKey);
-    if (!pools.length) add(item,"p",report.setup === "members" ? "等待添加成员" : "等待成员首次上报","note");
+const auditLabels = {learning:"积累样本中",limited:"证据有限",ok:"未见异常",review:"待核查"};
+const shownPools = report => report.pools.filter(pool=>!poolKey || pool.name===poolKey);
+const reported = member => member.at>0 && member.coverage!=="waiting" && member.coverage!=="exempt";
+const priced = amount => numeric(usd(amount)) && (usd(amount)>0 || !amount.unpriced && !amount.incomplete);
+const poolPriced = pool => pool.start && priced(pool.total) && (usd(pool.total)>0 || pool.members.some(reported));
+function keyLegend(parent,keys) {
+  const legend = add(parent,"div","","legend");
+  for (const [key,label] of keys) add(legend,"span",label).style.setProperty("--color",`var(--${key})`);
+}
+function meter(parent,amount,maximum) {
+  const track = add(parent,"div","","track");
+  for (const [key] of fields) {
+    const part = add(track,"i");
+    part.style.width = (maximum && numeric(amount?.[key]) ? 100*amount[key]/maximum : 0)+"%";
+    part.style.setProperty("--color",`var(--${key})`);
+  }
+}
+function comparison(selected) {
+  const rows = selected.map(report=>{
+    const pools = shownPools(report);
+    const current = pools.filter(poolPriced);
+    const amount = newAmount();
+    for (const pool of current) addAmount(amount,pool.total);
+    return {report,amount,total:current.length ? usd(amount) : null,partial:current.length<pools.length ||
+      current.some(pool=>pool.coverage!=="complete" || partial(pool.total) || pool.members.some(member=>member.coverage==="exempt"))};
+  }).sort((left,right)=>(right.total??-1)-(left.total??-1));
+  const box = add(root,"section","","compare");
+  const head = add(box,"div","","row");
+  const title = add(head,"div","","compare-head");
+  add(title,"h3","跨组对比");
+  const options = add(title,"div","","switch");
+  const cost = add(options,"button","已计价金额");
+  const usage = add(options,"button","已用比例");
+  const hint = add(title,"small");
+  keyLegend(head,fields);
+  const grid = add(box,"div","","compare-grid");
+  const ratios = add(box,"div","","compare-grid");
+  const mode = showCost => {
+    cost.setAttribute("aria-pressed",showCost);
+    usage.setAttribute("aria-pressed",!showCost);
+    grid.hidden = !showCost;
+    ratios.hidden = showCost;
+    head.querySelector(".legend").hidden = !showCost;
+    hint.textContent = showCost ? "各池本期合计 · 周期可能不同" : "分池展示当前已用比例";
+  };
+  cost.onclick = () => mode(true);
+  usage.onclick = () => mode(false);
+  mode(true);
+  for (const {report,amount,total,partial} of rows) {
+    const cell = add(grid,"div");
+    const line = add(cell,"div","","row");
+    add(line,"span",report.group);
+    if (numeric(total)) {
+      const value = add(line,"div","","identity");
+      if (partial) add(value,"small","部分覆盖","incomplete");
+      add(value,"strong",money(total));
+      meter(cell,amount,rows[0].total);
+    } else add(line,"small",report.setup==="members" ? "暂无成员" : "暂无计价数据");
+    const ratiosCell = add(ratios,"div");
+    const pools = shownPools(report);
+    const label = add(ratiosCell,"div","","row");
+    add(label,"b",report.group);
+    if (!pools.length) add(label,"small","暂无读数");
     for (const pool of pools) {
-      const block = add(item,"div","","pool");
-      const head = add(block,"div","","row");
-      add(head,"b",poolLabel(pool.name));
-      add(head,"span",coverageLabels[pool.coverage] || (pool.reason ? "待读数" : "已覆盖"),"coverage "+(pool.coverage || ""));
-      const amounts = add(block,"div","","row");
-      add(amounts,"span","本期 "+known(pool.total));
-      add(amounts,"span","整周 "+(pool.estimate ? "≈ "+money(pool.estimate) : "—"));
-      const fraction = pool.used == null ? "—" : +pool.used.toFixed(2)+"%";
-      add(block,"small","家庭已用 "+fraction+(pool.reset ? " · "+date(pool.reset)+" 重置" : ""));
-      if (pool.used != null) add(add(block,"div","","gauge"),"i").style.width = pool.used+"%";
-      if (pool.reason) add(block,"p",reasons[pool.reason] || "缺少有效读数","note");
+      const row = add(ratiosCell,"div","","row");
+      add(row,"small",poolLabel(pool.name));
+      add(row,"b",percent(pool.used));
+      if (numeric(pool.used)) {
+        const fill = add(add(ratiosCell,"div","","gauge"),"i");
+        fill.style.width = pool.used+"%";
+      }
     }
   }
 }
+let saving = null;
+function capacityEditor(target,trigger,report,pool) {
+  const {revision} = payload;
+  if (!Number.isSafeInteger(revision) || revision<1) {
+    trigger.disabled = true;
+    trigger.title = "报表缺少版本号，请更新服务后刷新";
+    return;
+  }
+  trigger.onclick = () => {
+    target.replaceChildren();
+    const editor = add(target,"div","","capacity");
+    const label = add(editor,"label","整窗倍数");
+    const input = add(label,"input");
+    input.type = "number";
+    input.min = "0";
+    input.max = "10000";
+    input.step = "any";
+    input.required = true;
+    input.inputMode = "decimal";
+    if (pool.audit?.capacityX>0) input.value = pool.audit.capacityX;
+    const save = add(editor,"button","保存","primary");
+    const cancel = add(editor,"button","取消");
+    add(editor,"small","可填 0 至 10000，填 0 清除设置");
+    const feedback = add(editor,"span");
+    feedback.setAttribute("role","status");
+    const validate = () => { save.disabled = !input.validity.valid || !numeric(input.valueAsNumber); };
+    input.oninput = validate;
+    validate();
+    trigger.disabled = true;
+    cancel.onclick = () => {
+      editor.remove();
+      trigger.disabled = false;
+      trigger.focus({preventScroll:true});
+    };
+    input.onkeydown = event => {
+      if (event.key==="Enter") save.click();
+      if (event.key==="Escape") cancel.click();
+    };
+    save.onclick = () => {
+      if (saving || !input.validity.valid) return;
+      const capacityX = input.valueAsNumber;
+      if (!numeric(capacityX) || capacityX<0 || capacityX>10000) return;
+      const controls = [...root.querySelectorAll("button:enabled,select:enabled,input:enabled")];
+      for (const control of controls) control.disabled = true;
+      feedback.textContent = "正在保存…";
+      saving = () => {
+        clearTimeout(timeout);
+        for (const control of controls) control.disabled = false;
+        feedback.textContent = "保存失败，请刷新报表后重试";
+        saving = null;
+      };
+      const timeout = setTimeout(saving,20000);
+      parent.postMessage({type:"family:capacity",name:report.group,pool:pool.name,capacityX,revision},"*");
+    };
+    input.focus({preventScroll:true});
+  };
+}
+if (admin) window.addEventListener("message",event=>{
+  if (event.source===parent && event.data?.type==="family:capacity-result" && event.data.ok===false) saving?.();
+});
+function quota(target,report,pool) {
+  const quota = add(target,"div","","quota");
+  const amount = add(quota,"div");
+  add(amount,"small","本期已计价");
+  add(amount,"strong",poolPriced(pool) ? money(usd(pool.total)) : "—");
+  add(amount,"small",pool.estimate>0 ? "整窗估值 ≈ "+money(pool.estimate) : "整窗估值 —");
+  const capacity = pool.audit?.capacityX;
+  const whole = add(quota,"div");
+  const title = add(whole,"div","","row");
+  add(title,"small","整窗额度");
+  const edit = add(title,"button","设置","edit");
+  edit.setAttribute("aria-label","设置整窗倍数");
+  capacityEditor(add(target,"div"),edit,report,pool);
+  add(whole,"strong",capacity>0 ? times(capacity) : "—");
+  add(whole,"small","已用 "+percent(pool.used));
+  const remaining = numeric(pool.used) ? 100-pool.used : null;
+  const left = add(quota,"div");
+  add(left,"small","剩余额度");
+  const line = add(left,"div","","row");
+  if (capacity>0 && numeric(remaining)) {
+    add(line,"strong",times(capacity*remaining/100));
+    add(line,"span",percent(remaining),"note");
+  } else add(line,"strong",percent(remaining));
+  if (numeric(remaining)) {
+    const fill = add(add(left,"div","","gauge"),"i");
+    fill.style.width = remaining+"%";
+    fill.style.background = remaining<15 ? "var(--cache)" : "var(--output)";
+  } else add(left,"small","暂无有效读数");
+  const reset = add(quota,"div");
+  add(reset,"small","下次重置");
+  add(reset,"strong",date(pool.reset),"reset");
+  add(reset,"small",pool.start ? "起始 "+date(pool.start) : "读数 "+date(pool.read));
+  if (pool.reason) {
+    const issues = pool.reason==="coverage" ? (pool.issues || []).map(issueText).filter(Boolean) : [];
+    add(target,"p",issues.length ? "覆盖不完整 · "+issues.join("、") : reasons[pool.reason] || "缺少有效读数","warning");
+  }
+}
+function plotGrid(target,max,format) {
+  const plot = add(target,"div","","plot");
+  for (const fraction of [0,.5,1]) {
+    const rule = add(plot,"div","","rule");
+    rule.style.bottom = 100*fraction+"%";
+    const value = max*fraction;
+    if (max || !fraction) add(rule,"small",value>=1000 ? +(value/1000).toFixed(1)+"k" : format(value));
+  }
+  return plot;
+}
+function observationPlot(target,rows,key) {
+  const values = rows.filter(row=>numeric(row[key]));
+  const quota = key==="used";
+  const format = quota ? percent : money;
+  const first = values[0].at, last = values.at(-1).at;
+  const max = Math.max(...values.map(row=>row[key]));
+  const ceiling = quota ? Math.max(10,Math.ceil(max/10)*10) : max;
+  const reading = add(target,"div","","reading");
+  const caption = add(reading,"small");
+  const value = add(reading,"b");
+  const plot = plotGrid(target,ceiling,quota ? percent : decimal);
+  const horizontal = row => last>first ? (row.at-first)/(last-first)*100 : 50;
+  const vertical = row => ceiling ? row[key]/ceiling*100 : 0;
+  const svg = document.createElementNS("http://www.w3.org/2000/svg","svg");
+  svg.setAttribute("viewBox","0 0 100 100");
+  svg.setAttribute("preserveAspectRatio","none");
+  plot.append(svg);
+  const path = (data,area) => {
+    const shape = document.createElementNS(svg.namespaceURI,"path");
+    shape.setAttribute("d",data);
+    shape.setAttribute("vector-effect","non-scaling-stroke");
+    shape.setAttribute("fill",area ? "var(--input)" : "none");
+    shape.setAttribute("fill-opacity",".1");
+    shape.setAttribute("stroke",area ? "none" : "var(--input)");
+    shape.setAttribute("stroke-width","2");
+    shape.setAttribute("stroke-linecap","round");
+    shape.setAttribute("stroke-linejoin","round");
+    svg.append(shape);
+  };
+  let line = "", area = "", previous = null, run = "", startAt = 0;
+  const finish = () => {
+    if (!previous) return;
+    line += run;
+    area += `${run}V100H${startAt}Z`;
+    previous = null;
+  };
+  for (const row of rows) {
+    if (!numeric(row[key])) {
+      finish();
+      continue;
+    }
+    if (previous && row.at-previous.at>90*60000) finish();
+    const point = `${horizontal(row)},${100-vertical(row)}`;
+    if (!previous) {
+      startAt = horizontal(row);
+      run = `M${point}h0`;
+    } else run += `L${point}`;
+    previous = row;
+  }
+  finish();
+  path(area,true);
+  path(line,false);
+  const dot = add(plot,"i","","marker");
+  let active = values.length-1;
+  const show = index => {
+    active = index;
+    const row = values[index];
+    value.textContent = format(row[key]);
+    caption.textContent = (quota ? "官方已用比例" : "成员累计已计价")+" · "+date(row.at);
+    dot.style.left = horizontal(row)+"%";
+    dot.style.bottom = vertical(row)+"%";
+    if (values.length>1) {
+      plot.setAttribute("aria-valuenow",index+1);
+      plot.setAttribute("aria-valuetext",caption.textContent+"，"+value.textContent);
+    }
+  };
+  show(active);
+  if (values.length===1) {
+    add(plot,"b",value.textContent,vertical(values[0])>80 ? "point-label below" : "point-label").style.bottom = dot.style.bottom;
+    add(target,"div",date(first),"axis single");
+    return;
+  }
+  plot.tabIndex = 0;
+  plot.setAttribute("role","slider");
+  plot.setAttribute("aria-label","查看采样读数");
+  plot.setAttribute("aria-valuemin",1);
+  plot.setAttribute("aria-valuemax",values.length);
+  plot.onpointermove = plot.onpointerdown = event => {
+    const bounds = plot.getBoundingClientRect();
+    const at = first+(last-first)*(event.clientX-bounds.left)/bounds.width;
+    const index = values.findIndex(row=>row.at>=at);
+    show(index<0 ? values.length-1 : index>0 && at-values[index-1].at<values[index].at-at ? index-1 : index);
+  };
+  plot.onpointerleave = () => show(values.length-1);
+  plot.onkeydown = event => {
+    const index = {ArrowRight:active+1,ArrowLeft:active-1,Home:0,End:values.length-1}[event.key];
+    if (!numeric(index)) return;
+    event.preventDefault();
+    show(Math.max(0,Math.min(values.length-1,index)));
+  };
+  const axis = add(target,"div","","axis");
+  const sameDay = date(first).slice(0,5)===date(last).slice(0,5);
+  for (const at of [first,(first+last)/2,last]) add(axis,"span",sameDay ? date(at).slice(6) : date(at));
+}
+function drawPlot(target,rows,series,format,history) {
+  const max = Math.max(0,...rows.flatMap(row=>series.map(([key])=>row[key]).filter(numeric)));
+  const plot = plotGrid(target,max,decimal);
+  const columns = add(plot,"div","","columns");
+  const tip = add(plot,"div","","tip");
+  tip.hidden = true;
+  for (const [index,row] of rows.entries()) {
+    const column = add(columns,"button");
+    const caption = [`${date(row.start)} – ${date(row.end)}`];
+    for (const [key,label,color] of series) {
+      const bar = add(column,"i");
+      bar.style.setProperty("--color",`var(--${color})`);
+      bar.style.height = numeric(row[key]) && max ? row[key]*100/max+"%" : "0";
+      caption.push(label+"  "+format(row[key]));
+    }
+    if (!history) caption.push("未解释  "+times(row.unknownX));
+    else if (partial(row)) caption.push(partial(row));
+    column.setAttribute("aria-label",caption.join("，"));
+    column.onfocus = column.onmouseenter = column.onclick = () => {
+      tip.textContent = caption.join("\n");
+      const side = index<rows.length/2 ? "left" : "right";
+      tip.style.left = tip.style.right = "auto";
+      tip.style[side] = Math.min(index,rows.length-1-index)/rows.length*65+"%";
+      tip.hidden = false;
+    };
+    column.onblur = column.onmouseleave = () => { tip.hidden = true; };
+    column.onkeydown = event => { if (event.key==="Escape") tip.hidden = true; };
+  }
+  const axis = add(target,"div","","axis");
+  const sameDay = date(rows[0].end).slice(0,5)===date(rows.at(-1).end).slice(0,5);
+  for (const index of new Set([0,Math.floor(rows.length/2),rows.length-1])) {
+    const end = date(rows[index].end);
+    add(axis,"span",history ? end.slice(0,5) : sameDay ? end.slice(6) : end);
+  }
+}
+function trend(parent,pool) {
+  const box = add(parent,"div","","trend");
+  const head = add(box,"div","","row");
+  add(head,"h3","用量走势");
+  const past = (pool.history || []).map(period=>({...period,usd:priced(period) ? usd(period) : null})).sort((left,right)=>left.end-right.end);
+  const readings = (pool.observations || []).filter(row=>row.at>0).sort((left,right)=>left.at-right.at);
+  if (!readings.length && pool.read>0) readings.push({at:pool.read,used:pool.used,usd:pool.atRead});
+  const choices = [["额度","used"],["金额","usd"]].filter(([,key])=>readings.some(row=>numeric(row[key])));
+  if (past.some(row=>numeric(row.usd))) choices.push(["历史","history"]);
+  if (!choices.length) {
+    add(box,"p","暂无可绘制的时段或历史周期","empty");
+    return;
+  }
+  const options = add(head,"div","","switch");
+  const chart = add(box,"div");
+  for (const [name,key] of choices) {
+    const button = add(options,"button",name);
+    button.onclick = () => {
+      for (const option of options.children) option.setAttribute("aria-pressed",option===button);
+      chart.replaceChildren();
+      if (key==="history") {
+        keyLegend(chart,[["cool","已结束周期 ($)"]]);
+        drawPlot(chart,past,[["usd","已计价","cool"]],money,true);
+      } else observationPlot(chart,readings,key);
+    };
+  }
+  options.firstChild.click();
+}
+function memberRanks(parent,pool) {
+  const box = add(parent,"div");
+  const head = add(box,"div","","row");
+  add(head,"h3","成员用量");
+  keyLegend(head,fields);
+  const estimates = new Map((pool.audit?.members || []).map(item=>[item.name,item.estimatedX]));
+  const people = [...pool.members].sort((left,right)=>usd(right)-usd(left));
+  const max = Math.max(0,...people.filter(reported).map(usd));
+  if (!people.length) add(box,"p","暂无本期成员记录","empty");
+  for (const member of people) {
+    const row = add(box,"div","","rank");
+    const line = add(row,"div","","row");
+    const name = add(line,"div");
+    add(name,"b",member.name);
+    if (member.coverage!=="complete") add(name,"small",coverageLabels[member.coverage] || "状态未知");
+    const value = add(line,"div");
+    const estimate = estimates.get(member.name);
+    if (numeric(estimate)) add(value,"small","约 "+times(estimate)+" ");
+    const hasAmount = reported(member) && priced(member);
+    add(value,"b",hasAmount ? money(usd(member)) : "—");
+    if (hasAmount) {
+      meter(row,member,max);
+      row.title = fields.map(([key,label])=>label+" "+money(member[key])).join(" · ")+" · 上报 "+date(member.at);
+    }
+    const notes = (member.reasons || []).map(issueText).filter(reason=>reason && reason!==coverageLabels[member.coverage]);
+    if (notes.length) add(row,"p",notes.join(" · "),"warning");
+  }
+}
+function modelRanks(parent,pool) {
+  const box = add(parent,"div");
+  const head = add(box,"div","","row");
+  add(head,"h3","模型分布");
+  add(head,"small","已计价占比");
+  const totals = new Map();
+  let other = 0;
+  for (const member of pool.members) {
+    if (!reported(member) || !priced(member)) continue;
+    let classified = 0;
+    for (const model of member.models || []) {
+      const cost = usd(model);
+      if (!(cost>0)) continue;
+      totals.set(model.model,(totals.get(model.model)||0)+cost);
+      classified += cost;
+    }
+    if (usd(member)-classified>1e-7) other += usd(member)-classified;
+  }
+  const rows = [...totals].sort((left,right)=>right[1]-left[1]);
+  if (other>0) rows.push(["未分类",other]);
+  const total = rows.reduce((sum,[,amount])=>sum+amount,0);
+  if (!total) add(box,"p","暂无模型计价记录","empty");
+  if (rows.length>5) rows.push(["其他模型",rows.splice(4).reduce((sum,[,amount])=>sum+amount,0)]);
+  for (const [index,[name,amount]] of rows.entries()) {
+    const row = add(box,"div","","rank");
+    const line = add(row,"div","","row");
+    add(line,"span",name);
+    const value = add(line,"div");
+    add(value,"b",money(amount));
+    const share = amount*100/total;
+    add(value,"small",percent(share));
+    const bar = add(add(row,"div","","track"),"i");
+    bar.style.width = share+"%";
+    bar.style.setProperty("--color",`var(--${["input","output","cool","cache","muted"][index]})`);
+  }
+}
+function auditTable(parent,title,head,rows) {
+  if (!rows.length) return;
+  add(parent,"h3",title);
+  const table = add(add(parent,"div","","table-wrap"),"table");
+  table.setAttribute("aria-label",title);
+  const header = add(add(table,"thead"),"tr");
+  for (const [index,label] of head.entries()) add(header,"th",label,index ? "num" : "");
+  const body = add(table,"tbody");
+  for (const cells of rows) {
+    const row = add(body,"tr","",cells.at(-1)===auditLabels.review ? "review-row" : "");
+    for (const [index,value] of cells.entries()) add(row,"td",value,index ? "num" : "identity-cell").dataset.label=head[index];
+  }
+  return table;
+}
+function auditView(parent,audit,intervals) {
+  const details = add(parent,"details","","audit");
+  const summary = add(details,"summary");
+  add(summary,"b","反代核查");
+  const status = audit?.status;
+  add(summary,"span",auditLabels[status] || "暂无读数","status "+(status==="review" || status==="ok" ? status : "muted"));
+  if (!audit) {
+    add(details,"p","服务尚未提供这个池的核查数据。","note");
+    return;
+  }
+  for (const [key,label] of [["observedX","观测消耗"],["explainedX","已解释"],["unknownX","未解释"]]) {
+    const pair = add(summary,"span",label+" ","muted");
+    add(pair,"strong",times(audit[key]));
+  }
+  add(summary,"small",numeric(audit.samples) ? `${audit.samples} 个样本` : "样本数未知");
+  const more = add(summary,"span","查看依据","more");
+  const hint = "上报延迟、缺少计价或其他设备使用都可能产生差额，不能据此认定反代。";
+  add(status==="review" ? parent : details,"p",hint,"note");
+  details.ontoggle = () => {
+    more.textContent = details.open ? "收起依据" : "查看依据";
+    if (!details.open || details.querySelector(".evidence")) return;
+    if (audit.signals?.length) {
+      const signals = add(details,"div","","signals");
+      for (const signal of audit.signals) add(signals,"p",[signal.member,signal.model,signal.detail || signal.kind].filter(Boolean).join(" · "));
+    }
+    const evidence = add(details,"div","","evidence");
+    const recent = intervals.filter(row=>row.start>0 && row.end>row.start).slice(-24);
+    if (recent.some(row=>numeric(row.observedX) || numeric(row.explainedX))) {
+      const chart = add(evidence,"div","","trend");
+      add(chart,"h3",`最近 ${recent.length} 个采样时段`);
+      keyLegend(chart,[["input","观测消耗 (×)"],["output","已解释 (×)"]]);
+      drawPlot(chart,recent,[["observedX","观测消耗","input"],["explainedX","已解释","output"]],times,false);
+    }
+    if (audit.rates?.length) auditTable(add(evidence,"div"),"模型换算参考",["模型","美元 / 1×","样本数"],
+      audit.rates.map(rate=>[rate.model,numeric(rate.usdPerX) ? "$"+decimal(rate.usdPerX) : "—",rate.samples??"—"]));
+    if (intervals.length) auditTable(details,"采样时段",["北京时间","观测消耗","已解释","未解释","已计价","状态"],
+      [...intervals].reverse().map(row=>[`${date(row.start)} – ${date(row.end)}`,times(row.observedX),times(row.explainedX),times(row.unknownX),money(row.usd),auditLabels[row.status] || "—"])).className = "intervals";
+  };
+}
+function familyPanel(report) {
+  const pools = shownPools(report);
+  const box = add(root,"section","","family");
+  box.setAttribute("aria-label",report.group);
+  const head = add(box,"div","","row group-title");
+  const title = add(head,"div","","identity");
+  add(title,"h2",report.group);
+  if (!pools.length) {
+    add(box,"p",report.pools.length ? "该家庭没有匹配的额度池" : report.setup==="members" ? "等待添加成员" : "等待成员首次上报","empty");
+    return;
+  }
+  const coverage = add(title,"span");
+  const options = add(head,"div","","switch");
+  const body = add(box,"div");
+  for (const pool of pools) {
+    const name = poolLabel(pool.name);
+    const button = add(options,"button",name);
+    button.setAttribute("aria-label",name);
+    if (pools.length>1 && numeric(pool.used)) add(button,"small",percent(pool.used));
+    if (pool.audit?.status==="review") add(button,"span","","status review").title = "待核查";
+    button.onclick = () => {
+      if (button.getAttribute("aria-pressed")==="true") return;
+      for (const option of options.children) option.setAttribute("aria-pressed",option===button);
+      const exempt = pool.members.filter(member=>member.coverage==="exempt").length;
+      coverage.textContent = (coverageLabels[pool.coverage] || "覆盖未知")+(exempt ? ` · ${exempt} 人免报` : "");
+      coverage.className = "status "+(pool.coverage==="complete" ? "ok" : "muted");
+      body.replaceChildren();
+      quota(body,report,pool);
+      const intervals = [...(pool.audit?.intervals || [])].sort((left,right)=>left.end-right.end);
+      const content = add(body,"div","","insights");
+      trend(content,pool);
+      memberRanks(content,pool);
+      modelRanks(content,pool);
+      auditView(body,pool.audit,intervals);
+    };
+  }
+  options.firstChild.click();
+  if (pools.length===1) {
+    options.className = "single";
+    options.textContent = poolLabel(pools[0].name);
+  }
+}
 function detailRows(selected) {
-  return selected.flatMap(report=>report.pools.filter(pool=>!poolKey || pool.name===poolKey).flatMap(pool=>{
+  return selected.flatMap(report=>shownPools(report).flatMap(pool=>{
     const current = pool.members.map(member=>({group:report.group,pool:pool.name,start:pool.start,end:pool.reset,
       name:member.name,at:member.at,amount:member,status:member.coverage,reasons:member.reasons}));
     const past = (pool.history || []).map(period=>({group:report.group,pool:pool.name,start:period.start,end:period.end,
@@ -240,16 +872,14 @@ function contributions(target,pool) {
     if (!admin) for (const code of member.codes || []) add(id,"code","指纹 " + code.slice(0,8)).title = code;
     add(row,"strong",member.at ? known(member) : "—");
     if (!member.at) continue;
-    const track = add(person,"div","","track");
+    meter(person,member,max);
     const bottom = add(person,"div","","row");
     const breakdown = add(bottom,"div","","breakdown");
     for (const [key,label] of fields) {
-      const part = add(track,"i");
-      part.style.width = (max ? member[key]/max*100 : 0) + "%";
       const amount = add(breakdown,"span");
       const tag = add(amount,"small",label);
       add(amount,"b",known(member)==="—" ? "—" : money(member[key]));
-      for (const node of [part,tag]) node.style.setProperty("--color",`var(--${key})`);
+      tag.style.setProperty("--color",`var(--${key})`);
     }
     add(bottom,"span","相对用量 " + (max && known(member)!=="—" ? (usd(member)/max).toFixed(2) : "—"),"ratio");
     const warning = [partial(member),...(member.reasons || []).filter(issue=>issue==="stale" || issue==="coverage-start").map(issueText)].filter(Boolean).join(" · ");
@@ -269,14 +899,10 @@ function contributions(target,pool) {
   }
 }
 function currentPools(selected) {
-  return selected.flatMap(report => report.pools
-    .filter(pool => !poolKey || pool.name === poolKey)
-    .map(pool => ({ report, pool })));
+  return selected.flatMap(report => shownPools(report).map(pool => ({ report, pool })));
 }
 function addAmount(target, source) {
-  target.input += source.input || 0;
-  target.output += source.output || 0;
-  target.cache += source.cache || 0;
+  for (const [key] of fields) target[key] = numeric(target[key]) && numeric(source[key]) ? target[key]+source[key] : null;
   target.unpriced += source.unpriced || 0;
   target.incomplete = target.incomplete || !!source.incomplete;
   target.overlap = target.overlap || !!source.overlap;
@@ -284,15 +910,15 @@ function addAmount(target, source) {
 function newAmount() {
   return { input:0, output:0, cache:0, unpriced:0, incomplete:false, overlap:false };
 }
-function amountTotal(value) {
-  return (value.input || 0) + (value.output || 0) + (value.cache || 0);
-}
 function memberView(target, selected) {
   const rows = new Map();
   for (const {report, pool} of currentPools(selected)) for (const member of pool.members) {
     const key = report.group + "\u0000" + member.name;
     const row = rows.get(key) || {group:report.group, name:member.name, amount:newAmount(), coverage:member.coverage, reasons:member.reasons || []};
-    addAmount(row.amount, member);
+    if (reported(member)) {
+      addAmount(row.amount, member);
+      row.reported = true;
+    }
     if (member.coverage === "partial" || member.coverage === "stale") row.coverage = member.coverage;
     row.reasons = [...new Set([...row.reasons, ...(member.reasons || [])])];
     rows.set(key, row);
@@ -305,13 +931,13 @@ function memberView(target, selected) {
   if (admin) add(head,"th","家庭组");
   for (const label of ["成员","输入","输出","缓存","合计","覆盖状态"]) add(head,"th",label,label==="成员" ? "" : "num");
   const body = add(table,"tbody");
-  for (const row of [...rows.values()].sort((a,b)=>amountTotal(b.amount)-amountTotal(a.amount))) {
+  for (const row of [...rows.values()].sort((a,b)=>usd(b.amount)-usd(a.amount))) {
     if (search && ![row.group,row.name].join(" ").toLowerCase().includes(search.toLowerCase())) continue;
     const tr = add(body,"tr");
     if (admin) add(tr,"td",row.group,"identity-cell");
     add(tr,"td",row.name,"identity-cell");
-    for (const key of ["input","output","cache"]) add(tr,"td",money(row.amount[key]),"num");
-    add(tr,"td",money(amountTotal(row.amount)),"num");
+    for (const [key] of fields) add(tr,"td",row.reported ? money(row.amount[key]) : "—","num");
+    add(tr,"td",row.reported ? money(usd(row.amount)) : "—","num");
     const status = add(tr,"td");
     add(status,"span",coverageLabels[row.coverage] || "旧记录","coverage "+(row.coverage || ""));
   }
@@ -335,7 +961,10 @@ function modelsView(target, selected) {
   add(box,"p","按实际模型归类当前周期的计价用量，金额来自成员自动上报的本地用量记录。","model-note");
   if (missing) add(box,"p",`${missing} 条成员记录来自旧版本，未携带模型分类。升级后重新同步即可补齐。`,"model-note");
   const totals = new Map();
-  for (const row of rows.values()) totals.set(row.model,(totals.get(row.model)||0)+amountTotal(row.amount));
+  for (const row of rows.values()) {
+    const amount = usd(row.amount);
+    if (numeric(amount)) totals.set(row.model,(totals.get(row.model)||0)+amount);
+  }
   const chart = add(box,"div","","bar-list");
   const max = Math.max(0,...totals.values());
   for (const [model,total] of [...totals.entries()].sort((a,b)=>b[1]-a[1]).slice(0,8)) {
@@ -350,26 +979,27 @@ function modelsView(target, selected) {
   if (admin) add(head,"th","家庭组");
   for (const label of ["成员","模型","输入","输出","缓存","合计"]) add(head,"th",label,["输入","输出","缓存","合计"].includes(label) ? "num" : "");
   const body = add(table,"tbody");
-  for (const row of [...rows.values()].sort((a,b)=>amountTotal(b.amount)-amountTotal(a.amount))) {
+  for (const row of [...rows.values()].sort((a,b)=>usd(b.amount)-usd(a.amount))) {
     if (search && ![row.group,row.member,row.model].join(" ").toLowerCase().includes(search.toLowerCase())) continue;
     const tr = add(body,"tr");
     if (admin) add(tr,"td",row.group,"identity-cell");
     add(tr,"td",row.member,"identity-cell");
     add(tr,"td",row.model,"identity-cell");
     for (const key of ["input","output","cache"]) add(tr,"td",money(row.amount[key]),"num");
-    add(tr,"td",money(amountTotal(row.amount)),"num");
+    add(tr,"td",money(usd(row.amount)),"num");
   }
   if (!body.children.length) add(body,"tr").append(add(document.createElement("td"),"span","没有模型分类记录"));
 }
 function draw() {
   root.replaceChildren();
+  root.classList.toggle("admin",admin);
   const head = add(root,"header");
   add(head,"h1",admin ? "家庭组用量" : payload.group || "家庭组用量");
   if (!reports.length || payload.setup === "group") {
     state("还没有家庭组","打开「客户台账 → 客户视图」创建家庭组。");
     return;
   }
-  const top = add(root,"div","","filters");
+  const top = add(admin ? head : root,"div","","filters");
   const selected = reports.filter(report=>!group || report.group===group);
   if (admin) picker(top,"家庭组",[["","所有家庭"],...reports.map(report=>[report.group,report.group])],group,value=>{
     group=value; poolKey=""; page=0; draw(); root.querySelector("select").focus();
@@ -378,20 +1008,25 @@ function draw() {
   if (pools.length>1) picker(top,"额度池",[...(admin?[["","所有额度池"]]:[]),...pools.map(name=>[name,poolLabel(name)])],poolKey,value=>{
     poolKey=value; page=0; draw(); root.querySelectorAll("select")[admin?1:0].focus();
   });
-  const tabs = add(root,"div","","view-tabs");
+  const tabs = add(admin ? head : root,"div","","view-tabs");
   for (const [key,label] of [["overview","总览"],["members","成员"],["models","模型"],["details","明细"]]) {
     const button = add(tabs,"button",label);
     button.className = key === view ? "active" : "";
+    button.setAttribute("aria-pressed",key===view);
     button.onclick = () => { view = key; page = 0; draw(); };
   }
   if (view === "overview") {
-    if (selected.length===1 && (poolKey || selected[0].pools.length===1) && selected[0].pools.find(pool=>!poolKey || pool.name===poolKey)?.start) {
-      const pool = selected[0].pools.find(pool=>!poolKey || pool.name===poolKey);
-      overview(pool);
-    } else summaries(add(root,"div","","summary-grid"),selected);
-    if (!admin && poolKey) {
-      const selectedPool=selected[0]?.pools.find(pool=>pool.name===poolKey);
-      if (selectedPool?.start) contributions(root,selectedPool);
+    if (admin) {
+      if (selected.length>1) comparison(selected);
+      for (const report of selected) familyPanel(report);
+    } else {
+      const pool = shownPools(payload)[0];
+      if (pool?.start) {
+        overview(pool);
+        contributions(root,pool);
+      } else {
+        state(payload.setup==="members" ? "等待添加成员" : "等待成员首次上报",reasons[pool?.reason] || "");
+      }
     }
     add(root,"footer","北京时间 · 金额为 API 美元等价值 · 历史周期按家庭汇总");
     return;

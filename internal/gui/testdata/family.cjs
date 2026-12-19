@@ -20,6 +20,8 @@ async function run() {
     page.on("console", msg => {
       if (msg.type() === "error" && /Content Security Policy|family\.html|srcdoc/i.test(msg.text())) errors.push(msg.text());
     });
+    const onboarding = page.locator("body:not(:has(dialog[open])) #modal:not([hidden]) .uf-sheet");
+    await page.addLocatorHandler(onboarding, () => onboarding.locator(".bar button:not(.primary)").click());
     await page.route("**/*", route => new URL(route.request().url()).origin === base ? route.continue() : route.abort());
     await page.goto(base + "/?view=artifacts&locale=zh" + (scenario === "join" ? "&family=setup" : ""), {waitUntil:"domcontentloaded"});
     const snapshot = async name => {
