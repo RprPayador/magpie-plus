@@ -88,13 +88,20 @@ func (prices catalog) forCall(row call) rate {
 
 func (bill *amount) add(row call, prices catalog) {
 	bill.Overlap = bill.Overlap || row.Overlap
+	bill.Incomplete = bill.Incomplete || row.Overlap
 	cost := prices.forCall(row)
 	if row.Input > 0 && cost.Input <= 0 || row.Output > 0 && cost.Output <= 0 || row.Read > 0 && cost.Read <= 0 ||
 		row.Write > row.Hour && cost.Write <= 0 || row.Hour > 0 && cost.Hour <= 0 {
 		bill.Unpriced++
 		return
 	}
-	bill.Input += float64(row.Input) * cost.Input / 1e6
-	bill.Output += float64(row.Output) * cost.Output / 1e6
-	bill.Cache += (float64(row.Read)*cost.Read + float64(row.Write-row.Hour)*cost.Write + float64(row.Hour)*cost.Hour) / 1e6
+	part := amount{
+		Input:  float64(row.Input) * cost.Input / 1e6,
+		Output: float64(row.Output) * cost.Output / 1e6,
+		Cache:  (float64(row.Read)*cost.Read + float64(row.Write-row.Hour)*cost.Write + float64(row.Hour)*cost.Hour) / 1e6,
+	}
+	bill.Input += part.Input
+	bill.Output += part.Output
+	bill.Cache += part.Cache
+	bill.addModel(familyID(row.Model), part)
 }

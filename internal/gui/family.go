@@ -280,7 +280,12 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 			rw.WriteHeader(http.StatusForbidden)
 			return
 		}
-		report, err := client.Report(req.Context())
+		var report any
+		if client.CanAdmin() {
+			report, err = client.Reports(req.Context())
+		} else {
+			report, err = client.Report(req.Context())
+		}
 		var data []byte
 		switch {
 		case errors.Is(err, family.ErrDenied):

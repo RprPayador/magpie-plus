@@ -34,6 +34,11 @@ type Client struct {
 var ErrDenied = errors.New("family access denied")
 var errUnavailable = errors.New("family service unavailable")
 
+type MemberPolicy struct {
+	IntervalSeconds int
+	UploadAllowed   bool
+}
+
 func Load() (Client, error) {
 	home, err := appdir.Home()
 	if err != nil {
@@ -178,6 +183,31 @@ func (client Client) Check(ctx context.Context, login string, now time.Time) (Pe
 		client.cachePermit(permit)
 	}
 	return permit, nil
+}
+
+// Policy reports this installation's sync schedule to the family service
+// and reads the administrator's current interval and upload policy. The
+// built-in Magpie Plus client uses its own kind so it never receives a
+// member plugin update or overwrites the plugin's version.
+func (client Client) Policy(ctx context.Context, kind, version, state string) (MemberPolicy, error) {
+	data, err := json.Marshal(clientHello{Client: kind, Version: version, State: state})
+	if err != nil {
+		return MemberPolicy{}, err
+	}
+	res, err := client.request(ctx, http.MethodPost, "/v1/policy", client.upload, data)
+	if err != nil {
+		return MemberPolicy{}, err
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(res.Body, 4096))
+	if err != nil || res.StatusCode != http.StatusOK {
+		return MemberPolicy{}, errUnavailable
+	}
+	var policy clientPolicy
+	if decode(body, &policy) != nil || policy.IntervalSeconds < minSyncSeconds || policy.IntervalSeconds > maxSyncSeconds {
+		return MemberPolicy{}, errUnavailable
+	}
+	return MemberPolicy{IntervalSeconds: policy.IntervalSeconds, UploadAllowed: policy.UploadAllowed}, nil
 }
 
 func (client Client) cachePermit(permit Permit) {
@@ -365,6 +395,21 @@ func (client Client) Report(ctx context.Context) (Report, error) {
 		}
 	}
 	return report, nil
+}
+
+func (client Client) Reports(ctx context.Context) (AdminReports, error) {
+	var result AdminReports
+	res, err := client.request(ctx, http.MethodGet, "/v1/admin/reports", client.admin, nil)
+	if err != nil {
+		return result, err
+	}
+	defer res.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(res.Body, (16<<20)+1))
+	if res.StatusCode != http.StatusOK || err != nil || len(data) > 16<<20 ||
+		decode(data, &result) != nil || result.Reports == nil || len(result.Reports) > 64 {
+		return AdminReports{}, errUnavailable
+	}
+	return result, nil
 }
 
 func NewSnapshot(now time.Time) Snapshot {

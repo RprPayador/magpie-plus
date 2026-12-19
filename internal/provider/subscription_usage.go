@@ -207,19 +207,19 @@ type SubscriptionQuota struct {
 	localAgy bool // allowance for the desktop app's live account
 	// ProxyEnabled is present on a CLIProxyAPI-backed Antigravity account.
 	// ProxyFrom is the local provider ID of the remote that can toggle it.
-	ProxyEnabled   *bool           `json:"proxyEnabled,omitempty"`
-	ProxyFrom      string          `json:"proxyFrom,omitempty"`
+	ProxyEnabled   *bool             `json:"proxyEnabled,omitempty"`
+	ProxyFrom      string            `json:"proxyFrom,omitempty"`
 	CreditValue    *CreditValue      `json:"creditValue,omitempty"`
 	CreditExchange *CreditExchange   `json:"creditExchange,omitempty"`
 	CreditModels   []CreditModelRate `json:"creditModels,omitempty"`
-	Provider       string          `json:"provider"`
-	Name           string          `json:"name"`
-	Icon           string          `json:"icon"`
-	Plan           string          `json:"plan,omitempty"`
-	AccessSKU      string          `json:"accessSku,omitempty"`
-	User           string          `json:"user,omitempty"` // the account, so two of one vendor tell apart
-	Windows        []QuotaWindow   `json:"windows"`
-	Balance        string          `json:"balance,omitempty"` // what is left on an API key, instead of windows
+	Provider       string            `json:"provider"`
+	Name           string            `json:"name"`
+	Icon           string            `json:"icon"`
+	Plan           string            `json:"plan,omitempty"`
+	AccessSKU      string            `json:"accessSku,omitempty"`
+	User           string            `json:"user,omitempty"` // the account, so two of one vendor tell apart
+	Windows        []QuotaWindow     `json:"windows"`
+	Balance        string            `json:"balance,omitempty"` // what is left on an API key, instead of windows
 	// BalanceParts are the Balance's amounts each apart, when the balance
 	// field the user wrote has several or a percent (cardParts)
 	BalanceParts []BalancePart `json:"balanceParts,omitempty"`
@@ -322,6 +322,10 @@ type SubscriptionQuota struct {
 	// From is the remote magpie a card is that one's (remote_quotas.go),
 	// by its name here; "" for this computer's own.
 	From string `json:"from,omitempty"`
+	// LeftOff is set when the account is switched off at the magpie that
+	// owns it. It is only told for display (RemoteCardsPath?all=1), never
+	// picked for routing.
+	LeftOff bool `json:"leftOff,omitempty"`
 	// Via is the magpies (catalog.Self) a card told another magpie
 	// passed through, the one that read it first, this one last
 	// (CachedCards): the receiver leaves out a card that comes back to

@@ -52,38 +52,66 @@ func poolID(name string) string {
 func sum(costs []usage.AgyCost, pool string, start, end, read int64) (family.Amount, float64, int64) {
 	var total, cut family.Amount
 	var last int64
-	covered := false
 	for _, cost := range costs {
 		at := cost.Time.UnixMilli()
-		if at <= start && cost.Pool == pool {
-			covered = true
-		}
 		if at < start || at >= end {
 			continue
 		}
 		if cost.Pool == "" {
-			total.Incomplete = true
+			total.Overlap = true
 		}
 		if cost.Pool != pool {
 			continue
 		}
 		last = max(last, at)
-		total.Overlap = total.Overlap || cost.Overlap
-		total.Incomplete = total.Incomplete || cost.Uncertain || cost.Overlap
+		total.Overlap = total.Overlap || cost.Uncertain || cost.Overlap
 		if cost.Unpriced {
 			total.Unpriced++
 		}
 		total.Input += cost.Input
 		total.Output += cost.Output
 		total.Cache += cost.Cache
+		part := family.Amount{Input: cost.Input, Output: cost.Output, Cache: cost.Cache, Unpriced: boolInt(cost.Unpriced)}
+		part.Incomplete = cost.Uncertain || cost.Overlap
+		if !cost.Unpriced {
+			total.Models = appendModel(total.Models, cost.Model, part)
+		}
 		if at <= read {
 			cut.Input += cost.Input
 			cut.Output += cost.Output
 			cut.Cache += cost.Cache
+			if !cost.Unpriced {
+				cut.Models = appendModel(cut.Models, cost.Model, part)
+			}
 		}
 	}
-	total.Incomplete = total.Incomplete || !covered
+	total.Incomplete = total.Overlap
 	return total, cut.USD(), last
+}
+
+func boolInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+func appendModel(models []family.ModelAmount, name string, part family.Amount) []family.ModelAmount {
+	if name == "" || part.USD() == 0 && part.Unpriced == 0 {
+		return models
+	}
+	for index := range models {
+		if models[index].Model == name {
+			models[index].Input += part.Input
+			models[index].Output += part.Output
+			models[index].Cache += part.Cache
+			models[index].Unpriced += part.Unpriced
+			models[index].Incomplete = models[index].Incomplete || part.Incomplete
+			models[index].Overlap = models[index].Overlap || part.Overlap
+			return models
+		}
+	}
+	return append(models, family.ModelAmount{Model: name, Amount: part})
 }
 
 func previousStart(histories []provider.QuotaHistory, card provider.SubscriptionQuota, quota provider.QuotaWindow, start time.Time) time.Time {
@@ -139,7 +167,7 @@ func Collect(permit family.Permit, login string, now time.Time, cards []provider
 	if len(cards) == 0 || !permit.Matches(login, now) {
 		return snap
 	}
-	since := time.UnixMilli(permit.From)
+	since := time.UnixMilli(permit.UsageFrom())
 	costs, local := usage.OwnAgyUsage(since, now, cards, login)
 	histories := provider.QuotaHistories(since, "", login)
 	windows := map[string]family.Window{}
@@ -170,7 +198,7 @@ func Collect(permit family.Permit, login string, now time.Time, cards []provider
 				entry.Pool, entry.Read, entry.Reset, entry.Used = poolID(name), read, reset.UnixMilli(), &quota.Used
 				entry.Recovered = recovered(histories, card, quota, reset, since)
 				entry.Amount, entry.AtRead, entry.Last = sum(costs, name, start.UnixMilli(), snap.At+1, read)
-				entry.Incomplete = entry.Incomplete || start.Before(since) || !permit.FullLedger
+				entry.Incomplete = entry.Incomplete || start.Before(since)
 				entry.Previous = nil
 				for end := start; len(entry.Previous) < 4; {
 					previous := previousStart(histories, card, quota, end)
@@ -178,7 +206,6 @@ func Collect(permit family.Permit, login string, now time.Time, cards []provider
 						break
 					}
 					amount, _, _ := sum(costs, name, previous.UnixMilli(), end.UnixMilli(), 0)
-					amount.Incomplete = amount.Incomplete || !permit.FullLedger
 					entry.Previous = append(entry.Previous, family.Closed{Start: previous.UnixMilli(), End: end.UnixMilli(), Amount: amount})
 					end = previous
 				}

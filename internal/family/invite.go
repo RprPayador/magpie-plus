@@ -37,6 +37,11 @@ type authorization struct {
 	Version  string `json:"version,omitempty"`
 	State    string `json:"state,omitempty"`
 	LastSeen int64  `json:"lastSeen,omitempty"`
+	// Built-in Magpie Plus uploader telemetry, kept apart from the member
+	// plugin's so it cannot overwrite what the plugin reports.
+	PlusVersion string `json:"plusVersion,omitempty"`
+	PlusState   string `json:"plusState,omitempty"`
+	PlusSeen    int64  `json:"plusSeen,omitempty"`
 }
 
 type redemption struct {
@@ -91,11 +96,11 @@ func (permit Permit) accepts(snap Snapshot) bool {
 	}
 	for _, window := range snap.Windows {
 		if len(window.Codes) != 1 || window.Codes[0] != permit.Code || window.Read < permit.From ||
-			window.Last != 0 && window.Last < permit.UsageFrom() || (!permit.FullLedger || window.Reset-weekMS < permit.UsageFrom()) && !window.Incomplete {
+			window.Last != 0 && window.Last < permit.UsageFrom() || window.Reset-weekMS < permit.UsageFrom() && !window.Incomplete {
 			return false
 		}
 		for _, past := range window.Previous {
-			if past.Start < permit.UsageFrom() || !permit.FullLedger && !past.Incomplete {
+			if past.Start < permit.UsageFrom() {
 				return false
 			}
 		}

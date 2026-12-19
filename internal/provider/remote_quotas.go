@@ -191,7 +191,7 @@ func CachedCards(now time.Time) []SubscriptionQuota {
 			}
 		}
 	}
-	return oneCardPerAccount(append(out, passedOnCards()...))
+	return cardsMarkedOff(oneCardPerAccount(append(out, passedOnCards()...)))
 }
 
 // passedOnCards are the cards of each Remote magpie this one uses, as
@@ -321,7 +321,7 @@ func remoteCards(ctx context.Context, p Provider, fresh bool) []SubscriptionQuot
 	c.Unlock()
 	if !ok || fresh || time.Since(r.at) >= remoteCardsFor {
 		asked := time.Now()
-		cards, err := askRemote(ctx, p, http.MethodGet, RemoteCardsPath, remoteWait)
+		cards, err := askRemote(ctx, p, http.MethodGet, RemoteCardsPath+"?all=1", remoteWait)
 		r = keepRemoteCards(id, asked, cards, err)
 	}
 	name := remoteName(p)
@@ -382,6 +382,8 @@ func namedRemoteCards(p Provider, cards []SubscriptionQuota) []SubscriptionQuota
 		if q.Provider != p.ID+"/codex" || q.Resets != nil && q.Resets.ByWindow {
 			q.Resets = nil
 		}
+		q.Checkins = false
+		q.CheckinBy = ""
 		q.CheckinKey = "" // status is visible, the check-in button acts locally
 		// a plugin's card actions run on the other magpie's plugin
 		q.Actions = nil

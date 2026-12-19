@@ -350,7 +350,8 @@ function artifactsPage() {
     head.hidden = previewing || list.length < 8;
     const join = main.querySelector("#artFamily");
     join.hidden = previewing || !canJoin;
-    main.querySelector("#familyOffice").hidden = !canAdmin || (previewing && cur !== family);
+    main.querySelector(".family-toolbar").hidden = !canAdmin || (previewing && cur !== family);
+    main.querySelector("#familyMemberSettings").hidden = !canAdmin || cur !== family;
     main.querySelector("#familyLocked").hidden = !locked || previewing;
     if (join.hidden) {
       join.open = false;
@@ -456,19 +457,48 @@ function artifactsPage() {
     const unassigned = "\u0001";
     const sheet = find(".fd-sheet");
     const confirmation = find(".fd-confirm");
+    const filters = find(".fd-order-filters");
+    const orderSort = find(".fd-order-sort");
+    const orderGroup = find(".fd-order-group");
+    const orderProduct = find(".fd-order-product");
+    const orderStatus = find(".fd-order-status");
+    const customerGroup = find(".fd-customer-group");
+    let mode = "orders";
     let book, pending, busy = false;
     const dateText = date => date.toISOString().slice(0, 10);
     const today = () => dateText(new Date(Date.now() - new Date().getTimezoneOffset() * 60000));
     const advance = (start, days) => dateText(new Date(Date.parse(start) + days * 86400000));
-    const duration = term => (Date.parse(term.end) - Date.parse(term.start)) / 86400000;
     const yuan = fen => "¥" + (fen / 100).toFixed(2);
     const latest = customer => customer.terms.at(-1);
-    const button = (label, click) => {
-      const control = el("button", "", label);
+    const button = (label, click, cls = "") => {
+      const control = el("button", cls, label);
       control.type = "button";
       control.onclick = click;
       return control;
     };
+    const badge = (text, cls = "") => el("span", "fd-badge " + cls, text);
+    const daysBetween = (start, end) => {
+      const value = Math.round((Date.parse(end) - Date.parse(start)) / 86400000);
+      return Number.isFinite(value) ? value : 0;
+    };
+    const stamp = at => at ? new Date(at).toLocaleString("zh-CN", {month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit"}) : "";
+    const clientName = client => ({agy:"AGY", magpie:"Magpie", "magpie-plus":"Magpie Plus"})[client] || client;
+    function pluginState(plugin) {
+      const states = {
+        sent: ["已同步", "fd-ok"],
+        syncing: ["同步中", "fd-info"],
+        waiting: ["等待首次同步", "fd-info"],
+        quota: ["等待额度读数", "fd-info"],
+        evidence: ["等待可核验记录", "fd-info"],
+        identity: ["账号不匹配", "fd-warn"],
+        refresh: ["额度刷新失败", "fd-warn"],
+        storage: ["本地存储异常", "fd-warn"],
+        "view-only": ["仅查看", "fd-muted"],
+        offline: ["离线", "fd-muted"],
+        "update-failed": ["升级失败，稍后重试", "fd-warn"],
+      };
+      return states[plugin.state] || [plugin.state || "未知", "fd-muted"];
+    }
     function familyPicker(picker, choices, value, change) {
       const summary = picker.querySelector("summary");
       const options = picker.querySelector("div");
@@ -492,51 +522,70 @@ function artifactsPage() {
       releasePickers.replaceChildren();
       for (const client of ["agy", "magpie"]) {
         const row = el("div", "fd-release-row");
-        row.append(el("span", "", t("{app} plugin version", {app: client === "agy" ? "AGY" : "Magpie"})));
+        row.append(el("span", "", client === "agy" ? "AGY 插件版本" : "Magpie 插件版本"));
         const picker = document.createElement("details");
         picker.className = "fd-picker fd-release-picker";
         picker.dataset.client = client;
         picker.append(el("summary"), document.createElement("div"));
-        const choices = [["", t("Latest published version")]];
+        const latestRelease = policy.latest?.[client];
+        const choices = [["", latestRelease ? `最新已发布版本（${latestRelease}）` : "最新已发布版本"]];
         for (const version of policy.releases?.[client] || []) choices.push([version, version]);
         familyPicker(picker, choices, policy.selected?.[client] || "", () => {});
         row.append(picker);
         releasePickers.append(row);
       }
     }
-    function edit(customer, action) {
+    function edit(customer, action, order) {
       editor.reset();
       confirmation.hidden = true;
       ticket.hidden = true;
       editor.hidden = false;
       editor.dataset.action = action;
-      const term = customer && latest(customer);
+      const term = order || customer && latest(customer);
+      editor.dataset.orderStart = order?.start || "";
+      const profile = action === "profile";
+      editor.querySelectorAll(".fd-term-field input").forEach(input => { input.disabled = profile; });
+      editor.querySelectorAll(".fd-term-field").forEach(label => { label.hidden = profile; });
+      editor.querySelectorAll(".fd-profile-field").forEach(label => { label.hidden = !(profile || action === "add"); });
+      editor.querySelectorAll(".fd-private-field").forEach(label => { label.hidden ||= mode === "plugins"; });
+      find(".fd-waive").hidden = mode !== "plugins";
       fields.email.readOnly = !!customer;
       fields.email.value = customer?.email || "";
       familyPicker(editorFamily, [["","未分组"], ...book.families.map(name => [name,name])],
-        customer ? customer.family || "" : familyFilter.dataset.value, () => {
+        customer ? customer.family || "" : familyFilter.dataset.value === unassigned ? "" : familyFilter.dataset.value, () => {
           find(".fd-move").hidden = action === "add" || editorFamily.dataset.value === editor.dataset.originalFamily;
         });
       editor.dataset.originalFamily = customer?.family || "";
+      fields.salutation.value = customer?.salutation || "";
+      fields.contact.value = customer?.contact || "";
       fields.alias.value = customer?.alias || "";
       fields.viewOnly.checked = customer?.viewOnly ?? false;
       fields.product.value = term?.product || "";
-      fields.product.required = action !== "edit" || !!term?.product;
+      fields.product.required = true;
       find(".fd-move").hidden = true;
       fields.source.value = customer?.source || "闲鱼";
       const intent = customer?.intent;
-      fields.intent.value = action === "renew" ? "待跟进" : Array.from(fields.intent).some(option => option.value === intent) ? intent : "待跟进";
+      fields.intent.value = Array.from(fields.intent).some(option => option.value === intent) ? intent : "待跟进";
       fields.note.value = customer?.note || "";
       fields.price.value = term ? (term.fen / 100).toFixed(2) : "";
       fields.start.value = action === "renew" ? term.end : term?.start || today();
-      fields.days.value = term ? duration(term) : 30;
+      fields.days.value = term ? daysBetween(term.start, term.end) : 30;
       fields.end.value = advance(fields.start.value, Number(fields.days.value));
-      find(".fd-title").textContent = {add:"新增客户", edit:"编辑客户", renew:"登记续费"}[action];
+      find(".fd-title").textContent = {add:"新增客户与订单", edit:"编辑订单", renew:"登记续费", profile:"编辑客户"}[action];
       const history = find(".fd-history");
+      history.hidden = mode === "plugins";
       history.replaceChildren();
-      for (const item of customer?.terms || []) history.append(el("div", "", `${item.product || "产品待补录"} · ${item.start} → ${item.end} · ${duration(item)} 天 · ${yuan(item.fen)}`));
+      history.append(el("span", "fd-history-title", "历史订单"));
+      if (!customer?.terms?.length) history.append(el("div", "fd-history-empty", "还没有订单记录。"));
+      for (const item of [...(customer?.terms || [])].reverse()) {
+        const line = el("div", "fd-history-row");
+        line.append(el("b", "", item.product || "产品待补录"));
+        line.append(el("span", "", `${item.start} → ${item.end} · ${daysBetween(item.start, item.end)} 天`));
+        line.append(el("strong", "", yuan(item.fen)));
+        history.append(line);
+      }
       notice.textContent = "";
-      (customer ? fields.price : fields.email).focus();
+      (profile ? fields.salutation : customer ? fields.price : fields.email).focus();
     }
     function confirmAction(customer, action) {
       pending = {action, email:customer.email};
@@ -551,75 +600,161 @@ function artifactsPage() {
       confirmation.scrollIntoView({block:"nearest"});
     }
     function render() {
+      if (!book) return;
       const day = today();
       const soon = advance(day, 7);
       const selected = familyFilter.dataset.value;
+      const query = search.value.trim().toLowerCase();
+      const matches = values => values.join(" ").toLowerCase().includes(query);
       const rows = (book.customers || []).filter(customer =>
         (!selected || selected === unassigned && !customer.family || customer.family === selected) &&
-        [customer.email,customer.alias,customer.family,customer.source,customer.intent,customer.note,...customer.terms.map(item => item.product)].join(" ").toLowerCase().includes(search.value.trim().toLowerCase())
-      ).sort((left,right) => latest(left).end.localeCompare(latest(right).end));
+        (mode === "orders" || matches([customer.email,customer.salutation,customer.contact,customer.alias,customer.family,customer.source,customer.intent,customer.note]))
+      ).sort((left,right) => (latest(left)?.end || "").localeCompare(latest(right)?.end || ""));
       const table = find("tbody");
       const totals = find(".fd-totals");
+      const pluginMode = mode === "plugins";
+      filters.hidden = mode !== "orders";
+      customerGroup.closest("label").hidden = mode !== "customers";
+      find(".fd-policy").hidden = !pluginMode;
+      find(".fd-tabs").hidden = pluginMode;
+      for (const tab of find(".fd-tabs").querySelectorAll("button[data-mode]")) tab.setAttribute("aria-pressed", String(tab.dataset.mode === mode));
+      find(".fd-new-family").hidden = mode !== "customers";
+      find(".fd-add").hidden = pluginMode;
+      find(".fd-footnote").hidden = mode !== "orders";
+      find(".fd-name").textContent = pluginMode ? "成员与同步设置" : "客户台账";
       totals.replaceChildren();
       table.replaceChildren();
-      let amount = 0, expiring = 0, activeCount = 0;
-      for (const customer of rows) {
-        const {email,source,intent,terms} = customer;
-        const term = latest(customer);
-        const active = terms.find(item => item.start <= day && day < item.end);
-        activeCount += Number(!!active);
-        amount += terms.reduce((sum,item) => sum + item.fen,0);
-        if (active && active.end <= soon && !terms.some(item => item.start === active.end)) expiring++;
-        const row = el("tr");
-        const cell = (value, detail) => {
-          const item = el("td","",value);
+      const headings = mode === "orders" ? ["客户","家庭","购买产品","开始日期","到期日","金额","状态","操作"] :
+        pluginMode ? ["成员","家庭","授权 / 插件","操作"] : ["客户","家庭","联系方式","来源","续费意向","现有订单","操作"];
+      find("thead tr").replaceChildren(...headings.map(label => el("th","",label)));
+      const orderState = term => term.end <= day ? "已到期" : term.start > day ? "未开始" : term.end <= soon ? "即将到期" : "有效";
+      const name = customer => customer.salutation || customer.alias || customer.email;
+      const groupName = customer => customer.family || "未分组";
+      const productName = term => term.product || "产品待补录";
+      const allOrders = rows.flatMap(customer => customer.terms.map(term => ({customer,term})));
+      const orders = allOrders.filter(({customer,term}) =>
+        (!orderProduct.value || productName(term) === orderProduct.value) &&
+        (!orderStatus.value || orderState(term) === orderStatus.value) &&
+        matches([name(customer),customer.email,customer.contact,customer.family,customer.source,term.product,term.start,term.end])
+      );
+      const orderBy = {
+        newest:(left,right)=>right.term.start.localeCompare(left.term.start),
+        oldest:(left,right)=>left.term.start.localeCompare(right.term.start),
+        expiry:(left,right)=>left.term.end.localeCompare(right.term.end),
+        priceHigh:(left,right)=>right.term.fen-left.term.fen,
+        priceLow:(left,right)=>left.term.fen-right.term.fen,
+        customer:(left,right)=>name(left.customer).localeCompare(name(right.customer),"zh-CN"),
+      };
+      const grouping = mode === "orders" ?
+        {family:({customer})=>groupName(customer), product:({term})=>productName(term),
+          month:({term})=>term.start.slice(0,7), status:({term})=>orderState(term), customer:({customer})=>name(customer) === customer.email ? name(customer) : `${name(customer)} · ${customer.email}`}[orderGroup.value] :
+        mode === "customers" && customerGroup.checked ? ({customer})=>groupName(customer) : null;
+      const entries = mode === "orders" ? orders.sort(orderBy[orderSort.value]) : rows
+        .filter(customer => !pluginMode || customer.family).map(customer=>({customer}));
+      const groups = new Map();
+      for (const entry of entries) {
+        const key = grouping ? grouping(entry) : "";
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(entry);
+      }
+      for (const [label,items] of groups) {
+        if (label) {
+          const row = el("tr","fd-group-row");
+          const title = el("th","",`${label} · ${items.length} ${mode === "orders" ? "笔" : "位"}`);
+          title.colSpan = headings.length;
+          row.append(title);
+          table.append(row);
+        }
+        for (const {customer,term} of items) {
+          const {email, source, intent, terms} = customer;
+          const row = el("tr");
+        const cell = (value, detail, cls = "") => {
+          const item = el("td", cls, value);
           if (detail) item.append(el("small","",detail));
           row.append(item);
           return item;
         };
-        cell(customer.alias || email, customer.alias ? email + " · " + source : source);
-        cell(customer.family || "未分组");
-        cell(term.product || "待补录", `${yuan(term.fen)} · ${terms.length} 笔订单`);
-        cell(term.start, `${duration(term)} 天`);
-        const status = term.end <= day ? "已到期" : term.start > day ? "未开始" : term.end <= soon ? "即将到期" : "有效";
-        cell(term.end,term.start > day && active ? `现有周期至 ${active.end}` : status).classList.toggle("fd-due",status.includes("到期"));
-        cell(intent);
-        const used = book.usage[email];
+        const customerCell = cell("", "", "fd-customer");
+        customerCell.append(el("b", "", name(customer)));
+        if (name(customer) !== email) customerCell.append(el("small", "", email));
+        cell("").append(badge(groupName(customer), customer.family ? "fd-family" : "fd-muted"));
+        if (mode === "orders") {
+          cell(productName(term));
+          cell(term.start, `${daysBetween(term.start, term.end)} 天`);
+          cell(term.end);
+          cell(yuan(term.fen));
+          const status = orderState(term);
+          const statusClass = status === "有效" ? "fd-ok" : status === "未开始" ? "fd-info" : "fd-warn";
+          cell("").append(badge(status, statusClass));
+          cell("").append(button("编辑订单",()=>edit(customer,"edit",term)));
+          table.append(row);
+          continue;
+        }
+        if (!pluginMode) {
+          if (customer.note) customerCell.append(el("small","",customer.note));
+          cell(customer.contact || "—");
+          cell(source);
+          cell(intent);
+          const active = terms.find(item => item.start <= day && day < item.end) || latest(customer);
+          cell(productName(active), `${active.end} 到期 · ${terms.length} 笔订单`);
+          const actions = el("div","fd-action-wrap");
+          actions.append(button("编辑客户",()=>edit(customer,"profile")),button("登记续费",()=>edit(customer,"renew")));
+          cell("").append(actions);
+          table.append(row);
+          continue;
+        }
         const plugin = book.clients?.[email];
-        const state = !customer.family ? "未分组" : customer.viewOnly ? "无需上报" : ({active:"已授权",pending:"待兑换",expired:"已失效"})[book.access[email]] || "未授权";
-        const usageCell = cell(used == null ? "—" : "$" + used.toFixed(2),state);
-        if (book.reported?.[email]) usageCell.append(el("small","",new Date(book.reported[email]).toLocaleString("zh-CN") + (book.incomplete?.[email] ? " · 部分覆盖" : "")));
-        if (book.until[email]) usageCell.append(el("small","", "授权至 " + new Date(book.until[email]).toLocaleDateString("zh-CN")));
+        const access = cell("", "", "fd-access");
+        const accessState = !customer.family ? ["未分组", "fd-muted"] : customer.viewOnly ? ["无需上报", "fd-muted"] :
+          ({active:["已授权", "fd-ok"], pending:["待兑换", "fd-info"], expired:["已失效", "fd-warn"]})[book.access?.[email]] || ["未授权", "fd-muted"];
+        const accessHead = el("div", "fd-cell-head");
+        accessHead.append(badge(accessState[0], accessState[1]));
+        if (customer.viewOnly && !customer.family) accessHead.append(badge("无需上报", "fd-muted"));
+        access.append(accessHead);
         if (plugin?.client) {
-          const app = plugin.client === "agy" ? "AGY" : "Magpie";
-          const details = [app + " " + plugin.version, new Date(plugin.lastSeen).toLocaleString()];
-          if (plugin.state === "offline") details.push(t("Offline"));
-          if (plugin.state === "update-failed") details.push(t("Plugin update will retry"));
-          if (plugin.upgradePending) details.push(t("Update to {tag} pending", {tag: plugin.targetVersion}));
-          usageCell.append(el("small", "", details.join(" · ")));
+          const line = el("div", "fd-plugin-line");
+          line.append(el("span", "fd-plugin-name", clientName(plugin.client)));
+          if (plugin.version) line.append(el("span", "fd-version", "v" + plugin.version));
+          const [label, cls] = pluginState(plugin);
+          line.append(badge(label, cls));
+          access.append(line);
+          const details = [];
+          if (plugin.lastSeen) details.push("最近 " + stamp(plugin.lastSeen));
+          if (plugin.manualTarget && plugin.targetVersion) details.push(`手动升级到 v${plugin.targetVersion}`);
+          else if (plugin.upgradePending && plugin.targetVersion) details.push(`待升级到 v${plugin.targetVersion}`);
+          if (details.length) access.append(el("small", "", details.join(" · ")));
+        } else if (customer.family) {
+          access.append(el("small", "", customer.viewOnly ? "不要求安装插件" : "尚未收到插件状态"));
         }
         const controls = cell("");
-        controls.append(button("编辑",()=>edit(customer,"edit")),button("续费",()=>edit(customer,"renew")));
-        if (customer.family) controls.append(button(customer.viewOnly ? "查看邀请" : "邀请",()=>confirmAction(customer,"invite")));
-        if (book.access[email]) controls.append(button("撤销",()=>confirmAction(customer,"revoke")));
+        const actions = el("div", "fd-action-wrap");
+        actions.append(button("上报权限",()=>edit(customer,"profile")));
+        if (customer.family) actions.append(button(customer.viewOnly ? "查看邀请" : "邀请",()=>confirmAction(customer,"invite")));
+        if (book.access?.[email]) actions.append(button("撤销",()=>confirmAction(customer,"revoke")));
         if (plugin?.manualTarget || plugin?.available) {
-          controls.append(button(plugin.manualTarget ? t("Cancel requested update") : t("Update to {tag}", {tag:plugin.available}), () => send({
+          const target = plugin.manualTarget ? plugin.targetVersion : plugin.available;
+          actions.append(button(plugin.manualTarget ? "取消升级" : `升级到 ${target}`, () => send({
             action: plugin.manualTarget ? "cancel-upgrade" : "upgrade",
             email,
             client: plugin.client,
             version: plugin.manualTarget ? undefined : plugin.available,
-          })));
+          }), "fd-mini"));
         }
+        controls.append(actions);
         table.append(row);
+        }
       }
-      for (const [label,value] of [["客户",rows.length],["有效订阅",activeCount],["7 天内到期",expiring],["累计订单金额",yuan(amount)]]) {
-        const metric = el("div","",label);
-        metric.append(el("strong","",String(value)));
+      const metrics = mode === "orders" ? [["订单",orders.length],["客户",new Set(orders.map(({customer})=>customer.email)).size],
+        ["7 天内到期",orders.filter(({term})=>orderState(term)==="即将到期").length],["订单金额",yuan(orders.reduce((sum,{term})=>sum+term.fen,0))]] :
+        mode === "customers" ? [["客户",rows.length],["已分组",rows.filter(customer=>customer.family).length],["未分组",rows.filter(customer=>!customer.family).length]] : [];
+      for (const [label,value] of metrics) {
+        const metric = el("div","fd-metric");
+        metric.append(el("small","",label),el("strong","",String(value)));
         totals.append(metric);
       }
       const empty = find(".fd-empty");
-      empty.hidden = !!rows.length;
-      empty.textContent = book.customers?.length ? "没有匹配的客户。" : "还没有客户。可先登记客户和订单，再分配家庭。";
+      empty.hidden = !!entries.length;
+      empty.textContent = entries.length || book.customers?.length ? "没有匹配的记录。" : "还没有客户或订单。";
     }
     async function send(request, auth = {}) {
       if (busy) return;
@@ -628,7 +763,7 @@ function artifactsPage() {
       notice.textContent = "正在连接…";
       const email = request.email;
       try {
-        const result = await api("artifacts/family/admin", {request:{revision:book?.revision || 0,...request},...auth});
+        const result = await api("artifacts/family/admin", {request:{revision:book?.revision || 0,ledgerOnly:true,...request},...auth});
         if (!dialog.open) return;
         if (!result || result.failed) throw new Error();
         if (!Array.isArray(result.families)) {
@@ -636,6 +771,10 @@ function artifactsPage() {
           for (const customer of result.customers || []) customer.family = result.name;
         }
         book = result;
+        const selectedProduct = orderProduct.value;
+        const products = [...new Set((book.customers || []).flatMap(customer => customer.terms.map(term => term.product || "产品待补录")))].sort();
+        orderProduct.replaceChildren(new Option("所有产品",""), ...products.map(product => new Option(product,product)));
+        if (products.includes(selectedProduct)) orderProduct.value = selectedProduct;
         connection.hidden = true;
         editor.hidden = confirmation.hidden = ticket.hidden = true;
         familyPicker(familyFilter, [["","所有家庭"],[unassigned,"未分组"], ...book.families.map(name => [name,name])],
@@ -664,19 +803,33 @@ function artifactsPage() {
         find(".fd-body").inert = false;
       }
     }
-    main.querySelector("#familyOffice").onclick = () => {
+    function open(nextMode) {
       if (busy) return;
+      mode = nextMode;
+      find(".fd-name").textContent = mode === "plugins" ? "成员与同步设置" : "客户台账";
       dialog.showModal();
       send({action:"list"});
+    }
+    main.querySelector("#familyOffice").onclick = () => open("orders");
+    main.querySelector("#familyMemberSettings").onclick = () => open("plugins");
+    find(".fd-tabs").onclick = event => {
+      const tab = event.target.closest("button[data-mode]");
+      if (!tab) return;
+      mode = tab.dataset.mode;
+      editor.hidden = true;
+      render();
     };
+    for (const field of [orderSort,orderGroup,orderProduct,orderStatus,customerGroup]) field.onchange = render;
     find(".fd-close").onclick = () => dialog.close();
     dialog.onclose = () => {
       book = pending = null;
       dialog.querySelectorAll("form").forEach(form => form.reset());
       for (const node of [sheet,editor,connection,ticket,confirmation,find(".fd-create")]) node.hidden = true;
-      for (const selector of ["tbody",".fd-history",".fd-totals",".fd-name",".fd-warning","[role=status]"]) find(selector).replaceChildren();
+      for (const selector of ["tbody",".fd-history",".fd-totals",".fd-name",".fd-warning",".fd-release-pickers","[role=status]"]) find(selector).replaceChildren();
       search.value = familyFilter.dataset.value = find(".fd-code").value = "";
       familyFilter.open = editorFamily.open = false;
+      find(".fd-add").disabled = true;
+      search.disabled = true;
     };
     connection.onsubmit = event => {
       event.preventDefault();
@@ -723,12 +876,13 @@ function artifactsPage() {
       if (fields.start.value && fields.days.validity.valid) fields.end.value = advance(fields.start.value,Number(fields.days.value));
     };
     fields.end.onchange = () => {
-      if (fields.start.value && fields.end.value) fields.days.value = duration({start:fields.start.value,end:fields.end.value});
+      if (fields.start.value && fields.end.value) fields.days.value = daysBetween(fields.start.value,fields.end.value);
     };
     editor.onsubmit = event => {
       event.preventDefault();
       send({action:editor.dataset.action,email:fields.email.value.trim(),source:fields.source.value.trim(),intent:fields.intent.value,
         family:editorFamily.dataset.value,alias:fields.alias.value.trim(),viewOnly:fields.viewOnly.checked,
+        salutation:fields.salutation.value.trim(),contact:fields.contact.value.trim(),orderStart:editor.dataset.orderStart,
         note:fields.note.value.trim(),term:{start:fields.start.value,end:fields.end.value,fen:Math.round(Number(fields.price.value)*100),product:fields.product.value.trim()}});
     };
   }
@@ -737,62 +891,110 @@ function artifactsPage() {
     key: "artifacts",
     title: "Artifacts",
     html: `
-  <button class="art-ask" id="familyOffice" type="button" hidden>家庭管理 · 客户台账</button>
+  <div class="family-toolbar" hidden>
+    <button class="art-ask" id="familyOffice" type="button">客户台账</button>
+    <button class="art-ask" id="familyMemberSettings" type="button" hidden>成员与同步设置</button>
+  </div>
   <div id="familyLocked" hidden>家庭组用量和客户台账仅限管理员通过已配置的加密线路访问。请检查本机网络后刷新此页。</div>
   <dialog id="familyDesk">
-    <header><div><small>AGY　/　家庭管理</small><h2 class="fd-name"></h2></div><button class="fd-close">关闭</button></header>
+    <header>
+      <h2 class="fd-name"></h2>
+      <button type="button" class="fd-close">关闭</button>
+    </header>
     <div role="status"></div>
     <div class="fd-body">
-      <form class="fd-connect" autocomplete="off" hidden>
+      <form class="fd-connect fd-connect-card" autocomplete="off" hidden>
+        <strong>连接家庭统计服务</strong>
+        <small>填写服务地址和管理密钥。密钥只保存在本机，用于维护客户台账、同步设置和成员插件升级。</small>
         <label>服务地址<input name="server" type="url" placeholder="https://usage.example.org" required></label>
         <label>管理密钥<input name="key" type="password" required minlength="64" maxlength="64" autocomplete="off"></label>
-        <button class="primary">连接管理服务</button>
+        <button class="primary" type="submit">连接管理服务</button>
       </form>
-      <form class="fd-create" hidden><label>家庭名称<input name="group" required maxlength="24"></label><button class="primary">创建家庭组</button></form>
-      <section class="fd-ticket" hidden><input class="fd-code" readonly aria-label="完整邀请"><button class="fd-copy">复制邀请</button></section>
-      <section class="fd-confirm" hidden><span class="fd-warning"></span><label class="fd-history-opt" hidden><input type="checkbox" class="fd-allow-history">自动补报当前周期内、过去 7 天可核验的记录</label><button class="fd-no">取消</button><button class="fd-yes primary"></button></section>
+      <form class="fd-create" autocomplete="off" hidden>
+        <div class="fd-create-row">
+          <label>家庭名称<input name="group" required maxlength="24" placeholder="例如：晴空家庭"></label>
+          <button class="primary" type="submit">创建家庭组</button>
+        </div>
+      </form>
+      <section class="fd-ticket" hidden>
+        <div class="fd-ticket-head"><strong>邀请码已生成</strong><small>请单独发给对应客户，15 分钟内有效；兑换后会自动开始同步。</small></div>
+        <div class="fd-ticket-row"><input class="fd-code" readonly aria-label="完整邀请"><button type="button" class="fd-copy">复制邀请</button></div>
+      </section>
+      <section class="fd-confirm" hidden>
+        <span class="fd-warning"></span>
+        <label class="fd-history-opt" hidden><input type="checkbox" class="fd-allow-history">自动补报当前周期内、过去 7 天可核验的记录</label>
+        <div class="fd-confirm-actions"><button type="button" class="fd-no">取消</button><button type="button" class="fd-yes primary"></button></div>
+      </section>
       <form class="fd-editor" hidden autocomplete="off">
-        <strong class="fd-title"></strong>
-        <label>AGY 账号邮箱<input type="email" name="email" required maxlength="80"></label>
-        <div class="fd-picker-label">家庭<details class="fd-picker fd-edit-family"><summary aria-label="选择家庭">未分组</summary><div></div></details></div>
-        <p class="fd-move" hidden>调整家庭会使旧邀请和授权失效。保存后可为新家庭重新邀请。</p>
-        <label>组内显示名<input name="alias" maxlength="24" placeholder="留空则显示成员编号"></label>
-        <label>购买产品<input name="product" maxlength="26" required list="fdProducts"></label>
-        <datalist id="fdProducts"><option>AGY 独享</option><option>AGY 家庭组</option><option>仅网页</option><option>自用</option></datalist>
-        <label class="fd-waive"><input type="checkbox" name="viewOnly">无需上报用量</label>
-        <label>客户来源<input name="source" list="fdSources" required maxlength="24"></label>
-        <datalist id="fdSources"><option>闲鱼</option><option>小红书</option><option>微信</option><option>朋友推荐</option></datalist>
-        <label>本期价格（元）<input type="number" name="price" min="0" max="1000000" step="0.01" required></label>
-        <label>开始日期<input name="start" type="date" required></label>
-        <label>周期（天）<input name="days" type="number" min="1" max="36500" required></label>
-        <label>到期日（不含当天）<input name="end" type="date" required></label>
-        <fieldset class="fd-intent">
-          <legend>续费意向</legend>
-          <label><input type="radio" name="intent" value="待跟进" checked>待跟进</label>
-          <label><input type="radio" name="intent" value="愿意续费">愿意续费</label>
-          <label><input type="radio" name="intent" value="考虑中">考虑中</label>
-          <label><input type="radio" name="intent" value="不续费">不续费</label>
-          <label><input type="radio" name="intent" value="自用">自用</label>
-        </fieldset>
-        <label>备注<input name="note" maxlength="300"></label>
+        <div class="fd-editor-head"><strong class="fd-title"></strong></div>
+        <div class="fd-grid">
+          <label>AGY 账号邮箱<input type="email" name="email" required maxlength="80" placeholder="name@example.com"></label>
+          <div class="fd-picker-label fd-profile-field">家庭<details class="fd-picker fd-edit-family"><summary aria-label="选择家庭">未分组</summary><div></div></details></div>
+          <p class="fd-move" hidden>调整家庭会使旧邀请和授权失效。保存后可为新家庭重新邀请。</p>
+          <label class="fd-profile-field fd-private-field">客户称呼<input name="salutation" maxlength="40"></label>
+          <label class="fd-profile-field fd-private-field">联系方式<input name="contact" maxlength="120" placeholder="微信、电话或其他联系方式"></label>
+          <label class="fd-profile-field">组内显示名<input name="alias" maxlength="24" placeholder="留空则显示成员编号"></label>
+          <label class="fd-term-field">购买产品<input name="product" maxlength="26" required list="fdProducts" placeholder="例如：AGY 家庭组"></label>
+          <datalist id="fdProducts"><option>AGY 独享</option><option>AGY 家庭组</option><option>仅网页</option><option>自用</option></datalist>
+          <label class="fd-waive fd-profile-field" hidden><input type="checkbox" name="viewOnly"><span>无需上报用量</span></label>
+          <label class="fd-profile-field fd-private-field">客户来源<input name="source" list="fdSources" required maxlength="24"></label>
+          <datalist id="fdSources"><option>闲鱼</option><option>小红书</option><option>微信</option><option>朋友推荐</option></datalist>
+          <label class="fd-term-field">本期价格（元）<input type="number" name="price" min="0" max="1000000" step="0.01" required></label>
+          <label class="fd-term-field">开始日期<input name="start" type="date" required></label>
+          <label class="fd-term-field">周期（天）<input name="days" type="number" min="1" max="36500" required></label>
+          <label class="fd-term-field">到期日（不含当天）<input name="end" type="date" required></label>
+          <fieldset class="fd-intent fd-profile-field fd-private-field">
+            <legend>续费意向</legend>
+            <label><input type="radio" name="intent" value="待跟进" checked>待跟进</label>
+            <label><input type="radio" name="intent" value="愿意续费">愿意续费</label>
+            <label><input type="radio" name="intent" value="考虑中">考虑中</label>
+            <label><input type="radio" name="intent" value="不续费">不续费</label>
+            <label><input type="radio" name="intent" value="自用">自用</label>
+          </fieldset>
+          <label class="fd-note fd-profile-field fd-private-field">备注<input name="note" maxlength="300"></label>
+        </div>
         <div class="fd-history"></div>
-        <div><button type="button" class="fd-cancel">取消</button> <button class="primary">保存</button></div>
+        <div class="fd-editor-actions"><button type="button" class="fd-cancel">取消</button><button class="primary" type="submit">保存</button></div>
       </form>
       <section class="fd-sheet" hidden>
+        <nav class="fd-tabs" aria-label="台账视图">
+          <button type="button" data-mode="orders" aria-pressed="true">订单视图</button>
+          <button type="button" data-mode="customers" aria-pressed="false">客户视图</button>
+        </nav>
         <div class="fd-totals"></div>
-         <form class="fd-policy">
-            <div class="fd-policy-head"><strong data-t>Family sync and updates</strong><small data-t>Member plugins send usage totals automatically. Chats and project files stay on the member’s device.</small></div>
-           <div class="fd-policy-controls">
-             <label><span data-t>Sync interval (minutes)</span><input class="fd-interval" type="number" min="1" max="60" step="1" required></label>
-             <label><input class="fd-auto-upgrade" type="checkbox"><span data-t>Update member plugins automatically</span></label>
-             <div class="fd-release-pickers"></div>
-             <button type="submit" class="fd-save-policy primary" data-t>Save sync settings</button>
-           </div>
-         </form>
-        <div class="fd-tools"><details class="fd-picker fd-family-filter"><summary aria-label="按家庭筛选">所有家庭</summary><div></div></details><input type="search" placeholder="搜索客户或产品"><button class="fd-refresh">刷新</button><button class="fd-new-family">新建家庭</button><button class="fd-add primary">新增客户</button></div>
-         <div class="fd-scroll"><table><thead><tr><th>账号 / 来源</th><th>家庭</th><th>产品 / 最近一笔</th><th>开始 / 周期</th><th>到期日</th><th>续费意向</th><th>本周 API 等值 / 插件</th><th>操作</th></tr></thead><tbody></tbody></table></div>
-        <p class="fd-empty">没有匹配客户。点击「新增客户」登记 AGY 邮箱。</p>
-        <small>按最近一笔订单展示，金额合计包含历次续费。订阅日期仅供跟进，授权独立管理，离组请撤销。用量为已上报的 API 美元估值。</small>
+        <form class="fd-policy">
+          <div class="fd-policy-head"><strong>自动同步与插件升级</strong><small>成员插件会按这里的间隔自动上报用量汇总，聊天和项目文件不会上传。默认自动升级，也可以为单个成员手动下发升级。</small></div>
+          <div class="fd-policy-controls">
+            <label><span>同步间隔（分钟）</span><input class="fd-interval" type="number" min="1" max="60" step="1" required></label>
+            <label class="fd-switch"><input class="fd-auto-upgrade" type="checkbox"><span>自动升级成员插件<small>打开后，成员端自动安装所选发布版本。</small></span></label>
+            <div class="fd-release-pickers"></div>
+            <button type="submit" class="fd-save-policy primary">保存同步设置</button>
+          </div>
+        </form>
+        <div class="fd-tools">
+          <details class="fd-picker fd-family-filter"><summary aria-label="按家庭筛选">所有家庭</summary><div></div></details>
+          <input type="search" aria-label="搜索台账" placeholder="搜索客户、联系方式或产品">
+          <label class="fd-group-toggle"><input class="fd-customer-group" type="checkbox" checked>按家庭分组</label>
+          <div class="fd-tool-actions">
+            <button type="button" class="fd-refresh">刷新</button>
+            <button type="button" class="fd-new-family">新建家庭</button>
+            <button type="button" class="fd-add primary" disabled>新增客户</button>
+          </div>
+        </div>
+        <div class="fd-order-filters">
+          <label>产品<select class="fd-order-product"><option value="">所有产品</option></select></label>
+          <label>状态<select class="fd-order-status"><option value="">所有状态</option><option>有效</option><option>即将到期</option><option>已到期</option><option>未开始</option></select></label>
+          <label>分组<select class="fd-order-group"><option value="">不分组</option><option value="family">家庭</option><option value="product">产品</option><option value="month">开始月份</option><option value="status">状态</option><option value="customer">客户</option></select></label>
+          <label>排序<select class="fd-order-sort"><option value="newest">开始日期最近</option><option value="oldest">开始日期最早</option><option value="expiry">到期日最近</option><option value="priceHigh">金额从高到低</option><option value="priceLow">金额从低到高</option><option value="customer">客户名称</option></select></label>
+        </div>
+        <div class="fd-scroll">
+          <table>
+            <thead><tr></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <p class="fd-empty">还没有客户。点击「新增客户」登记客户、购买产品和订单。</p>
+        <small class="fd-footnote">订单金额按当前筛选结果合计。</small>
       </section>
     </div>
   </dialog>
@@ -879,11 +1081,20 @@ function artifactsPage() {
       const progress = join.querySelector("#familyProgress");
       const states = {
         sent: t("The server received the weekly snapshot."),
+        syncing: t("Syncing usage…"),
+        waiting: t("Waiting for the first sync."),
         quota: t("Refresh the AGY allowance in Usage, then sync again."),
+        evidence: t("Waiting for verifiable usage records."),
+        identity: t("Check the current AGY account and invitation validity."),
         denied: t("Check the current AGY account and invitation validity."),
+        refresh: t("Could not refresh the AGY allowance. Try again in Usage."),
+        storage: t("Local authorization data is invalid. Join the family again."),
+        "view-only": t("This member does not need to report usage."),
+        offline: t("Network unavailable. Magpie will retry while running."),
+        "update-failed": t("Plugin upgrade failed. Magpie will retry later."),
+        busy: t("Syncing. Please wait."),
         stopped: t("Uploads stopped on this device."),
         configured: t("Permissions saved."),
-        syncing: t("Syncing usage…"),
         unavailable: t("Sync failed. Magpie will retry while running."),
       };
       let status, timer, revision = 0, busy = false, renewing = false;

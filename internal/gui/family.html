@@ -20,7 +20,7 @@
 }
 * { box-sizing:border-box }
 body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif; font-variant-numeric:tabular-nums }
-main { max-width:1040px; margin:auto; padding:24px clamp(14px,3vw,36px) 32px }
+main { max-width:1320px; margin:auto; padding:24px clamp(14px,3vw,36px) 32px }
 h1,h2,p { margin:0 }
 h1 { font-size:22px; letter-spacing:-.5px; overflow-wrap:anywhere }
 h2 { font-size:15px }
@@ -28,7 +28,31 @@ small,.note,footer,code { font-size:12px; color:var(--muted) }
 header,.row,.identity,.legend,.breakdown { display:flex; align-items:center; flex-wrap:wrap; gap:8px }
 header,.row { justify-content:space-between }
 .badge { color:var(--accent); font-weight:600; font-size:12px; background:var(--tint); padding:3px 9px; border-radius:7px }
+.coverage { color:var(--accent); font-weight:600; font-size:11px; background:var(--tint); padding:2px 8px; border-radius:999px }
+.coverage.partial,.coverage.stale { color:var(--warn); background:#a5591020 }
+.coverage.waiting,.coverage.exempt { color:var(--muted); background:var(--rule) }
 select { max-width:100%; padding:6px 10px; color:var(--ink); background:var(--card); border:1px solid var(--rule); border-radius:8px; font:inherit }
+button,input { padding:6px 10px; color:var(--ink); background:var(--card); border:1px solid var(--rule); border-radius:8px; font:inherit }
+button { cursor:pointer }
+button:disabled { cursor:default; opacity:.5 }
+.summary-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr)); gap:10px; margin-top:14px }
+.summary-grid section { margin:0; padding:15px 18px; min-width:0 }
+.summary-grid h2 { overflow-wrap:anywhere }
+.summary-grid .pool { border-top:1px solid var(--rule); margin-top:10px; padding-top:10px }
+.summary-grid .pool > div + div { margin-top:4px }
+.filters { display:flex; flex-wrap:wrap; align-items:end; gap:10px; margin:14px 0 }
+.filters label { color:var(--muted); display:grid; gap:4px; font-size:12px }
+.filters input { width:min(210px,68vw) }
+.table-wrap { overflow-x:auto }
+table { width:100%; border-collapse:collapse; text-align:left; font-size:13px }
+th,td { padding:9px 10px; border-bottom:1px solid var(--rule); white-space:nowrap }
+th { font-size:12px; color:var(--muted); font-weight:600 }
+td.num,th.num { text-align:right }
+td.identity-cell { white-space:normal; min-width:140px; overflow-wrap:anywhere }
+td details { white-space:normal; min-width:116px }
+td details summary { cursor:pointer }
+.pagination { margin-top:12px }
+.pagination div { display:flex; gap:6px }
 section { margin-top:14px; border-radius:16px; padding:20px 24px; background:var(--card); border:1px solid var(--rule) }
 .metrics { display:grid; grid-template-columns:1fr 1fr 1.1fr; gap:18px; margin:20px 0 6px }
 .metrics strong { display:block; font-size:clamp(23px,3vw,32px); line-height:1.35; letter-spacing:-.03em; overflow-wrap:anywhere }
@@ -50,10 +74,19 @@ section { margin-top:14px; border-radius:16px; padding:20px 24px; background:var
 .breakdown b { margin-left:5px; font-size:12px; font-weight:500 }
 .ratio { font-size:12px; color:var(--muted) }
 .warning { color:var(--warn); font-size:12px; margin-top:8px }
+.warning.coverage-ok { color:var(--muted) }
 .past { border-top:1px solid var(--rule); padding-top:10px; margin-top:10px; font-size:13px }
 .past .warning { margin:0 }
 .state { text-align:center; padding:48px 12px }
 .state p { margin-top:8px }
+.view-tabs { display:flex; flex-wrap:wrap; gap:6px; margin:14px 0 0 }
+.view-tabs button { border-radius:999px; padding:7px 13px }
+.view-tabs button.active { color:var(--accent); background:var(--tint); border-color:var(--accent) }
+.bar-list { display:grid; gap:10px; margin-top:12px }
+.bar-row { display:grid; grid-template-columns:minmax(120px,1fr) minmax(160px,3fr) auto; gap:10px; align-items:center }
+.bar-row .bar { height:10px; background:var(--rule); border-radius:999px; overflow:hidden }
+.bar-row .bar i { display:block; height:100%; background:var(--accent); border-radius:999px }
+.model-note { margin-top:10px; color:var(--muted); font-size:12px }
 footer { margin-top:12px; text-align:center }
 @media (max-width:640px) {
   main { padding:16px 12px }
@@ -72,7 +105,7 @@ footer { margin-top:12px; text-align:center }
 </style>
 <main></main>
 <script>
-const report = __REPORT__;
+const payload = __REPORT__;
 const root = document.querySelector("main");
 const fields = [["input","输入"],["output","输出"],["cache","缓存"]];
 const reasons = {
@@ -80,12 +113,23 @@ const reasons = {
   conflict:"成员的共享额度读数冲突，等待一致的读数",
   cutoff:"成员用量无法对齐到同一读数时刻",
   unpriced:"部分调用缺少 API 价格",
-  coverage:"金额仅含已核验的调用。未上报的设备、缺少归属证据的历史和免报成员可能影响覆盖范围。",
+  coverage:"部分成员的本周记录缺少完整证据，具体原因见下方成员明细。",
   recovered:"本周已用比例曾回落，无法确认恢复的额度",
   low:"已用比例不足 5% 或尚无已计价用量",
   boundary:"重置时间待确认，暂不合并前后用量",
   expired:"上期已结束，等待新的周额度读数"
 };
+const issueLabels = {
+  waiting:"等待首次上报",
+  stale:"读数已过期",
+  overlap:"原生与网关可能重叠",
+  retained:"保留较高快照",
+  "coverage-start":"授权起点之前的历史未覆盖",
+  unpriced:"缺少价格",
+  coverage:"覆盖证据不完整",
+  exempt:"无需上报"
+};
+const issueText = issue => issueLabels[issue] || "";
 function add(parent,tag,text="",style="") {
   const node = document.createElement(tag);
   node.textContent = text;
@@ -107,7 +151,7 @@ const partial = amount => [
   amount.overlap ? "原生与网关可能重叠，暂按较多一侧计入" : "",
   amount.retained ? "本周期累计曾减少，保留较高快照" : ""
 ].filter(Boolean).join(" · ");
-const known = amount => !usd(amount) && partial(amount) ? "—" : money(usd(amount));
+const known = amount => usd(amount) > 0 ? money(usd(amount)) : "—";
 const poolLabel = name => /^[a-f0-9]{16}$/i.test(name) ? "额度池 " + name.slice(0,8) : name;
 function overview(pool) {
   const box = add(root,"section");
@@ -129,10 +173,57 @@ function overview(pool) {
   const share = metric("share","家庭已用",percent);
   if (pool.used != null) add(add(share,"div","","gauge"),"i").style.width = pool.used + "%";
   if (pool.read) add(share,"small","额度读数 " + date(pool.read));
-  if (pool.reason) add(box,"p",`${reasons[pool.reason] || "缺少有效读数"}，暂无法估值。`,"warning");
+  if (pool.reason === "coverage") {
+    const labels = [...new Set((pool.issues || []).map(issueText).filter(Boolean))];
+    add(box,"p",labels.length ? "覆盖情况：" + labels.join("；") : reasons.coverage,"warning");
+  } else if (pool.reason) add(box,"p",`${reasons[pool.reason] || "缺少有效读数"}，暂无法估值。`,"warning");
 }
-function contributions(pool) {
-  const box = add(root,"section");
+const admin = Array.isArray(payload.reports);
+const reports = admin ? payload.reports : [payload];
+const coverageLabels = {complete:"已覆盖",partial:"部分覆盖",waiting:"待上报",stale:"读数已过期",exempt:"无需上报"};
+const pageSize = 25;
+let group = "", poolKey = admin ? "" : payload.pools?.[0]?.name || "", timeRange = "current", search = "", coverage = "", sort = "cost", page = 0, view = "overview";
+function picker(parent, title, choices, value, apply) {
+  const label = add(parent,"label",title);
+  const select = add(label,"select");
+  for (const [key,text] of choices) add(select,"option",text).value = key;
+  select.value = value;
+  select.onchange = () => apply(select.value);
+  return select;
+}
+function summaries(target, selected) {
+  target.replaceChildren();
+  for (const report of selected) {
+    const item = add(target,"section");
+    add(item,"h2",report.group);
+    const pools = report.pools.filter(pool=>!poolKey || pool.name === poolKey);
+    if (!pools.length) add(item,"p",report.setup === "members" ? "等待添加成员" : "等待成员首次上报","note");
+    for (const pool of pools) {
+      const block = add(item,"div","","pool");
+      const head = add(block,"div","","row");
+      add(head,"b",poolLabel(pool.name));
+      add(head,"span",coverageLabels[pool.coverage] || (pool.reason ? "待读数" : "已覆盖"),"coverage "+(pool.coverage || ""));
+      const amounts = add(block,"div","","row");
+      add(amounts,"span","本期 "+known(pool.total));
+      add(amounts,"span","整周 "+(pool.estimate ? "≈ "+money(pool.estimate) : "—"));
+      const fraction = pool.used == null ? "—" : +pool.used.toFixed(2)+"%";
+      add(block,"small","家庭已用 "+fraction+(pool.reset ? " · "+date(pool.reset)+" 重置" : ""));
+      if (pool.used != null) add(add(block,"div","","gauge"),"i").style.width = pool.used+"%";
+      if (pool.reason) add(block,"p",reasons[pool.reason] || "缺少有效读数","note");
+    }
+  }
+}
+function detailRows(selected) {
+  return selected.flatMap(report=>report.pools.filter(pool=>!poolKey || pool.name===poolKey).flatMap(pool=>{
+    const current = pool.members.map(member=>({group:report.group,pool:pool.name,start:pool.start,end:pool.reset,
+      name:member.name,at:member.at,amount:member,status:member.coverage,reasons:member.reasons}));
+    const past = (pool.history || []).map(period=>({group:report.group,pool:pool.name,start:period.start,end:period.end,
+      name:"家庭合计",at:0,amount:period,status:partial(period) ? "partial" : "complete"}));
+    return timeRange==="current" ? current : timeRange==="past" ? past : [...current,...past];
+  }));
+}
+function contributions(target,pool) {
+  const box = add(target,"section");
   const title = add(box,"div","","row");
   add(title,"h2","成员贡献");
   const legend = add(title,"div","","legend");
@@ -144,8 +235,10 @@ function contributions(pool) {
     const row = add(person,"div","","row");
     const id = add(row,"div","","identity");
     add(id,"b",member.name);
-    for (const code of member.codes || []) add(id,"code","指纹 " + code.slice(0,8)).title = code;
-    add(row,"strong",member.at ? known(member) : "待上报");
+    const coverageLabel = coverageLabels[member.coverage];
+    if (coverageLabel) add(id,"span",coverageLabel,"coverage "+member.coverage);
+    if (!admin) for (const code of member.codes || []) add(id,"code","指纹 " + code.slice(0,8)).title = code;
+    add(row,"strong",member.at ? known(member) : "—");
     if (!member.at) continue;
     const track = add(person,"div","","track");
     const bottom = add(person,"div","","row");
@@ -153,62 +246,229 @@ function contributions(pool) {
     for (const [key,label] of fields) {
       const part = add(track,"i");
       part.style.width = (max ? member[key]/max*100 : 0) + "%";
-      const group = add(breakdown,"span");
-      const tag = add(group,"small",label);
-      add(group,"b",known(member)==="—" ? "—" : money(member[key]));
+      const amount = add(breakdown,"span");
+      const tag = add(amount,"small",label);
+      add(amount,"b",known(member)==="—" ? "—" : money(member[key]));
       for (const node of [part,tag]) node.style.setProperty("--color",`var(--${key})`);
     }
     add(bottom,"span","相对用量 " + (max && known(member)!=="—" ? (usd(member)/max).toFixed(2) : "—"),"ratio");
-    if (partial(member)) add(person,"p",partial(member),"warning");
+    const warning = [partial(member),...(member.reasons || []).filter(issue=>issue==="stale" || issue==="coverage-start").map(issueText)].filter(Boolean).join(" · ");
+    add(person,"p",warning || "覆盖完整",warning ? "warning" : "warning coverage-ok");
   }
-}
-function draw(index) {
-  root.replaceChildren();
-  const head = add(root,"header");
-  const name = add(head,"div","","identity");
-  add(name,"h1",report.group || "AGY 家庭组用量");
-  if (report.setup === "group") {
-    state("还没有创建家庭组","点击上方「家庭管理 · 客户台账」创建家庭组，再按 AGY 邮箱添加客户并发送邀请。");
-    return;
-  }
-  if (report.setup === "members") {
-    state("家庭组已创建，等待添加成员","点击上方「家庭管理 · 客户台账」新增客户。成员加入并首次同步后，这里会显示本周用量。");
-    return;
-  }
-  if (!report.pools.length) {
-    state("等待成员首次上报","需要本机 AGY 的周额度和重置时间。请在「用量」刷新后稍候。");
-    return;
-  }
-  const pool = report.pools[index];
-  if (report.pools.length>1) {
-    const select = add(name,"select");
-    select.setAttribute("aria-label","额度池");
-    for (const entry of report.pools) add(select,"option",poolLabel(entry.name));
-    select.selectedIndex=index;
-    select.onchange=()=>draw(select.selectedIndex);
-  } else add(name,"span",poolLabel(pool.name),"badge");
-  const latest = Math.max(0,...pool.members.map(member=>member.at));
-  if (latest) add(head,"small","最近上报 " + date(latest));
-  if (pool.start) {
-    overview(pool);
-    contributions(pool);
-  } else state("当前周期不完整",reasons[pool.reason]);
   if (pool.history.length) {
-    const past = add(root,"section");
+    const past=add(target,"section");
     add(past,"h2","最近周期");
     for (const closed of pool.history) {
-      const line = add(past,"div","","row past");
+      const line=add(past,"div","","row past");
       add(line,"span",`${date(closed.start)} – ${date(closed.end)}`);
-      const result = add(line,"div","","identity");
-      if (closed.end-closed.start < 7*86400000) add(result,"small","提前重置");
-      if (partial(closed)) add(result,"span",partial(closed),"warning");
-      add(result,"b",known(closed));
+      const amount=add(line,"div","","identity");
+      if (closed.end-closed.start<7*86400000) add(amount,"small","提前重置");
+      if (partial(closed)) add(amount,"span",partial(closed),"warning");
+      add(amount,"b",known(closed));
     }
   }
-  add(root,"footer","北京时间 · 仅统计可核验的 AGY 用量 · 估值按共享读数时的全组金额计算");
 }
-if (report.error==="denied") state("没有家庭组查看权限","请检查本机的查看凭据和家庭组授权。");
-else if (report.error) state("家庭组报表暂不可用","请检查服务连接后刷新。");
-else draw(0);
+function currentPools(selected) {
+  return selected.flatMap(report => report.pools
+    .filter(pool => !poolKey || pool.name === poolKey)
+    .map(pool => ({ report, pool })));
+}
+function addAmount(target, source) {
+  target.input += source.input || 0;
+  target.output += source.output || 0;
+  target.cache += source.cache || 0;
+  target.unpriced += source.unpriced || 0;
+  target.incomplete = target.incomplete || !!source.incomplete;
+  target.overlap = target.overlap || !!source.overlap;
+}
+function newAmount() {
+  return { input:0, output:0, cache:0, unpriced:0, incomplete:false, overlap:false };
+}
+function amountTotal(value) {
+  return (value.input || 0) + (value.output || 0) + (value.cache || 0);
+}
+function memberView(target, selected) {
+  const rows = new Map();
+  for (const {report, pool} of currentPools(selected)) for (const member of pool.members) {
+    const key = report.group + "\u0000" + member.name;
+    const row = rows.get(key) || {group:report.group, name:member.name, amount:newAmount(), coverage:member.coverage, reasons:member.reasons || []};
+    addAmount(row.amount, member);
+    if (member.coverage === "partial" || member.coverage === "stale") row.coverage = member.coverage;
+    row.reasons = [...new Set([...row.reasons, ...(member.reasons || [])])];
+    rows.set(key, row);
+  }
+  const box = add(target,"section");
+  add(box,"h2","成员视图");
+  add(box,"p","按家庭组和成员汇总当前周期用量。","model-note");
+  const table = add(add(box,"div","","table-wrap"),"table");
+  const head = add(add(table,"thead"),"tr");
+  if (admin) add(head,"th","家庭组");
+  for (const label of ["成员","输入","输出","缓存","合计","覆盖状态"]) add(head,"th",label,label==="成员" ? "" : "num");
+  const body = add(table,"tbody");
+  for (const row of [...rows.values()].sort((a,b)=>amountTotal(b.amount)-amountTotal(a.amount))) {
+    if (search && ![row.group,row.name].join(" ").toLowerCase().includes(search.toLowerCase())) continue;
+    const tr = add(body,"tr");
+    if (admin) add(tr,"td",row.group,"identity-cell");
+    add(tr,"td",row.name,"identity-cell");
+    for (const key of ["input","output","cache"]) add(tr,"td",money(row.amount[key]),"num");
+    add(tr,"td",money(amountTotal(row.amount)),"num");
+    const status = add(tr,"td");
+    add(status,"span",coverageLabels[row.coverage] || "旧记录","coverage "+(row.coverage || ""));
+  }
+  if (!body.children.length) add(body,"tr").append(add(document.createElement("td"),"span","没有匹配的成员记录"));
+}
+function modelsView(target, selected) {
+  const rows = new Map();
+  let missing = 0;
+  for (const {report, pool} of currentPools(selected)) for (const member of pool.members) {
+    const models = member.models || [];
+    if (!models.length && member.at) missing++;
+    for (const model of models) {
+      const key = report.group + "\u0000" + member.name + "\u0000" + model.model;
+      const row = rows.get(key) || {group:report.group, member:member.name, model:model.model, amount:newAmount()};
+      addAmount(row.amount, model);
+      rows.set(key, row);
+    }
+  }
+  const box = add(target,"section");
+  add(box,"h2","模型视图");
+  add(box,"p","按实际模型归类当前周期的计价用量，金额来自成员自动上报的本地用量记录。","model-note");
+  if (missing) add(box,"p",`${missing} 条成员记录来自旧版本，未携带模型分类。升级后重新同步即可补齐。`,"model-note");
+  const totals = new Map();
+  for (const row of rows.values()) totals.set(row.model,(totals.get(row.model)||0)+amountTotal(row.amount));
+  const chart = add(box,"div","","bar-list");
+  const max = Math.max(0,...totals.values());
+  for (const [model,total] of [...totals.entries()].sort((a,b)=>b[1]-a[1]).slice(0,8)) {
+    const line = add(chart,"div","","bar-row");
+    add(line,"span",model,"identity-cell");
+    const bar = add(line,"div","","bar");
+    add(bar,"i").style.width = (max ? total/max*100 : 0) + "%";
+    add(line,"b",money(total));
+  }
+  const table = add(add(box,"div","","table-wrap"),"table");
+  const head = add(add(table,"thead"),"tr");
+  if (admin) add(head,"th","家庭组");
+  for (const label of ["成员","模型","输入","输出","缓存","合计"]) add(head,"th",label,["输入","输出","缓存","合计"].includes(label) ? "num" : "");
+  const body = add(table,"tbody");
+  for (const row of [...rows.values()].sort((a,b)=>amountTotal(b.amount)-amountTotal(a.amount))) {
+    if (search && ![row.group,row.member,row.model].join(" ").toLowerCase().includes(search.toLowerCase())) continue;
+    const tr = add(body,"tr");
+    if (admin) add(tr,"td",row.group,"identity-cell");
+    add(tr,"td",row.member,"identity-cell");
+    add(tr,"td",row.model,"identity-cell");
+    for (const key of ["input","output","cache"]) add(tr,"td",money(row.amount[key]),"num");
+    add(tr,"td",money(amountTotal(row.amount)),"num");
+  }
+  if (!body.children.length) add(body,"tr").append(add(document.createElement("td"),"span","没有模型分类记录"));
+}
+function draw() {
+  root.replaceChildren();
+  const head = add(root,"header");
+  add(head,"h1",admin ? "家庭组用量" : payload.group || "家庭组用量");
+  if (!reports.length || payload.setup === "group") {
+    state("还没有家庭组","打开「客户台账 → 客户视图」创建家庭组。");
+    return;
+  }
+  const top = add(root,"div","","filters");
+  const selected = reports.filter(report=>!group || report.group===group);
+  if (admin) picker(top,"家庭组",[["","所有家庭"],...reports.map(report=>[report.group,report.group])],group,value=>{
+    group=value; poolKey=""; page=0; draw(); root.querySelector("select").focus();
+  });
+  const pools = [...new Set(selected.flatMap(report=>report.pools.map(pool=>pool.name)))];
+  if (pools.length>1) picker(top,"额度池",[...(admin?[["","所有额度池"]]:[]),...pools.map(name=>[name,poolLabel(name)])],poolKey,value=>{
+    poolKey=value; page=0; draw(); root.querySelectorAll("select")[admin?1:0].focus();
+  });
+  const tabs = add(root,"div","","view-tabs");
+  for (const [key,label] of [["overview","总览"],["members","成员"],["models","模型"],["details","明细"]]) {
+    const button = add(tabs,"button",label);
+    button.className = key === view ? "active" : "";
+    button.onclick = () => { view = key; page = 0; draw(); };
+  }
+  if (view === "overview") {
+    if (selected.length===1 && (poolKey || selected[0].pools.length===1) && selected[0].pools.find(pool=>!poolKey || pool.name===poolKey)?.start) {
+      const pool = selected[0].pools.find(pool=>!poolKey || pool.name===poolKey);
+      overview(pool);
+    } else summaries(add(root,"div","","summary-grid"),selected);
+    if (!admin && poolKey) {
+      const selectedPool=selected[0]?.pools.find(pool=>pool.name===poolKey);
+      if (selectedPool?.start) contributions(root,selectedPool);
+    }
+    add(root,"footer","北京时间 · 金额为 API 美元等价值 · 历史周期按家庭汇总");
+    return;
+  }
+  if (view === "members") {
+    memberView(root, selected);
+    add(root,"footer","北京时间 · 当前周期 · 成员视图不包含订单信息");
+    return;
+  }
+  if (view === "models") {
+    modelsView(root, selected);
+    add(root,"footer","北京时间 · 当前周期 · 模型分类来自本地自动采集的用量字段");
+    return;
+  }
+  const section = add(root,"section");
+  add(section,"h2","用量明细");
+  const filters = add(section,"div","","filters");
+  const searchLabel = add(filters,"label",admin ? "成员或家庭" : "成员");
+  const query = add(searchLabel,"input");
+  query.type="search";
+  query.value=search;
+  query.oninput=()=>{search=query.value; page=0; render();};
+  picker(filters,"周期",[["current","本期"],["past","历史周期"],["all","全部周期"]],timeRange,value=>{timeRange=value; page=0; render();});
+  picker(filters,"覆盖状态",[["","全部状态"],...Object.entries(coverageLabels)],coverage,value=>{coverage=value; page=0; render();});
+  picker(filters,"排序",[["cost","用量从高到低"],["recent","最近上报"],["period","最近周期"],["name","成员名称"]],sort,value=>{sort=value; page=0; render();});
+  const table = add(add(section,"div","","table-wrap"),"table");
+  const heading = add(add(table,"thead"),"tr");
+  if (admin) add(heading,"th","家庭");
+  for (const label of ["成员","额度池","周期","最近上报"]) add(heading,"th",label);
+  for (const label of ["输入","输出","缓存","合计"]) add(heading,"th",label,"num");
+  add(heading,"th","覆盖状态");
+  const body = add(table,"tbody");
+  const nav = add(section,"div","","row pagination");
+  function render() {
+    const order = {cost:(a,b)=>usd(b.amount)-usd(a.amount),recent:(a,b)=>b.at-a.at,period:(a,b)=>b.end-a.end,
+      name:(a,b)=>a.name.localeCompare(b.name,"zh-CN")}[sort];
+    const rows = detailRows(selected).filter(row=>(!coverage || row.status===coverage) &&
+      [row.name,row.group,poolLabel(row.pool)].join(" ").toLowerCase().includes(search.trim().toLowerCase())).sort(order);
+    body.replaceChildren();
+    nav.replaceChildren();
+    for (const item of rows.slice(page*pageSize,(page+1)*pageSize)) {
+      const row = add(body,"tr");
+      if (admin) add(row,"td",item.group,"identity-cell");
+      add(row,"td",item.name,"identity-cell");
+      add(row,"td",poolLabel(item.pool));
+      add(row,"td",item.start && item.end ? `${date(item.start)} 至 ${date(item.end)}` : "—");
+      add(row,"td",item.at ? date(item.at) : "—");
+      const reported = item.at || item.name==="家庭合计";
+      for (const [key] of fields) add(row,"td",reported ? money(item.amount[key]) : "—","num");
+      add(row,"td",reported ? money(usd(item.amount)) : "—","num");
+      const status = add(row,"td");
+      const notes = [...new Set([...(item.reasons || []).map(issueText),partial(item.amount)].filter(Boolean))];
+      if (notes.length) {
+        const detail = add(status,"details");
+        add(detail,"summary",coverageLabels[item.status] || "查看详情","coverage "+(item.status || ""));
+        for (const note of notes) add(detail,"div",note,"note");
+      } else add(status,"span",coverageLabels[item.status] || "—","coverage "+(item.status || ""));
+    }
+    add(nav,"small",rows.length ? `第 ${page*pageSize+1}–${Math.min((page+1)*pageSize,rows.length)} 条，共 ${rows.length} 条` : "没有匹配的用量记录");
+    if (rows.length>pageSize) {
+      const buttons=add(nav,"div");
+      for (const [label,delta,disabled] of [["上一页",-1,page===0],["下一页",1,(page+1)*pageSize>=rows.length]]) {
+        const button=add(buttons,"button",label);
+        button.disabled=disabled;
+        button.onclick=()=>{page+=delta; render();};
+      }
+    }
+  }
+  render();
+  if (!admin && poolKey) {
+    const selectedPool=selected[0]?.pools.find(pool=>pool.name===poolKey);
+    if (selectedPool?.start) contributions(root,selectedPool);
+  }
+  add(root,"footer","北京时间 · 金额为 API 美元等值 · 历史周期按家庭汇总");
+}
+if (payload.error==="denied") state("没有家庭组查看权限","请检查本机的查看凭据和家庭组授权。");
+else if (payload.error) state("家庭组报表暂不可用","请检查服务连接后刷新。");
+else draw();
 </script>
 </html>

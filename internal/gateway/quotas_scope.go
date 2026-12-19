@@ -146,11 +146,15 @@ func (s *quotaScope) cards(cs []provider.SubscriptionQuota) []provider.Subscript
 // shows the key's own limit, not that nothing was read here, which a
 // refresh wouldn't change.
 func writeCards(w http.ResponseWriter, r *http.Request, s *quotaScope) {
-	// without the accounts left off here, which routing here never picks
-	// (#8353)
-	all := provider.PeerCards(time.Now())
-	cs := s.cards(all)
-	if len(cs) == 0 && len(all) > 0 {
+	// Routing never picks the accounts left off here (#8353). Display reads
+	// ?all=1 and gets those accounts marked LeftOff too, so a remote page can
+	// show the same list without routing through them.
+	cards := provider.PeerCards(time.Now())
+	if r.URL.Query().Get("all") == "1" {
+		cards = provider.DisplayCards(time.Now())
+	}
+	cs := s.cards(cards)
+	if len(cs) == 0 && len(cards) > 0 {
 		refuseHeld(w, r, heldRefused)
 		return
 	}

@@ -276,8 +276,8 @@ func (dirs paths) collect(member membership, login string, pools []reading, call
 	var verified bool
 	for _, pool := range pools {
 		line := window{Pool: poolID(pool.Pool), Read: pool.Read, Reset: pool.Reset, Used: pool.Used, Codes: []string{member.Permit.Code}, Recovered: pool.Recovered}
-		line.Incomplete = true
 		start := pool.Reset - week
+		line.Incomplete = start < member.Permit.usageFrom()
 		current := start
 		var cached []amount
 		for _, prior := range book.Pools[line.Pool] {
@@ -287,7 +287,7 @@ func (dirs paths) collect(member membership, login string, pools []reading, call
 			if prior.End > current || prior.Start < member.Permit.usageFrom() || prior.Start >= prior.End || prior.End-prior.Start > week {
 				continue
 			}
-			line.Previous = append(line.Previous, closed{Start: prior.Start, End: prior.End, amount: amount{Incomplete: true}})
+			line.Previous = append(line.Previous, closed{Start: prior.Start, End: prior.End, amount: amount{}})
 			cached = append(cached, prior.amount)
 			current = prior.Start
 		}
@@ -320,7 +320,7 @@ func (dirs paths) collect(member membership, login string, pools []reading, call
 		for index := range line.Previous {
 			prior := &line.Previous[index]
 			prior.amount = observedAmount(prior.amount, cached[index])
-			prior.Incomplete = true
+			prior.Incomplete = prior.Start < member.Permit.usageFrom() || prior.Overlap
 			verified = verified || prior.total() > 0 || prior.Unpriced > 0
 		}
 		if line.Last != 0 || slices.ContainsFunc(line.Previous, func(prior closed) bool { return prior.total() > 0 || prior.Unpriced > 0 }) {

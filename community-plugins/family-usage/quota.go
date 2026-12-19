@@ -348,14 +348,14 @@ func (dirs paths) collect(ctx context.Context, member membership, login string, 
 	var verified bool
 	for _, pool := range pools {
 		line := window{Pool: poolID(pool.Pool), Read: pool.Read, Reset: pool.Reset, Used: pool.Used, Codes: []string{member.Permit.Code}, Recovered: pool.Recovered}
-		line.Incomplete = true
 		start := pool.Reset - week
+		line.Incomplete = start < since.UnixMilli()
 		end := start
 		for _, prior := range pool.Past {
 			if prior < since.UnixMilli() {
 				break
 			}
-			line.Previous = append(line.Previous, closed{prior, end, amount{Incomplete: true}})
+			line.Previous = append(line.Previous, closed{prior, end, amount{}})
 			end = prior
 		}
 		for _, row := range calls {

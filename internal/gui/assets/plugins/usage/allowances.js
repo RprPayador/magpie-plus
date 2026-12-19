@@ -3,6 +3,12 @@
 const allowanceDay = 864e5;
 const allowancePositive = (n) => Number.isFinite(n) && n > 0;
 const allowanceNumber = (n, digits = 2) => new Intl.NumberFormat(intlLang(), { maximumFractionDigits: digits }).format(n);
+function allowanceMedian(values) {
+  const sorted = values.filter((n) => allowancePositive(n)).sort((a, b) => a - b);
+  if (!sorted.length) return 0;
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
 const allowanceUnitOf = (s) => {
   const unit = String(s || "").trim().toLowerCase();
   if (/^(credits?|积分|積分|点数|點數)$/.test(unit)) return "credits";
@@ -173,9 +179,63 @@ function allowanceSubscription(q, now) {
     // Value the weekly capacity if available. A short-window estimate
     // measures a different amount of work and cannot price the whole week.
     const capacity = (week || rows.find((r) => r.cost != null))?.cost ?? null;
-    groups.push({ scope, rows, week, burst, spendable: dry ? 0 : capacity });
+    groups.push({ scope, rows, week, burst, dry, remaining: capacity, spendable: dry ? 0 : capacity });
   }
   return groups;
+}
+
+function allowancePlanKey(q, group) {
+  return JSON.stringify([q.provider, q.from || "", String(q.plan || "").trim().toLowerCase(), group.scope]);
+}
+
+function allowanceEstimateMissingWeeks(entries) {
+  const buckets = new Map();
+  for (const { q, group } of entries) {
+    const week = group.week;
+    if (!week) continue;
+    const key = allowancePlanKey(q, group);
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = { full: [], ratios: [] };
+      buckets.set(key, bucket);
+    }
+    if (allowancePositive(week.fullCost)) {
+      bucket.full.push(week.fullCost);
+      if (allowancePositive(group.burst?.fullCost)) bucket.ratios.push(group.burst.fullCost / week.fullCost);
+    }
+  }
+  for (const { q, group } of entries) {
+    const week = group.week;
+    if (!week || week.cost != null) continue;
+    const bucket = buckets.get(allowancePlanKey(q, group));
+    if (!bucket) continue;
+    let full = 0, why = "";
+    const ratio = allowanceMedian(bucket.ratios);
+    if (allowancePositive(group.burst?.fullCost) && ratio > 0) {
+      full = group.burst.fullCost / ratio;
+      why = "burst";
+    }
+    if (!(full > 0)) {
+      full = allowanceMedian(bucket.full);
+      why = full > 0 ? "plan" : "";
+    }
+    if (!(full > 0)) continue;
+    week.fullCost = full;
+    week.cost = full * week.left;
+    week.estimatedFull = full;
+    week.estimateWhy = why;
+    group.remaining = week.cost;
+    if (!group.dry) group.spendable = week.cost;
+  }
+}
+
+function allowanceValueSubscriptions(subs, now) {
+  const entries = [];
+  for (const q of subs) {
+    for (const group of allowanceSubscription(q, now) || []) entries.push({ q, group });
+  }
+  allowanceEstimateMissingWeeks(entries);
+  return entries;
 }
 
 const allowanceUnitPref = () => {
@@ -272,8 +332,13 @@ function allowanceSubscriptionBar(group) {
   const track = el("div", "allowance-track allowance-segmented");
   const { week, burst } = group;
   if (week && burst) {
-    const spendable = allowanceSubscriptionSpendable(week, burst);
-    const reserve = Math.max(0, week.left - spendable);
+    const weekShare = week.fullCost > 0
+      ? Math.max(0, Math.min(1, (week.cost ?? week.fullCost * week.left) / week.fullCost))
+      : week.left;
+    const spendable = week.fullCost > 0 && burst.cost != null
+      ? Math.max(0, Math.min(weekShare, burst.cost / week.fullCost))
+      : allowanceSubscriptionSpendable(week, burst);
+    const reserve = Math.max(0, weekShare - spendable);
     const bPart = el("i", "allowance-tone-0 allowance-track-short");
     bPart.dataset.part = "burst";
     bPart.style.width = `${Math.max(0, Math.min(100, spendable * 100))}%`;
@@ -288,9 +353,10 @@ function allowanceSubscriptionBar(group) {
   } else {
     const primary = week || group.rows[0];
     const tone = week ? 1 : burst ? 0 : 2;
+    const share = primary ? (primary.share ?? primary.left) : 0;
     const part = el("i", "allowance-tone-" + tone);
-    part.style.width = `${Math.max(0, Math.min(100, (primary?.left || 0) * 100))}%`;
-    if (primary?.left > 0) track.append(part);
+    part.style.width = `${Math.max(0, Math.min(100, share * 100))}%`;
+    if (share > 0) track.append(part);
   }
   track.setAttribute("aria-hidden", "true");
   return track;
@@ -308,7 +374,7 @@ function allowanceUSDText(usd) {
 function allowanceLimitView(group, scopeLabel) {
   const section = el("div", "allowance-limit");
   const primary = group.week || group.rows[0];
-  const barFrac = primary ? primary.left : 0;
+  const barFrac = primary ? (primary.share ?? primary.left) : 0;
   if (scopeLabel) {
     const head = el("div", "allowance-limit-head");
     head.append(el("strong", "", scopeLabel), el("strong", "allowance-value", allowancePercent(barFrac)));
@@ -317,11 +383,11 @@ function allowanceLimitView(group, scopeLabel) {
   section.append(allowanceSubscriptionBar(group));
   const legend = el("div", "allowance-legend");
   const rows = group.week && group.burst ? [group.burst, group.week, ...group.rows.filter((r) => r !== group.week && r !== group.burst)] : group.rows;
-  for (const { w, left, cost, reset } of rows) {
+  for (const { w, left, cost, reset, share } of rows) {
     const item = el("span", "allowance-legend-item");
     item.dataset.window = w.name;
     const tone = w === group.burst?.w ? 0 : w === group.week?.w ? 1 : 2;
-    const parts = [winName(w), allowancePercent(left)];
+    const parts = [winName(w), allowancePercent(share ?? left)];
     if (cost != null) parts.push(allowanceUSDText(cost));
     const text = el("span", "", parts.join(" · "));
     if (reset) {
@@ -342,10 +408,30 @@ function allowanceAggregateSubscriptions(items) {
   for (const { q, group } of items) {
     let agg = byScope.get(group.scope);
     if (!agg) {
-      agg = { scope: group.scope, label: group.rows[0].w.pool || group.rows[0].w.family || "", count: 0, byWindow: new Map() };
+      agg = {
+        scope: group.scope, label: group.rows[0].w.pool || group.rows[0].w.family || "", count: 0,
+        byWindow: new Map(), burstUsableSum: 0, burstUsablePriced: false, spendableSum: 0, spendableCount: 0,
+      };
       byScope.set(group.scope, agg);
     }
     agg.count++;
+    const weekRow = group.week, burstRow = group.burst;
+    if (weekRow && burstRow) {
+      const weekRem = weekRow.cost ?? (weekRow.fullCost > 0 ? weekRow.fullCost * weekRow.left : null);
+      const burstRem = burstRow.cost ?? (burstRow.fullCost > 0 ? burstRow.fullCost * burstRow.left : null);
+      if (weekRem != null && burstRem != null) {
+        agg.burstUsableSum += Math.min(weekRem, burstRem);
+        agg.burstUsablePriced = true;
+      }
+      agg.spendableSum += allowanceSubscriptionSpendable(weekRow, burstRow);
+      agg.spendableCount++;
+    } else if (burstRow) {
+      const burstRem = burstRow.cost ?? (burstRow.fullCost > 0 ? burstRow.fullCost * burstRow.left : null);
+      if (burstRem != null) {
+        agg.burstUsableSum += burstRem;
+        agg.burstUsablePriced = true;
+      }
+    }
     for (const r of group.rows) {
       const k = r.duration || r.w.name;
       let w = agg.byWindow.get(k);
@@ -357,18 +443,38 @@ function allowanceAggregateSubscriptions(items) {
       w.count++;
       if (r.cost != null) { w.costSum += r.cost; w.fullCostSum += r.fullCost || 0; w.priced = true; }
       else w.allPriced = false;
+      if (!(r.fullCost > 0) && r.cost != null) w.allPriced = false;
       if (r.reset && (!w.reset || r.reset < w.reset)) w.reset = r.reset;
     }
   }
   return [...byScope.values()].map((agg) => {
-    const rows = [...agg.byWindow.values()].map((w) => ({
-      w: w.w, left: w.count ? w.leftSum / w.count : 0, cost: w.priced ? w.costSum : null,
-      fullCost: w.priced && w.allPriced ? w.fullCostSum : 0, duration: w.duration, reset: w.reset,
-    }));
+    const rows = [...agg.byWindow.values()].map((w) => {
+      const fullCost = w.priced && w.allPriced ? w.fullCostSum : 0;
+      const left = fullCost > 0 && w.priced ? w.costSum / fullCost : (w.count ? w.leftSum / w.count : 0);
+      return {
+        w: w.w, left, cost: w.priced ? w.costSum : null, fullCost,
+        allPriced: w.allPriced, duration: w.duration, reset: w.reset, count: w.count,
+      };
+    });
+    const week = rows.find((r) => r.duration === 604800);
+    const burst = rows.find((r) => r.duration === 18000);
+    const weekFull = week?.fullCost || 0;
+    if (week) week.share = weekFull > 0 && week.cost != null ? Math.max(0, Math.min(1, week.cost / weekFull)) : week.left;
+    if (burst) {
+      const fallbackShare = agg.spendableCount ? agg.spendableSum / agg.spendableCount : burst.left;
+      burst.share = weekFull > 0 && agg.burstUsablePriced
+        ? Math.max(0, Math.min(1, agg.burstUsableSum / weekFull))
+        : fallbackShare;
+      if (agg.burstUsablePriced) burst.cost = agg.burstUsableSum;
+    }
+    for (const r of rows) {
+      if (r !== week && r !== burst) {
+        r.share = r.fullCost > 0 && r.cost != null ? Math.max(0, Math.min(1, r.cost / r.fullCost)) : r.left;
+      }
+    }
     return {
       scope: agg.scope, label: agg.label, rows,
-      week: rows.find((r) => r.duration === 604800),
-      burst: rows.find((r) => r.duration === 18000),
+      week, burst, fullCost: weekFull, weekCost: week?.cost ?? null, burstCost: burst?.cost ?? null,
     };
   });
 }
@@ -645,14 +751,16 @@ function allowanceAccountRow(q, series, wallet, subGroups, unit, factor, now) {
   } else if (subGroups?.length) {
     const primary = subGroups[0];
     const main = primary.week || primary.rows[0];
-    const spendable = subGroups.reduce((s, g) => s + (g.spendable || 0), 0);
-    const hasPrice = subGroups.some((g) => g.spendable != null);
-    const label = hasPrice ? `${allowancePercent(main.left)} · ${allowanceUSDText(spendable)}` : allowancePercent(main.left);
+    const remaining = subGroups.reduce((s, g) => s + (g.remaining || 0), 0);
+    const hasPrice = subGroups.some((g) => g.remaining != null);
+    const label = hasPrice ? `${allowancePercent(main.left)} · ${allowanceUSDText(remaining)}` : allowancePercent(main.left);
     who.append(el("strong", "allowance-account-value", label));
     const track = allowanceSubscriptionBar(primary);
     track.removeAttribute("aria-hidden");
     track.setAttribute("role", "img");
-    track.title = primary.rows.map((r) => `${winName(r.w)}: ${allowancePercent(r.left)}`).join(" · ");
+    const tips = primary.rows.map((r) => `${winName(r.w)}: ${allowancePercent(r.left)}`);
+    if (primary.week?.estimatedFull) tips.push(t("Estimated from the same plan's other accounts"));
+    track.title = tips.join(" · ");
     track.setAttribute("aria-label", track.title);
     entry.append(track);
   } else {
@@ -720,11 +828,11 @@ function renderAllowanceCard(card, subs, wallets, now) {
   if (subs[0]?.spend) return false;
   const credits = subs.map((q) => wallets.get(q)).filter(Boolean);
   const subByAccount = new Map();
-  const groups = subs.flatMap((q) => {
-    const gs = allowanceSubscription(q, now) || [];
-    if (gs.length) subByAccount.set(q, gs);
-    return gs.map((group) => ({ q, group }));
-  });
+  const groups = allowanceValueSubscriptions(subs, now);
+  for (const { q, group } of groups) {
+    if (!subByAccount.has(q)) subByAccount.set(q, []);
+    subByAccount.get(q).push(group);
+  }
   const cash = subs.map((q) => allowanceCash(q, now)).filter((n) => n != null);
   const hasCheckin = subs.some((q) => q.checkinBy || q.checkins || q.checkinKey || (q.from && q.checkin));
   if (!credits.length && !groups.length && !cash.length && !hasCheckin) return false;
@@ -744,10 +852,10 @@ function renderAllowanceCard(card, subs, wallets, now) {
     summary.append(allowanceSegmentedTrack(totalCash > 0 ? new Map([[2, totalCash]]) : new Map(), totalCash));
   }
   if (groups.length) {
-    const known = groups.filter(({ group }) => group.spendable != null);
-    const total = known.reduce((sum, { group }) => sum + group.spendable, 0);
+    const known = groups.filter(({ group }) => group.remaining != null);
+    const total = known.reduce((sum, { group }) => sum + group.remaining, 0);
     if (known.length) {
-      summary.append(allowanceLine(t("Spendable subscription value"), allowanceUSDText(total), "allowance-lead allowance-spendable"));
+      summary.append(allowanceLine(t("Remaining subscription value"), allowanceUSDText(total), "allowance-lead allowance-spendable"));
       if (known.length !== groups.length) summary.append(el("small", "allowance-note", t("Some limits have no valuation")));
     }
     const aggregated = allowanceAggregateSubscriptions(groups);
@@ -1031,10 +1139,10 @@ function renderAllowanceComparison() {
     const rate = pricedCredits > 0 ? total.usd / pricedCredits : zeroRates.size === 1 ? [...zeroRates][0] : null;
     const factor = reference ? 1e6 / reference.usdPerMillion : null;
     const cash = p.cards.map((q) => allowanceCash(q, now)).filter((n) => n != null);
-    const limits = p.cards.flatMap((q) => allowanceSubscription(q, now) || []);
-    const spendable = limits.map((g) => g.spendable).filter((n) => n != null);
-    const unknown = p.cards.some((q) => q.error) || total.unpriced || spendable.length < limits.length;
-    const values = [...cash, ...spendable];
+    const limits = allowanceValueSubscriptions(p.cards, now).map(({ group }) => group);
+    const remaining = limits.map((g) => g.remaining).filter((n) => n != null);
+    const unknown = p.cards.some((q) => q.error) || total.unpriced || remaining.length < limits.length;
+    const values = [...cash, ...remaining];
     if (total.usd != null && wallets.length) values.push(total.usd);
     const usd = values.length ? values.reduce((a, b) => a + b, 0) : unknown ? null : 0;
     const amount = unit === "credits" ? (wallets.length ? total.count : null) : unit === "usd" ? usd : usd === 0 ? 0 : usd != null && factor != null ? usd * factor : null;

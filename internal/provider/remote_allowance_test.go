@@ -115,3 +115,50 @@ func TestRemoteAllowance(t *testing.T) {
 		t.Errorf("the remote was asked %d times, want 1 within remoteCardsFor", gets)
 	}
 }
+
+// The display list asks for the remote's switched-off accounts too, while
+// routing leaves them out: a switched-off account with more left must not
+// draw traffic.
+func TestRemoteSeatSkipsLeftOffCards(t *testing.T) {
+	now := time.Now()
+	at := func(d time.Duration) *time.Time { then := now.Add(d); return &then }
+	card := func(user string, week float64, off bool) SubscriptionQuota {
+		return SubscriptionQuota{Provider: "claude", Name: "Claude Code", User: user, Kind: "subscription", LeftOff: off,
+			Windows: []QuotaWindow{{Name: "7 days", Used: week, ResetsAt: at(48 * time.Hour), Span: 7 * 24 * time.Hour}}}
+	}
+	cards := []SubscriptionQuota{
+		card("off@x.com", 10, true),
+		card("on@x.com", 70, false),
+	}
+	peer := &fakePeer{cards: ToldRouting(cards)}
+	remoteQuotaHome(t, peer)
+	t.Cleanup(func() { endReadsOut(t, "after the test") })
+	p, err := Find("office")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var a Allowance
+	for deadline := time.Now().Add(20 * time.Second); ; {
+		var ok bool
+		if a, _, _, ok = RemoteSeat(*p, "claude/claude-sonnet-5-5", true); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the remote's cards were never read for routing")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if used, _ := a.For("claude-sonnet-5-5", now); used != 70 {
+		t.Fatalf("routing picked the switched-off account: used %v, want 70", used)
+	}
+	peer.Lock()
+	gets, allGets := peer.gets, peer.allGets
+	peer.Unlock()
+	if gets != 1 || allGets != 1 {
+		t.Fatalf("routing asked %d times (%d with all=1), want one display read", gets, allGets)
+	}
+	// the display path keeps the switched-off account, marked
+	if shown := remoteCards(context.Background(), *p, true); cardOf(shown, p.ID+"/claude", "off@x.com") == nil {
+		t.Fatalf("display cards dropped the switched-off account: %+v", shown)
+	}
+}

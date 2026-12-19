@@ -28,6 +28,8 @@ type Term struct {
 
 type Customer struct {
 	Email      string `json:"email"`
+	Salutation string `json:"salutation,omitempty"`
+	Contact    string `json:"contact,omitempty"`
 	Source     string `json:"source"`
 	Intent     string `json:"intent"`
 	Note       string `json:"note"`
@@ -47,6 +49,10 @@ type AdminRequest struct {
 	Name            string            `json:"name,omitempty"`
 	Revision        int               `json:"revision"`
 	Email           string            `json:"email,omitempty"`
+	Salutation      *string           `json:"salutation,omitempty"`
+	Contact         *string           `json:"contact,omitempty"`
+	OrderStart      string            `json:"orderStart,omitempty"`
+	LedgerOnly      bool              `json:"ledgerOnly,omitempty"`
 	Source          string            `json:"source,omitempty"`
 	Intent          string            `json:"intent,omitempty"`
 	Note            string            `json:"note,omitempty"`
@@ -79,6 +85,10 @@ type AdminResult struct {
 	Incomplete map[string]bool         `json:"incomplete"`
 	Policy     PolicyStatus            `json:"policy"`
 	Clients    map[string]ClientStatus `json:"clients"`
+}
+
+type AdminReports struct {
+	Reports []Report `json:"reports"`
 }
 
 type Managed struct {
@@ -183,7 +193,42 @@ func (manager *Managed) build(book directory) (*Server, error) {
 	return NewServer(raw, manager.dir)
 }
 
+func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) {
+	rw.Header().Set("Cache-Control", "no-store")
+	if req.Method != http.MethodGet || req.URL.RawQuery != "" || req.URL.ForceQuery ||
+		len(req.Header.Values("Origin")) != 0 || len(req.Header.Values("Authorization")) != 1 ||
+		!hmac.Equal([]byte(req.Header.Get("Authorization")), []byte("Bearer "+manager.key)) {
+		rw.WriteHeader(http.StatusForbidden)
+		return
+	}
+	manager.mu.RLock()
+	defer manager.mu.RUnlock()
+	now := time.Now()
+	if manager.service != nil {
+		now = manager.service.Now()
+	}
+	result := AdminReports{Reports: make([]Report, 0, len(manager.book.Families))}
+	for _, name := range manager.book.Families {
+		report := Report{Basis: Basis, Group: name, Now: now.UnixMilli(), Pools: []Pool{}, Setup: "members"}
+		if manager.service != nil && manager.service.groups[name] != nil {
+			var err error
+			report, err = manager.service.report(manager.service.groups[name], now)
+			if err != nil {
+				rw.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+		}
+		result.Reports = append(result.Reports, report)
+	}
+	rw.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(rw).Encode(result)
+}
+
 func (manager *Managed) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
+	if req.URL.Path == "/v1/admin/reports" {
+		manager.serveReports(rw, req)
+		return
+	}
 	rw.Header().Set("Cache-Control", "no-store")
 	if req.URL.Path == "/v1/update" && req.Method == http.MethodGet {
 		rw.Header().Set("X-Content-Type-Options", "nosniff")
@@ -257,6 +302,9 @@ func (manager *Managed) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 }
 
 func (manager *Managed) legacyRequest(input *AdminRequest) bool {
+	if input.Salutation != nil || input.Contact != nil || input.OrderStart != "" || input.LedgerOnly {
+		return false
+	}
 	if input.Family != nil || input.Alias != nil || input.ViewOnly != nil || input.History || input.Term.Product != "" ||
 		input.IntervalSeconds != 0 || input.AutoUpgrade != nil || input.Client != "" || input.Version != "" || len(input.Selections) != 0 {
 		return false
@@ -394,7 +442,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 		if manager.service.writePolicy(policy) != nil {
 			return result, errUnavailable
 		}
-	case "create", "add", "edit", "renew":
+	case "create", "add", "edit", "renew", "profile":
 		if input.Action == "create" {
 			if !validName(input.Name) || slices.Contains(book.Families, input.Name) {
 				return result, ErrDenied
@@ -408,8 +456,10 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			start, errStart := time.Parse("2006-01-02", term.Start)
 			end, errEnd := time.Parse("2006-01-02", term.End)
 			if !validName(email) || identityTag("validate", email) == "" || !validName(input.Source) ||
-				!validName(input.Intent) || len(input.Note) > 1200 || errStart != nil || errEnd != nil || !end.After(start) ||
-				term.Fen < 0 || term.Fen > 100000000 || term.Product != "" && !validName(term.Product) ||
+				!validName(input.Intent) || len(input.Note) > 1200 ||
+				input.Salutation != nil && len(*input.Salutation) > 120 || input.Contact != nil && len(*input.Contact) > 480 ||
+				input.Action != "profile" && (errStart != nil || errEnd != nil || !end.After(start) ||
+					term.Fen < 0 || term.Fen > 100000000 || term.Product != "" && !validName(term.Product)) ||
 				(index < 0) != (input.Action == "add") || index < 0 && len(book.Customers) >= 1024 {
 				return result, ErrDenied
 			}
@@ -420,6 +470,12 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			}
 			customer := &book.Customers[index]
 			customer.Source, customer.Intent, customer.Note = input.Source, input.Intent, input.Note
+			if input.Salutation != nil {
+				customer.Salutation = strings.TrimSpace(*input.Salutation)
+			}
+			if input.Contact != nil {
+				customer.Contact = strings.TrimSpace(*input.Contact)
+			}
 			if input.Family != nil && customer.Family != *input.Family {
 				customer.Family, customer.Membership = *input.Family, randomKey()
 			}
@@ -432,14 +488,25 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			if input.ViewOnly != nil {
 				customer.ViewOnly = *input.ViewOnly
 			}
-			terms := customer.Terms
-			if input.Action == "edit" {
-				terms = terms[:len(terms)-1]
+			if input.Action != "profile" {
+				terms := slices.Clone(customer.Terms)
+				position := len(terms)
+				if input.Action == "edit" {
+					position--
+					if input.OrderStart != "" {
+						position = slices.IndexFunc(terms, func(order Term) bool { return order.Start == input.OrderStart })
+					}
+					if position < 0 {
+						return result, ErrDenied
+					}
+					terms = slices.Delete(terms, position, position+1)
+				}
+				if len(terms) >= 120 || position > 0 && terms[position-1].End > term.Start ||
+					position < len(terms) && term.End > terms[position].Start {
+					return result, ErrDenied
+				}
+				customer.Terms = slices.Insert(terms, position, term)
 			}
-			if len(terms) >= 120 || len(terms) > 0 && terms[len(terms)-1].End > term.Start {
-				return result, ErrDenied
-			}
-			customer.Terms = append(append([]Term(nil), terms...), term)
 		}
 		book.Revision++
 		service, err := manager.build(book)
@@ -510,7 +577,16 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				client.State = "offline"
 			}
 			result.Clients[customer.Email] = client
+		} else if record.PlusVersion != "" {
+			client := ClientStatus{Client: "magpie-plus", Version: record.PlusVersion, State: record.PlusState, LastSeen: record.PlusSeen}
+			if now.UnixMilli()-record.PlusSeen > int64(2*policy.IntervalSeconds)*1000 {
+				client.State = "offline"
+			}
+			result.Clients[customer.Email] = client
 		}
+	}
+	if input.LedgerOnly {
+		return result, nil
 	}
 	for _, current := range manager.service.groups {
 		report, err := manager.service.report(current, now)
@@ -522,6 +598,9 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				continue
 			}
 			for _, member := range pool.Members {
+				if member.Coverage == "exempt" {
+					continue
+				}
 				if member.At > 0 {
 					result.Usage[member.Name] += member.USD()
 					result.Reported[member.Name] = max(result.Reported[member.Name], member.At)

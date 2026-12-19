@@ -22,6 +22,7 @@ type fakePeer struct {
 	cards     []SubscriptionQuota
 	status    int
 	gets      int
+	allGets   int
 	refreshes []string // provider|user of each refresh asked
 	// limits are RemoteKeyLimitPath's answers by the key asking (#1547);
 	// nil is a magpie too old to answer it. limitAsks counts them.
@@ -81,6 +82,9 @@ func (f *fakePeer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.Method + " " + r.URL.Path {
 	case "GET " + RemoteCardsPath:
 		f.gets++
+		if r.URL.Query().Get("all") == "1" {
+			f.allGets++
+		}
 	case "POST " + RemoteRefreshPath:
 		f.refreshes = append(f.refreshes, r.URL.Query().Get("provider")+"|"+r.URL.Query().Get("user"))
 	case "GET /v1/magpie/quotas/history":
