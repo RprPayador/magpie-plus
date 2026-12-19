@@ -6,62 +6,222 @@
 <style>
 :root {
   color-scheme: light dark;
-  --paper: light-dark(#f4f6f7,#14191d); --card: light-dark(#fff,#1d242a);
-  --text: light-dark(#172728,#edf2f1); --mute: light-dark(#52646a,#a6b8bd);
-  --line: light-dark(#d6dfe0,#374449); --accent: light-dark(#08796d,#7cddc6);
+  --paper:light-dark(#f4f4f6,#17171b); --card:light-dark(#fff,#222227);
+  --text:light-dark(#1c1c21,#f1f1f6); --mute:light-dark(#64646f,#b2b2c0);
+  --line:light-dark(#e6e6ed,#393942); --pill:light-dark(#f1f1f5,#303038);
+  --accent:light-dark(#4f46e5,#aba6ff); --soft:light-dark(#efefff,#363351);
+  --warn:light-dark(#99500a,#ffc489); --warm:light-dark(#fff3de,#463421);
+  --good:light-dark(#128360,#60d7b2); --green:light-dark(#20aa91,#43c9b2);
+  --blue:light-dark(#6965ee,#918bff); --orange:light-dark(#f49b4a,#ffb46b);
+  --pad:clamp(13px,2.2vw,22px);
 }
 * { box-sizing:border-box }
-body { margin:0; background:var(--paper); color:var(--text); font:14px/1.55 "Segoe UI","Microsoft YaHei",sans-serif }
-main { width:min(950px,100%); padding:clamp(14px,4vw,38px); margin:auto }
-header { display:flex; align-items:start; justify-content:space-between; gap:14px; flex-wrap:wrap }
-h1,h2,p { margin:0 }
-h1 { font-size:clamp(23px,4vw,32px); letter-spacing:-.025em; line-height:1.25 }
-h2 { font-size:17px; margin-bottom:12px }
-small,.detail { color:var(--mute) }
-header p { color:var(--mute); margin-top:7px }
-section { margin:17px 0; padding:clamp(14px,3vw,24px); background:var(--card); border:1px solid var(--line); border-radius:15px }
+[hidden] { display:none !important }
+body { margin:0; color:var(--text); background:var(--paper); font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif; font-variant-numeric:tabular-nums; overflow-wrap:anywhere }
+main { width:min(1100px,100%); padding:clamp(10px,2.5vw,26px); margin:auto; display:grid; gap:14px; grid-template-columns:minmax(0,1fr) }
+header,.row,footer,.pair { display:flex; align-items:center; justify-content:space-between; gap:8px }
+.row,footer { flex-wrap:wrap }
+h1,h2,h3,p,ol { margin:0 }
+h1 { font-size:clamp(18px,2.2vw,22px); letter-spacing:-.02em }
+h2 { font-size:16px }
+h3 { font-size:13px; font-weight:600 }
+small,.detail,footer,#state { color:var(--mute); font-size:12px }
+section { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:var(--pad); box-shadow:0 1px 2px #12122c05 }
+#state:empty { display:none }
+#state { color:var(--warn) }
+#state.busy { color:var(--mute) }
+#subtitle { margin-top:2px }
+#subtitle.sync::before { content:""; display:inline-block; border-radius:50%; width:7px; height:7px; background:var(--good); margin-right:6px; vertical-align:1px }
 button, input { font:inherit; color:inherit }
-button { min-height:34px; border:1px solid var(--line); border-radius:8px; background:var(--card); padding:6px 13px; cursor:pointer }
+button { border:0; border-radius:8px; background:var(--pill); padding:6px 12px; cursor:pointer; font-size:12px; font-weight:500 }
+button:hover { background:var(--soft); color:var(--accent) }
 button:disabled { opacity:.55; cursor:default }
-button.primary { background:var(--accent); border-color:var(--accent); color:light-dark(#fff,#142823); font-weight:650 }
-button:focus-visible,input:focus-visible { outline:2px solid var(--accent); outline-offset:3px }
+button.primary { background:var(--accent); color:var(--card); font-size:14px; margin-top:18px; padding:9px 22px }
+:focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+#refresh { display:flex; align-items:center; gap:6px; flex:none; background:var(--card); border:1px solid var(--line) }
+#setup { width:min(100%,500px); justify-self:center }
 input[type=password] { display:block; width:100%; margin:5px 0 12px; padding:9px 10px; border:1px solid var(--line); border-radius:8px; background:var(--paper) }
-label { display:block; margin:9px 0 }
-.controls { display:flex; gap:7px; flex-wrap:wrap }
-.pool-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(195px,100%),1fr)); gap:12px }
-.pool { background:var(--paper); border:1px solid var(--line); border-radius:10px; padding:12px }
-.pool strong,.pool small { display:block }
-meter { width:100%; height:10px; margin:7px 0 1px; accent-color:var(--accent) }
-ol { list-style:none; padding:0; margin:0 }
-li { display:grid; grid-template-columns:minmax(100px,1fr) minmax(95px,auto); gap:3px 14px; border-top:1px solid var(--line); padding:11px 0 }
-li:first-child { border-top:0; padding-top:0 }
+label { display:block; margin-top:18px }
+#address { margin-bottom:6px; color:var(--text) }
+.seg { display:flex; flex-wrap:wrap; padding:3px; gap:1px; border-radius:9px; background:var(--pill) }
+.seg button { flex:auto; padding:4px 10px; color:var(--mute); background:transparent; border-radius:6px }
+.seg button:hover { color:var(--text) }
+.seg button[aria-pressed=true] { box-shadow:0 1px 3px #0002,0 0 0 .5px #0001; background:light-dark(#fff,#50505b); color:var(--text); font-weight:600 }
+.tag { font-size:11px; padding:2px 7px; border-radius:6px; color:var(--accent); background:var(--soft) }
+.warning { background:var(--warm); color:var(--warn) }
+#scope { margin-top:8px }
+#poolPick { display:flex; flex-wrap:wrap; gap:4px }
+#poolPick button { color:var(--mute); background:transparent; padding:4px 9px }
+#poolPick button:is(:hover,[aria-pressed=true]) { color:var(--accent); background:var(--soft) }
+#totals { display:grid; grid-template-columns:1.35fr repeat(4,1fr); gap:12px; align-items:end; margin:20px 0 }
+#totals strong { display:block; font-size:clamp(17px,2.2vw,23px); font-weight:600; line-height:1.25; letter-spacing:-.025em; margin-top:5px }
+#totals .full { display:none }
+@media (min-width:800px) {
+  #totals strong[title] .short { display:none }
+  #totals .full { display:inline }
+}
+#totals div:first-child strong { font-size:clamp(24px,2.8vw,30px); letter-spacing:-.04em }
+#totals div:first-child small { color:var(--text); font-weight:600 }
+#filtered { display:inline-flex; align-items:center; gap:6px; max-width:100%; padding:3px 7px }
+#filtered::after { content:"×"; font-size:16px; line-height:1 }
+#dashboard { display:grid; grid-template-columns:minmax(0,1fr) minmax(256px,29%); gap:24px; border-top:1px solid var(--line); padding-top:16px }
+.plot,.ranking { min-width:0 }
+#chart { position:relative; margin-top:19px; display:grid; grid-template-columns:auto 1fr; gap:8px; font-size:11px; color:var(--mute) }
+#axis,#bars { position:relative; height:clamp(150px,20vw,208px) }
+#axis { display:flex; flex-direction:column; justify-content:space-between; text-align:right }
+#axis span { line-height:0 }
+.graph { position:relative; min-width:0 }
+.guides { position:absolute; inset:0 0 23px; display:flex; flex-direction:column; justify-content:space-between }
+.guides i { border-top:1px dashed var(--line) }
+.guides i:last-child { border-top-style:solid }
+#bars { display:flex; cursor:crosshair; touch-action:pan-y }
+.slot { flex:1; display:flex; flex-direction:column-reverse; align-items:center; border-radius:3px }
+.slot.hot { background:var(--pill) }
+.slot i { width:min(72%,32px); min-height:.6px; background:var(--color) }
+.slot i.dim { opacity:.2 }
+.slot i:last-child { border-radius:2px 2px 0 0 }
+#ticks { height:23px; padding-top:7px; display:flex; justify-content:space-between; white-space:nowrap }
+#tip { position:absolute; top:0; z-index:1; width:max-content; max-width:100%; min-width:min(188px,100%); color:var(--text); padding:10px 12px; background:var(--card); border:1px solid var(--line); border-radius:10px; box-shadow:0 5px 20px #0002; font-size:12px; pointer-events:none }
+#tip .pair { margin-top:4px }
+#tip .sum { border-top:1px solid var(--line); padding-top:5px }
+#tip .detail { margin-top:3px; font-size:11px }
+.key { display:flex; align-items:center; gap:6px; min-width:0 }
+.key + strong,.key + b { flex:none; max-width:45% }
+.key::before { content:""; display:block; flex:none; background:var(--color); width:8px; height:8px; border-radius:2px }
+#legend { display:flex; flex-wrap:wrap; gap:4px 14px; margin-top:8px }
+.ranking > .row { min-height:32px; margin-bottom:6px }
+#models { display:grid; gap:1px; max-height:260px; overflow-y:auto; grid-template-columns:minmax(0,1fr) }
+#models button { padding:7px 8px; width:100%; text-align:left; background:transparent; font-weight:400 }
+#models button:hover { color:inherit; background:var(--pill) }
+#models button[aria-pressed=true] { color:inherit; background:var(--soft) }
+#models .key { font-weight:600 }
+#models small { display:block; font-size:11.5px }
+.track { display:block; height:5px; background:var(--pill); border-radius:6px; overflow:hidden; margin:6px 0 }
+.track i { display:block; height:100%; background:var(--color); border-radius:inherit }
+.track.stack { display:flex }
+.track.stack i { border-radius:0 }
+#models button:is(:hover,[aria-pressed=true]) .track { background:var(--card) }
+.empty { padding:32px 8px; text-align:center; color:var(--mute) }
+#pools { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr)); gap:10px 24px; margin:14px 0 }
+.pool .track { height:6px; margin:8px 0 }
+.pool .row { gap:2px 10px; margin-top:3px }
+.left { color:var(--color); font-weight:600 }
+ol { list-style:none; padding:0 }
+li { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,3fr) auto; align-items:center; gap:3px 14px; border-top:1px solid var(--line); padding:8px 0 }
 li:last-child { padding-bottom:0 }
-li strong { overflow-wrap:anywhere }
-li span { text-align:right; font-weight:600; font-variant-numeric:tabular-nums }
-li small { grid-column:1/-1 }
-#state { margin-top:13px; color:var(--mute); overflow-wrap:anywhere }
-footer { display:flex; gap:10px; justify-content:space-between; align-items:start; flex-wrap:wrap }
+li .row { justify-content:flex-start; gap:3px 16px }
+li .tag { margin-left:5px }
+li b { font-weight:600; text-align:right; max-width:9em }
+li small { font-size:12px }
+footer { font-size:11px }
+footer > div:first-child { flex:1 1 220px }
+footer button { color:var(--mute); background:transparent }
+#leaveYes { color:var(--warn); background:var(--warm) }
+@media (max-width:790px) {
+  #dashboard { grid-template-columns:minmax(0,1fr); gap:16px }
+  #models { grid-template-columns:repeat(auto-fit,minmax(min(242px,100%),1fr)); max-height:none }
+  .ranking > .row { min-height:0 }
+  #models button { padding-inline:2px }
+  li { grid-template-columns:minmax(0,1fr) auto }
+  li .row { grid-row:2; grid-column:1/-1 }
+}
+@media (max-width:590px) {
+  main { gap:10px }
+  #totals { grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px 6px; margin:14px 0 }
+  #totals div:first-child { grid-column:span 2 }
+  #totals div:last-child { grid-row:1; grid-column:3 }
+  #totals strong { font-size:16px; margin-top:2px }
+  #dashboard { padding-top:12px }
+  #period { width:100% }
+  .seg button { padding-inline:6px }
+  #scope { gap:5px }
+  #scope small,.pool small,#grain { font-size:11px }
+  #models button { padding:6px 4px }
+  #pools { gap:13px }
+  #refresh { padding:7px }
+}
+@media (max-width:359px) {
+  #refresh span { display:none }
+  .seg button { padding-inline:4px; font-size:11px }
+  #totals small { font-size:11px }
+  #totals strong { font-size:14px }
+  #chart { font-size:10px; gap:5px }
+}
 </style>
 <main>
   <header>
-    <div><h1 id="group">家庭组用量</h1><p id="subtitle">查看本家庭成员的已核验用量</p></div>
-    <div class="controls"><button id="refresh" type="button">刷新家庭报表</button></div>
+    <div><h1 id="group">家庭组用量</h1><p class="detail" id="subtitle"></p></div>
+    <button id="refresh" type="button" aria-label="刷新家庭报表" title="刷新家庭报表">
+      <svg aria-hidden="true" viewBox="0 0 16 16" height="15" width="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round">
+        <path d="M13.5 6A5.8 5.8 0 1 0 13.5 10M13.5 2.5V6H10"/>
+      </svg><span>刷新</span>
+    </button>
   </header>
-  <p id="state" role="status">正在连接插件…</p>
+  <p id="state" class="busy" role="status">正在连接插件…</p>
   <section id="setup" hidden>
     <h2>加入家庭</h2>
-    <form id="joinForm" autocomplete="off">
+    <div id="joinForm">
       <label for="invite">管理员发来的完整邀请</label>
-      <input id="invite" type="password" required spellcheck="false" maxlength="1800" placeholder="服务地址#一次性邀请码">
+      <input id="invite" type="password" autocomplete="off" required spellcheck="false" maxlength="1800" placeholder="服务地址#一次性邀请码">
       <p id="address" class="detail">粘贴后会显示服务地址，供你核对。</p>
       <p class="detail">加入后自动同步用量汇总。会话内容和项目文件保留在本机。</p>
-      <button class="primary" id="join" type="submit">加入家庭</button>
-    </form>
+      <button class="primary" id="join" type="button">加入家庭</button>
+    </div>
   </section>
-  <section id="quotas" hidden><h2>共享周额度</h2><div class="pool-grid" id="pools"></div></section>
-  <section id="roster" hidden><h2>本家庭成员</h2><ol id="members"></ol></section>
+  <section id="personal" hidden>
+    <div class="row">
+      <div class="row">
+        <h2>我的用量</h2>
+        <span class="tag warning" id="partial" hidden>部分覆盖</span>
+        <button class="tag" id="filtered" aria-label="清除模型筛选" hidden></button>
+      </div>
+      <div id="period" class="seg" role="group" aria-label="时段">
+        <button data-value="0" aria-pressed="true">本周期</button>
+        <button data-value="24">24 小时</button>
+        <button data-value="6">6 小时</button>
+        <button data-value="1">1 小时</button>
+      </div>
+    </div>
+    <div id="scope" class="row">
+      <div id="poolPick" role="group" aria-label="额度池"></div>
+      <small id="range"></small>
+    </div>
+    <p class="empty" id="empty" hidden></p>
+    <div id="totals"></div>
+    <div id="dashboard">
+      <div class="plot">
+        <div class="row">
+          <div id="metric" class="seg" role="group" aria-label="图表分组">
+            <button data-value="model" aria-pressed="true">按模型</button>
+            <button data-value="type">按类型</button>
+            <button data-value="requests">请求数</button>
+          </div>
+          <small id="grain"></small>
+        </div>
+        <div id="chart">
+          <div id="axis" aria-hidden="true"></div>
+          <div class="graph">
+            <div class="guides" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+            <div id="bars" tabindex="0" role="group" aria-label="我的用量趋势，用左右方向键查看各时段"></div>
+            <div id="ticks" aria-hidden="true"></div>
+          </div>
+          <div id="tip" role="tooltip" aria-live="polite" hidden></div>
+        </div>
+        <div class="detail" id="legend"></div>
+      </div>
+      <div class="ranking">
+        <div class="row"><h3 id="rankTitle">模型用量</h3><small id="modelHint">点击筛选</small></div>
+        <div id="models"></div>
+      </div>
+    </div>
+  </section>
+  <section id="family" hidden>
+    <div class="row"><h2>家庭概览</h2><small>共享周额度 · API 等值</small></div>
+    <div id="pools"></div>
+    <ol id="members" aria-label="家庭成员用量"></ol>
+  </section>
   <footer id="membership" hidden>
-    <small id="coverage">金额按 API 价格折算。缺少对应账号的用量证据时，部分历史可能无法补录。</small>
+    <div><p id="coverage"></p><p id="version"></p></div>
     <button id="leave" type="button">退出本机家庭</button>
     <div id="leaveConfirm" hidden><small>本机查看及上报授权将被移除。</small> <button id="leaveYes">确认退出</button> <button id="leaveNo">取消</button></div>
   </footer>
@@ -75,17 +235,53 @@ const make = (tag, text, className) => {
   if (className) element.className = className;
   return element;
 };
-const dates = new Intl.DateTimeFormat("zh-CN", {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit",hour12:false});
-const showDate = time => dates.format(new Date(time));
-const poolName = name => /^[a-f0-9]{16}$/.test(name) ? "其他模型" : name;
-const money = amount => "$" + Number(amount).toFixed(amount && amount < .01 ? 4 : 2);
+const minute = 60_000, hour = 60 * minute, week = 168 * hour;
+const validTime = time => Number.isSafeInteger(time) && time > 0 && time <= 8.64e15;
+const two = value => String(value).padStart(2,"0");
+function showDate(time, clockOnly=false) {
+  if (!validTime(time)) return "—";
+  const date = new Date(time);
+  const day = `${two(date.getMonth()+1)}/${two(date.getDate())}`;
+  return (clockOnly ? "" : day + " ") + `${two(date.getHours())}:${two(date.getMinutes())}`;
+}
+const list = value => Array.isArray(value) ? value : [];
+const poolName = name => /^[a-f0-9]{16}$/i.test(name) ? "其他模型" : name;
+function money(amount) {
+  if (!Number.isFinite(amount) || amount < 0) return "—";
+  if (amount > 0 && amount < .0001) return "<$0.0001";
+  return "$" + amount.toFixed(amount && amount < .01 ? 4 : 2);
+}
+const number = amount => amount.toLocaleString("en-US");
+const compact = amount => {
+  for (const [unit, scale] of [["T",1e12],["B",1e9],["M",1e6],["K",1e3]]) {
+    if (amount >= scale) return Number((amount/scale).toFixed(2)) + unit;
+  }
+  return number(amount);
+};
+function percentage(value) {
+  if (value > 0 && value < .01) return "<0.01%";
+  if (value < 100 && value > 99.99) return ">99.99%";
+  return Number(value.toFixed(2)) + "%";
+}
+const parts = ["input","output","cache"];
+const tokens = entry => entry.input + entry.output + entry.cache;
+const color = (element, value) => {
+  element.style.setProperty("--color", value);
+  return element;
+};
+function track(width) {
+  const line = make("span","","track");
+  const fill = make("i");
+  fill.style.width = width + "%";
+  line.append(fill);
+  return line;
+}
 const messages = {
-  off:"尚未加入家庭。", waiting:"已授权，等待首次同步。", sent:"本机用量已同步。",
+  off:"尚未加入家庭。", waiting:"已授权，等待首次同步。",
   offline:"家庭服务暂时无法连接。", evidence:"本机暂时没有符合授权和周周期的可核验调用。",
   quota:"目前没有可核验的共享周额度读数。", invite:"邀请无效。请核对完整地址和邀请码。",
   identity:"当前 AGY 登录账号与家庭授权不匹配。", denied:"家庭授权已撤销或失效，请向管理员索取新邀请。",
   expired:"家庭授权已到期。", storage:"无法读取本机授权。", busy:"插件正在同步，请稍后刷新。",
-  "view-only":"已加入家庭，可以查看组内用量。",
   "report-unavailable":"已连接的家庭服务还没有开启成员报表。"
 };
 let busy = false;
@@ -93,6 +289,9 @@ let sequence = 0;
 let parentOrigin = "*";
 const requests = new Map();
 const send = message => parent.postMessage({jsonrpc:"2.0",...message}, parentOrigin);
+function theme(value) {
+  if (value === "dark" || value === "light") document.documentElement.style.colorScheme = value;
+}
 function request(method, params) {
   const id = ++sequence;
   return new Promise((resolve,reject) => {
@@ -107,6 +306,7 @@ function request(method, params) {
 addEventListener("message", event => {
   if (event.source !== parent || parentOrigin !== "*" && event.origin !== parentOrigin || event.data?.jsonrpc !== "2.0") return;
   const message = event.data;
+  if (message.method === "ui/notifications/host-context-changed") theme(message.params?.theme);
   if (message.method === "ui/resource-teardown" && Object.hasOwn(message,"id")) send({id:message.id,result:{}});
   const pending = requests.get(message.id);
   if (!pending || !Object.hasOwn(message,"result") && !Object.hasOwn(message,"error")) return;
@@ -116,60 +316,375 @@ addEventListener("message", event => {
   if (message.error) pending.reject(Error("连接失败"));
   else pending.resolve(message.result);
 });
+function drawPool(pool, now) {
+  const item = make("div","","pool");
+  const stale = validTime(pool.reset) && pool.reset <= now;
+  const measured = !stale && Number.isFinite(pool.used) && pool.used >= 0 && pool.used <= 100;
+  const left = measured ? 100 - pool.used : null;
+  const heading = make("div","","pair");
+  const quota = measured ? `剩余 ${percentage(left)}` : stale ? "已到期，等待读数" : "等待读数";
+  heading.append(make("strong",poolName(pool.name)), make("span",quota,"left"));
+  color(item, measured ? left < 20 ? "var(--warn)" : "var(--good)" : "var(--mute)");
+  item.append(heading);
+  if (measured) item.append(track(left));
+  const detail = make("div","","row");
+  const estimated = !stale && Number.isFinite(pool.estimate) && pool.estimate > 0;
+  detail.append(make("small",`整窗估值 ${estimated ? money(pool.estimate) : "—"}`));
+  if (estimated && measured) detail.append(make("small",`约余 ${money(pool.estimate * left / 100)}`));
+  if (measured) detail.append(make("small",`已用 ${percentage(pool.used)}`));
+  const period = make("div","","row");
+  const begin = validTime(pool.reset) ? pool.reset - week : 0;
+  period.append(make("small",`起始 ${showDate(begin)}`),make("small",`重置 ${showDate(pool.reset)}`));
+  item.append(detail,period);
+  if (validTime(pool.read)) item.title = `读数 ${showDate(pool.read)}`;
+  return item;
+}
+function drawMember(member) {
+  const row = make("li");
+  const name = make("strong",member.name);
+  if (member.you) name.append(make("span","我","tag"));
+  const details = make("div","","row");
+  const usage = list(member.usage);
+  let total = 0;
+  for (const part of usage) {
+    const amount = parts.every(key => Number.isFinite(part[key]) && part[key] >= 0) ? part.input + part.output + part.cache : NaN;
+    total += amount;
+    const flags = [];
+    if (part.incomplete || part.overlap) flags.push("部分覆盖");
+    if (part.retained) flags.push("保留较高记录");
+    if (part.unpriced > 0) flags.push(`${part.unpriced} 笔待计价`);
+    const known = amount === 0 && part.unpriced > 0 ? "—" : money(amount);
+    const detail = make("small",[`${poolName(part.pool)} ${known}`, ...flags].join(" · "));
+    if (validTime(part.at)) detail.title = `上报 ${showDate(part.at)}`;
+    details.append(detail);
+  }
+  if (member.viewOnly) details.append(make("small","无需上报"));
+  else if (!usage.length) details.append(make("small","本周暂无上报"));
+  const pending = usage.some(part => part.unpriced > 0);
+  row.append(name, details, make("b",usage.length && (total || !pending) ? money(total) : "—"));
+  return row;
+}
 function draw(result) {
-  const local = result.local || {};
+  const local = result.local;
   const family = result.report;
   const enrolled = !!local.server;
   const localAllowed = !!(local.scope?.cli || local.scope?.desktop);
-  const canJoin = !enrolled || ["denied","expired","identity"].includes(result.reportState || local.state);
+  const status = result.reportState || local.state;
+  const canJoin = !enrolled || ["denied","expired","identity"].includes(status);
   node("setup").hidden = !canJoin;
   node("membership").hidden = !enrolled;
+  node("leaveConfirm").hidden = true;
+  node("family").hidden = !family || canJoin;
+  node("personal").hidden = canJoin || (!family && !list(result.personal).length);
   node("group").textContent = family?.group || "家庭组用量";
-  node("subtitle").textContent = family ? `${family.members.length} 位组内成员 · ${family.uploadAllowed && localAllowed ? `每 ${Math.max(1, Math.round((local.intervalSeconds || 300) / 60))} 分钟自动同步` : "仅查看"}` : "查看本家庭成员的已核验用量";
-  node("state").textContent = (messages[result.reportState || local.state] || (enrolled ? "已连接。" : "请加入家庭。")) +
-    (local.version ? `　插件 ${local.version}${local.update === "failed" ? " · 升级失败，将重试" : local.update ? ` · 已下载 ${local.update}` : ""}` : "");
-  node("coverage").textContent = local.historyFrom ? `授权回填起点 ${showDate(local.historyFrom)}。只统计可核验记录，金额按 API 价格折算。` : "金额按 API 价格折算。未核验到的调用、其他设备与缺失历史会造成部分覆盖。";
-  node("quotas").hidden = !family?.pools?.length;
-  node("roster").hidden = !family;
-  node("pools").replaceChildren();
-  node("members").replaceChildren();
-  if (!family) return;
-  for (const pool of family.pools) {
-    const item = make("div","","pool");
-    const quota = Number.isFinite(pool.used) ? `已用 ${pool.used.toFixed(2)}%` : "等待读数";
-    item.append(make("strong", `${poolName(pool.name)} · ${quota}`));
-    if (Number.isFinite(pool.used)) {
-      const meter = document.createElement("meter");
-      meter.max = 100;
-      meter.value = pool.used;
-      meter.setAttribute("aria-label", poolName(pool.name) + " 本周已用百分比");
-      item.append(meter);
+  const members = list(family?.members);
+  const pools = list(family?.pools);
+  const sync = family?.uploadAllowed && localAllowed;
+  const interval = Math.max(1, Math.round((local.intervalSeconds || 300)/60));
+  node("subtitle").textContent = family ? `${members.length} 位成员 · ${sync ? `每 ${interval} 分钟自动同步` : "仅查看"}` : "";
+  node("subtitle").classList.toggle("sync", !!sync && status === "sent");
+  node("state").className = "";
+  node("state").textContent = messages[status] || "";
+  node("coverage").textContent = (validTime(local.historyFrom) ? `授权回填自 ${showDate(local.historyFrom)}。` : "") +
+    "仅统计可核验记录，其他设备或缺失日志可能影响覆盖。金额按 API 价格折算。";
+  node("version").textContent = [
+    validTime(local.sent) && `上次同步 ${showDate(local.sent)}`, local.version && `插件 ${local.version}`,
+    local.update === "failed" ? "升级失败，将重试" : local.update && `已下载 ${local.update}`
+  ].filter(Boolean).join(" · ");
+  const now = validTime(family?.now) ? family.now : Date.now();
+  node("pools").replaceChildren(...pools.map(pool => drawPool(pool, now)));
+  if (!pools.length) node("pools").append(make("small","暂无共享周额度读数"));
+  node("members").replaceChildren(...members.map(drawMember));
+  setPersonal(node("personal").hidden ? [] : list(result.personal), pools, now);
+}
+const palette = ["var(--blue)","var(--green)","var(--orange)","#d978ad","#4d9ed3","#93b644","#a17bdd"];
+const typeNames = ["非缓存输入","输出含思考","缓存读取"];
+const quantities = [...parts,"requests"];
+const pick = {period:"0", poolPick:"", metric:"model", model:""};
+let cycles = [], asOf = 0, missingPools = false, chart = null;
+const colors = new Map();
+node("filtered").onclick = () => {
+  pick.model = "";
+  drawUsage();
+};
+for (const id of ["period","poolPick","metric"]) {
+  node(id).onclick = event => {
+    const button = event.target.closest("button");
+    if (!button || pick[id] === button.dataset.value) return;
+    pick[id] = button.dataset.value;
+    if (id !== "metric") pick.model = "";
+    drawUsage();
+  };
+}
+function setPersonal(personal, pools, now) {
+  asOf = now;
+  const volume = new Map();
+  cycles = [];
+  for (const entry of personal) {
+    if (!entry?.pool || !validTime(entry.start) || !validTime(entry.reset) || entry.start > now || now >= entry.reset || entry.reset-entry.start > week) continue;
+    const cycle = {...entry,buckets:[],partial:entry.partial || !Array.isArray(entry.buckets)};
+    for (const bucket of list(entry.buckets)) {
+      if (!validBucket(bucket)) {
+        cycle.partial = true;
+        continue;
+      }
+      if (bucket.at < entry.start || bucket.at >= entry.reset || bucket.at > now) continue;
+      cycle.buckets.push(bucket);
+      volume.set(bucket.model,(volume.get(bucket.model) || 0) + tokens(bucket));
     }
-    if (pool.reset) item.append(make("small", `周截止 ${showDate(pool.reset)}`));
-    node("pools").append(item);
+    cycles.push(cycle);
   }
-  for (const member of family.members) {
-    const row = document.createElement("li");
-    const amount = member.usage.reduce((sum, part) => sum + part.input + part.output + part.cache, 0);
-    const detail = member.usage.map(part => `${poolName(part.pool)} ${money(part.input+part.output+part.cache)} · ${showDate(part.at)}` + (part.incomplete ? " · 部分覆盖" : "") + (part.unpriced ? ` · ${part.unpriced} 笔待计价` : ""));
-    if (member.viewOnly) detail.push("无需上报");
-    if (!detail.length) detail.push("本周暂未收到可核验用量");
-    row.append(make("strong", member.name + (member.you ? "（你）" : "")), make("span", member.usage.length ? money(amount) : "—"), make("small", detail.join("　|　")));
-    node("members").append(row);
+  colors.clear();
+  [...volume].sort((first,second) => second[1] - first[1]).forEach(([model],index) => colors.set(model,palette[index % palette.length]));
+  missingPools = pools.some(pool => !cycles.some(entry => entry.pool === pool.name));
+  if (!cycles.some(entry => entry.pool === pick.poolPick)) pick.poolPick = "";
+  if (!cycles.length) {
+    pick.model = "";
+    pick.period = "0";
+  }
+  const selector = node("poolPick");
+  selector.hidden = cycles.length < 2;
+  selector.replaceChildren();
+  for (const pool of ["", ...cycles.map(entry => entry.pool)]) {
+    const button = make("button",pool ? poolName(pool) : "全部");
+    button.dataset.value = pool;
+    selector.append(button);
+  }
+  drawUsage();
+}
+function validBucket(bucket) {
+  return validTime(bucket?.at) && typeof bucket.model === "string" && bucket.model.trim() &&
+    quantities.every(key => Number.isSafeInteger(bucket[key]) && bucket[key] >= 0);
+}
+function blank() {
+  return {input:0, output:0, cache:0, requests:0, usd:0};
+}
+function add(total, entry) {
+  for (const key of quantities) total[key] += entry[key];
+  total.usd += Number.isFinite(entry.usd) && (entry.usd > 0 || !tokens(entry)) ? entry.usd : NaN;
+}
+function value(entry) {
+  return pick.metric === "requests" ? entry.requests : tokens(entry);
+}
+function drawUsage() {
+  for (const id of ["period","poolPick","metric"]) {
+    for (const button of node(id).children) button.setAttribute("aria-pressed", String(pick[id] === button.dataset.value));
+  }
+  const selected = cycles.filter(entry => !pick.poolPick || pick.poolPick === entry.pool);
+  const from = Math.max(Math.min(...selected.map(entry => entry.start)), pick.period === "0" ? 0 : asOf - Number(pick.period)*hour);
+  const entries = [];
+  const models = new Map();
+  const partial = selected.some(entry => entry.partial) || (!pick.poolPick && missingPools);
+  for (const cycle of selected) {
+    for (const bucket of cycle.buckets) {
+      if (bucket.at < from) continue;
+      entries.push(bucket);
+      if (!models.has(bucket.model)) models.set(bucket.model,{...blank(), model:bucket.model});
+      add(models.get(bucket.model),bucket);
+    }
+  }
+  if (!models.has(pick.model)) pick.model = "";
+  const ranking = [...models.values()].sort((first,second) => value(second) - value(first));
+  const rows = pick.model ? entries.filter(entry => entry.model === pick.model) : entries;
+  chart = null;
+  hideTip();
+  for (const id of ["totals","models","bars","legend"]) node(id).replaceChildren();
+  node("scope").hidden = node("period").hidden = !selected.length;
+  node("partial").hidden = !partial || !selected.length;
+  node("filtered").hidden = !pick.model;
+  node("filtered").textContent = pick.model;
+  node("range").textContent = selected.length ? `${showDate(from)} – ${showDate(asOf)}${selected.length > 1 ? " · 各池本期" : ""}` : "";
+  node("dashboard").hidden = node("totals").hidden = !rows.length;
+  node("empty").hidden = !!rows.length;
+  if (!rows.length) {
+    node("empty").textContent = pick.period !== "0" ? "所选时段暂无可核验记录" : "本周期暂无可核验的个人用量明细";
+    return;
+  }
+  const total = blank();
+  for (const row of rows) add(total, row);
+  const labels = ["Token 总量", ...typeNames,"请求数"];
+  [tokens(total),total.input,total.output,total.cache,total.requests].forEach((amount,index) => {
+    const stat = make("div");
+    const figure = make("strong",number(amount));
+    if (amount >= 100_000) {
+      figure.title = number(amount);
+      figure.replaceChildren(make("span",compact(amount),"short"),make("span",amount < 1e9 ? number(amount) : compact(amount),"full"));
+    }
+    stat.append(make("small",labels[index]),figure);
+    node("totals").append(stat);
+  });
+  chart = {rows,from,ranking};
+  drawModels(ranking);
+  drawChart();
+  if (pick.metric === "type") {
+    typeNames.forEach((name,index) => node("legend").append(color(make("span",name,"key"),palette[index])));
+  } else {
+    node("legend").textContent = (pick.model || `${models.size} 个模型`) + (total.usd > 0 ? ` · API 等值 ${money(total.usd)}` : "");
   }
 }
+function drawModels(ranking) {
+  const sum = ranking.reduce((amount,entry) => amount + value(entry),0);
+  const host = node("models");
+  node("rankTitle").textContent = pick.metric === "requests" ? "模型请求数" : "模型用量";
+  node("modelHint").textContent = pick.model ? "再次点击取消筛选" : "点击筛选";
+  for (const entry of ranking) {
+    const button = color(make("button"), colors.get(entry.model));
+    button.setAttribute("aria-pressed", String(pick.model === entry.model));
+    const heading = make("span","","pair");
+    const share = sum ? value(entry)/sum*100 : 0;
+    const byType = pick.metric === "type";
+    heading.append(make("span",entry.model,byType ? "" : "key"), make("strong",compact(value(entry)) + (pick.metric === "requests" ? " 次" : "")));
+    const caption = `输入 ${compact(entry.input)} · 输出 ${compact(entry.output)} · 缓存 ${compact(entry.cache)}`;
+    const line = track(share);
+    if (byType) {
+      line.classList.add("stack");
+      line.replaceChildren(...parts.map((key,index) => {
+        const segment = color(make("i"),palette[index]);
+        segment.style.width = (sum ? entry[key]/sum*100 : 0) + "%";
+        return segment;
+      }));
+    } else if (!pick.model) {
+      button.onpointerenter = () => {
+        for (const segment of bars.querySelectorAll("i")) segment.classList.toggle("dim",segment.dataset.model !== entry.model);
+      };
+      button.onpointerleave = () => {
+        for (const segment of bars.querySelectorAll(".dim")) segment.classList.remove("dim");
+      };
+    }
+    button.append(heading,line,make("small",caption));
+    button.title = `${entry.model} · ${percentage(share)}\n${number(tokens(entry))} Token · ${number(entry.requests)} 次请求\n` +
+      parts.map((key,index) => `${typeNames[index]} ${number(entry[key])}`).join(" · ");
+    button.onclick = () => {
+      const top = host.scrollTop;
+      pick.model = pick.model === entry.model ? "" : entry.model;
+      drawUsage();
+      host.scrollTop = top;
+      host.children[ranking.indexOf(entry)].focus({preventScroll:true});
+    };
+    host.append(button);
+  }
+}
+function chartScale(peak) {
+  const unit = 10 ** Math.floor(Math.log10(Math.max(1,peak/4)));
+  return 4 * unit * [1,1.5,2,2.5,3,4,5,6,8,10].find(step => step*unit*4 >= peak && Number.isInteger(step*unit));
+}
+function drawChart() {
+  const bars = node("bars");
+  if (!chart || !bars.clientWidth) return;
+  hideTip();
+  const {from,rows,ranking} = chart;
+  const capacity = Math.max(24,Math.floor(bars.clientWidth / 8));
+  const intervals = [5,10,15,30,60,120,180,240,360,480,720,1440];
+  const minutes = intervals.find(size => (asOf-from) <= size*minute*capacity) || 1440;
+  const step = minutes*minute;
+  const first = Math.floor(from/step)*step;
+  const slots = Array.from({length:Math.floor((asOf-first)/step)+1}, (_,index) => ({
+    ...blank(), start:Math.max(from,first+index*step), end:Math.min(asOf,first+(index+1)*step), models:new Map()
+  }));
+  for (const row of rows) {
+    const slot = slots[Math.floor((row.at-first)/step)];
+    add(slot,row);
+    slot.models.set(row.model, (slot.models.get(row.model) || 0) + value(row));
+  }
+  chart.slots = slots;
+  const top = chartScale(Math.max(...slots.map(value)));
+  node("axis").replaceChildren(...[4,3,2,1,0].map(index => make("span",compact(index*top/4))));
+  node("grain").textContent = `${pick.metric === "requests" ? "请求" : "Token"} / ${minutes < 60 ? minutes+" 分钟" : minutes/60+" 小时"}`;
+  bars.replaceChildren(...slots.map(slot => {
+    const column = make("div","","slot");
+    const draw = (amount, ink, model) => {
+      if (!amount) return;
+      const segment = color(make("i"),ink);
+      if (model) segment.dataset.model = model;
+      segment.style.height = amount/top*100 + "%";
+      column.append(segment);
+    };
+    if (pick.metric === "type") parts.forEach((key,index) => draw(slot[key],palette[index]));
+    else for (const {model} of ranking) draw(slot.models.get(model),colors.get(model),model);
+    return column;
+  }));
+  const short = asOf-from < 24*hour;
+  const divisions = Math.max(1,Math.min(slots.length-1,Math.floor(bars.clientWidth/(short ? 60 : 112))));
+  const ticks = [];
+  for (let index=0; index<=divisions; index++) {
+    const time = index === 0 ? from : index === divisions ? asOf : first + Math.round(slots.length*index/divisions)*step;
+    ticks.push(make("span",showDate(time,short)));
+  }
+  node("ticks").replaceChildren(...ticks);
+}
+new ResizeObserver(drawChart).observe(node("chart"));
+
+let activeSlot = -1;
+function hideTip() {
+  node("bars").children[activeSlot]?.classList.remove("hot");
+  activeSlot = -1;
+  node("tip").hidden = true;
+  node("tip").replaceChildren();
+}
+function showTip(index) {
+  if (!chart?.slots || index === activeSlot) return;
+  const slot = chart.slots[index];
+  if (!slot) return;
+  hideTip();
+  activeSlot = index;
+  const column = node("bars").children[index];
+  column.classList.add("hot");
+  const tip = node("tip");
+  tip.append(make("strong",`${showDate(slot.start)} – ${showDate(slot.end,true)}`));
+  if (!slot.models.size) tip.append(make("p","无记录","detail"));
+  else {
+    const row = (label,ink,amount) => {
+      const line = color(make("div","","pair"),ink);
+      line.append(make("span",label,"key"),make("b",number(amount) + (pick.metric === "requests" ? " 次" : "")));
+      tip.append(line);
+    };
+    if (pick.metric === "type") {
+      parts.forEach((key,index) => row(typeNames[index],palette[index],slot[key]));
+    } else {
+      for (const {model} of chart.ranking) {
+        if (slot.models.has(model)) row(model,colors.get(model),slot.models.get(model));
+      }
+    }
+    tip.append(make("div",`${number(tokens(slot))} Token · ${number(slot.requests)} 次请求`,"sum"));
+    if (pick.metric !== "type") tip.append(make("div",`输入 ${number(slot.input)} · 输出 ${number(slot.output)} · 缓存 ${number(slot.cache)}`,"detail"));
+  }
+  tip.hidden = false;
+  const width = node("chart").clientWidth;
+  const center = column.getBoundingClientRect().left - node("chart").getBoundingClientRect().left + column.clientWidth/2;
+  tip.style.left = Math.max(0,center+tip.offsetWidth+12 <= width ? center+12 : center-tip.offsetWidth-12) + "px";
+}
+const bars = node("bars");
+bars.onpointerdown = bars.onpointermove = event => {
+  if (!chart?.slots) return;
+  const bounds = bars.getBoundingClientRect();
+  showTip(Math.min(chart.slots.length-1,Math.floor((event.clientX-bounds.left)/bounds.width*chart.slots.length)));
+};
+bars.onpointerleave = event => { if (event.pointerType !== "touch") hideTip(); };
+bars.onblur = hideTip;
+bars.onkeydown = event => {
+  if (event.key === "Escape") return hideTip();
+  if (!chart?.slots) return;
+  const last = chart.slots.length - 1;
+  const choices = {Home:0, End:last, ArrowLeft:activeSlot < 0 ? last : Math.max(0,activeSlot-1), ArrowRight:Math.min(last,activeSlot+1)};
+  if (Object.hasOwn(choices,event.key)) {
+    event.preventDefault();
+    showTip(choices[event.key]);
+  }
+};
 async function act(op, extra={}) {
   if (busy) return;
   busy = true;
   for (const id of ["refresh","join","leaveYes"]) node(id).disabled = true;
-  node("state").textContent = "正在读取家庭授权…";
+  node("state").className = "busy";
+  node("state").textContent = op === "join" ? "正在加入家庭…" : op === "leave" ? "正在退出家庭…" : "正在读取家庭报表…";
   try {
     const result = await request("tools/call",{name:"family_panel_action",arguments:{op,...extra}});
     const data = result?.structuredContent;
     if (!data?.local) throw Error("没有收到报表");
     draw(data);
   } catch {
-    node("roster").hidden = node("quotas").hidden = true;
+    node("family").hidden = node("personal").hidden = true;
+    node("state").className = "";
     node("state").textContent = "无法读取插件。请确认 AGY Family Usage 已启用，再刷新。";
   } finally {
     busy = false;
@@ -180,12 +695,21 @@ node("invite").addEventListener("input", () => {
   const address = node("invite").value.trim().split("#")[0];
   node("address").textContent = /^(https:\/\/[a-z0-9.-]+(:\d+)?|http:\/\/127\.0\.0\.1:\d+)\/?$/i.test(address) ? `服务地址 ${address}` : "请粘贴完整邀请并核对地址。";
 });
-node("joinForm").addEventListener("submit", event => {
-  event.preventDefault();
+function join() {
   if (busy) return;
   const invite = node("invite").value.trim();
+  if (!invite) {
+    node("address").textContent = "请粘贴完整邀请并核对地址。";
+    node("invite").focus({preventScroll:true});
+    return;
+  }
   node("invite").value = "";
+  node("address").textContent = "粘贴后会显示服务地址，供你核对。";
   act("join", {invite});
+}
+node("join").onclick = join;
+node("invite").addEventListener("keydown",event => {
+  if (event.key === "Enter" && !event.isComposing) join();
 });
 node("refresh").onclick = () => act("status");
 node("leave").onclick = () => { node("leaveConfirm").hidden = false; };
@@ -193,9 +717,10 @@ node("leaveNo").onclick = () => { node("leaveConfirm").hidden = true; };
 node("leaveYes").onclick = () => { node("leaveConfirm").hidden = true; act("leave",{consent:true}); };
 (async () => {
   try {
-    await request("ui/initialize",{appInfo:{name:"家庭组用量",version:"0.3.2"},appCapabilities:{},protocolVersion:"2026-01-26"});
+    const host = await request("ui/initialize",{appInfo:{name:"家庭组用量",version:"0.3.4"},appCapabilities:{},protocolVersion:"2026-01-26"});
+    theme(host?.hostContext?.theme);
     send({method:"ui/notifications/initialized"});
-    new ResizeObserver(() => send({method:"ui/notifications/size-changed",params:{height:document.documentElement.scrollHeight,width:document.documentElement.clientWidth}})).observe(document.body);
+    new ResizeObserver(() => send({method:"ui/notifications/size-changed",params:{height:document.body.offsetHeight,width:document.documentElement.clientWidth}})).observe(document.body);
     await act("status");
   } catch {
     node("state").textContent = "家庭面板无法连接到 Antigravity。";
