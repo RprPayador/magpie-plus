@@ -85,6 +85,8 @@ async function dashboard(page,frame,snapshot) {
     await family("山间小屋").getByText("等待添加成员").waitFor();
     assert.match(await first.innerText(),/120×[\s\S]*48×/);
     assert.match(await first.innerText(),/35×/);
+    assert.match(await second.innerText(),/整窗估值 ≈ \$121\.74/);
+    assert.match(await second.innerText(),/本地估算/);
     const trend = first.locator(".trend").first();
     assert.match(await trend.innerText(),/官方已用比例/);
     const chart = trend.getByRole("slider");

@@ -7,10 +7,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -235,4 +237,48 @@ func TestFamilyDesk(t *testing.T) {
 		t.Fatal(err)
 	}
 	call(list, true)
+}
+
+func TestFamilyAdminLedgerExcludesUsage(t *testing.T) {
+	manager, err := NewManaged(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.handle(AdminRequest{Action: "create", Name: "home"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.handle(AdminRequest{
+		Action: "add", Revision: manager.book.Revision, Email: "member@example.invalid",
+		Source: "web", Intent: "active", Term: Term{Start: "2026-12-01", End: "2027-01-01"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := os.ReadFile(filepath.Join(manager.dir, "customers.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"usage"`, `"reported"`, `"incomplete"`} {
+		if strings.Contains(string(stored), field) {
+			t.Fatalf("ledger storage contains %s: %s", field, stored)
+		}
+	}
+	result, err := manager.handle(AdminRequest{Action: "list"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extended, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := json.Marshal(result.legacy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range [][]byte{extended, legacy} {
+		for _, field := range []string{`"usage"`, `"reported"`, `"incomplete"`} {
+			if strings.Contains(string(body), field) {
+				t.Fatalf("ledger response contains %s: %s", field, body)
+			}
+		}
+	}
 }

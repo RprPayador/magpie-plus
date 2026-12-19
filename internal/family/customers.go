@@ -80,14 +80,11 @@ type directory struct {
 
 type AdminResult struct {
 	directory
-	Invite     string                  `json:"invite,omitempty"`
-	Access     map[string]string       `json:"access"`
-	Until      map[string]int64        `json:"until"`
-	Usage      map[string]float64      `json:"usage"`
-	Reported   map[string]int64        `json:"reported"`
-	Incomplete map[string]bool         `json:"incomplete"`
-	Policy     PolicyStatus            `json:"policy"`
-	Clients    map[string]ClientStatus `json:"clients"`
+	Invite  string                  `json:"invite,omitempty"`
+	Access  map[string]string       `json:"access"`
+	Until   map[string]int64        `json:"until"`
+	Policy  PolicyStatus            `json:"policy"`
+	Clients map[string]ClientStatus `json:"clients"`
 }
 
 type AdminReports struct {
@@ -381,7 +378,7 @@ func (result AdminResult) legacy() map[string]any {
 		Terms  []order `json:"terms"`
 	}
 	var customers []row
-	access, until, usage := map[string]string{}, map[string]int64{}, map[string]float64{}
+	access, until := map[string]string{}, map[string]int64{}
 	for _, customer := range result.Customers {
 		if customer.Family == "" || customer.Family != result.Name {
 			continue
@@ -397,11 +394,8 @@ func (result AdminResult) legacy() map[string]any {
 		if expiration, present := result.Until[customer.Email]; present {
 			until[customer.Email] = expiration
 		}
-		if amount, present := result.Usage[customer.Email]; present {
-			usage[customer.Email] = amount
-		}
 	}
-	body := map[string]any{"name": result.Name, "revision": result.Revision, "customers": customers, "access": access, "until": until, "usage": usage}
+	body := map[string]any{"name": result.Name, "revision": result.Revision, "customers": customers, "access": access, "until": until}
 	if result.Invite != "" {
 		body["invite"] = result.Invite
 	}
@@ -409,8 +403,7 @@ func (result AdminResult) legacy() map[string]any {
 }
 
 func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
-	result := AdminResult{Access: map[string]string{}, Until: map[string]int64{}, Usage: map[string]float64{},
-		Reported: map[string]int64{}, Incomplete: map[string]bool{}, Clients: map[string]ClientStatus{}}
+	result := AdminResult{Access: map[string]string{}, Until: map[string]int64{}, Clients: map[string]ClientStatus{}}
 	book := manager.book
 	email := strings.ToLower(strings.TrimSpace(input.Email))
 	index := -1
@@ -631,27 +624,6 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 	}
 	if input.LedgerOnly {
 		return result, nil
-	}
-	for _, current := range manager.service.groups {
-		report, err := manager.service.report(current, now)
-		if err != nil {
-			return result, err
-		}
-		for _, pool := range report.Pools {
-			if pool.Reset <= now.UnixMilli() {
-				continue
-			}
-			for _, member := range pool.Members {
-				if member.Coverage == "exempt" {
-					continue
-				}
-				if member.At > 0 {
-					result.Usage[member.Name] += member.USD()
-					result.Reported[member.Name] = max(result.Reported[member.Name], member.At)
-					result.Incomplete[member.Name] = result.Incomplete[member.Name] || member.Incomplete
-				}
-			}
-		}
 	}
 	return result, nil
 }

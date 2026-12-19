@@ -1,5 +1,7 @@
 # agy-usage
 
+Estimate fallback: the panel prefers the server-provided pool estimate. When it is absent, it estimates the full-window USD value from this member's priced current-period amount divided by the official used percentage, and labels the result as a local estimate. If either input is unavailable, it shows that the estimate basis is insufficient.
+
 AGY/Antigravity 原生插件。桌面侧栏的「家庭组用量」使用 AGY 的 MCP Apps 入口，可加入家庭和查看组内统计。插件通过 `hooks.json` 触发，
 从 AGY 会话数据库读取 token 用量、从 `agy usage --output-format json` 读取周限额读数，按
 `agy-bound-week-usd-v3` 协议上传到家庭服务。

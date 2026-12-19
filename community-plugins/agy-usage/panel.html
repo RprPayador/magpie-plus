@@ -316,7 +316,43 @@ addEventListener("message", event => {
   if (message.error) pending.reject(Error("连接失败"));
   else pending.resolve(message.result);
 });
-function drawPool(pool, now, limit) {
+function knownAmount(part) {
+  return parts.every(key => Number.isFinite(part?.[key]) && part[key] >= 0) ? part.input + part.output + part.cache : NaN;
+}
+function reportedPoolAmount(family, poolName) {
+  const member = list(family?.members).find(entry => entry.you);
+  let amount = 0;
+  let found = false;
+  for (const part of list(member?.usage)) {
+    if (part.pool !== poolName) continue;
+    const value = knownAmount(part);
+    if (!Number.isFinite(value)) continue;
+    amount += value;
+    found = true;
+  }
+  return found ? amount : null;
+}
+function personalPoolAmount(personal, pool) {
+  let amount = 0;
+  let found = false;
+  for (const entry of list(personal)) {
+    if (entry.pool !== pool.name || entry.reset !== pool.reset) continue;
+    for (const bucket of list(entry.buckets)) {
+      if (!Number.isFinite(bucket.usd) || bucket.usd < 0) continue;
+      amount += bucket.usd;
+      found = true;
+    }
+  }
+  return found ? amount : null;
+}
+function fallbackEstimate(pool, family, personal, measured) {
+  if (!measured || pool.used <= 0) return null;
+  const reported = reportedPoolAmount(family, pool.name);
+  const amount = reported ?? personalPoolAmount(personal, pool);
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  return amount / (pool.used / 100);
+}
+function drawPool(pool, now, limit, family, personal) {
   const item = make("div","","pool");
   const stale = validTime(pool.reset) && pool.reset <= now;
   const measured = !stale && Number.isFinite(pool.used) && pool.used >= 0 && pool.used <= 100;
@@ -328,15 +364,21 @@ function drawPool(pool, now, limit) {
   item.append(heading);
   if (measured) item.append(track(left));
   const detail = make("div","","row");
-  if (stale || limit?.reset !== pool.reset) limit = null;
+  const currentLimit = !limit || !stale && limit.reset === pool.reset;
+  const invalidLimit = !!limit && !currentLimit;
+  if (!currentLimit) limit = null;
   const capacity = limit?.capacityX;
   if (Number.isFinite(capacity) && capacity > 0) {
     detail.append(make("small",`整窗 ${number(capacity)}×`));
     if (measured) detail.append(make("small",`剩余 ${number(capacity * left / 100)}×`));
   }
-  const estimate = limit?.estimate;
+  const officialEstimate = Number.isFinite(limit?.estimate) && limit.estimate > 0;
+  const estimate = currentLimit && (officialEstimate ? limit.estimate : fallbackEstimate(pool, family, personal, measured));
   if (Number.isFinite(estimate) && estimate > 0 && measured) {
-    detail.append(make("small",`整窗估值 ${money(estimate)}`),make("small",`约余 ${money(estimate * left / 100)}`));
+    const label = officialEstimate ? "整窗估值" : "整窗估值（本地估算）";
+    detail.append(make("small",`${label} ${money(estimate)}`),make("small",`约余 ${money(estimate * left / 100)}`));
+  } else if (measured && !invalidLimit) {
+    detail.append(make("small","整窗估值：估算依据不足"));
   }
   if (measured) detail.append(make("small",`已用 ${percentage(pool.used)}`));
   const period = make("div","","row");
@@ -399,7 +441,7 @@ function draw(result) {
     local.update === "failed" ? "升级失败，将重试" : local.update && `已下载 ${local.update}`
   ].filter(Boolean).join(" · ");
   const now = validTime(family?.now) ? family.now : Date.now();
-  node("pools").replaceChildren(...pools.map(pool => drawPool(pool, now, result.limits?.[pool.name])));
+  node("pools").replaceChildren(...pools.map(pool => drawPool(pool, now, result.limits?.[pool.name], family, list(result.personal))));
   if (!pools.length) node("pools").append(make("small","暂无共享周额度读数"));
   node("members").replaceChildren(...members.map(drawMember));
   setPersonal(node("personal").hidden ? [] : list(result.personal), pools, now);

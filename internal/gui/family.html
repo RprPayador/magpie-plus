@@ -309,6 +309,13 @@ const partial = amount => [
 ].filter(Boolean).join(" · ");
 const known = amount => usd(amount) > 0 ? money(usd(amount)) : "—";
 const poolLabel = name => /^[a-f0-9]{16}$/i.test(name) ? "额度池 " + name.slice(0,8) : name;
+function wholeEstimate(pool) {
+  if (numeric(pool.estimate) && pool.estimate > 0) return {value:pool.estimate, local:false};
+  if (pool.reason && pool.reason !== "coverage") return null;
+  const amount = usd(pool.total);
+  if (!numeric(amount) || amount <= 0 || !numeric(pool.used) || pool.used <= 0 || pool.used > 100) return null;
+  return {value:amount / (pool.used / 100), local:true};
+}
 function overview(pool) {
   const box = add(root,"section");
   const title = add(box,"div","","row");
@@ -323,9 +330,10 @@ function overview(pool) {
   };
   const amount = metric("amount",partial(pool.total) ? "本期已计价" : "本期用量",known(pool.total));
   add(amount,"small","AGY · API 美元等值");
-  const estimate = metric("estimate","整周估值",pool.estimate ? "≈ " + money(pool.estimate) : "—");
+  const estimateValue = wholeEstimate(pool);
+  const estimate = metric("estimate","整周估值",estimateValue ? "≈ " + money(estimateValue.value) : "—");
   const percent = pool.used == null ? "—" : +pool.used.toFixed(2) + "%";
-  if (pool.estimate) add(estimate,"small",`${money(pool.atRead)} ÷ ${percent}`);
+  if (estimateValue) add(estimate,"small",estimateValue.local ? `${money(usd(pool.total))} ÷ ${percent} · 本地估算` : `${money(pool.atRead)} ÷ ${percent}`);
   const share = metric("share","家庭已用",percent);
   if (pool.used != null) add(add(share,"div","","gauge"),"i").style.width = pool.used + "%";
   if (pool.read) add(share,"small","额度读数 " + date(pool.read));
@@ -487,7 +495,8 @@ function quota(target,report,pool) {
   const amount = add(quota,"div");
   add(amount,"small","本期已计价");
   add(amount,"strong",poolPriced(pool) ? money(usd(pool.total)) : "—");
-  add(amount,"small",pool.estimate>0 ? "整窗估值 ≈ "+money(pool.estimate) : "整窗估值 —");
+  const estimate = wholeEstimate(pool);
+  add(amount,"small",estimate ? `整窗估值 ≈ ${money(estimate.value)}${estimate.local ? " · 本地估算" : ""}` : "整窗估值 —");
   const capacity = pool.audit?.capacityX;
   const whole = add(quota,"div");
   const title = add(whole,"div","","row");

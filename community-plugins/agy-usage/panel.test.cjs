@@ -179,8 +179,14 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.match(await find("#pools").innerText(), /剩余 12.55×/);
     assert.match(await find("#pools").innerText(), /\$100\.00/);
     assert.match(await find("#pools").innerText(), /\$62\.75/);
+    await refresh({local, report, limits:{Gemini:{reset, capacityX:20}}});
+    assert.match(await find("#pools").innerText(), /本地估算/);
+    assert.match(await find("#pools").innerText(), /\$80\.13/);
+    assert.match(await find("#pools").innerText(), /\$50\.28/);
+    await refresh({local, report});
+    assert.match(await find("#pools").innerText(), /本地估算/);
     await refresh({local, report, limits:{Gemini:{reset:reset-1, estimate:100, capacityX:20}}});
-    assert.doesNotMatch(await find("#pools").innerText(), /整窗|约余/);
+    assert.doesNotMatch(await find(".pool").first().innerText(), /整窗|约余/);
   });
 
   test(`${engine} pools start independently and honor host theme and read-only membership`, async context => {
