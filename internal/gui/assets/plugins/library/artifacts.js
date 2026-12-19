@@ -16,6 +16,7 @@ function artifactsPage() {
   let active = null, frameURL = "";
   const family = { id: "builtin:family", versions: [] };
   let canJoin = false, canAdmin = false, locked = false;
+  let savingCapacity = false;
   let setup = new URLSearchParams(location.search).get("family") === "setup";
   const DOC = "M4.5 2.5h5l3 3v8h-8zM9.5 2.5v3h3M6.5 8.5h4M6.5 11h3";
   const BIN = "M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5M7 7v4M9 7v4";
@@ -90,6 +91,31 @@ function artifactsPage() {
     const stage = main?.querySelector("#artStage");
     if (stage) stage.replaceChildren();
     draw();
+  }
+
+  async function saveCapacity(event) {
+    if (event.data?.type !== "family:capacity" || !canAdmin || activeItem() !== family ||
+        !main?.isConnected || main.hidden || event.origin !== "null") return;
+    const frame = main.querySelector("#artStage > #artFrame[sandbox][srcdoc]");
+    if (!frame || frame.contentWindow !== event.source) return;
+    const {name, pool, capacityX, revision} = event.data;
+    const reject = () => frame.contentWindow?.postMessage({type: "family:capacity-result", ok: false}, "*");
+    if (savingCapacity || typeof name !== "string" || !name || name.length > 80 ||
+        typeof pool !== "string" || !pool || pool.length > 16 ||
+        !Number.isFinite(capacityX) || capacityX < 0 || capacityX > 10000 ||
+        !Number.isSafeInteger(revision) || revision < 1) return reject();
+    savingCapacity = true;
+    try {
+      const result = await api("artifacts/family/admin", {
+        request: {action: "capacity", ledgerOnly: true, name, pool, capacityX, revision},
+      });
+      if (result?.revision !== revision + 1) return reject();
+      if (frame.isConnected && activeItem() === family) mountFrame(family, true);
+    } catch {
+      reject();
+    } finally {
+      savingCapacity = false;
+    }
   }
 
   // mountFrame replaces the <iframe> node so navigating or refreshing never
@@ -1054,6 +1080,7 @@ function artifactsPage() {
 `,
     mount(m) {
       main = m;
+      window.addEventListener("message", saveCapacity);
       familyOffice();
       const join = main.querySelector("#artFamily");
       const form = join.querySelector("form");

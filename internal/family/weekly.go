@@ -290,7 +290,7 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 			pool.Reason = "recovered"
 		case pool.Total.Unpriced > 0:
 			pool.Reason = "unpriced"
-		case pool.Total.Incomplete:
+		case pool.Total.Incomplete || len(entries) != len(group.Members):
 			pool.Reason = "coverage"
 		case cycle.Used < 5 || pool.Total.USD() == 0:
 			pool.Reason = "low"

@@ -46,12 +46,13 @@ type grant struct {
 }
 
 type Server struct {
-	dir    string
-	grants map[string]grant
-	people map[string]grant
-	groups map[string]*group
-	Now    func() time.Time
-	mu     sync.RWMutex
+	dir        string
+	capacities map[string]map[string]float64
+	grants     map[string]grant
+	people     map[string]grant
+	groups     map[string]*group
+	Now        func() time.Time
+	mu         sync.RWMutex
 }
 
 func digest(text string) string {
@@ -206,6 +207,9 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+		if req.Header.Get("X-Magpie-Family-Limits") != "1" {
+			report.Limits = nil
+		}
 		rw.Header().Set("Content-Type", "application/vnd.magpie.family-report+json")
 		json.NewEncoder(rw).Encode(report)
 		return
@@ -302,7 +306,22 @@ func (srv *Server) save(access grant, snap Snapshot, coverageFrom int64) error {
 	if err != nil {
 		return err
 	}
-	return steady.WriteFile(path, data, 0600)
+	if err := steady.WriteFile(path, data, 0600); err != nil {
+		return err
+	}
+	for _, window := range snap.Windows {
+		book := pools[window.Pool]
+		if book == nil || book.Current.Reset != window.Reset {
+			continue
+		}
+		entry := book.Current.Entries[digest(access.writer)]
+		if entry.At == snap.At {
+			if err := srv.recordQuota(access.group.Name, access.writer, entry); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (srv *Server) report(current *group, now time.Time) (Report, error) {

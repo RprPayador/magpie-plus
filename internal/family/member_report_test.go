@@ -123,6 +123,26 @@ func TestFamilyManagedGroupsAndMemberReports(t *testing.T) {
 		t.Fatalf("eligible historical snapshot rejected: %d", code)
 	}
 	const reportType = "application/vnd.magpie.family-report+json"
+	admin(AdminRequest{Action: "capacity", Name: "Existing", Pool: "Gemini", CapacityX: new(20.0)})
+	for _, client := range []redemption{owner, viewer} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+		req.Header.Set("Authorization", "Bearer "+client.Upload)
+		req.Header.Set("Accept", reportType)
+		req.Header.Set("X-Magpie-Family-Limits", "1")
+		recorder := httptest.NewRecorder()
+		manager.ServeHTTP(recorder, req)
+		var result memberReport
+		if recorder.Code != 200 || decode(recorder.Body.Bytes(), &result) != nil {
+			t.Fatal("extended member report unavailable")
+		}
+		if client.Upload == owner.Upload {
+			if limit := result.Limits["Gemini"]; limit.Reset != window.Reset || limit.CapacityX != 20 {
+				t.Fatal("family capacity or reset missing")
+			}
+		} else if len(result.Limits) != 0 {
+			t.Fatal("family capacity leaked to another group")
+		}
+	}
 	check := func(member redemption) memberReport {
 		t.Helper()
 		code, headers, data := call("POST", "/v1/check", member.Upload, reportType, nil, false)
@@ -130,7 +150,7 @@ func TestFamilyManagedGroupsAndMemberReports(t *testing.T) {
 		if code != 200 || headers.Get("Content-Type") != reportType || json.Unmarshal(data, &report) != nil {
 			t.Fatalf("group report unavailable: %d", code)
 		}
-		for _, private := range []string{"example.invalid", "private order", "Web only", salutation, contact, owner.Permit.Code, "customers", "fen"} {
+		for _, private := range []string{"example.invalid", "private order", "Web only", salutation, contact, owner.Permit.Code, "customers", "fen", `"limits"`} {
 			if bytes.Contains(data, []byte(private)) {
 				t.Fatal("private ledger data exposed")
 			}

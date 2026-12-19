@@ -33,6 +33,11 @@ func TestFamilyRetainsConfirmedSnapshots(t *testing.T) {
 	if pool := accept(first); pool.Estimate != 30 {
 		t.Fatal("missing initial estimate")
 	}
+	withExempt := group{Members: []memberSpec{{Name: "one"}, {Name: "two", ViewOnly: true}}}
+	if pool := book.report("Gemini", &withExempt, first.At); pool.Estimate != 0 || pool.Reason != "coverage" ||
+		pool.Used == nil || *pool.Used != 30 || pool.Total.USD() != 9 {
+		t.Fatal("unreported usage must preclude extrapolation without hiding measured quota")
+	}
 	for index, dollars := range []float64{6, 0, 6, 9, 11} {
 		next := weekly(now.Add(time.Duration(index+1)*time.Minute), reset, 31, dollars)
 		pool := accept(next)

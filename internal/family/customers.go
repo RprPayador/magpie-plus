@@ -66,13 +66,16 @@ type AdminRequest struct {
 	Client          string            `json:"client,omitempty"`
 	Version         string            `json:"version,omitempty"`
 	Selections      map[string]string `json:"selections,omitempty"`
+	Pool            string            `json:"pool,omitempty"`
+	CapacityX       *float64          `json:"capacityX,omitempty"`
 }
 
 type directory struct {
-	Name      string     `json:"name"`
-	Revision  int        `json:"revision"`
-	Customers []Customer `json:"customers"`
-	Families  []string   `json:"families"`
+	Name       string                        `json:"name"`
+	Revision   int                           `json:"revision"`
+	Customers  []Customer                    `json:"customers"`
+	Families   []string                      `json:"families"`
+	Capacities map[string]map[string]float64 `json:"capacities,omitempty"`
 }
 
 type AdminResult struct {
@@ -88,7 +91,8 @@ type AdminResult struct {
 }
 
 type AdminReports struct {
-	Reports []Report `json:"reports"`
+	Reports  []Report `json:"reports"`
+	Revision int      `json:"revision,omitempty"`
 }
 
 type Managed struct {
@@ -99,6 +103,7 @@ type Managed struct {
 }
 
 const adminMediaType = "application/vnd.magpie.family-admin+json"
+const auditMediaType = "application/vnd.magpie.family-audit+json"
 
 func NewManaged(dir string) (*Managed, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -190,7 +195,12 @@ func (manager *Managed) build(book directory) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewServer(raw, manager.dir)
+	service, err := NewServer(raw, manager.dir)
+	if err != nil {
+		return nil, err
+	}
+	service.capacities = book.Capacities
+	return service, nil
 }
 
 func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) {
@@ -202,23 +212,50 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 		return
 	}
 	manager.mu.RLock()
-	defer manager.mu.RUnlock()
+	book, service := manager.book, manager.service
+	manager.mu.RUnlock()
 	now := time.Now()
-	if manager.service != nil {
-		now = manager.service.Now()
+	if service != nil {
+		now = service.Now()
 	}
-	result := AdminReports{Reports: make([]Report, 0, len(manager.book.Families))}
-	for _, name := range manager.book.Families {
+	result := AdminReports{Reports: make([]Report, 0, len(book.Families))}
+	withAudit := req.Header.Get("Accept") == auditMediaType
+	var inputs []QuotaInput
+	var targets []*Pool
+	var interval int
+	if withAudit {
+		result.Revision = book.Revision
+		if service != nil {
+			if policy, err := service.readPolicy(); err == nil {
+				interval = policy.IntervalSeconds
+			}
+		}
+	}
+	for _, name := range book.Families {
 		report := Report{Basis: Basis, Group: name, Now: now.UnixMilli(), Pools: []Pool{}, Setup: "members"}
-		if manager.service != nil && manager.service.groups[name] != nil {
+		if service != nil && service.groups[name] != nil {
 			var err error
-			report, err = manager.service.report(manager.service.groups[name], now)
+			report, err = service.report(service.groups[name], now)
 			if err != nil {
 				rw.WriteHeader(http.StatusInternalServerError)
 				return
 			}
+			if withAudit {
+				for index := range report.Pools {
+					pool := &report.Pools[index]
+					inputs = append(inputs, service.quotaInput(name, pool, book.Capacities[name][pool.Name], interval))
+					targets = append(targets, pool)
+				}
+			}
 		}
 		result.Reports = append(result.Reports, report)
+	}
+	if len(inputs) > 0 {
+		audits := analyzeQuota(inputs)
+		for index, pool := range targets {
+			pool.Audit = &audits[index]
+			pool.Observations = quotaObservations(inputs[index])
+		}
 	}
 	rw.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(rw).Encode(result)
@@ -442,8 +479,14 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 		if manager.service.writePolicy(policy) != nil {
 			return result, errUnavailable
 		}
-	case "create", "add", "edit", "renew", "profile":
-		if input.Action == "create" {
+	case "create", "add", "edit", "renew", "profile", "capacity":
+		if input.Action == "capacity" {
+			if !slices.Contains(book.Families, input.Name) || !validPool(input.Pool) || input.CapacityX == nil ||
+				!(*input.CapacityX >= 0 && *input.CapacityX <= 10000) {
+				return result, ErrDenied
+			}
+			book.Capacities = updatedCapacities(book.Capacities, input.Name, input.Pool, *input.CapacityX)
+		} else if input.Action == "create" {
 			if !validName(input.Name) || slices.Contains(book.Families, input.Name) {
 				return result, ErrDenied
 			}
@@ -537,6 +580,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 		return result, ErrDenied
 	}
 	result.directory = manager.book
+	result.Capacities = nil
 	service := &Server{dir: manager.dir}
 	policy, err := service.readPolicy()
 	if err != nil {

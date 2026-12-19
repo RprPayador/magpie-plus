@@ -318,6 +318,8 @@ func (client Client) request(ctx context.Context, method, path, token string, bo
 	req.Header.Set("Authorization", "Bearer "+token)
 	if path == "/v1/admin" {
 		req.Header.Set("Accept", adminMediaType)
+	} else if path == "/v1/admin/reports" {
+		req.Header.Set("Accept", auditMediaType)
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")

@@ -174,9 +174,13 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     await find('[role=tooltip]').waitFor();
     assert.match(await find('[role=tooltip]').innerText(), /Token/);
     await capture("hover", 930, "dark");
-    await refresh({local, report:{...report, pools:[{...report.pools[0], estimate:100}]}});
+    await refresh({local, report, limits:{Gemini:{reset, estimate:100, capacityX:20}}});
+    assert.match(await find("#pools").innerText(), /整窗 20×/);
+    assert.match(await find("#pools").innerText(), /剩余 12.55×/);
     assert.match(await find("#pools").innerText(), /\$100\.00/);
     assert.match(await find("#pools").innerText(), /\$62\.75/);
+    await refresh({local, report, limits:{Gemini:{reset:reset-1, estimate:100, capacityX:20}}});
+    assert.doesNotMatch(await find("#pools").innerText(), /整窗|约余/);
   });
 
   test(`${engine} pools start independently and honor host theme and read-only membership`, async context => {

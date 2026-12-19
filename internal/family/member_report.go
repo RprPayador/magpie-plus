@@ -26,11 +26,18 @@ type memberRow struct {
 }
 
 type memberReport struct {
-	Group         string       `json:"group"`
-	Now           int64        `json:"now"`
-	UploadAllowed bool         `json:"uploadAllowed"`
-	Pools         []memberPool `json:"pools"`
-	Members       []memberRow  `json:"members"`
+	Group         string                 `json:"group"`
+	Now           int64                  `json:"now"`
+	UploadAllowed bool                   `json:"uploadAllowed"`
+	Pools         []memberPool           `json:"pools"`
+	Members       []memberRow            `json:"members"`
+	Limits        map[string]memberLimit `json:"limits,omitempty"`
+}
+
+type memberLimit struct {
+	Reset     int64   `json:"reset"`
+	CapacityX float64 `json:"capacityX,omitempty"`
+	Estimate  float64 `json:"estimate,omitempty"`
 }
 
 func (srv *Server) memberReport(access grant, now time.Time) (memberReport, error) {
@@ -53,6 +60,13 @@ func (srv *Server) memberReport(access grant, now time.Time) (memberReport, erro
 			continue
 		}
 		report.Pools = append(report.Pools, memberPool{pool.Name, pool.Used, pool.Read, pool.Reset})
+		capacity := srv.capacities[full.Group][pool.Name]
+		if capacity > 0 || pool.Estimate > 0 {
+			if report.Limits == nil {
+				report.Limits = make(map[string]memberLimit)
+			}
+			report.Limits[pool.Name] = memberLimit{Reset: pool.Reset, CapacityX: capacity, Estimate: pool.Estimate}
+		}
 		for _, person := range pool.Members {
 			index, found := members[person.Name]
 			if found && person.At > 0 {

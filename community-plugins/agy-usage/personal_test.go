@@ -59,6 +59,9 @@ func TestPersonalPanelVerifiedCalls(test *testing.T) {
 		test.Fatalf("missing detail %+v", result)
 	}
 	series := result.Personal[0]
+	if limit := result.Limits[series.Pool]; limit.Reset != series.Reset || limit.CapacityX != 20 {
+		test.Fatal("panel missing the capacity for this reset window")
+	}
 	if series.Pool != "Gemini" || series.Reset != result.Report.Pools[0].Reset || series.Start != series.Reset-week || !series.Partial || len(series.Buckets) != 3 {
 		test.Fatalf("unexpected window %+v", series)
 	}

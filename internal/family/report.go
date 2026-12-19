@@ -105,19 +105,21 @@ type Member struct {
 }
 
 type Pool struct {
-	Name     string   `json:"name"`
-	Start    int64    `json:"start"`
-	Reset    int64    `json:"reset"`
-	Read     int64    `json:"read"`
-	Used     *float64 `json:"used,omitempty"`
-	AtRead   float64  `json:"atRead,omitempty"`
-	Estimate float64  `json:"estimate,omitempty"`
-	Reason   string   `json:"reason,omitempty"`
-	Coverage string   `json:"coverage,omitempty"`
-	Issues   []string `json:"issues,omitempty"`
-	Members  []Member `json:"members"`
-	Total    Amount   `json:"total"`
-	History  []Closed `json:"history"`
+	Name         string             `json:"name"`
+	Start        int64              `json:"start"`
+	Reset        int64              `json:"reset"`
+	Read         int64              `json:"read"`
+	Used         *float64           `json:"used,omitempty"`
+	AtRead       float64            `json:"atRead,omitempty"`
+	Estimate     float64            `json:"estimate,omitempty"`
+	Reason       string             `json:"reason,omitempty"`
+	Coverage     string             `json:"coverage,omitempty"`
+	Issues       []string           `json:"issues,omitempty"`
+	Members      []Member           `json:"members"`
+	Total        Amount             `json:"total"`
+	History      []Closed           `json:"history"`
+	Audit        *QuotaAudit        `json:"audit,omitempty"`
+	Observations []QuotaObservation `json:"observations,omitempty"`
 }
 
 type Report struct {

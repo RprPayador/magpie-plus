@@ -168,6 +168,11 @@ footer button { color:var(--mute); background:transparent }
       <button class="primary" id="join" type="button">加入家庭</button>
     </div>
   </section>
+  <section id="family" hidden>
+    <div class="row"><h2>家庭概览</h2><small>共享周额度 · API 等值</small></div>
+    <div id="pools"></div>
+    <ol id="members" aria-label="家庭成员用量"></ol>
+  </section>
   <section id="personal" hidden>
     <div class="row">
       <div class="row">
@@ -214,11 +219,6 @@ footer button { color:var(--mute); background:transparent }
         <div id="models"></div>
       </div>
     </div>
-  </section>
-  <section id="family" hidden>
-    <div class="row"><h2>家庭概览</h2><small>共享周额度 · API 等值</small></div>
-    <div id="pools"></div>
-    <ol id="members" aria-label="家庭成员用量"></ol>
   </section>
   <footer id="membership" hidden>
     <div><p id="coverage"></p><p id="version"></p></div>
@@ -316,7 +316,7 @@ addEventListener("message", event => {
   if (message.error) pending.reject(Error("连接失败"));
   else pending.resolve(message.result);
 });
-function drawPool(pool, now) {
+function drawPool(pool, now, limit) {
   const item = make("div","","pool");
   const stale = validTime(pool.reset) && pool.reset <= now;
   const measured = !stale && Number.isFinite(pool.used) && pool.used >= 0 && pool.used <= 100;
@@ -328,9 +328,16 @@ function drawPool(pool, now) {
   item.append(heading);
   if (measured) item.append(track(left));
   const detail = make("div","","row");
-  const estimated = !stale && Number.isFinite(pool.estimate) && pool.estimate > 0;
-  detail.append(make("small",`整窗估值 ${estimated ? money(pool.estimate) : "—"}`));
-  if (estimated && measured) detail.append(make("small",`约余 ${money(pool.estimate * left / 100)}`));
+  if (stale || limit?.reset !== pool.reset) limit = null;
+  const capacity = limit?.capacityX;
+  if (Number.isFinite(capacity) && capacity > 0) {
+    detail.append(make("small",`整窗 ${number(capacity)}×`));
+    if (measured) detail.append(make("small",`剩余 ${number(capacity * left / 100)}×`));
+  }
+  const estimate = limit?.estimate;
+  if (Number.isFinite(estimate) && estimate > 0 && measured) {
+    detail.append(make("small",`整窗估值 ${money(estimate)}`),make("small",`约余 ${money(estimate * left / 100)}`));
+  }
   if (measured) detail.append(make("small",`已用 ${percentage(pool.used)}`));
   const period = make("div","","row");
   const begin = validTime(pool.reset) ? pool.reset - week : 0;
@@ -392,7 +399,7 @@ function draw(result) {
     local.update === "failed" ? "升级失败，将重试" : local.update && `已下载 ${local.update}`
   ].filter(Boolean).join(" · ");
   const now = validTime(family?.now) ? family.now : Date.now();
-  node("pools").replaceChildren(...pools.map(pool => drawPool(pool, now)));
+  node("pools").replaceChildren(...pools.map(pool => drawPool(pool, now, result.limits?.[pool.name])));
   if (!pools.length) node("pools").append(make("small","暂无共享周额度读数"));
   node("members").replaceChildren(...members.map(drawMember));
   setPersonal(node("personal").hidden ? [] : list(result.personal), pools, now);

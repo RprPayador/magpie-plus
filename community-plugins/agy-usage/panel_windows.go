@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"io"
+	"net/http"
 	"time"
 )
 
@@ -23,7 +24,42 @@ type commandReport struct {
 
 type panelResult struct {
 	commandReport
-	Personal []personalWindow `json:"personal"`
+	Personal []personalWindow      `json:"personal"`
+	Limits   map[string]panelLimit `json:"limits,omitempty"`
+}
+
+type panelLimit struct {
+	Reset     int64   `json:"reset"`
+	CapacityX float64 `json:"capacityX,omitempty"`
+	Estimate  float64 `json:"estimate,omitempty"`
+}
+
+type panelReport struct {
+	familyReport
+	Limits map[string]panelLimit `json:"limits,omitempty"`
+}
+
+func (member membership) panelReport(ctx context.Context) (panelReport, error) {
+	headers := map[string]string{"Accept": reportMediaType, "X-Magpie-Family-Limits": "1"}
+	response, err := member.raw(ctx, http.MethodPost, "/v1/check", member.Upload, nil, headers)
+	if err != nil {
+		return panelReport{}, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return panelReport{}, offline
+	}
+	if response.Header.Get("Content-Type") != reportMediaType {
+		return panelReport{}, reportUnavailable
+	}
+	var report panelReport
+	const limit = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if err != nil || len(body) > limit || !strict(body, &report) || report.Group == "" || report.Now <= 0 ||
+		len(report.Members) == 0 || len(report.Members) > 64 || len(report.Pools) > 32 || len(report.Limits) > 32 {
+		return panelReport{}, reportUnavailable
+	}
+	return report, nil
 }
 
 func localResult(status reportStatus) panelResult {
@@ -50,7 +86,16 @@ func (dirs paths) readReport(withPersonal bool) panelResult {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	report, err := member.report(ctx)
+	var report familyReport
+	var limits map[string]panelLimit
+	var err error
+	if withPersonal {
+		var detail panelReport
+		detail, err = member.panelReport(ctx)
+		report, limits = detail.familyReport, detail.Limits
+	} else {
+		report, err = member.report(ctx)
+	}
 	if err == nil && withPersonal {
 		result.Personal = dirs.personal(member, login, &report, time.Now().UnixMilli(), result.Local.Interval)
 	}
@@ -63,6 +108,7 @@ func (dirs paths) readReport(withPersonal bool) panelResult {
 		return result
 	}
 	result.Report = &report
+	result.Limits = limits
 	return result
 }
 
