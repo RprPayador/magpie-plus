@@ -57,7 +57,7 @@ go -C community-plugins/family-usage test ./...
 go -C community-plugins/family-update test ./...
 ```
 
-For browser coverage, set `MAGPIE_FAMILY_TEST_NODE` to the Node.js executable with Playwright available and run the GUI tests with `-count=1`. Run `node --test internal/gui/tests/usage-allowances.test.cjs` to check the allowance bars.
+For browser coverage, set `MAGPIE_FAMILY_TEST_NODE` to the Node.js executable with Playwright available. Set `PLAYWRIGHT_BROWSERS_PATH` to the absolute path of the installed browser cache before running the GUI tests with `-count=1`, since Go tests use an isolated home directory. Run `node --test internal/gui/tests/usage-allowances.test.cjs` to check the allowance bars.
 
 ## Syncing with Upstream
 

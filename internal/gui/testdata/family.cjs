@@ -221,7 +221,7 @@ async function run() {
       const warning = await frame.locator(".person .warning").textContent();
       assert.equal(warning.includes("原生与网关可能重叠"),overlap);
       assert.equal(warning.includes("保留较高快照"),scenario === "native-retained" || desktop);
-      assert.equal(await frame.locator("#estimate").textContent(),"—");
+      assert.equal(await frame.locator("#estimate").textContent(),before || overlap ? "—" : "≈ $13.50");
       assert.equal(await frame.locator("#share").textContent(),"20%");
       await bars([before ? 0 : 1]);
     } else if (scenario === "denied") {

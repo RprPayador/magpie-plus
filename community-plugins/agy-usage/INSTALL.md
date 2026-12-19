@@ -39,6 +39,7 @@ agy-usage.exe version
 
 ## 统计范围
 
+- 家庭报表按已计价模型汇总输入、输出和缓存金额。未计价的调用只统计笔数。响应编号和本机项目路径留在本机。
 - 只读取 AGY 自己的会话数据库（`<app_data_dir>\conversations\<conversationId>.db`）里的 token 计数与实际服务模型，按 `response_id` 去重；不读取、不上传对话内容。
 - CLI 历史要求同一份日志中有唯一匹配账号的登录事件和对应响应编号。桌面历史使用插件观察到的逐笔响应证据，也可读取本机 Magpie 已留存的逐笔账号归属索引。
 - 身份取自 Windows 凭据管理器 `gemini:antigravity-unified`（退回 `gemini:antigravity`），仅取邮箱，不上传凭据与 token。

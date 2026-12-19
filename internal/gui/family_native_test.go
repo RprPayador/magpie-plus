@@ -137,7 +137,11 @@ func TestFamilyNativeArtifact(t *testing.T) {
 			return
 		}
 		data, err := io.ReadAll(req.Body)
-		if err != nil || bytes.Contains(data, []byte("@")) || bytes.Contains(data, []byte(model)) ||
+		metadata := data
+		if req.URL.Path == "/v1/usage" {
+			metadata = bytes.ReplaceAll(data, []byte(`"model":"`+model+`"`), nil)
+		}
+		if err != nil || bytes.Contains(data, []byte("@")) || bytes.Contains(metadata, []byte(model)) ||
 			bytes.Contains(data, []byte("response-")) || bytes.Contains(data, []byte("private")) {
 			t.Error("sensitive metadata in report")
 		}
