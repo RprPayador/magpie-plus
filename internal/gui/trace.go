@@ -427,7 +427,12 @@ func mainURL(view, query string) string { return "/?view=" + view + query }
 
 // argView is a tab named on the command line (`magpie gui settings`, a
 // restart to update) as ShowMain takes it: a name, never parameters.
-func argView(s string) string { return url.QueryEscape(s) }
+func argView(s string) string {
+	if s == "family-setup" {
+		return "artifacts&family=setup"
+	}
+	return url.QueryEscape(s)
+}
 
 // quotaView opens the Usage overview at a provider/account card, or at
 // the period of one of magpie's own totals (trayTotal). Invalid provider

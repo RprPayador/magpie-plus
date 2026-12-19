@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -42,16 +43,20 @@ type call struct {
 	Overlap    bool      `json:"-"`
 }
 
+func lazyPattern(pattern string) func() *regexp.Regexp {
+	return sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(pattern) })
+}
+
 var (
-	processName = regexp.MustCompile(`^(?:acp-server-\d{8}_\d{6}-\d+|cli-\d{8}_\d{6})\.log$`)
-	consumer    = regexp.MustCompile(`^I\d{4} \d\d:\d\d:\d\d\.\d+\s+(\d+) server_oauth\.go:\d+\] applyAuthResult: email=([^,\s]+), authMethod=consumer, quotaProject=$`)
-	direct      = regexp.MustCompile(`^I(\d{4} \d\d:\d\d:\d\d\.\d+)\s+(\d+) http_helpers\.go:\d+\] URL: https://(?:daily-)?cloudcode-pa\.googleapis\.com/v1internal:(?:streamGenerateContent\?alt=sse|generateContent) Trace: [\w-]+ ResponseID: ([\w-]{12,128})$`)
-	deployment  = regexp.MustCompile(`^(gemini-.+)-[a-z]$`)
-	effort      = regexp.MustCompile(`-(?:low|medium|high|xhigh|minimal|none|thinking)$`)
+	processName = lazyPattern(`^(?:acp-server-\d{8}_\d{6}-\d+|cli-\d{8}_\d{6})\.log$`)
+	consumer    = lazyPattern(`^I\d{4} \d\d:\d\d:\d\d\.\d+\s+(\d+) server_oauth\.go:\d+\] applyAuthResult: email=([^,\s]+), authMethod=consumer, quotaProject=$`)
+	direct      = lazyPattern(`^I(\d{4} \d\d:\d\d:\d\d\.\d+)\s+(\d+) http_helpers\.go:\d+\] URL: https://(?:daily-)?cloudcode-pa\.googleapis\.com/v1internal:(?:streamGenerateContent\?alt=sse|generateContent) Trace: [\w-]+ ResponseID: ([\w-]{12,128})$`)
+	deployment  = lazyPattern(`^(gemini-.+)-[a-z]$`)
+	effort      = lazyPattern(`-(?:low|medium|high|xhigh|minimal|none|thinking)$`)
 )
 
 func familyID(model string) string {
-	return effort.ReplaceAllString(deployment.ReplaceAllString(normalize(model), "$1"), "")
+	return effort().ReplaceAllString(deployment().ReplaceAllString(normalize(model), "$1"), "")
 }
 
 func logIDs(path, login string) ([]string, bool) {
@@ -62,27 +67,23 @@ func logIDs(path, login string) ([]string, bool) {
 	defer file.Close()
 	reader := bufio.NewReaderSize(file, 128<<10)
 	var ids []string
-	var pid string
-	valid := true
+	authenticated, valid := false, true
 	for {
 		line, err := reader.ReadSlice('\n')
 		if err == io.EOF {
-			return ids, valid && pid != "" && len(line) == 0
+			return ids, valid && authenticated && len(line) == 0
 		}
 		if err != nil {
 			return ids, false
 		}
 		line = bytes.TrimRight(line, "\r\n")
 		if bytes.Contains(line, []byte("applyAuthResult:")) {
-			match := consumer.FindSubmatch(line)
-			if pid != "" || match == nil || normalize(string(match[2])) != login {
-				valid = false
-				continue
-			}
-			pid = string(match[1])
+			match := consumer().FindSubmatch(line)
+			valid = valid && !authenticated && match != nil && normalize(string(match[2])) == login
+			authenticated = true
 		} else if bytes.Contains(line, []byte(" ResponseID: ")) {
-			if match := direct.FindSubmatch(line); match != nil {
-				valid = valid && pid == string(match[2])
+			if match := direct().FindSubmatch(line); match != nil {
+				valid = valid && authenticated
 				ids = append(ids, string(match[3]))
 			}
 		}
@@ -202,6 +203,13 @@ func step(raw []byte) (call, int64, bool) {
 				}
 			})
 		case 20:
+			if data == nil {
+				valid = false
+				return
+			}
+			if generator < 0 {
+				generator = 0
+			}
 			valid = valid && walk(data, func(key int, num uint64, part []byte) {
 				if key == 3 && part == nil {
 					generator = int64(num)
@@ -230,7 +238,7 @@ func servedModel(raw []byte) string {
 	}
 	for _, id := range names {
 		if id != "" {
-			return deployment.ReplaceAllString(id, "$1")
+			return deployment().ReplaceAllString(id, "$1")
 		}
 	}
 	return ""
@@ -317,7 +325,7 @@ func (dirs paths) native(ctx context.Context, selected scope, login string, sinc
 			if ctx.Err() != nil {
 				return nil
 			}
-			if !file.Type().IsRegular() || !processName.MatchString(file.Name()) {
+			if !file.Type().IsRegular() || !processName().MatchString(file.Name()) {
 				continue
 			}
 			info, err := file.Info()

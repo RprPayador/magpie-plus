@@ -80,8 +80,8 @@ func TestInviteAndBinding(test *testing.T) {
 			test.Errorf("accepted %q", server)
 		}
 	}
-	if _, _, err := parseInvite(remote.URL+"#"+invite, scope{}); err == nil {
-		test.Fatal("empty scope accepted")
+	if member, _, err := parseInvite(remote.URL+"#"+invite, scope{}); err != nil || member.Scope != (scope{}) {
+		test.Fatal("read-only enrollment must not require any local source")
 	}
 }
 
@@ -178,7 +178,7 @@ func TestCredentialAndStorage(test *testing.T) {
 
 func TestPanelRequiresLocalCapability(test *testing.T) {
 	address := "127.0.0.1:48661"
-	handler := panel(address, "test", test.TempDir(), nil)
+	handler := panel(address, "test", paths{folder: test.TempDir()}, nil)
 	for _, testCase := range []struct{ host, origin, token string }{
 		{"example.invalid", "null", "test"}, {address, "null", ""}, {address, "https://example.invalid", "test"}, {address, "", "test"},
 	} {
@@ -194,7 +194,7 @@ func TestPanelRequiresLocalCapability(test *testing.T) {
 	}
 }
 
-func TestConsentAndExpiry(test *testing.T) {
+func TestJoinAndExpiry(test *testing.T) {
 	test.Setenv("MAGPIE_NO_ACCOUNTS", "1")
 	dirs := testPaths(test)
 	fixture(test, filepath.Join(dirs.folder, "host.mjs"), "")
@@ -207,10 +207,6 @@ func TestConsentAndExpiry(test *testing.T) {
 	grant := testPermit(time.Now())
 	join := action{Op: "join", Server: "https://example.invalid", Scope: scope{CLI: true}}
 	join.Invite = join.Server + "#" + strings.Repeat("a", 64) + grant.Code
-	if dirs.join(test.Context(), join).err != invalidInvite {
-		test.Fatal("accepted invitation without consent")
-	}
-	join.Consent = true
 	join.Server = "https://other.invalid"
 	if dirs.join(test.Context(), join).err != invalidInvite {
 		test.Fatal("accepted a different service from the confirmed one")

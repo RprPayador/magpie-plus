@@ -178,6 +178,8 @@ func antigravityCallFiles() []file { return antigravityFiles() }
 // agAppCall is one model call of a conversation.
 type agAppCall struct {
 	step      int64
+	generator int64
+	completed time.Time
 	at        time.Time
 	model     string
 	tokens    Tokens
@@ -258,6 +260,14 @@ func antigravityRead(path string) ([]agAppCall, error) {
 		}
 		rows.Close()
 	}
+	calls, err := antigravitySteps(tx)
+	for index := range calls {
+		calls[index].model = models[calls[index].generator]
+	}
+	return calls, err
+}
+
+func antigravitySteps(tx *sql.Tx) ([]agAppCall, error) {
 	rows, err := tx.Query("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx")
 	if err != nil {
 		return nil, err
@@ -275,7 +285,7 @@ func antigravityRead(path string) ([]agAppCall, error) {
 		if !ok {
 			continue
 		}
-		c.step, c.model = idx, models[gen]
+		c.step, c.generator = idx, gen
 		if i, seen := byResponse[c.response]; seen && c.response != "" {
 			if was := out[i]; !was.began.IsZero() {
 				c.began, c.first = was.began, cmp.Or(was.first, c.first)
@@ -309,6 +319,10 @@ func agAppStep(b []byte) (c agAppCall, gen int64, ok bool) {
 		case 7:
 			if d != nil {
 				c.ended = pbTime(d)
+			}
+		case 8:
+			if d != nil {
+				c.completed = pbTime(d)
 			}
 		case 9:
 			usage = d

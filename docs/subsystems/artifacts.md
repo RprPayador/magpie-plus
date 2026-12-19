@@ -790,6 +790,26 @@ sharing](#live-sharing)), on the same wire.
 
 ## Work › Artifacts
 
+The [family usage dashboard](family-usage.md) is a built-in Artifact for
+a configured viewer. The list carries a separate `family` flag.
+`familyAdmin` controls the customer desk independently of `familyJoin`.
+An existing signed-in Web session can use the dashboard and desk over the
+configured origin and trusted proxy path. The proxy cannot enroll, sync,
+stop uploads or replace credentials. Untrusted requests at that origin see
+`familyLocked` and no report or customer data. Other remote hosts have
+no family access by default.
+Only this entry loads `GET /api/artifacts/family` into an `allow-scripts`
+`srcdoc` frame. [family.go](../../internal/gui/family.go) embeds a fixed
+page with the report read by Go. It has no public address, share or
+version actions, page runtime, MCP, file or database bridge. A published
+page with the same title cannot replace it. The gateway's `/a/` and
+remote web preview contracts stay the same.
+
+The local list also carries `familyJoin`. Its invitation form belongs to
+the host application. `POST /api/artifacts/family/join` accepts only a
+server and invitation, checks the local AGY login and returns a success
+flag. Neither the form nor the frame receives the stored grants.
+
 The Library plugin adds the page (`artifactsPage` in
 [plugins/library/artifacts.js](../../internal/gui/assets/plugins/library/artifacts.js)),
 its button after Library's, so it goes with the Library when that is off.

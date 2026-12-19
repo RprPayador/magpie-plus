@@ -19,28 +19,35 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	familyupdate "github.com/RprPayador/magpie-plus/community-plugins/family-update"
 )
 
 const week = int64(7 * 24 * time.Hour / time.Millisecond)
 
 var (
-	denied          = errors.New("denied")
-	offline         = errors.New("offline")
-	identityMissing = errors.New("identity")
-	invalidInvite   = errors.New("invite")
-	invalidStorage  = errors.New("storage")
-	noQuota         = errors.New("quota")
-	noEvidence      = errors.New("evidence")
-	refreshFailed   = errors.New("refresh")
-	hostName        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$`)
+	denied            = errors.New("denied")
+	offline           = errors.New("offline")
+	identityMissing   = errors.New("identity")
+	invalidInvite     = errors.New("invite")
+	invalidStorage    = errors.New("storage")
+	noQuota           = errors.New("quota")
+	noEvidence        = errors.New("evidence")
+	refreshFailed     = errors.New("refresh")
+	readOnly          = errors.New("view-only")
+	reportUnavailable = errors.New("report-unavailable")
+	hostName          = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$`)
 )
 
+const reportMediaType = "application/vnd.magpie.family-report+json"
+
 type permit struct {
-	Salt       string `json:"salt"`
-	Code       string `json:"code"`
-	From       int64  `json:"from"`
-	Until      int64  `json:"until"`
-	FullLedger bool   `json:"fullLedger"`
+	Salt        string `json:"salt"`
+	Code        string `json:"code"`
+	From        int64  `json:"from"`
+	Until       int64  `json:"until"`
+	FullLedger  bool   `json:"fullLedger"`
+	HistoryFrom int64  `json:"historyFrom,omitempty"`
 }
 
 type redemption struct {
@@ -97,6 +104,47 @@ type snapshot struct {
 	Windows []window `json:"windows"`
 }
 
+type memberPool struct {
+	Name  string   `json:"name"`
+	Used  *float64 `json:"used,omitempty"`
+	Read  int64    `json:"read"`
+	Reset int64    `json:"reset"`
+}
+
+type memberUse struct {
+	Pool     string `json:"pool"`
+	At       int64  `json:"at"`
+	Retained bool   `json:"retained,omitempty"`
+	amount
+}
+
+type memberRow struct {
+	Name     string      `json:"name"`
+	You      bool        `json:"you,omitempty"`
+	ViewOnly bool        `json:"viewOnly,omitempty"`
+	Usage    []memberUse `json:"usage"`
+}
+
+type familyReport struct {
+	Group         string       `json:"group"`
+	Now           int64        `json:"now"`
+	UploadAllowed bool         `json:"uploadAllowed"`
+	Pools         []memberPool `json:"pools"`
+	Members       []memberRow  `json:"members"`
+}
+
+type clientPolicy struct {
+	IntervalSeconds int                   `json:"intervalSeconds"`
+	UploadAllowed   bool                  `json:"uploadAllowed"`
+	Update          *familyupdate.Release `json:"update,omitempty"`
+}
+
+type clientHello struct {
+	Client  string `json:"client"`
+	Version string `json:"version"`
+	State   string `json:"state,omitempty"`
+}
+
 func digest(value string) string {
 	hash := sha256.Sum256([]byte(value))
 	return hex.EncodeToString(hash[:])
@@ -125,7 +173,15 @@ func proof(key, email string) string {
 func (grant permit) matches(email string, now int64) bool {
 	tag := proof(grant.Salt, email)
 	return len(tag) == 64 && isHex(grant.Salt, 64) && hmac.Equal([]byte(grant.Code), []byte(tag[:16])) &&
-		grant.From > 0 && grant.From <= now && now < grant.Until && grant.Until-grant.From <= 30*week/7
+		grant.From > 0 && grant.From <= now && now < grant.Until && grant.Until-grant.From <= 30*week/7 &&
+		(grant.HistoryFrom == 0 || grant.HistoryFrom >= grant.From-week && grant.HistoryFrom < grant.From)
+}
+
+func (grant permit) usageFrom() int64 {
+	if grant.HistoryFrom > 0 {
+		return grant.HistoryFrom
+	}
+	return grant.From
 }
 
 func strict(data []byte, target any) bool {
@@ -170,52 +226,131 @@ func (member membership) transport() (*http.Transport, error) {
 }
 
 func (member membership) post(ctx context.Context, path, token string, report *snapshot, result any) error {
-	transport, err := member.transport()
-	if err != nil || !isHex(token, 64) {
-		return invalidInvite
-	}
-	client := http.Client{Transport: transport, Timeout: 12 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return member.request(ctx, path, token, report, result, false, false)
+}
+
+func (member membership) request(ctx context.Context, path, token string, report *snapshot, result any, history, view bool) error {
 	var data []byte
+	var err error
 	if report != nil {
 		data, err = json.Marshal(report)
 		if err != nil || len(data) > 256<<10 {
 			return noEvidence
 		}
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, member.Server+path, bytes.NewReader(data))
-	if err != nil {
-		return invalidInvite
+	headers := map[string]string{}
+	if history {
+		headers["X-Magpie-Family-History"] = "allow"
 	}
-	request.Header.Set("Authorization", "Bearer "+token)
+	if view {
+		headers["Accept"] = reportMediaType
+	}
 	if report != nil {
-		request.Header.Set("Content-Type", "application/json")
+		headers["Content-Type"] = "application/json"
 	}
-	response, err := client.Do(request)
+	response, err := member.raw(ctx, http.MethodPost, path, token, data, headers)
 	if err != nil {
-		return offline
+		return err
 	}
 	defer response.Body.Close()
-	if response.StatusCode == 401 || response.StatusCode == 403 {
-		return denied
-	}
-	if result == nil && response.StatusCode == 204 {
+	if result == nil && response.StatusCode == http.StatusNoContent {
 		return nil
 	}
-	if result != nil && response.StatusCode == 200 {
-		body, err := io.ReadAll(io.LimitReader(response.Body, 4097))
-		if err == nil && len(body) <= 4096 && strict(body, result) {
+	if result != nil && response.StatusCode == http.StatusOK {
+		limit := int64(4096)
+		if view {
+			if response.Header.Get("Content-Type") != reportMediaType {
+				return reportUnavailable
+			}
+			limit = 1 << 20
+		}
+		body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+		if err == nil && int64(len(body)) <= limit && strict(body, result) {
 			return nil
 		}
 	}
 	return offline
 }
 
+func (member membership) raw(ctx context.Context, method, path, token string, data []byte, headers map[string]string) (*http.Response, error) {
+	transport, err := member.transport()
+	if err != nil || !isHex(token, 64) {
+		return nil, invalidInvite
+	}
+	client := http.Client{Transport: transport, Timeout: 12 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if path == "/v1/update" {
+		client.Timeout = time.Minute
+	}
+	request, err := http.NewRequestWithContext(ctx, method, member.Server+path, bytes.NewReader(data))
+	if err != nil {
+		return nil, invalidInvite
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	for name, value := range headers {
+		request.Header.Set(name, value)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, offline
+	}
+	if response.StatusCode == 403 && response.Header.Get("X-Magpie-Family-Mode") == "view-only" {
+		response.Body.Close()
+		return nil, readOnly
+	}
+	if response.StatusCode == 401 || response.StatusCode == 403 {
+		response.Body.Close()
+		return nil, denied
+	}
+	return response, nil
+}
+
+func (member membership) policy(ctx context.Context, client, version, state string) (clientPolicy, error) {
+	hello, err := json.Marshal(clientHello{Client: client, Version: version, State: state})
+	if err != nil {
+		return clientPolicy{}, offline
+	}
+	response, err := member.raw(ctx, http.MethodPost, "/v1/policy", member.Upload, hello, map[string]string{"Content-Type": "application/json"})
+	if err != nil {
+		return clientPolicy{}, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return clientPolicy{}, offline
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 8192))
+	var policy clientPolicy
+	if err != nil || !strict(body, &policy) || policy.IntervalSeconds < 60 || policy.IntervalSeconds > 3600 {
+		return clientPolicy{}, offline
+	}
+	return policy, nil
+}
+
+func (member membership) installUpdate(ctx context.Context, engine familyupdate.Engine, release familyupdate.Release) error {
+	if !release.Trusted(engine.Client, engine.Version, engine.Key) {
+		return invalidStorage
+	}
+	response, err := member.raw(ctx, http.MethodGet, "/v1/update", member.Upload, nil, nil)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "application/octet-stream" ||
+		response.ContentLength != -1 && response.ContentLength != release.Size {
+		return offline
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, release.Size+1))
+	if err != nil {
+		return offline
+	}
+	return engine.Install(ctx, release, data)
+}
+
 func parseInvite(text string, selected scope) (membership, string, error) {
 	address, payload, found := strings.Cut(strings.TrimSpace(text), "#")
 	invite, cert, pinned := strings.Cut(payload, ".")
 	member := membership{Server: strings.TrimSuffix(address, "/"), Cert: cert, Scope: selected}
-	if !found || pinned && cert == "" || !isHex(invite, 80) || selected == (scope{}) {
+	if !found || pinned && cert == "" || !isHex(invite, 80) {
 		return membership{}, "", invalidInvite
 	}
 	if _, err := member.transport(); err != nil {
@@ -225,20 +360,35 @@ func parseInvite(text string, selected scope) (membership, string, error) {
 }
 
 func (member *membership) redeem(ctx context.Context, invite, login string) error {
+	return member.redeemHistory(ctx, invite, login, false)
+}
+
+func (member *membership) redeemHistory(ctx context.Context, invite, login string, history bool) error {
 	secret, code := invite[:64], invite[64:]
 	tag := proof(digest(secret), login)
 	if len(tag) != 64 || !hmac.Equal([]byte(code), []byte(tag[:16])) {
 		return identityMissing
 	}
 	var result redemption
-	if err := member.post(ctx, "/v1/redeem", proof(secret, login), nil, &result); err != nil {
+	if err := member.request(ctx, "/v1/redeem", proof(secret, login), nil, &result, history, false); err != nil {
 		return err
 	}
-	if !isHex(result.Upload, 64) || result.Permit.Salt != digest(secret) || result.Permit.Code != code || !result.Permit.matches(login, time.Now().UnixMilli()) {
+	if !isHex(result.Upload, 64) || result.Permit.Salt != digest(secret) || result.Permit.Code != code ||
+		!result.Permit.matches(login, time.Now().UnixMilli()) || !history && result.Permit.HistoryFrom > 0 {
 		return denied
 	}
 	member.redemption = result
 	return nil
+}
+
+func (member membership) report(ctx context.Context) (familyReport, error) {
+	var report familyReport
+	err := member.request(ctx, "/v1/check", member.Upload, nil, &report, false, true)
+	if err == nil && (report.Group == "" || report.Now <= 0 || len(report.Members) == 0 || len(report.Members) > 64 ||
+		len(report.Pools) > 32) {
+		err = reportUnavailable
+	}
+	return report, err
 }
 
 func (member membership) check(ctx context.Context) error {

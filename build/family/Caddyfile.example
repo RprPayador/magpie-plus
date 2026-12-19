@@ -1,0 +1,19 @@
+usage.example.org {
+    @allowed {
+        method POST
+        path /v1/redeem /v1/check /v1/usage /v1/policy
+    }
+    handle @allowed {
+        reverse_proxy 127.0.0.1:3496
+    }
+    @updates {
+        method GET
+        path /v1/update
+    }
+    handle @updates {
+        reverse_proxy 127.0.0.1:3496
+    }
+    handle {
+        respond 404
+    }
+}

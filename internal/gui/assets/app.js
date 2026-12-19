@@ -22003,6 +22003,13 @@ async function renderUpdate(r, u) {
     }, ms);
   };
   switch (u.state) {
+    case "source":
+      // a customized build (the family client): its own changes would be
+      // lost to an upstream release, so it never offers one
+      sub.textContent = u.pinned
+        ? t("This build doesn't follow upstream releases. Update it with the installer you were given.")
+        : t("It was built from source: update it the way it was built.");
+      break;
     case "ready": {
       sub.textContent = t("{v} is downloaded", { v: u.latest }) + (u.error ? " · " + u.error : "");
       // a failed install says why, and offers the release page

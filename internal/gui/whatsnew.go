@@ -242,7 +242,7 @@ func (n *whatsNew) get(ctx context.Context, all bool, lang string) whatsNewJSON 
 	popup := pending && !shown && !n.quiet && !quietToday()
 	n.mu.Unlock()
 	j := whatsNewJSON{Current: Version, Releases: []update.Note{}}
-	if (!popup && !all) || !update.Released(Version) {
+	if (!popup && !all) || !update.Updates(Version) {
 		return j
 	}
 	j.URL = update.ReleasePage(Version)
@@ -305,7 +305,7 @@ func notesKey(lang string) string {
 // before, if any, so a page keeps what it had.
 func (n *whatsNew) before(ctx context.Context, count int, lang string) whatsNewJSON {
 	j := whatsNewJSON{Current: Version, Releases: []update.Note{}}
-	if !update.Released(Version) {
+	if !update.Updates(Version) {
 		return j
 	}
 	j.URL = update.ReleasePage(Version)
@@ -371,7 +371,7 @@ func withWaiting(ctx context.Context, list []update.Note, u updateJSON, lang str
 	default:
 		return list
 	}
-	if !update.Released(Version) || u.Latest == "" || !update.Newer(u.Latest, Version) {
+	if !update.Updates(Version) || u.Latest == "" || !update.Newer(u.Latest, Version) {
 		return list
 	}
 	ahead, _, _ := fetchNotes(ctx, Version, u.Latest, lang)

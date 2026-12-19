@@ -262,10 +262,10 @@ type dryRun struct {
 // and the Gemini rows said "not enough data" though the account has no
 // credits (tmr11235 on X). A window the card no longer has may have
 // counted any call.
-func (d dryRun) draws(ws []provider.QuotaWindow, model string) bool {
+func (d dryRun) draws(ws []provider.QuotaWindow, model string, own func(string) string) bool {
 	for _, w := range ws {
 		if w.Family == "" && w.LineName() == d.line {
-			return w.CountsIn(ws, model)
+			return w.CountsCall(ws, model, own)
 		}
 	}
 	return true
@@ -420,7 +420,7 @@ func windowHoldsWithCoverage(qs []provider.SubscriptionQuota, now time.Time, fir
 		}
 		var runs []runKey
 		for i, d := range dry[acct] {
-			if !d.holds(r.Time) || !d.draws(cards[acct], r.Model) {
+			if !d.holds(r.Time) || !d.draws(cards[acct], r.Model, nil) {
 				continue
 			}
 			k := runKey{acct, i}

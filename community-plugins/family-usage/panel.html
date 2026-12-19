@@ -30,7 +30,6 @@ hr { border:0; border-top:1px solid var(--line); margin:16px 0 }
 #pools div { border-top:1px solid var(--line); margin-top:14px; padding-top:14px }
 </style>
 <main>
-  <small class="label">AGY · 成员端</small>
   <h1>家庭组用量</h1>
   <p>按共享池的实际周截止时间汇总。模型请求仍由你原来的应用发送。</p>
   <div class="bar" role="status" id="state">正在核对本机授权…</div>
@@ -39,27 +38,23 @@ hr { border:0; border-top:1px solid var(--line); margin:16px 0 }
     <label for="invite">管理员发给你的完整邀请</label>
     <input type="password" autocomplete="off" autocapitalize="off" spellcheck="false" id="invite" maxlength="1900" placeholder="服务地址#一次性邀请码">
     <p id="server">请通过可信渠道核对服务地址和邀请来源。</p>
-    <hr>
-    <h2>允许读取哪些本机记录</h2>
-    <label><input type="checkbox" id="cli">AGY CLI 与 Orca 的登录事件、响应编号及用量元数据</label>
-    <label><input type="checkbox" id="desktop">Antigravity 桌面版的登录状态、响应日志及用量元数据</label>
-    <label><input type="checkbox" id="gateway">原版 Magpie 的本机网关用量账本</label>
-    <p>只统计邀请签发后、能匹配登记账号的记录。桌面端仅计连续观察到的调用，独立 IDE 暂不支持。</p>
-    <hr>
-    <p>本机核对 Windows 中的 AGY 登录、额度缓存和模型价格。向上方服务提交匿名账号指纹、共享池、周读数及时间、分项美元、缺价笔数和覆盖标记。不会上传邮箱、模型凭据、对话、响应编号或文件。</p>
-    <label><input type="checkbox" id="consent">我已核对服务地址，同意读取所选范围并自动上报家庭周用量。</label>
-    <button class="primary" id="join" disabled>确认加入</button>
+    <p>加入后自动同步用量汇总。会话内容和项目文件保留在本机。</p>
+    <button class="primary" id="join" disabled>加入家庭</button>
   </section>
   <section id="member" hidden>
     <h2 id="remote"></h2>
     <p id="until"></p><p id="scope"></p><p id="sent"></p>
     <div id="pools"></div>
-    <div class="row"><button class="primary" id="sync">立即同步</button><button id="refresh">刷新 AGY 额度并同步</button></div>
-    <p>立即同步使用本机缓存。刷新会运行一次已安装的 AGY CLI 额度命令，需要 1.5.22 或更高的受支持版本。也可先在 Magpie 的用量页刷新对应账号。</p>
     <small>关闭本页后，插件宿主运行时继续同步。所有统计均标记为部分覆盖，金额为按本机目录价折算的估算值。</small>
   </section>
+  <section id="familyReport" hidden>
+    <h2 id="familyName">家庭组用量</h2>
+    <p id="familyState" role="status"></p>
+    <div id="familyMembers"></div>
+    <button id="readFamily">刷新家庭报表</button>
+  </section>
   <div id="stopBox" hidden>
-    <button class="danger" id="stop">停止上报</button>
+    <button class="danger" id="stop">退出本机家庭</button>
     <div hidden id="confirm">
       <p>将删除本机授权和插件的本地记录。服务端历史保留，再次加入需要新邀请。</p>
       <button id="cancel">取消</button> <button class="danger" id="remove">确认停报并删除授权</button>
@@ -71,22 +66,22 @@ const get = id => document.getElementById(id)
 const messages = {
   off:"尚未开启上报", waiting:"正在等待首次同步", syncing:"正在核验授权并同步…",
   sent:"同步成功 · 仅含已核验记录", identity:"已暂停。请确认 AGY 登录的是邀请登记账号，已允许账号发现，且没有环境变量覆盖。",
-  invite:"请检查邀请、服务地址、证书、读取范围和同意选项。", denied:"邀请失效、授权已撤销或绑定发生变化。请向管理员索取新邀请。",
+  invite:"请检查完整邀请和服务地址。", denied:"邀请失效、授权已撤销或绑定发生变化。请向管理员索取新邀请。",
   expired:"授权已到期，请重新申请邀请。", storage:"本机加密记录无法读写，请检查目录权限。需要重新加入时可先清除授权。",
-  quota:"缺少签发后取得、尚未到期的共享周额度。请刷新 AGY 额度。", evidence:"没有能同时核验账号、响应、时间与额度池的用量，未上报。",
-  refresh:"未能刷新周额度。请检查标准目录中的 AGY CLI，或在原版用量页刷新后点立即同步。",
+  "view-only":"已加入家庭，可以查看组内用量。", "report-unavailable":"服务暂未开启成员报表。",
+  quota:"正在等待有效的 AGY 周额度读数，插件会自动重试。", evidence:"正在等待本周期可核验的用量。",
+  refresh:"暂时无法读取 AGY 周额度，插件会自动重试。",
   offline:"未收到服务确认。请检查网络和证书，已有授权会自动重试。"
 }
 const token = location.hash.slice(1)
 const date = value => new Date(value).toLocaleString("zh-CN", {hour12:false})
-let busy = false, sending = false
-const selected = () => ({cli:get("cli").checked,desktop:get("desktop").checked,gateway:get("gateway").checked})
+let busy = false, sending = false, reportLoaded = false, reportAllowed = true
 function preview() {
   const parts = get("invite").value.trim().split("#")
   const server = parts[0].replace(/\/$/, "")
   const valid = parts.length === 2 && /^(https:\/\/[a-zA-Z0-9.-]+(:\d+)?|http:\/\/127\.0\.0\.1:\d+)$/.test(server) && /^[\da-f]{80}(\.[\w-]{1,1400})?$/i.test(parts[1])
   get("server").textContent = valid ? "上报至 " + server + (parts[1].includes(".") ? " · 邀请内含指定证书" : "") : "请粘贴完整邀请并核对服务地址。"
-  get("join").disabled = busy || !valid || !get("consent").checked || !Object.values(selected()).some(Boolean)
+  get("join").disabled = busy || !valid
   return server
 }
 function render(data) {
@@ -94,15 +89,26 @@ function render(data) {
   get("state").textContent = messages[data.state] || "状态未知，已暂停。"
   get("state").dataset.ok = data.state === "sent"
   get("member").hidden = !data.server
+  get("familyReport").hidden = !data.server
   get("setup").hidden = !!data.server || data.state === "storage"
   get("stopBox").hidden = !data.server && data.state !== "storage"
-  get("sync").disabled = get("refresh").disabled = busy
   preview()
-  if (!data.server) return
+  if (!data.server) {
+    if (reportLoaded) get("familyMembers").replaceChildren()
+    reportLoaded = false
+    reportAllowed = true
+    return
+  }
+  if (!reportLoaded) {
+    reportLoaded = true
+    readFamily()
+  }
   get("remote").textContent = data.server
   get("until").textContent = "授权截止 " + date(data.until)
   get("scope").textContent = [data.scope.cli && "CLI / Orca", data.scope.desktop && (data.observing ? "桌面观察中" : "桌面缺少连续登录证据"), data.scope.gateway && "本机网关"].filter(Boolean).join(" · ")
-  get("sent").textContent = data.sent ? "最近成功同步 " + date(data.sent) : "尚无成功同步记录"
+  get("sent").textContent = (data.sent ? "最近成功同步 " + date(data.sent) : "尚无成功同步记录") +
+    (data.intervalSeconds && data.state !== "view-only" && reportAllowed ? ` · 每 ${Math.max(1,Math.round(data.intervalSeconds/60))} 分钟自动同步` : "") +
+    (data.version ? ` · 插件 ${data.version}${data.update === "failed" ? " · 升级失败，将重试" : data.update ? ` · 已下载 ${data.update}` : ""}` : "")
   get("pools").replaceChildren()
   for (const pool of data.windows || []) {
     const item = document.createElement("div")
@@ -120,6 +126,34 @@ function render(data) {
     get("pools").append(item)
   }
 }
+async function readFamily() {
+  const target = get("familyMembers")
+  get("familyState").textContent = "正在读取…"
+  try {
+    const response = await fetch("/member",{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},body:'{"op":"report"}',credentials:"omit",redirect:"error"})
+    if (!response.ok) throw Error()
+    const report = await response.json()
+    if (report.state) {
+      target.replaceChildren()
+      get("familyState").textContent = messages[report.state] || "暂时无法读取家庭报表。"
+      return
+    }
+    reportAllowed = report.uploadAllowed
+    get("familyName").textContent = report.group
+    get("familyState").textContent = report.pools.filter(pool => Number.isFinite(pool.used)).map(pool => `${pool.pool || pool.name} 已用 ${pool.used.toFixed(2)}%`).join(" · ")
+    target.replaceChildren()
+    for (const member of report.members) {
+      const row = document.createElement("p")
+      const amount = member.usage.reduce((sum, item) => sum + item.input + item.output + item.cache, 0)
+      const status = member.viewOnly ? "无需上报" : member.usage.length ? "API 等值 $" + amount.toFixed(4) + (member.usage.some(item => item.incomplete) ? " · 部分覆盖" : "") : "本周尚无上报"
+      row.textContent = `${member.name}${member.you ? "（你）" : ""} · ${status}`
+      target.append(row)
+    }
+  } catch {
+    target.replaceChildren()
+    get("familyState").textContent = "暂时无法读取家庭报表。"
+  }
+}
 async function act(op,extra={}) {
   if (sending && op === "status") return
   sending = true
@@ -131,20 +165,15 @@ async function act(op,extra={}) {
     get("state").textContent = "无法连接本机插件。请确认插件已启用并重新打开本页。"
   } finally { sending = false }
 }
-get("setup").oninput = event => {
-  if (event.target.id !== "consent") get("consent").checked = false
-  preview()
-}
+get("setup").oninput = preview
 get("join").onclick = () => {
   const server = preview()
   if (get("join").disabled) return
-  act("join",{invite:get("invite").value.trim(),server,scope:selected(),consent:true})
+  act("join",{invite:get("invite").value.trim(),server})
   get("invite").value = ""
-  get("consent").checked = false
   preview()
 }
-get("sync").onclick = () => act("sync")
-get("refresh").onclick = () => act("refresh")
+get("readFamily").onclick = readFamily
 get("stop").onclick = () => {get("stop").hidden=true;get("confirm").hidden=false}
 get("cancel").onclick = () => {get("stop").hidden=false;get("confirm").hidden=true}
 get("remove").onclick = () => {get("cancel").click();act("stop",{consent:true})}

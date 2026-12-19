@@ -3,9 +3,12 @@ module github.com/RprPayador/magpie-plus/community-plugins/family-usage
 go 1.26.8
 
 require (
+	github.com/RprPayador/magpie-plus/community-plugins/family-update v0.0.0
 	golang.org/x/sys v0.49.0
 	modernc.org/sqlite v1.61.0
 )
+
+replace github.com/RprPayador/magpie-plus/community-plugins/family-update => ../family-update
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect

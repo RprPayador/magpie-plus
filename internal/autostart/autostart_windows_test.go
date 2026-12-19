@@ -7,6 +7,29 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
+func TestFamilyTrayOwnership(t *testing.T) {
+	originalRun, originalApproved, originalRead := openRunKey, openApprovedKey, readRunValue
+	t.Cleanup(func() { openRunKey, openApprovedKey, readRunValue = originalRun, originalApproved, originalRead })
+	openRunKey = func(registry.Key, string, uint32) (registry.Key, error) { return 0, nil }
+	openApprovedKey = func(registry.Key, string, uint32) (registry.Key, error) { return 0, registry.ErrNotExist }
+	readRunValue = func(registry.Key) (string, error) { return "", registry.ErrNotExist }
+	if on, available := TrayOwner(); on || !available {
+		t.Fatal("missing startup entry must require opt-in")
+	}
+	readRunValue = func(registry.Key) (string, error) { return `"C:\old\magpie.exe" tray`, nil }
+	if on, available := TrayOwner(); on || available {
+		t.Fatal("another installation's entry may not be replaced")
+	}
+	exe, err := self()
+	if err != nil {
+		t.Fatal(err)
+	}
+	readRunValue = func(registry.Key) (string, error) { return `"` + exe + `" tray`, nil }
+	if on, available := TrayOwner(); !on || !available {
+		t.Fatal("did not recognize the installed tray")
+	}
+}
+
 // Turning Open at login off has to say so when it cannot reach the Run key.
 // A Run key whose ACL refuses SET_VALUE is still readable, so nothing else
 // changed: the magpie value stays where it was and Windows starts it at the

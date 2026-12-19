@@ -46,6 +46,26 @@ func TestReleased(t *testing.T) {
 	}
 }
 
+// A customized build carries a release number, and must still follow no
+// upstream release: every update path asks Updates. What isn't an update
+// (taking the gateway over, following an installer's replacement) still
+// reads it as a release.
+func TestPinnedFollowsNoRelease(t *testing.T) {
+	was := Pinned
+	t.Cleanup(func() { Pinned = was })
+	Pinned = true
+	if Updates("v0.1.5322-plus.family.rc4") {
+		t.Error("a pinned build was taken for one that follows releases")
+	}
+	if !Released("v0.1.5322-plus.family.rc4") {
+		t.Error("a pinned build's version is still a release version")
+	}
+	Pinned = false
+	if !Updates("v0.1.5322-plus.family.rc4") {
+		t.Error("the same version without pinning follows releases")
+	}
+}
+
 func TestHomebrew(t *testing.T) {
 	for exe, want := range map[string]bool{
 		"/opt/homebrew/Cellar/magpie/0.1.126/bin/magpie":              true,

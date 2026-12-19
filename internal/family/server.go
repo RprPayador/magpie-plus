@@ -1,0 +1,314 @@
+package family
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"maps"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/yetone/magpie/internal/steady"
+)
+
+type group struct {
+	Name    string       `json:"name"`
+	Viewers []string     `json:"viewers"`
+	Members []memberSpec `json:"members"`
+}
+
+type memberSpec struct {
+	Name       string `json:"name"`
+	Alias      string `json:"alias,omitempty"`
+	ViewOnly   bool   `json:"viewOnly,omitempty"`
+	Membership string `json:"membership,omitempty"`
+}
+
+func (person memberSpec) id(family string) string {
+	if person.Membership == "" {
+		return personID(family, person.Name)
+	}
+	return personID(family, person.Name+"\x00"+person.Membership)
+}
+
+type grant struct {
+	group    *group
+	writer   string
+	viewOnly bool
+}
+
+type Server struct {
+	dir    string
+	grants map[string]grant
+	people map[string]grant
+	groups map[string]*group
+	Now    func() time.Time
+	mu     sync.RWMutex
+}
+
+func digest(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
+}
+
+func validName(name string) bool {
+	return name != "" && len(name) <= 80 && strings.TrimSpace(name) == name && strings.IndexFunc(name, func(char rune) bool {
+		return !unicode.IsPrint(char)
+	}) == -1
+}
+
+func NewServer(config []byte, dir string) (*Server, error) {
+	var groups []group
+	bad := errors.New("invalid family groups or duplicate grant")
+	if decode(config, &groups) != nil || len(groups) == 0 {
+		return nil, bad
+	}
+	srv := &Server{dir: dir, grants: map[string]grant{}, people: map[string]grant{}, groups: map[string]*group{}, Now: time.Now}
+	bind := func(hash string, access grant) bool {
+		hash = strings.ToLower(hash)
+		if !validHex(hash, 64) || srv.grants[hash].group != nil {
+			return false
+		}
+		srv.grants[hash] = access
+		return true
+	}
+	for index := range groups {
+		current := &groups[index]
+		if !validName(current.Name) || srv.groups[current.Name] != nil || len(current.Members) == 0 || len(current.Members) > 64 {
+			return nil, bad
+		}
+		srv.groups[current.Name] = current
+		for _, viewer := range current.Viewers {
+			if !bind(viewer, grant{group: current}) {
+				return nil, bad
+			}
+		}
+		members := map[string]bool{}
+		for _, member := range current.Members {
+			if !validName(member.Name) || members[member.Name] {
+				return nil, bad
+			}
+			srv.people[member.id(current.Name)] = grant{group: current, writer: member.Name, viewOnly: member.ViewOnly}
+			members[member.Name] = true
+		}
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	return srv, nil
+}
+
+func readUpload(rw http.ResponseWriter, req *http.Request) []byte {
+	if req.URL.Path != "/v1/usage" || req.Method != http.MethodPost || req.ContentLength > 256<<10 ||
+		len(req.Header.Get("Authorization")) != len("Bearer ")+64 {
+		return nil
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(rw, req.Body, 256<<10))
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+func readPolicyRequest(rw http.ResponseWriter, req *http.Request) []byte {
+	if req.URL.Path != "/v1/policy" || req.Method != http.MethodPost || req.ContentLength > 4096 ||
+		req.Header.Get("Content-Type") != "application/json" || len(req.Header.Get("Authorization")) != len("Bearer ")+64 {
+		return nil
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(rw, req.Body, 4096))
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+func (srv *Server) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
+	if req.URL.Path == "/v1/update" && req.Method == http.MethodGet {
+		rw.Header().Set("Cache-Control", "no-store")
+		rw.Header().Set("X-Content-Type-Options", "nosniff")
+		file, modified := srv.openUpdate(rw, req)
+		sendUpdate(rw, req, file, modified)
+		return
+	}
+	upload := readUpload(rw, req)
+	if upload == nil {
+		upload = readPolicyRequest(rw, req)
+	}
+	srv.serve(rw, req, upload)
+}
+
+func requestToken(req *http.Request) (string, int) {
+	token, found := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
+	if !found || !validHex(token, 64) || len(req.Header.Values("Authorization")) != 1 {
+		return "", http.StatusUnauthorized
+	}
+	if req.URL.RawQuery != "" || req.URL.ForceQuery || len(req.Header.Values("Origin")) != 0 {
+		return "", http.StatusForbidden
+	}
+	return token, 0
+}
+
+func (srv *Server) memberAccess(records map[string]authorization, token string, now time.Time) (grant, string) {
+	hash := digest(token)
+	for id, record := range records {
+		if record.Upload == hash && record.Permit.active(now) {
+			return srv.people[id], id
+		}
+	}
+	return grant{}, ""
+}
+
+func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byte) {
+	rw.Header().Set("Cache-Control", "no-store")
+	rw.Header().Set("X-Content-Type-Options", "nosniff")
+	token, status := requestToken(req)
+	if status != 0 {
+		rw.WriteHeader(status)
+		return
+	}
+	access := srv.grants[digest(token)]
+	now := srv.Now()
+	var permit Permit
+	var records map[string]authorization
+	var accessID string
+	if access.group == nil {
+		loaded, unlock, err := srv.lockAccess()
+		if err != nil {
+			rw.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		defer unlock()
+		records = loaded
+		now = srv.Now()
+		if req.URL.Path == "/v1/redeem" && req.Method == http.MethodPost && req.ContentLength == 0 {
+			srv.redeem(rw, records, token, now, req.Header.Get("X-Magpie-Family-History") == "allow")
+			return
+		}
+		access, accessID = srv.memberAccess(records, token, now)
+		if access.group == nil {
+			rw.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		permit = records[accessID].Permit
+	}
+	if req.URL.Path == "/v1/check" && req.Method == http.MethodPost && req.ContentLength == 0 &&
+		access.writer != "" && req.Header.Get("Accept") == "application/vnd.magpie.family-report+json" {
+		report, err := srv.memberReport(access, now)
+		if err != nil {
+			rw.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		rw.Header().Set("Content-Type", "application/vnd.magpie.family-report+json")
+		json.NewEncoder(rw).Encode(report)
+		return
+	}
+	if req.URL.Path == "/v1/policy" && req.Method == http.MethodPost && accessID != "" {
+		srv.recordHello(rw, upload, records, accessID, access, now)
+		return
+	}
+	if access.viewOnly && (req.URL.Path == "/v1/check" || req.URL.Path == "/v1/usage") {
+		rw.Header().Set("X-Magpie-Family-Mode", "view-only")
+		rw.WriteHeader(http.StatusForbidden)
+		return
+	}
+	switch {
+	case req.URL.Path == "/v1/check" && req.Method == http.MethodPost && access.writer != "" && req.ContentLength == 0:
+		rw.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(rw).Encode(permit)
+	case req.URL.Path == "/v1/usage" && req.Method == http.MethodPost && access.writer != "":
+		var snap Snapshot
+		if decode(upload, &snap) != nil || !snap.valid() ||
+			snap.At > now.Add(5*time.Minute).UnixMilli() || snap.At < now.Add(-24*time.Hour).UnixMilli() {
+			rw.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if !permit.accepts(snap) {
+			rw.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if err := srv.save(access, snap); err != nil {
+			rw.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		rw.WriteHeader(http.StatusNoContent)
+	case req.URL.Path == "/v1/report" && req.Method == http.MethodGet && access.writer == "":
+		report, err := srv.report(access.group, now)
+		if err != nil {
+			rw.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		rw.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(rw).Encode(report)
+	default:
+		rw.WriteHeader(http.StatusForbidden)
+	}
+}
+
+func (srv *Server) path(name string) string {
+	return filepath.Join(srv.dir, digest(Basis+"\x00"+name)+".json")
+}
+
+func (srv *Server) read(path string) (map[string]*ledger, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]*ledger{}, nil
+	}
+	var pools map[string]*ledger
+	if err != nil || decode(data, &pools) != nil || pools == nil {
+		return nil, errors.New("unreadable family ledger")
+	}
+	for name, book := range pools {
+		if !validPool(name) || book == nil || book.Current.Entries == nil || len(book.History) > historyLimit {
+			return nil, errors.New("invalid family ledger")
+		}
+	}
+	return pools, nil
+}
+
+func (srv *Server) save(access grant, snap Snapshot) error {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	path := srv.path(access.group.Name)
+	pools, err := srv.read(path)
+	if err != nil {
+		return err
+	}
+	for _, window := range snap.Windows {
+		book := pools[window.Pool]
+		if book == nil {
+			if len(pools) >= 32 {
+				continue
+			}
+			book = &ledger{Current: newPeriod(window.Reset)}
+			pools[window.Pool] = book
+		}
+		book.accept(digest(access.writer), snap.At, window)
+	}
+	data, err := json.Marshal(pools)
+	if err != nil {
+		return err
+	}
+	return steady.WriteFile(path, data, 0600)
+}
+
+func (srv *Server) report(current *group, now time.Time) (Report, error) {
+	srv.mu.RLock()
+	defer srv.mu.RUnlock()
+	report := Report{Basis: Basis, Group: current.Name, Now: now.UnixMilli(), Pools: []Pool{}}
+	pools, err := srv.read(srv.path(current.Name))
+	if err != nil {
+		return Report{}, err
+	}
+	for _, name := range slices.Sorted(maps.Keys(pools)) {
+		report.Pools = append(report.Pools, pools[name].report(name, current, report.Now))
+	}
+	return report, nil
+}

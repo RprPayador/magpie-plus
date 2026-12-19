@@ -1,4 +1,7 @@
-param([string]$Output = (Join-Path $PSScriptRoot 'dist'))
+param(
+    [string]$Output = (Join-Path $PSScriptRoot 'dist'),
+    [ValidatePattern('^[a-f0-9]{64}$')][string]$UpdatePublicKey
+)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
 $destination = [IO.Path]::GetFullPath($Output)
@@ -19,7 +22,9 @@ try {
     [IO.Directory]::CreateDirectory($stage) | Out-Null
     [IO.Directory]::CreateDirectory($destination) | Out-Null
     $binary = Join-Path $stage 'family-member.exe'
-    go build -mod=readonly -buildvcs=false -trimpath -ldflags '-s -w' -o $binary .
+    $flags = '-s -w'
+    if ($UpdatePublicKey) { $flags += " -X main.releasePublicKey=$UpdatePublicKey" }
+    go build -mod=readonly -buildvcs=false -trimpath -ldflags $flags -o $binary .
     if ($LASTEXITCODE) { throw 'Go build failed' }
     $libraries = go list -mod=readonly -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}|{{.Dir}}{{end}}{{end}}' .
     if ($LASTEXITCODE) { throw 'Dependency listing failed' }
@@ -29,7 +34,7 @@ try {
     }
     $files['licenses/Go.txt'] = Join-Path (go env GOROOT) 'LICENSE'
     foreach ($library in ($libraries | Sort-Object -Unique)) {
-        if (!$library) { continue }
+        if (!$library -or $library.StartsWith('github.com/RprPayador/magpie-plus/community-plugins/family-update|')) { continue }
         $name,$directory = $library.Split('|')
         $notices = Get-ChildItem -LiteralPath $directory -File -Filter 'LICENSE*' | Sort-Object Name
         if (!$notices) { throw "Missing notice for $name" }

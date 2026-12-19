@@ -254,6 +254,10 @@ var cliForRoute = map[string]string{
 }
 
 var notYet = map[string]string{
+	"GET /api/artifacts/family":                  U,
+	"POST /api/artifacts/family/admin":           U,
+	"POST /api/artifacts/family/join":            U,
+	"POST /api/artifacts/family/manage":          U,
 	"POST /api/agent-fast":                       A,  // agent_models.go
 	"POST /api/agent-models/{id}":                A,  // agent_models.go
 	"GET /api/agents-off":                        A,  // agents_off.go

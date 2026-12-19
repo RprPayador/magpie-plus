@@ -231,6 +231,12 @@ func updateCmd(args []string) error {
 	if len(args) > 2 || len(args) == 2 && args[1] != "check" {
 		return fmt.Errorf("usage: magpie update [check] [--proxy <url>] [--mirror <prefix>] [--addr host:port] [--force]")
 	}
+	if update.Pinned {
+		// a customized build never asks the feed: an upstream release
+		// would replace what makes it customized
+		fmt.Println("magpie", version, muted.Render("is a customized build; it doesn't follow upstream releases. Update it with the installer it came from."))
+		return nil
+	}
 	// the check is bounded; the download after it is not: a slow one
 	// still moving goes on, and one that stops sending is ended by
 	// update's stall timer (#5572)

@@ -1,0 +1,238 @@
+package family
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yetone/magpie/internal/testenv"
+)
+
+func TestFamilyMemberEndpoint(t *testing.T) {
+	home := t.TempDir()
+	testenv.SetHome(t, home)
+	manager, err := NewManaged(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := httptest.NewServer(manager)
+	defer private.Close()
+	makeCert := func() tls.Certificate {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		leaf := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+			IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+		cert, err := x509.CreateCertificate(rand.Reader, leaf, leaf, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tls.Certificate{Certificate: [][]byte{cert}, PrivateKey: key}
+	}
+	identity := makeCert()
+	public := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/v1/redeem" && req.URL.Path != "/v1/check" && req.URL.Path != "/v1/usage" {
+			t.Error("private request reached member endpoint")
+			rw.WriteHeader(403)
+			return
+		}
+		manager.ServeHTTP(rw, req)
+	}))
+	public.TLS = &tls.Config{Certificates: []tls.Certificate{identity}}
+	public.StartTLS()
+	defer public.Close()
+	const login = "member@example.invalid"
+	pin := base64.RawURLEncoding.EncodeToString(identity.Certificate[0])
+	owner := Client{base: private.URL, admin: manager.key, view: viewerKey(manager.key), memberURL: public.URL, memberCert: pin}
+	if err := owner.save(filepath.Join(home, ".magpie-family.json")); err != nil {
+		t.Fatal(err)
+	}
+	call := func(input AdminRequest) AdminResult {
+		result, err := Admin(t.Context(), "", "", input)
+		if err != nil {
+			t.Fatal(input.Action, err)
+		}
+		return result
+	}
+	call(AdminRequest{Action: "create", Name: "home"})
+	call(AdminRequest{Action: "add", Revision: 1, Email: login, Source: "微信", Intent: "待跟进", Term: Term{Start: "2026-12-01", End: "2027-01-01", Fen: 9900}})
+	invite := AdminRequest{Action: "invite", Revision: 2, Email: login}
+	address, code, _ := strings.Cut(call(invite).Invite, "#")
+	if address != public.URL || !strings.HasSuffix(code, "."+pin) || strings.Contains(code, manager.key) {
+		t.Fatal("unsafe member endpoint")
+	}
+	if err := Join(t.Context(), address, code, login); err != nil {
+		t.Fatal(err)
+	}
+	if err := StopUploads(); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := Load()
+	if err != nil || restored != owner {
+		t.Fatal("private settings changed after owner enrollment")
+	}
+	address, code, _ = strings.Cut(call(invite).Invite, "#")
+	testenv.SetHome(t, t.TempDir())
+	secret, _, _ := strings.Cut(code, ".")
+	wrong := base64.RawURLEncoding.EncodeToString(makeCert().Certificate[0])
+	for _, bad := range []string{secret, secret + "." + wrong, secret + ".malformed"} {
+		if Join(t.Context(), address, bad, login) == nil {
+			t.Fatal("wrong certificate accepted")
+		}
+	}
+	if Join(t.Context(), private.URL, code, login) == nil || Join(t.Context(), address, code, "other@example.invalid") == nil {
+		t.Fatal("wrong endpoint or login accepted")
+	}
+	if err := Join(t.Context(), address, code, login); err != nil {
+		t.Fatal(err)
+	}
+	member, err := Load()
+	if err != nil || member.CanView() || member.CanAdmin() || !member.CanUpload() || member.cert != pin {
+		t.Fatal("member access or trust not preserved")
+	}
+	if _, err := member.Check(t.Context(), login, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := member.Upload(t.Context(), NewSnapshot(time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	if Join(t.Context(), address, code, login) == nil {
+		t.Fatal("invitation replay accepted")
+	}
+}
+
+func TestFamilyEmptyManagedReport(t *testing.T) {
+	manager, err := NewManaged(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(manager)
+	defer server.Close()
+	client := Client{base: server.URL, view: viewerKey(manager.key)}
+	for _, name := range []string{"", "home"} {
+		if name != "" {
+			if _, err := manager.handle(AdminRequest{Action: "create", Name: name}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		report, err := client.Report(t.Context())
+		if err != nil || report.Group != name || report.Pools == nil || len(report.Pools) != 0 {
+			t.Fatalf("empty group %q should show setup, got %v", name, err)
+		}
+		for _, value := range []string{"", manager.key, randomKey()} {
+			if _, err := (Client{base: server.URL, view: value}).Report(t.Context()); err == nil {
+				t.Fatal("report opened with wrong credentials")
+			}
+		}
+		for _, bad := range []string{"method", "query", "origin", "duplicate", "path"} {
+			req := httptest.NewRequest(http.MethodGet, "/v1/report", nil)
+			req.Header.Set("Authorization", "Bearer "+client.view)
+			switch bad {
+			case "method":
+				req.Method = http.MethodPost
+			case "query":
+				req.URL.RawQuery = "admin=1"
+			case "origin":
+				req.Header.Set("Origin", "https://foreign.invalid")
+			case "duplicate":
+				req.Header.Add("Authorization", "Bearer "+client.view)
+			case "path":
+				req.URL.Path = "/v1/admin"
+			}
+			rw := httptest.NewRecorder()
+			manager.ServeHTTP(rw, req)
+			if rw.Code != http.StatusForbidden {
+				t.Fatalf("%s accepted", bad)
+			}
+		}
+	}
+}
+
+func TestFamilyDesk(t *testing.T) {
+	testenv.SetHome(t, t.TempDir())
+	dir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(manager)
+	defer server.Close()
+	call := func(input AdminRequest, success bool) AdminResult {
+		t.Helper()
+		result, err := Admin(t.Context(), "", "", input)
+		if success != (err == nil) {
+			t.Fatalf("unexpected %s result %v", input.Action, err)
+		}
+		return result
+	}
+	list := AdminRequest{Action: "list"}
+	call(list, false)
+	if _, err := Admin(t.Context(), server.URL, viewerKey(manager.key), list); err == nil {
+		t.Fatal("viewer managed customers")
+	}
+	if _, err := Admin(t.Context(), server.URL, manager.key, list); err != nil {
+		t.Fatal(err)
+	}
+	call(AdminRequest{Action: "create", Name: "home"}, true)
+	input := AdminRequest{Action: "add", Revision: 1, Email: "Member@Example.invalid", Source: "微信", Intent: "待跟进", Term: Term{Start: "2026-12-01", End: "2027-01-01", Fen: 9988}}
+	call(input, true)
+	input.Revision = 2
+	input.Email = strings.ToLower(input.Email)
+	call(input, false)
+	input.Action = "renew"
+	call(input, false)
+	input.Term = Term{Start: "2027-01-01", End: "2027-02-01", Fen: 5600}
+	call(input, true)
+	input.Action = "edit"
+	call(input, false)
+	input.Revision = 3
+	input.Source = "闲鱼"
+	input.Note = "仅管理员可见"
+	call(input, true)
+	restored, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := restored.handle(list)
+	if err != nil || len(result.Customers) != 1 || len(result.Customers[0].Terms) != 2 || result.Customers[0].Terms[0].Fen != 9988 || result.Customers[0].Source != "闲鱼" {
+		t.Fatal("order history or edits lost")
+	}
+	input.Action = "invite"
+	input.Revision = 4
+	code := strings.TrimPrefix(call(input, true).Invite, server.URL+"#")
+	if Join(t.Context(), server.URL, code, "private@example.invalid") == nil {
+		t.Fatal("wrong account")
+	}
+	if err := Join(t.Context(), server.URL, code, input.Email); err != nil {
+		t.Fatal(err)
+	}
+	client, err := Load()
+	if err != nil || !client.CanView() || !client.CanUpload() {
+		t.Fatal("combined roles lost")
+	}
+	if result := call(list, true); result.Access[input.Email] != "active" || result.Until[input.Email] <= time.Now().UnixMilli() {
+		t.Fatal("missing granted status")
+	}
+	input.Action = "revoke"
+	call(input, true)
+	if _, err := client.Check(t.Context(), input.Email, time.Now()); err == nil {
+		t.Fatal("revocation ignored")
+	}
+	if err := StopUploads(); err != nil {
+		t.Fatal(err)
+	}
+	call(list, true)
+}

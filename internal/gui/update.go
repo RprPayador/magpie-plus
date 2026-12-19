@@ -127,10 +127,13 @@ type updater struct {
 type updateJSON struct {
 	State   string `json:"state"`
 	Current string `json:"current"`
-	Latest  string `json:"latest,omitempty"`
-	Notes   string `json:"notes,omitempty"`
-	URL     string `json:"url,omitempty"`
-	Stuck   string `json:"stuck,omitempty"` // available: why it can't update itself
+	// Pinned: a customized build that doesn't follow upstream releases
+	// (update.Pinned), which the version row says in its own words
+	Pinned bool   `json:"pinned,omitempty"`
+	Latest string `json:"latest,omitempty"`
+	Notes  string `json:"notes,omitempty"`
+	URL    string `json:"url,omitempty"`
+	Stuck  string `json:"stuck,omitempty"` // available: why it can't update itself
 	// Run tells this run of magpie from the next, of the same version:
 	// a page whose restart asked for no update reloads once it changes
 	// (restart.go)
@@ -551,6 +554,14 @@ func (u *updater) refreshLatest(s settings.Settings) {
 func (u *updater) begin() bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if update.Pinned {
+		// a customized build never asks the feed, and never stages one:
+		// an upstream release would replace what makes it customized.
+		// Every check goes through here (the clock's, a click's, a
+		// restart's, the release notes'), so none of them reaches it.
+		u.state, u.latest, u.staged = "source", nil, ""
+		return false
+	}
 	if u.state == "checking" || u.state == "downloading" {
 		return false
 	}
@@ -659,7 +670,7 @@ func (u *updater) run() {
 		return
 	}
 	u.latest, u.notesIn, u.channel = rel, lang, channel
-	if update.Released(Version) && update.Newer(rel.Version, Version) {
+	if update.Updates(Version) && update.Newer(rel.Version, Version) {
 		u.behind = update.NoteBehind(Version, rel.Version, update.UrgentIn(rel.Notes))
 		if u.behind.Urgent == "" {
 			// an urgent release between this one and the latest: its
@@ -668,7 +679,7 @@ func (u *updater) run() {
 		}
 	}
 	switch {
-	case !update.Released(Version):
+	case !update.Updates(Version):
 		u.state = "source"
 		return
 	case !update.Newer(rel.Version, Version):
@@ -743,6 +754,12 @@ func (u *updater) run() {
 func (u *updater) install(ask bool) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if update.Pinned {
+		// a customized build installs nothing from the feed: whatever a
+		// staged download may be left from, it isn't this build's update
+		u.staged = ""
+		return false
+	}
 	if u.replaced() {
 		// another magpie updated the binary after this one started: it is
 		// in, and swapping this one's download in would move it aside (the
@@ -837,6 +854,7 @@ func (u *updater) jsonIn(lang string) updateJSON {
 		}
 	}
 	j := updateJSON{State: u.state, Current: Version, Run: runStarted, Error: u.err, Retry: u.retry,
+		Pinned:   update.Pinned,
 		Updating: u.installRequests > 0 || u.fetch && (u.state == "checking" || u.state == "downloading")}
 	if u.channel != "" && u.latest != nil {
 		j.Channel = u.channel
@@ -975,6 +993,9 @@ func (u *updater) inLang(lang string) {
 // relang asks the feed again for version's notes in lang, the pages'
 // language not being the one they were asked in.
 func (u *updater) relang(version, lang string) {
+	if update.Pinned {
+		return // a customized build holds no upstream notes
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	rel, err := update.LatestIn(ctx, lang)
