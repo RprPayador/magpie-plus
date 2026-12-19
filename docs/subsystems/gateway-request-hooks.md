@@ -108,12 +108,15 @@ isn't an integer gets the default. The request hook chain's budget is the hooks'
 timeouts summed within two to ten seconds, or the longest hook's own timeout when
 that is longer, so a slow deep recall configured for 15 seconds gets them (#5890,
 plugins#926). Starting the host, including waiting for one already starting
-during provider discovery, is bounded to eleven seconds; the whole run (startup
-and the request RPC) to the budget plus one second, never under eleven seconds
-(`gatewayWait` in `gateway.go`, which mirrors host.js's `gatewayTimeout` and
-`gatewayBudget`). With every hook at 10000 ms or less both are the one
-eleven-second limit they always were. The first request waits within that budget
-rather than skipping its hook because startup holds the host lock. Client cancellation aborts the wait
+during provider discovery, is bounded to eleven seconds; the request RPC, from
+when the host has started, to the budget plus one second, never under eleven
+seconds (`gatewayWait` in `gateway.go`, which mirrors host.js's `gatewayTimeout`
+and `gatewayBudget`). The host's chain counts its budget from when it has the
+request, so the RPC's wait starts there too: when it counted the start as well,
+a first request after a slow start lost every hook's change, the ones done in
+time included (#7379). `GatewaySignIn` waits the same way. The first request
+waits for the start rather than skipping its hook because startup holds the
+host lock. Client cancellation aborts the wait
 and request-hook I/O. Hooks run in
 plugin order. Failure keeps the last accepted request; diagnostics contain fixed
 outcome codes and byte counts rather than private content.
@@ -150,7 +153,7 @@ behind the gateway, one is signed out now and then). `event` is
 `{provider, providerName, account, state, endsAt?}`: the provider's id and
 name, the account's label as the Providers page shows it (its email for most
 sign-ins), and `state` `signed-out`, or `ending` with `endsAt` (an ISO time)
-for a Claude sign-in within three days of its end. No token, credential mark
+for a Claude sign-in within seven days of its end. No token, credential mark
 or vendor text is sent. `ctx` has the package `options` and an `AbortSignal`;
 each hook gets its own timeout (`gatewayTimeoutMs`) within the chain's budget,
 and one that throws or times out is logged and holds up none after it.
@@ -160,7 +163,8 @@ The accounts and the test are the app's sign-in alert's
 account in use of a subscription switched on whose row says Sign in again
 (any mark on a Claude, Copilot or plugin account; a built-in's revoked or
 refused sign-in, ChatGPT's `token_revoked` and refused refresh among them),
-told once until it is usable again. The magpie serving the gateway looks a
+told once until it has read usable for 30 minutes (`signInSettles`). The
+magpie serving the gateway looks a
 minute after it starts and every two minutes after
 (`keepHooksToldOfSignIns`, `tellHooksOfSignIns` in
 `internal/gateway/signin_hooks.go`), reading magpie's own files only. What
@@ -211,6 +215,17 @@ a line fails only its own call (#7306): a plugin's error text, an RPC result.
   first (`imageShownLater`, the latest copy kept); then the oldest go,
   with every earlier copy of one; the latest user message's are kept, and
   a request with no cap or within it goes as the same bytes. Session files are never touched.
+  A provider given an image size (`ImageSide`, the editor's Advanced ›
+  Image size, `magpie provider set <id> image-size=1024`; loved0ln on X)
+  has every inline image of its requests fitted to that long edge and
+  written again as small as it goes before the caps above are met
+  (`image_shrink.go`, `imagesShrunk`): the whole conversation's, a
+  tool_result's too, in Messages, Chat, Responses, Gemini and Code
+  Assist, on the plugin passthrough as well, through `fitAll`'s cache,
+  budget and workers. An image at a URL, one that wouldn't come out
+  smaller and, with no size set, every one goes as it came, and the rest
+  of the body byte for byte. The native route (`native.go`) sends bodies
+  as they came and is not fitted.
 - `internal/gateway/gateway_hooks.go`: bounded response observation and
   `gatewayReply`, a stream made one reply.
 - `internal/gateway/signin_hooks.go`: sign-in events, and

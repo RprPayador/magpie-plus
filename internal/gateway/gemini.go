@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -43,9 +44,11 @@ type gPart struct {
 		Output  string `json:"output,omitempty"`
 	} `json:"codeExecutionResult,omitempty"`
 	FunctionCall *struct {
-		ID   string          `json:"id,omitempty"`
-		Name string          `json:"name"`
-		Args json.RawMessage `json:"args,omitempty"`
+		ID           string          `json:"id,omitempty"`
+		Name         string          `json:"name"`
+		Args         json.RawMessage `json:"args,omitempty"`
+		PartialArgs  json.RawMessage `json:"partialArgs,omitempty"`
+		WillContinue bool            `json:"willContinue,omitempty"`
 	} `json:"functionCall,omitempty"`
 	FunctionResponse *struct {
 		ID       string          `json:"id,omitempty"`
@@ -153,7 +156,9 @@ func geminiRequest(r *Request, model, agent string) (map[string]any, error) {
 	var wrap struct {
 		Request map[string]any `json:"request"`
 	}
-	if err := json.Unmarshal(buildCodeAssistSent(r, model, agent), &wrap); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(buildCodeAssistSent(r, model, agent)))
+	dec.UseNumber()
+	if err := dec.Decode(&wrap); err != nil {
 		return nil, err
 	}
 	if wrap.Request == nil {
@@ -163,6 +168,13 @@ func geminiRequest(r *Request, model, agent string) (map[string]any, error) {
 		delete(si, "role")
 	}
 	delete(wrap.Request, "stream")
+	if streamsGeminiArgs(r, model) {
+		if tc, ok := wrap.Request["toolConfig"].(map[string]any); ok {
+			if fc, ok := tc["functionCallingConfig"].(map[string]any); ok {
+				fc["streamFunctionCallArguments"] = true
+			}
+		}
+	}
 	// the rest of what a Gemini client asked, as it sent it (#3937): the
 	// Gemini API and Vertex AI speak the request's own shape, so their
 	// generationConfig carries what magpie doesn't read beside what it
@@ -330,7 +342,37 @@ func parseGemini(body []byte) (*Request, error) {
 	// clients send only the name, matched to the first call of that name
 	// still unanswered, as Gemini lists a turn's responses in its calls'
 	// order (two calls of one function each get their own answer), else to
-	// the latest call of that name
+	// the latest call of that name.
+	//
+	// Id-less calls get deterministic per-request ordinal IDs (call_g_1,
+	// call_g_2, …) skipping any explicit IDs in g.Contents, so replaying the
+	// same history on later turns produces byte-identical translated prefixes
+	// for upstream prompt caching and agy-tui continuation (#10257).
+	var usedIDs map[string]bool
+	synthSeq := 0
+	nextSynthID := func() string {
+		if usedIDs == nil {
+			usedIDs = map[string]bool{}
+			for _, c := range g.Contents {
+				for _, p := range c.Parts {
+					if p.FunctionCall != nil && p.FunctionCall.ID != "" {
+						usedIDs[p.FunctionCall.ID] = true
+					}
+					if p.FunctionResponse != nil && p.FunctionResponse.ID != "" {
+						usedIDs[p.FunctionResponse.ID] = true
+					}
+				}
+			}
+		}
+		for {
+			synthSeq++
+			cand := "call_g_" + strconv.Itoa(synthSeq)
+			if !usedIDs[cand] {
+				usedIDs[cand] = true
+				return cand
+			}
+		}
+	}
 	names := map[string]string{}
 	open := map[string][]string{} // calls of each name not yet answered
 	for _, c := range g.Contents {
@@ -339,6 +381,7 @@ func parseGemini(body []byte) (*Request, error) {
 			role = "assistant"
 		}
 		msg := Message{Role: role}
+		responseTurn := false
 		// a function's result is the user's side of the turn whatever role
 		// it came under: Antigravity CLI sends its tools' results as
 		// "model" (#650), and kept there the request ends with the model's
@@ -353,6 +396,14 @@ func parseGemini(body []byte) (*Request, error) {
 		}
 		for _, p := range c.Parts {
 			if p.FunctionResponse != nil {
+				responseTurn = true
+				turn("user")
+			} else if responseTurn && p.FunctionCall == nil {
+				// Antigravity may append the background task's status text
+				// after its functionResponse while retaining role=model. The
+				// whole content is the user's tool-result turn; keeping the
+				// trailing text as a model turn makes Vertex reject the next
+				// request (#8872). A call is still the model's.
 				turn("user")
 			} else {
 				turn(role)
@@ -362,7 +413,7 @@ func parseGemini(body []byte) (*Request, error) {
 				fc := p.FunctionCall
 				id := fc.ID
 				if id == "" {
-					id = "call_" + newID()
+					id = nextSynthID()
 				}
 				names[fc.Name] = id
 				open[fc.Name] = append(open[fc.Name], id)
@@ -779,7 +830,7 @@ func (e *geminiEncoder) chunk(parts []map[string]any, finish string, usage map[s
 	if finish != "" {
 		cand["finishReason"] = finish
 	}
-	msg := map[string]any{"candidates": []map[string]any{cand}, "modelVersion": e.model, "responseId": e.id}
+	msg := map[string]any{"candidates": []map[string]any{cand}, "modelVersion": e.w.modelName(e.model), "responseId": e.id}
 	if usage != nil {
 		msg["usageMetadata"] = usage
 	}
@@ -849,11 +900,18 @@ func (e *geminiEncoder) event(ev Event) {
 		e.flushTool()
 		if g := grounding([]Part{{Kind: Search, Text: ev.Text, Hits: ev.Hits}}); g != nil {
 			e.w.event("", map[string]any{"candidates": []map[string]any{{"content": map[string]any{"role": "model", "parts": []map[string]any{}},
-				"index": 0, "groundingMetadata": g}}, "modelVersion": e.model, "responseId": e.id})
+				"index": 0, "groundingMetadata": g}}, "modelVersion": e.w.modelName(e.model), "responseId": e.id})
 		}
 	case KError:
 		code := cmp.Or(ev.Status, 502)
-		e.w.event("", map[string]any{"error": map[string]any{"code": code, "message": ev.Text, "status": geminiStatus(code)}})
+		failed := map[string]any{"code": code, "message": ev.Text, "status": geminiStatus(code)}
+		if ev.VendorCode != "" {
+			// the vendor's own code, as Google says its own reason
+			// (google.rpc.ErrorInfo): insufficient_quota is an account out
+			// of credit, where 429 alone said a rate limit (#9421)
+			failed["details"] = []any{map[string]any{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": ev.VendorCode}}
+		}
+		e.w.event("", map[string]any{"error": failed})
 	}
 	e.col.add(ev)
 }

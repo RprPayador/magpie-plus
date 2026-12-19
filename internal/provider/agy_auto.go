@@ -44,10 +44,12 @@ import (
 )
 
 // agyFamily and agyEnvOf are how agy's processes are listed and told
-// apart; a test stands in for them.
+// apart, and agySelfPID which of them is magpie itself; a test stands in
+// for them (its own PID can be one a fake list gives agy, #8810).
 var (
-	agyFamily = proc.Family
-	agyEnvOf  = proc.EnvOf
+	agyFamily  = proc.Family
+	agyEnvOf   = proc.EnvOf
+	agySelfPID = os.Getpid
 )
 
 // agyWaitEvery is how often a switch waiting for agy to end looks again.
@@ -164,7 +166,7 @@ func agyRunningNow(ctx context.Context) (AgyRunning, error) {
 	if err != nil {
 		return r, err
 	}
-	me := os.Getpid()
+	me := agySelfPID()
 	parent := make(map[int]int, len(ps))
 	for _, p := range ps {
 		parent[p.PID] = p.PPID
@@ -505,14 +507,21 @@ func KeepAgyOnAnAccountWithRoom(ctx context.Context) {
 		if due || pending {
 			// between full looks, only once agy has ended: then the look
 			// is made again, the user's own switch since included
-			// (agy's idle ACP servers alone are ended for it)
-			if running, lerr := agyRunningNow(c); !due && (lerr != nil || !running.none() && !agyAcpOnlyHolds(running)) {
-				waiting = true
-				if lerr == nil {
+			// (agy's idle ACP servers alone are ended for it). A full
+			// look lists no processes here: it lists them only if it has
+			// a switch to make, and every 5 minutes a list of every
+			// process (ps -A) was made for nothing, agy or no agy.
+			held := false
+			if !due {
+				running, lerr := agyRunningNow(c)
+				if held = lerr != nil || !running.none() && !agyAcpOnlyHolds(running); held && lerr == nil {
 					agyPending.Lock()
 					agyPending.running = running
 					agyPending.Unlock()
 				}
+			}
+			if held {
+				waiting = true
 			} else {
 				if due {
 					full = time.Now().Add(loginSwitchEvery)

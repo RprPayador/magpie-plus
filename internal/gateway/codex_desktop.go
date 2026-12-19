@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -136,6 +138,7 @@ func KeepCodexDeskFresh(ctx context.Context) {
 			return
 		case <-beat.Next(codexDeskLook):
 		}
+		codexDeskMend()
 		codexDesk.Lock()
 		wanted := codexDesk.want != ""
 		codexDesk.Unlock()
@@ -154,6 +157,33 @@ func KeepCodexDeskFresh(ctx context.Context) {
 }
 
 func init() { WhileServing = append(WhileServing, KeepCodexDeskFresh) }
+
+// CodexDeskMissing says the Codex app is to have magpie's list beside
+// Codex's ChatGPT sign-in and Codex's config doesn't name it, or names a
+// file that is gone (agent's DeskMissing).
+var CodexDeskMissing func() bool
+
+// codexDeskMend has the list written again (CodexDesktopChanged) when it
+// is missing and known. Only a change of magpie's models or the backend's
+// list wrote it before, so a list taken out (the app not found for a
+// moment while it updated, a sign-in read that said nothing, another
+// tool) stayed out: the Agents page said connected, and the app's picker
+// had ChatGPT's own models alone until Codex was disconnected and
+// connected again and the app restarted (hh0592821 on Discord). Looked at
+// whether the list was wanted before or not: a magpie started in such a
+// moment never asked for it.
+func codexDeskMend() {
+	if CodexDeskMissing == nil || CodexDesktopChanged == nil || !CodexDeskMissing() {
+		return
+	}
+	// not known yet: the ask this starts tells CodexDesktopChanged once
+	// it is, and a list magpie can't name would be looked at in vain
+	if _, ok := CodexDesktopCatalog(); !ok {
+		return
+	}
+	log.Println("codex: the Codex app's model list is no longer named in Codex's config; writing it again")
+	CodexDesktopChanged()
+}
 
 // CodexDesktopCatalog is the list a Codex beside its ChatGPT sign-in is
 // handed (/backend-api/codex/models), as a file Codex reads with
@@ -200,7 +230,7 @@ func CodexDesktopCatalog() (b []byte, ok bool) {
 		if !revoked && len(own) == 0 {
 			return nil, false
 		}
-		b, err := json.MarshalIndent(map[string]any{"models": codexMerged(own, true)}, "", " ")
+		b, err := json.MarshalIndent(map[string]any{"models": codexTakeoverTwins(codexMerged(own, true, codexcat.ReadersAudio()))}, "", " ")
 		return b, err == nil
 	}
 	if body == nil {
@@ -213,11 +243,67 @@ func CodexDesktopCatalog() (b []byte, ok bool) {
 	if json.Unmarshal(body, &list) != nil || len(list.Models) == 0 {
 		return nil, false
 	}
-	b, err := json.MarshalIndent(map[string]any{"models": codexMerged(list.Models, false)}, "", " ")
+	b, err := json.MarshalIndent(map[string]any{"models": codexTakeoverTwins(codexMerged(list.Models, false, codexcat.ReadersAudio()))}, "", " ")
 	if err != nil {
 		return nil, false
 	}
 	return b, true
+}
+
+// codexTakeoverTwins adds to the Codex app's list, hidden, each of Codex's
+// own models it has under the id magpie serves it by on a ChatGPT account
+// (codex/<slug>), a copy of its entry. When the account runs out of its
+// allowance, magpie takes Codex over and sets its model to that id
+// (agent's takeOverOwn), and sets it back to the slug at the reset. The
+// app keeps the app-server it started, whose list is the one this file
+// held then, and it shows a model that list lacks as "Custom": the
+// composer read "GPT-6.2 Astra" and "Custom" by turns as the account ran
+// out and came back (realLemonawa on X, #3843). Hidden, neither is offered
+// twice in the picker; the app still names the model it is set to from a
+// hidden entry.
+func codexTakeoverTwins(all []any) []any {
+	listed := make(map[string]bool, len(all))
+	for _, m := range all {
+		if o, ok := m.(map[string]any); ok {
+			if slug, _ := o["slug"].(string); slug != "" {
+				listed[slug] = true
+			}
+		}
+	}
+	ids := map[string][]string{}
+	shown, _ := provider.CatalogFor("codex")
+	// shown first, then every model, as the takeover looks for its id
+	for _, es := range [][]provider.Entry{shown, provider.Catalog()} {
+		for _, e := range es {
+			if e.Provider != nil && provider.CodexOwn(e) && e.ID != "" && e.ID != e.Model && listed[e.Model] && !listed[e.ID] && !slices.Contains(ids[e.Model], e.ID) {
+				ids[e.Model] = append(ids[e.Model], e.ID)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return all
+	}
+	// after the last, as a hidden entry stands: codexMerged's FitOwn
+	// numbered the list 1 to n
+	n := len(all)
+	last := n
+	for _, m := range all[:n] {
+		o, ok := m.(map[string]any)
+		if !ok {
+			continue
+		}
+		slug, _ := o["slug"].(string)
+		if v, _ := o["visibility"].(string); v == "hide" {
+			continue
+		}
+		for _, id := range ids[slug] {
+			last++
+			twin := maps.Clone(o)
+			twin["slug"], twin["visibility"], twin["priority"] = id, "hide", last
+			all = append(all, twin)
+		}
+	}
+	return all
 }
 
 // codexDeskRefresh asks the backend for who's list.
@@ -265,6 +351,18 @@ func codexDeskRefresh(done chan struct{}, who string) {
 		CodexDesktopChanged()
 	}
 	close(done)
+}
+
+// codexDeskLists reports whether the backend's list magpie last got for
+// the Codex app, asked for the sign-in Codex is on now, has slug: one of
+// Codex's own models, as the backend lists them to the app's own codex
+// (codexOwnModel). A list asked for another sign-in says nothing of this
+// one's plan.
+func codexDeskLists(slug string) bool {
+	who := codexDeskWho()
+	codexDesk.Lock()
+	defer codexDesk.Unlock()
+	return codexDesk.who == who && codexDesk.slugs[slug]
 }
 
 // codexDeskSlugs is the slugs a backend list has.

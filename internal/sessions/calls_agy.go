@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -73,7 +72,9 @@ func AgyDir() string {
 // conversations/<id>.db under antigravity-acp), and its requests go to
 // Google, not through magpie, so they are counted from those files
 // (zzzkl on X: agy's calls in T3 Code weren't on Usage → Requests, a
-// plain agy's were).
+// plain agy's were), and listed on Sessions, read only, so Memory reads
+// what was said in them too (SSNQT on X: T3 Code's Antigravity chats
+// never reached Memory).
 func t3AgyDirs() []string {
 	home, _ := os.UserHomeDir()
 	return t3AgyDirsIn(appdir.T3Code(home))
@@ -94,101 +95,63 @@ func t3AgyDirsIn(base string) []string {
 	return out
 }
 
-// Orca (orca.dev, v1.4.297+) isolates each Antigravity CLI (agy) ACP session
-// in its own app-data slot: `agy acp --gemini-dir <geminiDir> --app-data-dir
-// <slot>`, where <slot> is <orcaUserData>/agy-sessions/<hash> (or, on Windows
-// when userData and geminiDir are on different drives so path.relative is
-// absolute, <geminiDir>/sessions/<hash>). Each slot has the standard agy
-// layout (brain/<id>/.system_generated/logs/transcript_full.jsonl,
-// conversations/<id>.db, conversation_summaries.db), and requests go directly
-// to Google rather than through magpie's HTTP gateway.
-func orcaAgyRoots() []string {
-	home, _ := os.UserHomeDir()
-	return orcaAgyRootsIn(appdir.OrcaDirs(home), filepath.Join(home, ".gemini"))
+// agySource is an agy data folder the Sessions page lists: whether its
+// conversations are read only, the prefix their ids take, and the folder
+// the page names for it when not dir itself (one of Orca's chats' slots
+// goes by the folder of them all, and one of T3 Code's profiles by the
+// folder of its instances').
+type agySource struct {
+	dir, prefix, shown string
+	readOnly           bool
 }
 
-// orcaAgyRootsIn are the parent folders holding Orca's per-session agy slots:
-// each existing <orcaUserData>/agy-sessions folder, plus <geminiDir>/sessions
-// when it holds at least one agy slot (brain/).
-func orcaAgyRootsIn(orcaDataDirs []string, geminiDir string) []string {
-	var out []string
-	add := func(dir string) {
-		if dir == "" || slices.ContainsFunc(out, func(o string) bool { return sameDir(o, dir) }) {
-			return
+// agySources are the folders whose conversations the Sessions page
+// lists, and Memory reads: agy's own (AgyDir), the folder its ACP server
+// keeps them in for an editor that asks for antigravity-acp (Android
+// Studio's, #8355), each isolated account Cindy gives agy
+// (cindyAgyDirs), each folder Orca runs agy in for its chats
+// (orcaAgyDirs) and each profile T3 Code runs agy on (t3AgyDirs). All
+// but agy's own are read only: their account state belongs to the app,
+// and agy's usual --conversation would open its own folder. Cindy's are
+// read only while Cindy's sessions are read too, as what is in them is
+// Cindy's (cindyRan), and their ids take a prefix of the account's, as
+// Cindy copies one conversation into several accounts. The others keep
+// agy's own ids: Orca moves a conversation into the folder of the chat
+// that resumes it, and finds it again by that id.
+func agySources() []agySource {
+	out := []agySource{{dir: AgyDir()}, {dir: agyAcpDir(), readOnly: true}}
+	if Reads("cindy") {
+		for _, d := range cindyAgyDirs() {
+			out = append(out, agySource{dir: d, prefix: cindyAgyPrefix(d), readOnly: true})
 		}
-		out = append(out, dir)
 	}
-	for _, base := range orcaDataDirs {
-		root := filepath.Join(base, "agy-sessions")
-		if fi, err := os.Stat(root); err == nil && fi.IsDir() {
-			add(root)
-		}
+	for _, d := range orcaAgyDirs() {
+		out = append(out, agySource{dir: d, shown: orcaAgyShown(d), readOnly: true})
 	}
-	if geminiDir != "" {
-		fb := filepath.Join(geminiDir, "sessions")
-		if dirs, err := os.ReadDir(fb); err == nil {
-			for _, d := range dirs {
-				if !dirent.IsFolder(fb, d) {
-					continue
-				}
-				if fi, err := os.Stat(filepath.Join(fb, d.Name(), "brain")); err == nil && fi.IsDir() {
-					add(fb)
-					break
-				}
-			}
-		}
+	for _, d := range t3AgyDirs() {
+		out = append(out, agySource{dir: d, shown: t3AgyShown(d), readOnly: true})
 	}
 	return out
 }
 
-func orcaAgyDirs() []string {
-	home, _ := os.UserHomeDir()
-	return orcaAgyDirsIn(appdir.OrcaDirs(home), filepath.Join(home, ".gemini"))
-}
+// agyAcpDir is the folder agy's ACP server keeps conversations in for
+// an editor that runs it with --app-data-dir antigravity-acp beside
+// agy's own (Android Studio's Google Antigravity, #8355); `agy acp`'s
+// own default is agy's folder.
+func agyAcpDir() string { return filepath.Join(filepath.Dir(AgyDir()), "antigravity-acp") }
 
-// orcaAgyDirsIn are the per-session agy app-data slots inside Orca's userData
-// folders (<base>/agy-sessions/<slot>) and Windows' cross-drive fallback
-// (<geminiDir>/sessions/<slot> when it contains a brain/ subfolder).
-func orcaAgyDirsIn(orcaDataDirs []string, geminiDir string) []string {
-	var out []string
-	add := func(dir string) {
-		if slices.ContainsFunc(out, func(o string) bool { return sameDir(o, dir) }) {
-			return
-		}
-		out = append(out, dir)
-	}
-	for _, base := range orcaDataDirs {
-		root := filepath.Join(base, "agy-sessions")
-		dirs, _ := os.ReadDir(root)
-		for _, d := range dirs {
-			if dirent.IsFolder(root, d) {
-				add(filepath.Join(root, d.Name()))
-			}
-		}
-	}
-	if geminiDir != "" {
-		fb := filepath.Join(geminiDir, "sessions")
-		dirs, _ := os.ReadDir(fb)
-		for _, d := range dirs {
-			if !dirent.IsFolder(fb, d) {
-				continue
-			}
-			slot := filepath.Join(fb, d.Name())
-			if fi, err := os.Stat(filepath.Join(slot, "brain")); err == nil && fi.IsDir() {
-				add(slot)
-			}
-		}
-	}
-	return out
-}
+// t3AgyShown is the folder of T3 Code's Antigravity instances that the
+// profile dir (<instance>/antigravity-acp) is in.
+func t3AgyShown(dir string) string { return filepath.Dir(filepath.Dir(dir)) }
 
-// agyDataDirs are the folders agy keeps conversations in on this computer:
-// its own (AgyDir), each T3 Code profile's (t3AgyDirs), and each Orca session
-// slot's (orcaAgyDirs).
+// agyDataDirs are the folders agy keeps conversations in on this
+// computer, those of agySources.
 func agyDataDirs() []string {
-	out := []string{AgyDir()}
-	out = append(out, t3AgyDirs()...)
-	out = append(out, orcaAgyDirs()...)
+	src := agySources()
+	out := make([]string, len(src))
+	for i, s := range src {
+		out[i] = s.dir
+	}
 	return out
 }
 
@@ -203,8 +166,14 @@ func agyCallFiles() []file {
 		return nil
 	}
 	var out []file
-	for _, d := range agyDataDirs() {
-		out = append(out, agyTranscripts(d)...)
+	for _, src := range agySources() {
+		fs := agyTranscripts(src.dir)
+		if src.prefix != "" {
+			for j := range fs {
+				fs[j].key = "agy:" + src.prefix + strings.TrimPrefix(fs[j].key, "agy:")
+			}
+		}
+		out = append(out, fs...)
 	}
 	for i := range out {
 		agyCallStat(&out[i])
@@ -456,7 +425,7 @@ func agyCall(st *callFile, s agyStep) (Call, bool) {
 	if err != nil {
 		return Call{}, false
 	}
-	c := Call{Agent: "agy", Time: t, Session: st.Session, Tokens: Tokens{Input: *s.Input, Output: *s.Output}}
+	c := Call{Agent: "agy", Time: t, Session: st.Session, File: st.Path, Tokens: Tokens{Input: *s.Input, Output: *s.Output}}
 	if s.CacheRead != nil {
 		c.CacheRead = *s.CacheRead
 	}

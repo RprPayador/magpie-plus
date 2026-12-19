@@ -12,9 +12,24 @@
     get: function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
     set: function (k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
   };
-  // on this computer the page needs no key of the user's: magpie takes
-  // its own agent's
-  if (local && !store.get(KEY)) store.set(KEY, "magpie-deepseek-chat");
+  // On this computer the page needs no key of the user's: magpie takes
+  // its own agent's, set on every load, and Settings › Data doesn't show
+  // the page's "Enter an API Key to get started" for it (canlee886 on X:
+  // the gateway's key is magpie's, yet the page asked for one). The key
+  // grants nothing: loopback needs none, and another computer's request
+  // needs an enabled gateway key, which the page still asks for there.
+  // Set every time, so a key typed before (one since disabled) can't
+  // stand in the way with nowhere left to change it. The class names are
+  // the release's (TestChatPageKeyClasses).
+  var CELL = "cell-_85c1b", APIKEY = "apiKey-_85c1b";
+  if (local) {
+    store.set(KEY, "magpie-deepseek-chat");
+    var nokey = document.createElement("style");
+    var row = "." + CELL + ":has(> ." + APIKEY + ")";
+    // the cell after it draws the line between them: gone with it
+    nokey.textContent = row + "{display:none}" + row + "+." + CELL + "{box-shadow:none}";
+    document.head.appendChild(nokey);
+  }
 
   function setCookie(id) {
     document.cookie = COOKIE + "=" + encodeURIComponent(id) + "; Path=/deepseek-chat; SameSite=Strict; Max-Age=31536000";
@@ -55,6 +70,14 @@
   }, true);
   new MutationObserver(release).observe(document.body, { childList: true });
 
+  // The sidebar's head ("magpie chat") is 20px text in a 22px line that
+  // clips what overflows it, so the g and p lost their descenders (Kevin8,
+  // Chrome on Windows). A 28px line holds the font's whole height, and it
+  // stays centred where it was in its 48px row.
+  var head = document.createElement("style");
+  head.textContent = ".appName-ac14ac{line-height:28px}";
+  document.head.appendChild(head);
+
   // An image a model draws comes as a markdown image at magpie's image
   // file URL (chatTurn.draw), which the page's markdown shows as a link
   // with the URL for its text. The link shows the image instead, and
@@ -67,16 +90,17 @@
     "zh-TW": { gone: "圖片只保留一小時，這張已過期。", draw: "要生成圖片，請在 magpie 的 設定 › 模型 › 影像 中選擇模型" },
     ja: { gone: "画像は 1 時間だけ保存されます。この画像は期限切れです。", draw: "画像を生成するには、magpie の 設定 › モデル › 画像 でモデルを選んでください" },
     de: { gone: "Bilder werden eine Stunde lang aufbewahrt; dieses ist abgelaufen.", draw: "Zum Erzeugen von Bildern ein Modell in magpie wählen: Einstellungen › Modelle › Bilder" },
+    ko: { gone: "이미지는 1시간만 보관돼요. 이 이미지는 만료됐어요.", draw: "이미지를 생성하려면 magpie의 설정 › 모델 › 이미지에서 모델을 선택해 주세요" },
   };
   // The page speaks zh-CN or en-US (its <html lang>): its Chinese is in
   // Traditional characters where the browser is, and its English is
-  // the browser's Japanese or German, which the page doesn't have.
+  // the browser's Japanese, German or Korean, which the page doesn't have.
   function words() {
     var page = (document.documentElement.lang || "").toLowerCase();
     var nav = (navigator.language || "en").toLowerCase();
     if (page.indexOf("zh") === 0) return /^zh-(tw|hk|mo|hant)/.test(nav) ? WORDS["zh-TW"] : WORDS.zh;
     if (page === "" && nav.indexOf("zh") === 0) return /^zh-(tw|hk|mo|hant)/.test(nav) ? WORDS["zh-TW"] : WORDS.zh;
-    return WORDS[nav.slice(0, 2) === "ja" || nav.slice(0, 2) === "de" ? nav.slice(0, 2) : "en"];
+    return WORDS[/^(ja|de|ko)/.test(nav) ? nav.slice(0, 2) : "en"];
   }
   var shot = document.createElement("style");
   shot.textContent = [
@@ -138,6 +162,33 @@
   }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["href"] });
   shows(document);
 
+  // A reply says which model wrote it (toastiety on Discord: "how do I
+  // know what model it's using?"): chatpage.go's chatByTo leaves a
+  // .magpie-by with the model's id at the end of the reply's actions, and
+  // its name is written here, the picker's name for it once the list is
+  // read, else the id (a model no longer listed).
+  var names = {};
+  var by = document.createElement("style");
+  by.textContent = ".magpie-by{font-size:12px;line-height:20px;color:var(--dsw-alias-label-tertiary,#8e8e93);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:240px;cursor:default}";
+  document.head.appendChild(by);
+  function label(s) {
+    var id = s.getAttribute("data-model") || "";
+    var text = names[id] || id;
+    if (s.textContent !== text) s.textContent = text;
+  }
+  function labels(root) {
+    if (root.classList && root.classList.contains("magpie-by")) label(root);
+    var all = root.querySelectorAll ? root.querySelectorAll(".magpie-by") : [];
+    for (var i = 0; i < all.length; i++) label(all[i]);
+  }
+  new MutationObserver(function (records) {
+    for (var i = 0; i < records.length; i++) {
+      var r = records[i];
+      if (r.type === "attributes") { label(r.target); continue; }
+      for (var j = 0; j < r.addedNodes.length; j++) if (r.addedNodes[j].nodeType === 1) labels(r.addedNodes[j]);
+    }
+  }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-model"] });
+
   var css = [
     "#magpie-model{position:fixed;top:12px;right:64px;z-index:2147483000;font:13px/1.2 system-ui,-apple-system,sans-serif;color-scheme:inherit}",
     "#magpie-model button{all:unset;box-sizing:border-box;cursor:pointer}",
@@ -170,6 +221,8 @@
 
   function mount(list) {
     if (!list.data || !list.data.length || document.getElementById("magpie-model")) return;
+    list.data.forEach(function (m) { names[m.id] = m.display_name || m.id; });
+    labels(document.body);
     var current = list.data.some(function (m) { return m.id === picked; }) ? picked : list["default"];
     var style = el("style");
     style.textContent = css;

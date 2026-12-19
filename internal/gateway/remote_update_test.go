@@ -13,6 +13,7 @@ import (
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/update"
 )
 
 // asks counts what the updater set here was asked.
@@ -175,6 +176,13 @@ func TestRemoteMagpieAskedToFollow(t *testing.T) {
 	provider.UpdateRemotes(ctx, "dev")
 	if got := a.seen(); len(got) != 0 {
 		t.Fatalf("a dev build asked %v", got)
+	}
+	previousPin := update.Pinned
+	update.Pinned = true
+	provider.UpdateRemotes(ctx, "0.1.200+plus.local")
+	update.Pinned = previousPin
+	if got := a.seen(); len(got) != 0 {
+		t.Fatalf("a pinned build asked %v", got)
 	}
 	// the remote on the same version, or a newer one: not asked
 	for _, v := range []string{"v0.1.100", "v0.1.99"} {

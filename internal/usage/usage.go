@@ -454,6 +454,7 @@ func Load(since time.Time) []Record {
 		} // an unfinished line is left for the next read
 		var r Record
 		if json.Unmarshal(b, &r) == nil && !r.IsProbe() && (since.IsZero() || !r.Time.Before(since)) {
+			r.normalizeCredit()
 			out = append(out, r)
 		}
 	}
@@ -561,7 +562,8 @@ func AgentOf(ua string) string {
 			return k.ID
 		}
 	}
-	if libraries[l] {
+	browser := l == "mozilla" && len(ua) > len(name) && ua[len(name)] == '/'
+	if browser || libraries[l] {
 		// an SDK's own User-Agent first, the app's after it: DSH's Gemini
 		// route goes out as "google-genai-sdk/2.32.0 gl-node/v25.8.2,
 		// deepseek-harness/0.2.2-rc.5 (+https://…) dsh-profile/headless"
@@ -569,7 +571,7 @@ func AgentOf(ua string) string {
 			return id
 		}
 	}
-	if name == "" {
+	if name == "" || browser {
 		return "other"
 	}
 	return name
@@ -1084,18 +1086,14 @@ func (t *Totals) addFrom(row Row, price *catalog.Price) {
 			t.Rates = t.Rates.withSpeed(n, w)
 		}
 	}
-	if r.Input+r.Output+r.CacheRead+r.CacheWrite == 0 {
+	if !r.billable() {
 		return
 	}
-	if r.OwnCost != nil {
-		t.Cost += *r.OwnCost
-		return
-	}
-	if price == nil {
+	if !r.pricedBy(price) {
 		t.Unpriced++
 		return
 	}
-	t.Cost += r.CostAt(*price)
+	t.Cost += r.costBy(price)
 }
 
 // LoopErrType is a record's ErrType for a reply magpie ended because the
@@ -1199,8 +1197,8 @@ func (g *Group) addOwn(r Record, price *catalog.Price) {
 		g.Own.Calls++
 	}
 	g.Own.Tokens += r.Input + r.Output
-	if price != nil && r.Input+r.Output > 0 {
-		g.Own.Cost += r.CostAt(*price)
+	if r.pricedBy(price) {
+		g.Own.Cost += r.costBy(price)
 	}
 }
 
@@ -1439,7 +1437,7 @@ func LastSeen(agent string) time.Time {
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	for sc.Scan() {
 		var r Record
-		if json.Unmarshal(sc.Bytes(), &r) == nil && r.Agent == agent && r.Via == "" && !r.IsProbe() && r.Time.After(last) {
+		if json.Unmarshal(sc.Bytes(), &r) == nil && (r.Agent == agent || agent == "orca" && r.Agent == "orca_desktop") && r.Via == "" && !r.IsProbe() && r.Time.After(last) {
 			last = r.Time
 		}
 	}

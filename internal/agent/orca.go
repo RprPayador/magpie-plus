@@ -3,15 +3,19 @@ package agent
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 
+	"github.com/yetone/magpie/internal/agentplug"
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/provider"
 )
 
-// Orca (orca.dev, github.com/stablyai/orca, read at v1.4.281) is a
+// Orca (orca.dev, github.com/stablyai/orca, read at v1.4.290) is a
 // desktop app that runs agents in parallel worktrees. It keeps no provider
 // of its own: its chat runs the user's own Codex and Claude Code CLIs
 // (src/main/runtime/agent-session/installation/
@@ -32,7 +36,10 @@ import (
 //
 // Its Codex sessions say clientInfo orca_desktop (src/main/codex/
 // app-server/codex-app-server-handshake.ts), which Codex sends as its
-// User-Agent's product: UA names those requests Orca's.
+// User-Agent's product. The gateway counts such a turn, which carries
+// Codex's turn headers, as Codex's (codexForHost; HeavenZhi on X), as it
+// does T3 Code's: UA names the rest, and the calls recorded as Orca's
+// before.
 
 // orcaEngines are the magpie agents Orca's chat runs, in order.
 var orcaEngines = []string{"codex", "claude"}
@@ -123,6 +130,44 @@ func orcaDataDir(home, cfg string) string {
 	return filepath.Join(cfg, "Orca")
 }
 
+// OrcaClaudeConfigs are the .claude.json files of the Claude Code
+// accounts Orca manages, each Claude Code's own while Orca runs it on that
+// account with CLAUDE_CONFIG_DIR at the profile's home: <userData>/
+// claude-profiles/<account>/home (src/main/claude-accounts/profiles/
+// claude-profile-paths.ts, claude-profile-homes.ts, v1.4.290). Orca
+// brings the user's own .claude.json mcpServers into each on every launch,
+// but only adds: a server gone from the user's file stays in the profile's
+// (claude-profile-state.ts mergeClaudeProfileState). The file is the one
+// Orca and Claude Code read there, the legacy .config.json if it is there
+// (claude-folder-trust-file.ts resolveClaudeGlobalConfigFile); a profile
+// with neither is set up from the user's file on its next launch, and one
+// that is a link Orca leaves alone as the user's (copyState).
+func OrcaClaudeConfigs(home string) []string {
+	cfg := appdir.Getenv("XDG_CONFIG_HOME")
+	if cfg == "" {
+		cfg = filepath.Join(home, ".config")
+	}
+	root := filepath.Join(orcaDataDir(home, cfg), "claude-profiles")
+	ids, _ := os.ReadDir(root)
+	var out []string
+	for _, id := range ids {
+		h := filepath.Join(root, id.Name(), "home")
+		if fi, err := os.Lstat(h); err != nil || !fi.IsDir() {
+			continue
+		}
+		for _, name := range []string{".config.json", ".claude.json"} {
+			p := filepath.Join(h, name)
+			if fi, err := os.Lstat(p); err == nil {
+				if fi.Mode().IsRegular() {
+					out = append(out, p)
+				}
+				break
+			}
+		}
+	}
+	return out
+}
+
 func orca(home, cfg string) *Agent {
 	dir := orcaDataDir(home, cfg)
 	// installed is each engine installed here, in orcaEngines' order
@@ -168,10 +213,11 @@ func orca(home, cfg string) *Agent {
 	a = &Agent{
 		ID: "orca", Name: "Orca", Icon: "orca", UA: []string{"orca_desktop"},
 		Dir: dir, Runs: installed, OffTakes: offTakes,
-		// its data folder or its app; never `orca` on PATH or ~/.orca
-		// alone, which GNOME's screen reader of that name has
+		// its app, or its data folder where an uninstall cannot be told
+		// from it; on Windows its executable is what says it is installed
+		// (#9712), never the data folder an uninstall leaves behind
 		detect: func() bool {
-			return isDir(dir) && !macAppRemoved("orca") || a.HasApp()
+			return a.HasApp() || isDir(dir) && orcaOS != "windows" && !macAppRemoved("orca")
 		},
 		Notice: func() string {
 			if !on() {
@@ -246,7 +292,47 @@ func orca(home, cfg string) *Agent {
 			Options: func(map[string]string) []Option {
 				return []Option{{Value: magpieID, Label: "magpie", Icon: "magpie", Note: orcaNote}}
 			},
-		}},
+		}, orcaCodexAsTUIField},
 	}
 	return a
+}
+
+// orcaCodexAsTUIField is the switch, under Advanced in Orca's Settings,
+// that has the gateway send the Codex Orca runs upstream under the Codex
+// TUI's name (settings.OrcaCodexAsTUI, gateway orcaAsTUI): Orca's Codex
+// names itself orca_desktop in its originator and User-Agent (ALL on
+// Discord). It is magpie's own setting, read on each request, so Live,
+// and the user's (Own): Disconnect leaves it and a profile doesn't carry
+// it. Off by default; `magpie orca codex_as_tui true` sets it too.
+var orcaCodexAsTUIField = Field{
+	Key: "codex_as_tui", Label: "send Codex requests as Codex TUI", Quiet: true, Live: true, Own: true,
+	Setting: &agentplug.Setting{
+		Key: "codex_as_tui", Type: "toggle", Default: false, Advanced: true,
+		Label: "Send Codex requests as Codex TUI",
+		Labels: map[string]string{
+			"zh":    "以 Codex TUI 身份发送 Codex 请求",
+			"zh-TW": "以 Codex TUI 身分傳送 Codex 請求",
+			"ja":    "Codex のリクエストを Codex TUI として送信",
+			"de":    "Codex-Anfragen als Codex TUI senden",
+			"ko":    "Codex request를 Codex TUI로 보내기",
+		},
+	},
+	Get: func() string {
+		if provider.OrcaCodexAsTUI() {
+			return "true"
+		}
+		return ""
+	},
+	Set: func(v string) error {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "on":
+			return provider.SetOrcaCodexAsTUI(true)
+		case "false", "off", "":
+			return provider.SetOrcaCodexAsTUI(false)
+		}
+		return fmt.Errorf("send Codex requests as Codex TUI: true or false, not %q", v)
+	},
+	Options: func(map[string]string) []Option {
+		return []Option{{Value: "true", Label: "on"}, {Value: "false", Label: "off"}}
+	},
 }

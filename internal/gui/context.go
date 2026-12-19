@@ -55,6 +55,11 @@ type ctxSession struct {
 	Latest   *gateway.Prompt `json:"latest"` // the newest request's prompt
 	LatestID int64           `json:"latestId"`
 	Points   []ctxPoint      `json:"points"` // its requests' prompts, oldest first
+	// fill is the most of its own model's window a request's prompt took,
+	// of windows known only: Window falls back to defaultWindow, and a
+	// 276K prompt on a model whose window wasn't read was told 138% of a
+	// window it never had, on a card whose window is 1.05M
+	fill float64
 }
 
 // ctxScore is one of what makes an agent's score: its points of most.
@@ -545,7 +550,7 @@ func contextOfRecsFor(routes []ctxRec, days int, only string) ctxJSON {
 		parts                   map[string]int
 		models                  map[string]int
 		sessions                map[string]bool
-		fills                   []float64
+		fill                    float64 // its sessions' most fill
 	}
 	agents := map[string]*agentAcc{}
 	sess := map[string]*ctxSession{}
@@ -562,10 +567,12 @@ func contextOfRecsFor(routes []ctxRec, days int, only string) ctxJSON {
 	// each route's own agent
 	scripts := map[string]int{}
 	for i := range routes {
-		if a := routes[i].Agent; a == "other" || usage.IsLibrary(a) {
-			if a != "other" {
-				scripts[a]++
-			}
+		a := routes[i].Agent
+		switch {
+		case a == "other", strings.EqualFold(a, "Mozilla"): // Older records kept the browser's UA prefix
+			routes[i].Agent = scriptsAgent
+		case usage.IsLibrary(a):
+			scripts[a]++
 			routes[i].Agent = scriptsAgent
 		}
 	}
@@ -652,6 +659,13 @@ func contextOfRecsFor(routes []ctxRec, days int, only string) ctxJSON {
 		s.Last, s.Latest, s.LatestID, s.Model = r.Time, r.Prompt, r.ID, r.Model
 		s.Peak = max(s.Peak, r.Tokens)
 		s.Window = max(s.Window, window)
+		if r.Window > 0 {
+			// a prompt well over its window was read against the wrong
+			// model's, so it tells nothing of how full that one ran
+			if f := float64(r.Tokens) / float64(r.Window); f <= 1.1 && f > s.fill {
+				s.fill = min(f, 1)
+			}
+		}
 	}
 	// the sessions, the latest first
 	slices.SortFunc(order, func(a, b string) int { return sess[b].Last.Compare(sess[a].Last) })
@@ -665,8 +679,8 @@ func contextOfRecsFor(routes []ctxRec, days int, only string) ctxJSON {
 		if only != "" && sk != only {
 			continue
 		}
-		if acc := agents[s.Agent]; acc != nil && s.Requests > 1 {
-			acc.fills = append(acc.fills, float64(s.Peak)/float64(s.Window))
+		if acc := agents[s.Agent]; acc != nil && s.Requests > 1 && s.fill > acc.fill {
+			acc.fill = s.fill
 		}
 	}
 	picked := make(map[string]bool, ctxSessions)
@@ -718,7 +732,7 @@ func contextOfRecsFor(routes []ctxRec, days int, only string) ctxJSON {
 		}
 	}
 	if len(codexIDs) > 0 {
-		titles := sessions.CodexTitles(codexIDs)
+		titles := sessions.CodexNames(codexIDs)
 		for i := range out.Sessions {
 			if out.Sessions[i].Agent == "codex" {
 				out.Sessions[i].Title = titles[out.Sessions[i].Key]
@@ -782,9 +796,7 @@ func contextOfRecsFor(routes []ctxRec, days int, only string) ctxJSON {
 		if acc.counted > 0 {
 			a.Cache = float64(acc.cached) / float64(acc.counted)
 		}
-		for _, f := range acc.fills {
-			a.PeakFill = math.Max(a.PeakFill, f)
-		}
+		a.PeakFill = acc.fill
 		total := 0
 		for _, n := range acc.parts {
 			total += n
@@ -948,7 +960,7 @@ func dayStamp(day string) string {
 // contextRecs reads the routes of the days asked for: the history kept,
 // and the live trace's not yet in it. stamp is what they were read from.
 func contextRecs(r *http.Request, days int) (out []ctxRec, stamp string) {
-	now := time.Now()
+	now := time.Now().In(gateway.HistoryZone())
 	list := make([]string, 0, days)
 	for i := days - 1; i >= 0; i-- {
 		list = append(list, now.AddDate(0, 0, -i).Format("2006-01-02"))
@@ -1053,11 +1065,13 @@ func contextSession(r *http.Request, agent, id string, from, to time.Time) *ctxS
 	if to.IsZero() || to.After(now) {
 		to = now
 	}
-	// day by day at noon, which a change of clocks never moves to another day
-	y, m, dd := from.Local().Date()
-	last := to.Local().Format("2006-01-02")
+	// day by day at noon, which a change of clocks never moves to another
+	// day, in the zone the history's days are cut in
+	zone := gateway.HistoryZone()
+	y, m, dd := from.In(zone).Date()
+	last := to.In(zone).Format("2006-01-02")
 	var list []string
-	for d := time.Date(y, m, dd, 12, 0, 0, 0, time.Local); len(list) < ctxSessionDays; d = d.AddDate(0, 0, 1) {
+	for d := time.Date(y, m, dd, 12, 0, 0, 0, zone); len(list) < ctxSessionDays; d = d.AddDate(0, 0, 1) {
 		day := d.Format("2006-01-02")
 		list = append(list, day)
 		if day >= last {

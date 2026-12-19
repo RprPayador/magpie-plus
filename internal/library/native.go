@@ -14,8 +14,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/pelletier/go-toml/v2"
 	"github.com/tidwall/gjson"
+
+	"github.com/yetone/magpie/internal/edit"
 )
 
 // What the agents' own plugins and packages declare (jinpwng, #7244). A
@@ -210,6 +211,48 @@ type codexConf struct {
 	} `toml:"projects"`
 }
 
+// readCodexConf is a Codex config.toml's plugins, marketplaces and
+// projects, and whether it parsed. Codex adds a [projects."…"] table for
+// each folder trusted, thousands of them, and toml.Unmarshal checks each
+// table against its siblings: 170 ms for 10,943. They are decoded 128 at
+// a time instead, apart from the rest of the file, which they can't
+// clash with. A file where anything else is odd is decoded whole, so it
+// fails as it did.
+func readCodexConf(raw []byte) (codexConf, bool) {
+	var conf codexConf
+	rest, tables, ok := edit.TOMLUnder(raw, "projects")
+	if ok && len(tables) > 128 && edit.UnmarshalTOML(rest, &conf) == nil && conf.Projects == nil {
+		conf.Projects = make(map[string]struct {
+			TrustLevel string `toml:"trust_level"`
+		}, len(tables))
+		var batch []byte
+		n, left := 0, len(tables)
+		for _, t := range tables {
+			batch, n, left = append(batch, t...), n+1, left-1
+			if n < 128 && left > 0 {
+				continue
+			}
+			var b codexConf
+			if edit.UnmarshalTOML(batch, &b) != nil {
+				ok = false
+				break
+			}
+			for k, v := range b.Projects {
+				conf.Projects[k] = v
+			}
+			batch, n = batch[:0], 0
+		}
+		if ok {
+			return conf, true
+		}
+	}
+	conf = codexConf{}
+	if edit.UnmarshalTOML(raw, &conf) != nil {
+		return codexConf{}, false
+	}
+	return conf, true
+}
+
 var codexManifests = []string{".codex-plugin", ".claude-plugin", ".cursor-plugin"}
 
 func codexNative() []NativePlugin {
@@ -217,9 +260,7 @@ func codexNative() []NativePlugin {
 	var conf codexConf
 	if raw, err := os.ReadFile(filepath.Join(home, "config.toml")); err == nil {
 		// one that doesn't parse says nothing of enabled or sources
-		if toml.Unmarshal(raw, &conf) != nil {
-			conf = codexConf{}
-		}
+		conf, _ = readCodexConf(raw)
 	}
 	cache := filepath.Join(home, "plugins", "cache")
 	var out []NativePlugin
@@ -229,7 +270,8 @@ func codexNative() []NativePlugin {
 		projects = codexProjects(conf.Projects)
 	}
 	for _, m := range markets {
-		if !m.IsDir() || strings.HasPrefix(m.Name(), ".") {
+		// magpie's own, its library's plugins (plugin_native.go)
+		if !m.IsDir() || strings.HasPrefix(m.Name(), ".") || m.Name() == nativeMarket {
 			continue
 		}
 		plugins, _ := os.ReadDir(filepath.Join(cache, m.Name()))
@@ -311,7 +353,7 @@ func codexProjects(trust map[string]struct {
 				continue
 			}
 			var c codexConf
-			if toml.Unmarshal(raw, &c) != nil {
+			if edit.UnmarshalTOML(raw, &c) != nil {
 				continue // one that doesn't parse says nothing
 			}
 			for id, v := range c.Plugins {
@@ -581,7 +623,7 @@ func claudeNative() []NativePlugin {
 	var out []NativePlugin
 	for _, id := range slices.Sorted(maps.Keys(doc.Plugins)) {
 		name, market, ok := strings.Cut(id, "@")
-		if !ok || name == "" {
+		if !ok || name == "" || market == nativeMarket {
 			continue
 		}
 		for _, e := range doc.Plugins[id] {

@@ -328,7 +328,7 @@ func ruleFor(key string, g provider.Group, ms []provider.Member, req *Request, a
 		}
 	}
 	turnRules.Lock()
-	tr, had := turnRules.m[key]
+	tr, had := ruleOf(key) // the file's, after a restart
 	turnRules.Unlock()
 	if had && now.Sub(tr.at) > stickKeep {
 		had = false
@@ -360,28 +360,7 @@ func ruleFor(key string, g provider.Group, ms []provider.Member, req *Request, a
 		// a model known to take less would only refuse it, and is passed over.
 		q.Compact, hit.Compact = true, true
 		ctx := memberContexts(ms)
-		for i, r := range g.Rules {
-			if !r.Matches(q) {
-				continue
-			}
-			// of the models the rule names, those that take it, in order
-			var fit []string
-			for _, u := range r.Uses() {
-				if c := ctx[u]; c > 0 && c < q.Tokens {
-					hit.Small = append(hit.Small, u)
-					continue
-				}
-				fit = append(fit, u)
-			}
-			if len(fit) == 0 {
-				continue
-			}
-			hit.N, hit.Use, hit.When = i+1, fit[0], r.Conditions()
-			if len(fit) > 1 {
-				hit.More = fit[1:]
-			}
-			break
-		}
+		compactFit(g.Rules, ctx, q, hit)
 		if had {
 			// the summary is written by the member the conversation is
 			// on when its cache makes that no dearer than the rule's
@@ -425,6 +404,7 @@ func ruleFor(key string, g provider.Group, ms []provider.Member, req *Request, a
 				downCost = stepDownCost(membersNamed(tr.use, ms), membersNamed(g.Rules[down].Use, ms), tr, restOfTurn(req, turn, began), now)
 			}
 		}
+		defer noteRules() // once turnRules is let go
 		turnRules.Lock()
 		defer turnRules.Unlock()
 		switch {
@@ -624,6 +604,7 @@ func ruleFor(key string, g provider.Group, ms []provider.Member, req *Request, a
 			hit.Ended = tr.n
 		}
 	}
+	defer noteRules() // once turnRules is let go
 	turnRules.Lock()
 	defer turnRules.Unlock()
 	input, answered, hour, cold, by := tr.input, tr.answered, tr.hour, tr.cold, tr.by
@@ -640,6 +621,38 @@ func ruleFor(key string, g provider.Group, ms []provider.Member, req *Request, a
 		}
 	}
 	return hit
+}
+
+// compactFit is the rule a request compacting its conversation goes by:
+// the first of rules it matches with a member that takes it, of the
+// members the rule names in order, those that take it; a member known to
+// take less than the request is long would only refuse it, and is passed
+// over (hit.Small). It sets hit's N, Use, More and When, and leaves them
+// when no rule fits. The routing groups page's replay (Replay) decides
+// a past compaction with it too.
+func compactFit(rules []provider.Rule, ctx map[string]int, q provider.RuleRequest, hit *RuleHit) {
+	for i, r := range rules {
+		if !r.Matches(q) {
+			continue
+		}
+		// of the models the rule names, those that take it, in order
+		var fit []string
+		for _, u := range r.Uses() {
+			if c := ctx[u]; c > 0 && c < q.Tokens {
+				hit.Small = append(hit.Small, u)
+				continue
+			}
+			fit = append(fit, u)
+		}
+		if len(fit) == 0 {
+			continue
+		}
+		hit.N, hit.Use, hit.When = i+1, fit[0], r.Conditions()
+		if len(fit) > 1 {
+			hit.More = fit[1:]
+		}
+		return
+	}
 }
 
 // outgrown is the rule a request within a turn moves by when it no longer
@@ -963,9 +976,10 @@ func ruleAnswered(key string, u Usage, cold time.Duration, c candidate) {
 	if n <= 0 {
 		return
 	}
+	defer noteRules() // once turnRules is let go
 	turnRules.Lock()
 	defer turnRules.Unlock()
-	if tr, ok := turnRules.m[key]; ok {
+	if tr, ok := ruleOf(key); ok {
 		now := ruleClock()
 		by := answeredBy{model: c.model, effort: c.effort, rest: c.rest, levels: c.levels}
 		switch {
@@ -1175,12 +1189,15 @@ type RuleCost struct {
 // answered the conversation and moving to the first of to (moveCost): a
 // turn moved between two models at every change of the classifier's mind
 // paid for the whole history at most turns (chet030714 on X). A turn
-// coming back is taken to find the member it left cold, unless the
-// vendor keeps the conversation for an hour (tr.hour). nil when either
+// coming back is taken to find the member it left cold, unless that
+// member's vendor keeps the conversation for an hour: written with
+// Anthropic's 1-hour ttl (tr.hour), or at a vendor whose cache lasts an
+// hour unread (tr.cold, coldAfter: a ChatGPT account, DeepSeek), as a
+// turn's own way down (stepDownCost) already took it to. nil when either
 // member has no price: the conversation then stays, as it did before
 // prices were looked at.
 func stayCost(held, to []provider.Member, tr turnRule, shape turnShape, now time.Time) *RuleCost {
-	return moveCost(held, to, tr, shape, now, tr.hour.warm(now))
+	return moveCost(held, to, tr, shape, now, tr.hour.warm(now) || tr.cold >= cacheHour)
 }
 
 // keepsEffort is whether a new turn of a conversation keeps the reasoning

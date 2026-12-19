@@ -167,6 +167,10 @@ func TestQuotaCell(t *testing.T) {
 	if got := provider.StatuslineCard(provider.Quota{Provider: "magicrew-plugin", Windows: []provider.QuotaSpan{{Name: "Wallet", Balance: &bal, Unit: "积分"}}}, now); got != "magicrew-plugin Wallet 6,291 积分 left" {
 		t.Fatalf("status line balance: %q", got)
 	}
+	// one the plugin words itself says its words (#9532)
+	if got := quotaCell(quotaSpan{Name: "积分", Balance: &bal, Unit: "积分", BalanceText: "6,291"}, now); got != "积分 6,291" {
+		t.Fatalf("worded balance: %q", got)
+	}
 	for b, want := range map[float64]string{0: "0 pts left", 1234567.5: "1,234,567.5 pts left", 12.345: "12.35 pts left"} {
 		if got := provider.BalanceText(b, "pts"); got != want {
 			t.Errorf("BalanceText(%v): %q, want %q", b, got, want)
@@ -272,5 +276,20 @@ func TestAccountRowsChatGPTAPIPlanFromItsTwin(t *testing.T) {
 	}
 	if rows[1].Plan != "plus" || rows[1].Resets != nil {
 		t.Fatalf("the lone row: %+v", rows[1])
+	}
+}
+
+// plugins#1923: a kept window that has reset since its reading says so,
+// never "0%", and the line says the allowance is unknown
+func TestQuotaCellNotReadSince(t *testing.T) {
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
+	reset := now.Add(-30 * time.Minute)
+	got := quotaCell(quotaSpan{Name: "5 hours", NotReadSince: &reset}, now)
+	if !strings.HasPrefix(got, "5h ") || !strings.Contains(got, "reset Dec 4 11:30, not read since") || strings.Contains(got, "%") {
+		t.Fatalf("%q", got)
+	}
+	asOf := now.Add(-time.Hour)
+	if got := quotaReadingCell(&asOf, nil, []quotaSpan{{Name: "5 hours", NotReadSince: &reset}}); !strings.Contains(got, "current allowance unknown") {
+		t.Fatalf("reading cell: %q", got)
 	}
 }

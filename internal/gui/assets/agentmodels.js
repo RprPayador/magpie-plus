@@ -1,4 +1,4 @@
-export function showAgentModels(a, anchor, { models, ordered, only, own, ownHidden, joins, left }) {
+export function showAgentModels(a, anchor, { models, ordered, only, own, ownHidden, joins, left, tierRows, tierRowsHidden, disabledRules }) {
   // one turned off for agents on the Gateway page stays as it is here,
   // as one the agent is set to does
   for (const m of models) if (m.off) m.inUse = 1;
@@ -27,6 +27,7 @@ export function showAgentModels(a, anchor, { models, ordered, only, own, ownHidd
   ownBox.title = t("The models {agent} reaches itself, not through magpie. Off: its model picker offers magpie's alone; the one it is set to stays", { agent: a.name });
   ownBox.append(ownSw, ownSay);
   if (own) head.append(ownBox);
+  if (tierRows && window.amTiers) head.append(window.amTiers(a, tierRowsHidden, () => me, () => disarm()));
   const tools = el("div", "am-tools");
   const search = el("label", "am-search");
   search.innerHTML = '<svg viewBox="0 0 16 16" width="12" height="12"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="m10.5 10.5 3 3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
@@ -78,7 +79,7 @@ export function showAgentModels(a, anchor, { models, ordered, only, own, ownHidd
   const fold = () => {
     if (folded.has(byMaker)) return;
     folded.add(byMaker);
-    const n = groups.filter((g) => g.name !== ROUTING_GROUPS).length;
+    const n = groups.filter((g) => !g.routes).length;
     for (const g of groups) if (n > 1 && g.models.length > 8 && !g.models.some((m) => m.inUse)) shut.add(g.name);
   };
   fold();
@@ -86,7 +87,7 @@ export function showAgentModels(a, anchor, { models, ordered, only, own, ownHidd
   // its models alone, so a long list is one click away rather than a
   // scroll down past the others (蓝猫 on Discord); a search looks in all
   let railed = false, pick = "";
-  const to = (n) => { pick = n; q.value = ""; list.scrollTop = 0; draw(); }, lo = self.amLeft?.(left, a.name, to);
+  const to = (n) => { pick = n; q.value = ""; list.scrollTop = 0; draw(); }, lo = self.amLeft?.(left, a.name, to, disabledRules);
   const rail = el("div", "am-rail"), body = el("div", "am-body");
   const lay = () => {
     railed = groups.length + left.length > 2 && innerWidth >= 600;
@@ -131,7 +132,7 @@ export function showAgentModels(a, anchor, { models, ordered, only, own, ownHidd
     all.append(svg("M3 4.5h10M3 8h10M3 11.5h10", 14, 1.5));
     item("", t(byMaker ? "All makers" : "All providers"), all, models, (full) => (full ? hideAll : reset).click());
     for (const g of groups) {
-      item(g.name, gname(g), g.name === ROUTING_GROUPS ? svg(FAN, 14, 1.5) : icon(g.icon || "generic"), g.models, (full, free) => {
+      item(g.name, gname(g), g.routes ? svg(FAN, 14, 1.5) : icon(g.icon || "generic"), g.models, (full, free) => {
         for (const m of free) { m.hidden = full; if (full) held.add(m.id); }
         save();
         draw();
@@ -198,6 +199,7 @@ export function showAgentModels(a, anchor, { models, ordered, only, own, ownHidd
     onlySw.classList.toggle("on", only);
     onlySw.setAttribute("aria-checked", String(only));
     joinBox.hidden = !only;
+    stand();
     me.changed = true;
     // the models shown stay as they are, so the list drawn needs nothing
     // new; what comes back is the same, but for one added meanwhile
@@ -210,6 +212,7 @@ export function showAgentModels(a, anchor, { models, ordered, only, own, ownHidd
         onlySw.classList.toggle("on", only);
         onlySw.setAttribute("aria-checked", String(only));
         joinBox.hidden = !only;
+        if (box.isConnected) stand();
       });
   };
   ownSw.onclick = (e) => {
@@ -270,10 +273,10 @@ export function showAgentModels(a, anchor, { models, ordered, only, own, ownHidd
       r.dataset.id = m.id;
       r.setAttribute("role", "listitem");
       r.title = t("Drag to move · Alt+↑/↓ from the keyboard");
-      const lg = m.group === ROUTING_GROUPS ? svg(FAN, 14, 1.5) : icon(m.logo || m.icon || "generic");
+      const lg = m.group === ROUTING_GROUPS || m.route ? svg(FAN, 14, 1.5) : icon(m.logo || m.icon || "generic");
       lg.classList.add("lg");
       r.append(el("span", "grip"), el("span", "ix", String(i + 1)), lg, el("span", "n", m.name),
-        el("span", "x", m.group === ROUTING_GROUPS ? t(m.group) : m.group));
+        el("span", "x", m.group === ROUTING_GROUPS ? t(m.group) : m.route ? t(ROUTING_GROUPS) + " · " + m.group : m.runBy ? m.runBy + " · " + m.group : m.group));
       r.onkeydown = (e) => {
         if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
         e.preventDefault();
@@ -307,14 +310,14 @@ export function showAgentModels(a, anchor, { models, ordered, only, own, ownHidd
       if (!rows.length) continue;
       const on = g.models.filter((m) => !m.hidden).length;
       const folded = !words.length && !pick && shut.has(g.name);
-      const sec = el("section", "am-g" + (folded ? " shut" : "") + (g.name === ROUTING_GROUPS ? " routes" : ""));
+      const sec = el("section", "am-g" + (folded ? " shut" : "") + (g.routes ? " routes" : ""));
       const gh = el("div", "am-gh");
       const fold = el("button", "am-fold");
       fold.type = "button";
       fold.setAttribute("aria-expanded", String(!folded));
       const tw = el("span", "tw");
       tw.append(svg(CHEV, 10, 1.7));
-      fold.append(tw, g.name === ROUTING_GROUPS ? svg(FAN, 14, 1.5) : icon(g.icon || "generic"),
+      fold.append(tw, g.routes ? svg(FAN, 14, 1.5) : icon(g.icon || "generic"),
         el("span", "gn", gname(g)), el("span", "c", `${on} / ${g.models.length}`));
       fold.onclick = () => { shut.has(g.name) ? shut.delete(g.name) : shut.add(g.name); draw(); };
       const free = g.models.filter((m) => !m.inUse);
@@ -344,7 +347,7 @@ export function showAgentModels(a, anchor, { models, ordered, only, own, ownHidd
           // a routing group: its providers' icons stacked, as everywhere
           // else, a lone one in a disc like them; a model: its maker's
           // logo, or an empty slot, so the names line up
-          const route = m.group === ROUTING_GROUPS;
+          const route = child ? !!m.icons?.length : g.routes;
           let lg;
           if (child) lg = icon(m.icon || "generic");
           else if (route && m.icons?.length > 1) lg = stackIcon(m.icons);
@@ -358,7 +361,9 @@ export function showAgentModels(a, anchor, { models, ordered, only, own, ownHidd
           lg.classList.add("lg");
           // by maker, a row says whose it is: its provider's logo and name
           r.classList.toggle("tree-route", child);
-          r.append(lg, n, ...(g.label || child ? [el("span", "x am-pv am-via", m.group)] : []), el("span", "x", ctxShort(m.context)), ck);
+          r.append(lg, n, ...(g.label || child ? [el("span", "x am-pv am-via", m.group)] : []), el("span", "x", ctxShort(m.context)));
+          if (m.kept && !m.inUse) lo?.kept(r);
+          r.append(ck);
           if (m.inUse) r.setAttribute("aria-disabled", "true");
           else r.onclick = () => {
             m.hidden = !m.hidden;
@@ -446,6 +451,7 @@ export function showAgentModels(a, anchor, { models, ordered, only, own, ownHidd
     place();
     list.scrollTop = 0;
     draw();
+    stand();
   };
   const mark = () => { byP.classList.toggle("on", !byMaker); byM.classList.toggle("on", byMaker); };
   mark();
@@ -513,29 +519,31 @@ export function showAgentModels(a, anchor, { models, ordered, only, own, ownHidd
     box.style.setProperty("--ox", Math.max(18, Math.min(w - 18, r.left + Math.min(r.width, 60) / 2 - x)) + "px");
   }
   place();
-  // under the line, or over it where there's no room; the list scrolls.
-  // Again as a phone's keyboard comes and goes.
+  // Measure with the whole window available, including after the phone's
+  // keyboard goes away. Keep a short list by Pick. If neither side fits
+  // the controls and about five rows, let the list span Pick (#10185).
   const stand = () => {
-    const r = me.anchor.getBoundingClientRect(), below = innerHeight - r.bottom - 8 - pad, above = r.top - 8 - popTop(pad), up = Math.min(560, box.scrollHeight) > below && above > below;
+    const r = me.anchor.getBoundingClientRect(), top = popTop(pad);
+    const below = innerHeight - r.bottom - 8 - pad, above = r.top - 8 - top;
+    const room = Math.max(0, innerHeight - pad - top), max = Math.min(560, room);
+    box.style.maxHeight = max + "px";
+    const height = box.offsetHeight;
+    const across = Math.max(above, below) < height - Math.max(0, list.offsetHeight - 150);
+    const up = !across && height > below && above > below;
     box.classList.toggle("up", up);
-    Object.assign(box.style, { top: up ? "" : r.bottom + 8 + "px", bottom: up ? innerHeight - r.top + 8 + "px" : "", maxHeight: Math.min(560, up ? above : below) + "px" });
+    box.classList.toggle("across", across);
+    box.style.bottom = up ? innerHeight - r.top + 8 + "px" : "";
+    box.style.top = up ? "" : (across ? top + (room - max) / 2 : r.bottom + 8) + "px";
+    if (!across) box.style.maxHeight = Math.min(max, up ? above : below) + "px";
   };
   stand();
   anchor.classList.add("open");
   me.outside = (e) => { if (!box.contains(e.target) && !me.anchor.contains(e.target)) closeAgentModels(); };
-  me.keys = (e) => {
-    if (e.key !== "Escape") return;
-    e.preventDefault();
-    e.stopPropagation();
-    closeAgentModels();
-    me.anchor.focus(NO_SCROLL);
-  };
   // on a touch screen a resize, or the window scrolled, is a keyboard
   // coming or going (holdMenu): the list stays, placed again
   me.scrolled = (e) => keyboardMoved(e) ? me.anchor.isConnected && stand() : scrollCloses(box, e) && closeAgentModels();
   me.resized = () => touchScreen() && me.anchor.isConnected ? (place(), stand()) : closeAgentModels();
   document.addEventListener("mousedown", me.outside, true);
-  document.addEventListener("keydown", me.keys, true);
   document.addEventListener("scroll", me.scrolled, true);
   addEventListener("resize", me.resized);
   if (typeFirst()) q.focus(NO_SCROLL);

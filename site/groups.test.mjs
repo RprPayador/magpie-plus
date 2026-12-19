@@ -245,6 +245,63 @@ test("groups: the list has the listed groups alone, the most used or the newest 
   assert.equal(p1.more, false);
 });
 
+test("groups: Most popular is the most new users and likes this week, Most liked the most likes", async () => {
+  const s = setup();
+  const now = Date.now();
+  const DAY = 864e5;
+  const old = await share(s, { title: "Old" });
+  const rising = await share(s, { title: "Rising" });
+  const loved = await share(s, { title: "Loved" });
+  for (const gid of [old.id, rising.id, loved.id]) s.env.SHARES_DB.raw.prepare("UPDATE groups SET created = ? WHERE id = ?").run(now - 30 * DAY, gid);
+  const report = (d, groups, t) => api(req("POST", "/api/groups/report", { body: { id: DEV(d), groups } }), s.env, s.ctx, t);
+  // Old: three users who began twenty days ago and still use it
+  for (const d of [1, 2, 3]) {
+    assert.equal((await report(d, [old.id], now - 20 * DAY)).status, 200);
+    assert.equal((await report(d, [old.id], now)).status, 200);
+  }
+  // Rising: one user and one like this week; Loved: three older likes
+  assert.equal((await report(4, [rising.id], now)).status, 200);
+  const like = (d, group, t, web = true) => api(req("POST", "/api/groups/like", { body: { id: DEV(d), group, on: true, web } }), s.env, s.ctx, t);
+  assert.equal((await like(5, rising.id, now - DAY)).status, 200);
+  for (const d of [6, 7, 8]) assert.equal((await like(d, loved.id, now - 10 * DAY)).status, 200);
+  const list = async (q) => {
+    store.clear();
+    const r = await api(req("GET", "/api/groups" + q), s.env, s.ctx, now);
+    assert.equal(r.status, 200);
+    return (await r.json()).groups;
+  };
+  assert.deepEqual((await list("?sort=top")).map((g) => g.title), ["Old", "Rising", "Loved"]);
+  assert.deepEqual((await list("?sort=hot")).map((g) => g.title), ["Rising", "Old", "Loved"]);
+  assert.deepEqual((await list("?sort=liked")).map((g) => g.title), ["Loved", "Rising", "Old"]);
+  assert.ok((await list("?sort=hot")).every((g) => !("hot" in g)));
+  assert.deepEqual((await list("?sort=nope")).map((g) => g.title), ["Old", "Rising", "Loved"]);
+  assert.equal((await like(9, loved.id, now, false)).status, 200);
+  const row = s.env.SHARES_DB.raw.prepare("SELECT day, first FROM group_uses WHERE device = ? AND gid = ?").get(DEV(9), loved.id);
+  assert.equal(row.first, row.day);
+  // rows from before the days were kept are new only for a group shared
+  // this week
+  s.env.SHARES_DB.raw.prepare("UPDATE group_uses SET first = NULL").run();
+  s.env.SHARES_DB.raw.prepare("UPDATE group_likes SET day = NULL").run();
+  assert.deepEqual((await list("?sort=hot")).map((g) => g.title), ["Old", "Loved", "Rising"]);
+  s.env.SHARES_DB.raw.prepare("UPDATE groups SET created = ? WHERE id = ?").run(now - DAY, loved.id);
+  assert.deepEqual((await list("?sort=hot")).map((g) => g.title), ["Loved", "Old", "Rising"]);
+});
+
+test("groups: tables made before Most popular get its columns, and keep their rows", async () => {
+  const s = setup();
+  const raw = s.env.SHARES_DB.raw;
+  raw.exec("CREATE TABLE group_uses (device TEXT NOT NULL, gid TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY (device, gid))");
+  raw.exec("CREATE TABLE group_likes (device TEXT NOT NULL, gid TEXT NOT NULL, PRIMARY KEY (device, gid))");
+  raw.prepare("INSERT INTO group_likes (device, gid) VALUES (?, ?)").run(DEV(1), "aaaaaaaaaaaa");
+  const a = await share(s, { title: "After" });
+  const cols = (t) => raw.prepare(`PRAGMA table_info(${t})`).all().map((r) => r.name);
+  assert.ok(cols("group_uses").includes("first"));
+  assert.ok(cols("group_likes").includes("day"));
+  assert.equal(raw.prepare("SELECT COUNT(*) AS n FROM group_likes").get().n, 1);
+  const r = await api(req("GET", "/api/groups?sort=hot"), s.env, s.ctx);
+  assert.deepEqual((await r.json()).groups.map((g) => g.id), [a.id]);
+});
+
 test("groups: the list is kept at the edge; the version check never is", async () => {
   const s = setup();
   await share(s, { title: "First" });
@@ -460,4 +517,59 @@ test("groups: the worker routes the pages and the API", async () => {
   // no database: sharing says so, and a group's page is gone
   assert.equal((await worker.fetch(req("GET", "/api/groups"), {}, s.ctx)).status, 503);
   assert.equal((await worker.fetch(req("GET", `/g/${got.id}`), {}, s.ctx)).status, 404);
+});
+
+test("groups: rules with where conditions are shown as conditions, never Always, and fold long patterns (#10283)", async () => {
+  const s = setup();
+  const longRe = "^/(review|audit|security|performance|refactor|migrate|benchmark|explain|docs)$&<tag>";
+  const rules = [
+    { use: "openai/gpt-5.5", where: [{ field: "message", op: "matches", value: "^/review" }] },
+    { use: "anthropic/claude-opus-4-6", where: { field: "system", op: "contains", value: "title" }, images: true },
+    { use: "deepseek/deepseek-v4", where: [{ field: "last", op: "matches", value: longRe }, { field: "tokens", op: "lt", value: "20000" }, { field: "effort", op: "not", value: "off" }, { field: "agent", op: "not", value: "codex,claude" }, { field: "subagent", op: "is" }], folders: ["~/work"], exceptFolders: ["~/work/tmp"] },
+    { use: "openai/gpt-5.5", images: true },
+  ];
+  const got = await share(s, { group: { ...GROUP, group: { ...GROUP.group, rules } } });
+
+  const zh = await (await page(req("GET", `/g/${got.id}`, { lang: "zh-CN" }), s.env)).text();
+  assert.equal(zh.includes('data-k="always"'), false, "no rule without conditions should be marked always");
+  assert.ok(zh.includes('<li data-k="when" data-turn="消息匹配“^/review”" data-m="gpt-5.5"><i class="no">1</i><b>消息匹配“^/review”</b>'));
+  assert.ok(zh.includes('data-k="when" data-turn="带图片 · 系统提示词包含“title”"'));
+  // long regex is folded in the headline/data-turn and expanded in <small>, escaped
+  assert.equal(zh.includes(`data-turn="最后一条用户消息匹配“${longRe}`), false);
+  assert.ok(zh.includes(`最后一条用户消息匹配“${longRe.slice(0, 48)}…”`));
+  assert.ok(zh.includes("$&amp;&lt;tag&gt;”"));
+  assert.ok(zh.includes("&lt; 20,000 tokens"));
+  assert.ok(zh.includes("推理开启"));
+  assert.ok(zh.includes("不是 codex / claude"));
+  assert.ok(zh.includes("子代理发出"));
+  assert.ok(zh.includes("在 ~/work 中"));
+  assert.ok(zh.includes("不在 ~/work/tmp 中"));
+  // because no rule is always, the fallback rest row is still appended
+  assert.ok(zh.includes('<li data-k="rest" data-turn="其他"'));
+
+  const en = await (await page(req("GET", `/g/${got.id}`, { lang: "en-US" }), s.env)).text();
+  assert.ok(en.includes('<li data-k="when" data-turn="message matches “^/review”" data-m="gpt-5.5"><i class="no">1</i><b>message matches “^/review”</b>'));
+  assert.ok(en.includes('<li data-k="rest" data-turn="Anything else"'));
+
+  const ja = await (await page(req("GET", `/g/${got.id}?lang=ja`), s.env)).text();
+  assert.ok(ja.includes('<li data-k="when" data-turn="メッセージが「^/review」にマッチ" data-m="gpt-5.5"><i class="no">1</i><b>メッセージが「^/review」にマッチ</b>'));
+
+  // a genuinely unconditional trailing rule is still marked Always (and no rest row is appended)
+  const withAlways = await share(s, {
+    group: {
+      ...GROUP,
+      group: {
+        ...GROUP.group,
+        rules: [
+          { use: "openai/gpt-5.5", where: [{ field: "message", op: "matches", value: "^/review" }] },
+          { use: "anthropic/claude-opus-4-6", images: true },
+          { use: "deepseek/deepseek-v4" },
+        ],
+      },
+    },
+  }, "198.51.100.11");
+  const zh2 = await (await page(req("GET", `/g/${withAlways.id}`, { lang: "zh-CN" }), s.env)).text();
+  const items = [...zh2.matchAll(/<li data-k="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(items, ["when", "when", "always"]);
+  assert.equal(zh2.includes('data-k="rest"'), false);
 });

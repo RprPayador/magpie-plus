@@ -23,6 +23,10 @@ const MinRankTokens = 100
 // a median is within 1% of the exact one.
 type ModelSpeed struct {
 	Model string `json:"model"`
+	// Asked is the router the requests asked for when Model is the model
+	// it picked (Picked): each model a router answered with is a row of
+	// its own, "auto → glm-5p3", as in the Usage page's Models list
+	Asked string `json:"asked,omitempty"`
 	// Requests are the requests that counted: answered, streamed and timed,
 	// of MinRankTokens or more
 	Requests int `json:"requests"`
@@ -32,6 +36,11 @@ type ModelSpeed struct {
 	SpeedN int     `json:"tps_n,omitempty"`
 	// TTFT is the median ms to the first token, over Requests
 	TTFT int64 `json:"ttft_ms,omitempty"`
+	// Took is the median ms each request took in all (Row.Millis), its
+	// first token's wait and the writing after it, over Requests
+	// (Jiabubu on Discord: what a request costs in time, beside its
+	// first token)
+	Took int64 `json:"ms,omitempty"`
 }
 
 // speedHist counts values by the 2% bin they fall in, so a chunk of
@@ -197,6 +206,7 @@ type modelHist struct {
 	Requests int       `json:"n"`
 	Speed    speedHist `json:"s,omitempty"`
 	TTFT     speedHist `json:"t,omitempty"`
+	Took     speedHist `json:"d,omitempty"`
 	Tries    int       `json:"r,omitempty"`
 	Failed   int       `json:"f,omitempty"`
 	Swapped  int       `json:"w,omitempty"`
@@ -209,6 +219,17 @@ type speedRank map[string]*modelHist
 
 // rankKey is model and provider as one key of a speedRank.
 func rankKey(model, provider string) string { return model + "\x00" + provider }
+
+// rankedModel is the model a row is ranked under: its own, or for a
+// router's call the router and the model it picked (Picked), "auto →
+// glm-5p3", which speedOf tells apart again (shisheng00 on X: Fireworks
+// Nexus's auto was one row of the table whichever model answered).
+func rankedModel(model, served string) string {
+	if p := Picked(model, served); p != "" {
+		return strings.ToLower(model) + pickedArrow + strings.ToLower(p)
+	}
+	return strings.ToLower(model)
+}
 
 // rankOf is the model and provider of a rankKey.
 func rankOf(k string) (model, provider string) {
@@ -234,7 +255,7 @@ func (s speedRank) add(r *Row) {
 	if r.IsRejected() || r.Canceled() {
 		return
 	}
-	m := s.of(rankKey(r.Model, r.Provider))
+	m := s.of(rankKey(rankedModel(r.Model, r.Served), r.Provider))
 	m.Tries++
 	switch {
 	case r.HandedOn || r.Failed():
@@ -248,6 +269,9 @@ func (s speedRank) add(r *Row) {
 	}
 	m.Requests++
 	m.TTFT.inc(histBin(float64(r.TTFT)), 1)
+	if r.Millis > 0 {
+		m.Took.inc(histBin(float64(r.Millis)), 1)
+	}
 	if n, w := r.Decode(); w > 0 && n >= MinRankTokens {
 		m.Speed.inc(histBin(float64(n)*1000/float64(w)), 1)
 	}
@@ -263,6 +287,7 @@ func (s speedRank) merge(o speedRank) {
 		m.Swapped += x.Swapped
 		m.Speed = m.Speed.plus(x.Speed)
 		m.TTFT = m.TTFT.plus(x.TTFT)
+		m.Took = m.Took.plus(x.Took)
 	}
 }
 
@@ -298,16 +323,29 @@ func (h speedHist) plus(o speedHist) speedHist {
 // keeps them for as long as the chunk is read.
 func (s speedRank) clip() {
 	for _, m := range s {
-		m.Speed, m.TTFT = slices.Clip(m.Speed), slices.Clip(m.TTFT)
+		m.Speed, m.TTFT, m.Took = slices.Clip(m.Speed), slices.Clip(m.TTFT), slices.Clip(m.Took)
 	}
 }
 
-// speedOf is m's medians as model's ModelSpeed.
+// speedOf is m's medians as model's ModelSpeed, model as rankedModel
+// gives it.
 func (m *modelHist) speedOf(model string) ModelSpeed {
-	return ModelSpeed{
-		Model: model, Requests: m.Requests, SpeedN: m.Speed.total(),
-		TTFT: int64(m.TTFT.median() + 0.5), Speed: m.Speed.median(),
+	var asked string
+	if a, p, ok := strings.Cut(model, pickedArrow); ok && a != "" && p != "" {
+		asked, model = a, p
 	}
+	return ModelSpeed{
+		Model: model, Asked: asked, Requests: m.Requests, SpeedN: m.Speed.total(),
+		TTFT: int64(m.TTFT.median() + 0.5), Took: int64(m.Took.median() + 0.5), Speed: m.Speed.median(),
+	}
+}
+
+// ranked is the model m's requests were ranked under (rankedModel).
+func (m ModelSpeed) ranked() string {
+	if m.Asked != "" {
+		return m.Asked + pickedArrow + m.Model
+	}
+	return m.Model
 }
 
 // result is the ranking of models, every provider's requests together,
@@ -341,10 +379,10 @@ func (s speedRank) providers() []ProviderSpeed {
 	}
 	place := map[string]int{}
 	for i, m := range s.result() {
-		place[m.Model] = i + 1
+		place[m.ranked()] = i + 1
 	}
 	slices.SortFunc(out, func(a, b ProviderSpeed) int {
-		pa, pb := place[a.Model], place[b.Model]
+		pa, pb := place[a.ranked()], place[b.ranked()]
 		switch {
 		case pa != pb:
 			// models without a counted request last
@@ -352,8 +390,8 @@ func (s speedRank) providers() []ProviderSpeed {
 				return 1
 			}
 			return -1
-		case a.Model != b.Model:
-			return strings.Compare(a.Model, b.Model)
+		case a.ranked() != b.ranked():
+			return strings.Compare(a.ranked(), b.ranked())
 		}
 		if c := fasterFirst(a.ModelSpeed, b.ModelSpeed); c != 0 {
 			return c
@@ -378,5 +416,5 @@ func fasterFirst(a, b ModelSpeed) int {
 	case a.Requests != b.Requests:
 		return b.Requests - a.Requests
 	}
-	return strings.Compare(a.Model, b.Model)
+	return strings.Compare(a.ranked(), b.ranked())
 }

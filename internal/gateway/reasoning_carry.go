@@ -81,11 +81,11 @@ func reasonedID(id string, items []json.RawMessage) string {
 // the reasoning items it refers to (none when magpie no longer has them).
 // Any other id comes back as it is.
 func unreasonedID(id string) (string, []json.RawMessage) {
-	at := len(id) - reasonKeyLen - len(reasonTail)
-	if at < 1 || id[at:at+len(reasonTail)] != reasonTail {
+	own := reasonlessID(id)
+	if own == id {
 		return id, nil
 	}
-	own, key := id[:at], id[at+len(reasonTail):]
+	key := id[len(own)+len(reasonTail):]
 	var items []json.RawMessage
 	if kept := keptSignature(key); kept != "" {
 		if json.Unmarshal([]byte(kept), &items) != nil {
@@ -249,9 +249,10 @@ func withoutRefusedCarry(ctx context.Context, p provider.Provider, req *Request)
 
 // refuseCarried remembers the reasoning body's calls carry, in a request
 // from a client of from, as refused by who in the conversation key — with
-// others, only what who isn't known to have sealed itself (sealedWho); true
-// when any of it wasn't already, so that asking again leaves something
-// out.
+// others, only what who isn't known to have sealed itself (sealedWho).
+// True when the body carries any of it, recorded before or not: a request
+// sent while another of the conversation was being refused carried it
+// still, and gets its own retry, which serve bounds (resealed; #8664).
 func refuseCarried(key, who string, from provider.Protocol, body []byte, others bool) bool {
 	if from == provider.Responses || !bodyHas(body, reasonTail) {
 		return false
@@ -282,7 +283,7 @@ func refuseCarried(key, who string, from provider.Protocol, body []byte, others 
 	}
 	refusedSeals.Unlock()
 	if !fresh {
-		return false
+		return len(ss) > 0
 	}
 	noteRefused(key, who, ss)
 	return true

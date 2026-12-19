@@ -165,7 +165,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // the two switches, and the ranking by the most tokens: Claude, Relay, Codex
         assert.deepEqual(await p.locator("#ledMetric .opt").allTextContents(), w.metric);
         assert.deepEqual(await p.locator("#ledSplit .opt").allTextContents(), w.split);
-        assert.equal(await p.locator("#ledScope").textContent(), lang === "zh" ? "统计网关调用与会话日志调用；本地拒绝的请求不计入汇总。" : "Gateway and session-log calls; local rejections excluded from totals.");
+        assert.equal(await p.locator("#ledScope").textContent(), lang === "zh" ? "统计经过与不经过 magpie 的调用；本地拒绝的请求不计入汇总。" : "Calls through magpie or not; local rejections excluded from totals.");
         assert.equal(await p.locator("#ledMetric .opt.on").textContent(), w.metric[0]);
         assert.equal(await p.locator("#ledSplit .opt.on").textContent(), w.split[0]);
         assert.equal(await p.locator("#period .opt.on").textContent(), lang === "zh" ? "今天" : "Today");
@@ -498,7 +498,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await view(), before, "the page stayed where it was");
       // a pick redraws the ranking where it was scrolled to (clicked where it
       // is, as a reader does, not scrolled to first as a test's click would)
-      const rows = p.locator("#ledRank .rk:not(.plain)");
+      const rows = p.locator("#ledRank .rk");
       let hit = -1, at;
       for (let i = (await rows.count()) - 1; i >= 0 && hit < 0; i--) {
         at = await rows.nth(i).boundingBox();

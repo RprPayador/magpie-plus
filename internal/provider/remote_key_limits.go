@@ -119,10 +119,8 @@ func remoteKeys(p Provider) (names []string, keys []string) {
 		seen[k.Name]++
 	}
 	for _, k := range on {
-		n := k.Name
-		if n == "" {
-			n = Mask(k.Key)
-		} else if seen[n] > 1 {
+		n := KeyShown(k.Name, k.Key)
+		if k.Name != "" && seen[n] > 1 {
 			n += " · " + Mask(k.Key)
 		}
 		names, keys = append(names, n), append(keys, k.Key)
@@ -156,7 +154,7 @@ func remoteKeyCardOf(ctx context.Context, p Provider, name, key string, fresh bo
 	c.Lock()
 	r, ok := c.m[id]
 	c.Unlock()
-	if !ok || fresh || time.Since(r.at) >= remoteCardsFor {
+	if !ok || fresh || time.Since(r.at) >= remoteCardsFor && !keptOnly(ctx) {
 		got, err := askRemoteKeyLimit(ctx, p, key)
 		r.at = time.Now()
 		if err != nil {
@@ -278,13 +276,13 @@ func askRemoteKeyLimit(ctx context.Context, p Provider, key string) (*remoteKeyA
 	p.signRemote(req, key)
 	res, err := p.Do(http.DefaultClient, req)
 	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w", errRemoteUnreachable, remoteName(p), err)
+		return nil, fmt.Errorf("%s %s: %w", errRemoteUnreachable, remoteName(p), WithRemoteReachHint(p, err))
 	}
 	defer res.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	switch {
 	case res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusMethodNotAllowed:
-		return nil, errors.New(errRemoteNoKeyLimit)
+		return nil, remoteMissing(ctx, p, res, errRemoteNoKeyLimit)
 	case res.StatusCode == http.StatusForbidden:
 		return nil, remoteRefused(p, res, b)
 	case res.StatusCode == http.StatusUnauthorized:

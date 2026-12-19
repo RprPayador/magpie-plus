@@ -190,7 +190,7 @@
     <p>密钥保存在 <code>~/.config/magpie/providers.json</code>，只有你自己可读。magpie 从不读取 shell 环境变量里的密钥：你添加什么，它就用什么。</p>
 
     <h2 id="agents"><a class="anchor" href="#agents">2 · 给每个 Agent 选模型</a></h2>
-    <p><span class="ui">Agent</span> 标签页里，本机装了或配置过的每个 Agent 各占一行。magpie 支持 Claude Code、Codex、Gemini CLI、OpenCode、MiMo Code、DevEco Code、Pi、Goose、Cursor CLI、Copilot CLI、Crush、DeepSeek Harness、Command Code、omp、OmO、Devin、Hermes Agent、MiniMax Code、Grok Build、ZCode、OpenHanako 和 Alma。</p>
+    <p><span class="ui">Agent</span> 标签页里，本机装了或配置过的每个 Agent 各占一行。magpie 支持 Claude Code、Codex、Gemini CLI、OpenCode、MiMo Code、DevEco Code、Pi、Goose、Cursor CLI、Copilot CLI、Crush、DeepSeek Harness、Command Code、omp、OmO、Devin、Hermes Agent、MiniMax Code、Grok Build CLI、ZCode、OpenHanako 和 Alma。</p>
 
     <figure class="figure">
       <img class="for-light" src="/img/agents-zh-light.png" width="2080" height="1256" loading="lazy" alt="Agent 页：每个 Agent 一行，显示当前模型，底部是保存的方案">
@@ -207,6 +207,7 @@
     <div class="table-wrap"><table>
       <tr><th>Agent</th><th>通过 magpie 选模型时写入什么</th></tr>
       <tr><td>Claude Code</td><td><code>~/.claude/settings.json</code>：<code>env</code> 里的 <code>ANTHROPIC_BASE_URL</code>、<code>ANTHROPIC_AUTH_TOKEN</code> 和模型变量</td></tr>
+      <tr><td>cc-haha</td><td><code>~/.claude/cc-haha/providers.json</code>：一个它自带 Magpie 预设的服务商，带模型及其上限，并设为当前使用</td></tr>
       <tr><td>Codex</td><td><code>~/.codex/config.toml</code>：一个 <code>[model_providers.magpie]</code> 表和模型，模型列表写在 <code>magpie-models.json</code>。你的 ChatGPT 登录不受影响</td></tr>
       <tr><td>OpenCode、MiMo Code、DevEco Code、Pi、Crush</td><td>一个 <code>magpie</code> 供应商条目，以及 <code>magpie/provider/model</code></td></tr>
       <tr><td>oi</td><td><code>~/.config/oi/config.json</code>：一个带模型列表的 <code>magpie</code> 供应商，<code>model</code> 设为 <code>magpie/供应商/模型</code></td></tr>
@@ -246,7 +247,7 @@
       <tr><td>到期前逐个用完 <code>pace-drain</code></td><td>按“到期前用完”的方式选出剩余额度 ÷ 距作废小时数最高的账号，由它处理所有请求，直到用完或出错；再按同样的方式选下一个。选中的账号在用的过程中，即使排名被别的账号超过，或别的账号额度恢复了，也不会切走。</td></tr>
       <tr><td>轮流 <code>rotate</code></td><td>你每发一条消息，就交给下一个成员的账号或 Key；Agent 为这条消息做的工具调用留在同一个上。会话保持选「整个会话」时，改为整个会话固定在一个上。</td></tr>
       <tr><td>最少使用 <code>usage</code></td><td>剩余额度最多的账号或 Key 排第一。</td></tr>
-      <tr><td>到期前用完 <code>pace</code></td><td>每周剩余额度除以距重置的小时数，最高的账号排第一——重置时损失最多的那个——少让成员的周额度到重置时作废；只有 5 小时额度、没有周额度的账号（如 Claude Enterprise）按 5 小时窗口的剩余额度除以距它重置的小时数算，所以几乎总排第一。账号里有比重置更早过期的积分时（如 WorkBuddy 签到得的积分），按最先过期的那部分除以距过期的小时数算，比周额度的更高就按它排。用到 90% 以上的等其他账号都答不了时才用。Key 按最近发给它的 token 数排。</td></tr>
+      <tr><td>到期前用完 <code>pace</code></td><td>每周剩余额度除以距重置的小时数，最高的账号排第一——重置时损失最多的那个——少让成员的周额度到重置时作废；只有 5 小时额度、没有周额度的账号（如 Claude Enterprise）按 5 小时窗口的剩余额度除以距它重置的小时数算，所以几乎总排第一。有周额度的账号还要看 5 小时额度：它在重置前最多只能用掉自己剩下的部分，折成周额度的比例再除以距它重置的小时数，比周额度的低就按它排，所以 5 小时额度快用完的账号排在 5 小时额度还新的后面。一周默认按 7 个 5 小时算，服务商给出两者的额度或 magpie 自己的调用测得比例时按实际的算。账号里有比重置更早过期的积分时（如 WorkBuddy 签到得的积分），按最先过期的那部分除以距过期的小时数算，比周额度的更高就按它排。用到 90% 以上的等其他账号都答不了时才用。Key 按最近发给它的 token 数排。</td></tr>
       <tr><td>按权重 <code>weight</code></td><td>每个模型按群组编辑器里它旁边设的权重（1 到 1000，不设为 1）分得请求：权重 3 的模型每拿三个，权重 1 的拿一个，均匀穿插而不是成批。每个模型按它自己提供方的路由用自己的账号或 Key，群组里的群组算一个成员。失败后歇着的那个退出这一轮；一个失败时，下一个模型接上。</td></tr>
       <tr><td>速度优先 <code>fast</code></td><td>最近回答这个模型最快的成员、账号或 Key 先用：看首字时间和输出速度，越新的回答算得越重。相差不到一成的保持原来的顺序。一小时内没测过的每五个请求分到一个，慢过一次的渠道还会再试；失败后歇着的排最后。只测流式回复，重启后重新测。</td></tr>
       <tr><td>最便宜优先 <code>cheap</code></td><td>仅限路由组。此刻模型最便宜的成员先用，按 Usage 计费的方式算这个时段每百万输入、输出 token 的价格：你自己设的价格，否则用标价，再乘以提供方的价格倍率和分时倍率。DeepSeek 官方 API、Command Code 和 OpenCode Go 的 DeepSeek 模型在高峰时段（工作日 UTC 01:00–04:00 和 06:00–10:00）双倍计价，Ollama Cloud 的 DeepSeek V4.1 Flash 和 V4 Pro 则按它自己的高峰时段（工作日 UTC 12:00–18:00，其余时间半价），所以同一个 DeepSeek 模型挂在两个提供方上时，会交给这个时段更便宜的那个。价格相同的保持原来的顺序；不知道价格的排最后。</td></tr>
@@ -319,7 +320,7 @@ magpie claude group/opus-anywhere    <span class="c"># 使用它</span></pre>
       <img class="for-dark" src="/img/usage-zh-dark.png" width="2080" height="842" loading="lazy" alt="用量页：剩余余额、token 与费用汇总，以及 30 天趋势图">
       <figcaption>经过网关的每次调用的余额、token、缓存命中和费用。</figcaption>
     </figure>
-    <p><b>上下文。</b><span class="ui">用量</span> 里的 <span class="ui">上下文</span> 标签页显示每个 Agent 的提示词里装了什么，在请求经过网关时读出：系统提示词、工具定义（一个 MCP 服务器的工具算作一项）、指令文件与 skills、工具读入的文件、工具的其他输出和对话，各占模型上下文窗口的多少。每个 Agent 有一个百分制得分——缓存读到了多少提示词、起步多轻、上下文涨得多快、失败多不多——以及「起步轻」「MCP 偏重」之类的标签，说明得分从何而来。打开一个会话，可以一格一格地看它最近一次请求的窗口；在 <span class="ui">路由</span> 页点选任意请求也能看到。点一个部分、一格或一项，可以看到 magpie 发出去的原文，开着遮盖时是遮盖后的。原文只为最近 10 次请求留在内存里，magpie 退出就没了；存下来的只有名称，不保存提示词的文字，也不会发往任何地方。</p>
+    <p><b>上下文。</b><span class="ui">用量</span> 里的 <span class="ui">上下文</span> 标签页显示每个 Agent 的提示词里装了什么，在请求经过网关时读出：系统提示词、工具定义（一个 MCP 服务器的工具算作一项）、指令文件与 skills、工具读入的文件、工具的其他输出和对话，各占模型上下文窗口的多少。每个 Agent 有一个百分制得分——缓存读到了多少提示词、起步多轻、上下文涨得多快、失败多不多——以及「起步轻」「MCP 偏重」之类的标签，说明得分从何而来。打开一个会话，可以一格一格地看它最近一次请求的窗口；在 <span class="ui">路由</span> 页点选任意请求也能看到。点一个部分、一格或一项，可以看到 Agent 发给 magpie 的原文，开着遮盖时是遮盖后的；magpie 或插件为供应商所做的改动（比如给模型设的系统提示词）不在其中。原文只为最近 10 次请求留在内存里，magpie 退出就没了；存下来的只有名称，不保存提示词的文字，也不会发往任何地方。</p>
     <p><b>方案。</b>在 <span class="ui">Agent</span> 标签页底部点 <span class="ui">＋ 保存当前</span>，把所有 Agent 的设置存成一个方案；之后点这个方案就能一键全部切回。正在使用的方案带 ✓，托盘面板的 <span class="ui">方案</span> 按钮也显示它的名字；之后手动改过设置，✓ 就会消失。</p>
 
     <h2 id="cli"><a class="anchor" href="#cli">命令行</a></h2>
@@ -345,7 +346,7 @@ magpie claude group/opus-anywhere    <span class="c"># 使用它</span></pre>
       <tr><td><code>magpie log</code> · <code>magpie log -f</code></td><td>magpie 的日志在哪里，报告问题时附上；<code>-n 200</code> 打印应用日志的最后几行，<code>-f</code> 持续跟随</td></tr>
     </table></div>
 
-    <p><a href="/docs/zh/sync">多台电脑同步 magpie 配置：WebDAV、S3、GitHub</a></p>
+    <p><a href="/docs/zh/sync">多台电脑同步 magpie 配置：WebDAV、S3、Azure Blob、GitHub</a></p>
 
     <h2 id="faq"><a class="anchor" href="#faq">常见问题</a></h2>
     <h3>需要自己 export <code>OPENAI_BASE_URL</code> 或 <code>ANTHROPIC_BASE_URL</code> 吗？</h3>
@@ -372,7 +373,7 @@ magpie claude group/opus-anywhere    <span class="c"># 使用它</span></pre>
     <p>已经把 magpie 删了（应用拖进了废纸篓、文件夹删掉了），Agent 还是连不上？macOS 和 Linux 上运行同一行 <code>--uninstall</code>：找不到 magpie 时它会把最新版下载到临时文件夹（和安装一样校验），由它趁 <code>~/.config/magpie</code> 里还记着每个 Agent 原来的配置时把它们恢复。Windows 上重新下载 magpie，用 <span class="ui">设置</span> → <span class="ui">卸载 magpie</span>。手动恢复 Codex：先退出 Codex，在 <code>~/.codex/config.toml</code> 里删掉每条 <code># magpie:</code> 注释下面的那一行（<code>openai_base_url</code>、<code>model_provider = "magpie"</code>、<code>model_catalog_json</code>），把 <code>model</code> 改回 Codex 自己的模型；没有要保留的、在 magpie 上开的对话时，<code>[model_providers.magpie]</code> 整段也可以删。再删掉 <code>~/.codex/magpie-models.json</code>，重新打开 Codex。</p>
 
     <h3 id="data-folder"><a class="anchor" href="#data-folder">magpie 的文件能放到另一块磁盘上，重装系统也不丢吗？</a></h3>
-    <p>安装版的 magpie 把设置、provider、用量和库放在 <code>~/.config/magpie</code>（Windows 上是 <code>C:\Users\&lt;你&gt;\.config\magpie</code>）。它每天自动备份一次，备份放在同一个文件夹的 <code>auto-backups</code> 里，所以重装系统时备份也会一起丢；<span class="ui">设置</span> → <span class="ui">同步与备份</span> 的 <span class="ui">备份文件夹</span> 下面会提示这一点。在那里点 <span class="ui">更改…</span>，选另一块磁盘上的文件夹（如 <code>D:\magpie-backups</code>）或网盘同步的文件夹。重装后装好 magpie，在同一处选回这个文件夹，再对最新的版本点 <span class="ui">恢复…</span>。备份里没有 API Key；打开 <span class="ui">备份登录信息</span> 会把订阅账号和插件登录也放进去，用口令加密。要连 Key 一起带走，在同一处设置同步到 WebDAV 文件夹、S3 存储桶或 GitHub 仓库，用口令加密。</p>
+    <p>安装版的 magpie 把设置、provider、用量和库放在 <code>~/.config/magpie</code>（Windows 上是 <code>C:\Users\&lt;你&gt;\.config\magpie</code>）。它每天自动备份一次，备份放在同一个文件夹的 <code>auto-backups</code> 里，所以重装系统时备份也会一起丢；<span class="ui">设置</span> → <span class="ui">同步与备份</span> 的 <span class="ui">备份文件夹</span> 下面会提示这一点。在那里点 <span class="ui">更改…</span>，选另一块磁盘上的文件夹（如 <code>D:\magpie-backups</code>）或网盘同步的文件夹。重装后装好 magpie，在同一处选回这个文件夹，再对最新的版本点 <span class="ui">恢复…</span>。备份里没有 API Key；打开 <span class="ui">备份登录信息</span> 会把订阅账号和插件登录也放进去，用口令加密。要连 Key 一起带走，在同一处设置同步到 WebDAV 文件夹、S3 存储桶、Azure Blob 容器或 GitHub 仓库，用口令加密。</p>
     <p>想把 magpie 自己的文件放到那块磁盘（比如移动固态硬盘）上，就在同一处 <span class="ui">数据文件夹</span> 旁点 <span class="ui">移动…</span>，选那块盘上的一个文件夹。magpie 会重启，把文件和缓存移到其中名为 <code>magpie</code> 的文件夹里，并在原处留一个链接，其他都不用改。请保持那块盘连着：拔掉后 magpie 打不开，插回即可。点 <span class="ui">移回</span> 可移回本机。在终端里用 <code>magpie data move &lt;文件夹&gt;</code> 也一样。Windows 上，有程序从这个文件夹里运行时（比如 Agent 启动的 MCP 服务）文件夹移不走：magpie 会列出是哪些，先退出那些 Agent 再移。</p>
     <p>想把所有东西都放在那块磁盘上，就用便携模式：把 <code>magpie.exe</code> 放进那里的一个文件夹，旁边建一个名为 <code>data</code> 的空文件夹（<code>D:\magpie\magpie.exe</code> 和 <code>D:\magpie\data</code>）。这样 magpie 的一切，包括缓存和日志，都放在 <code>data</code> 里，不在你的用户文件夹里写任何自己的文件；<span class="ui">设置</span> → <span class="ui">关于</span> → <span class="ui">配置目录</span> 会显示便携模式。打开它，按上面的方法恢复一个备份。重装系统后，再打开 <code>D:\magpie\magpie.exe</code> 即可。各 Agent 自己的配置（<code>~/.claude</code>、<code>~/.codex</code>…）仍留在各自读取的位置。</p>
 

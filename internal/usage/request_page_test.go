@@ -47,7 +47,6 @@ func TestRequestPageForwardedPairRetainsRichRowAfterFiltering(t *testing.T) {
 		{Provider: "office"},
 		{Provider: "trae-cn", Computer: remote.Computer, Account: "wallet", CallerKey: "origin-key"},
 		{RoutePath: remote.RoutePath, Computer: remote.Computer, Account: "origin-account", CallerKey: "gateway-key"},
-		{Computer: ThisComputer},
 	} {
 		read := func(p RequestPage) {
 			t.Helper()
@@ -55,6 +54,9 @@ func TestRequestPageForwardedPairRetainsRichRowAfterFiltering(t *testing.T) {
 				t.Fatalf("filter %+v returned %+v, total %d", f, p.Sum, p.Total)
 			}
 			r := p.Rows[0]
+			if r.OriginComputer() != remote.Computer {
+				t.Fatalf("lost forwarded origin %q", r.OriginComputer())
+			}
 			if r.ProviderAccount != "wallet" || r.CallerKeyID != "gateway-key" || r.Upstream != "trae-cn" ||
 				r.CreditCharged == nil || *r.CreditCharged != 2.5 || r.CreditMultiplier != .5 {
 				t.Fatalf("filter %+v lost rich data: %+v", f, r.Record)
@@ -66,6 +68,17 @@ func TestRequestPageForwardedPairRetainsRichRowAfterFiltering(t *testing.T) {
 		read(RequestPage{Rows: rows, Sum: sum, Total: len(rows)})
 	}
 	all := buildRequestBlocks(All, Filter{}, 0, 10, now, gateways, nil, shared, nil)
+	local := buildRequestBlocks(All, Filter{Computer: ThisComputer}, 0, 10, now, gateways, nil, shared, nil)
+	localRows, _, _, _ := ledgerWithShared(time.Time{}, time.Time{}, Filter{Computer: ThisComputer}, []Record{rich}, nil, others)
+	if local.Total != 0 || len(localRows) != 0 {
+		t.Fatal("forwarded origin also counted as this computer")
+	}
+	byComputer := buildRequestBlocks(All, Filter{}, 0, 10, now, gateways, nil, shared, map[string]string{remote.Computer: "Workstation", unrelated.Computer: "Office"})
+	for _, computer := range byComputer.Computers {
+		if computer.ID == ThisComputer && computer.Calls != 0 || computer.ID == remote.Computer && computer.Calls != 2 {
+			t.Fatalf("forwarded call counted under wrong computer: %+v", computer)
+		}
+	}
 	if all.Total != 3 || all.Sum.Input != 140 || all.Reported.Calls != 1 {
 		t.Fatalf("unrelated or reported copy was suppressed: %+v", all)
 	}
@@ -407,6 +420,37 @@ func TestRequestPageRanksModelAtEachProvider(t *testing.T) {
 				t.Fatalf("the provider and model picked no longer filter the requests: %d", page.Total)
 			}
 		})
+	}
+	// Filtering by provider alone keeps only that provider's models in modelAt
+	// (not every other provider or local sessions). Filtering by model alone
+	// compares that model across providers.
+	for _, tc := range []struct {
+		name string
+		f    Filter
+		want []string
+	}{
+		{"provider only", Filter{Provider: "zcode"}, []string{ModelAtKey("zcode", "glm-5.3"), ModelAtKey("zcode", "kimi-k3")}},
+		{"model only", Filter{Model: "glm-5.3"}, []string{ModelAtKey("zhipu", "glm-5.3"), ModelAtKey("zcode", "glm-5.3")}},
+	} {
+		for path, page := range map[string]RequestPage{
+			"compact": buildRequestPage(Today, tc.f, 0, 100, gateway, nil),
+			"ledger":  pageFromLedger(Today, tc.f, 0, 100, all),
+		} {
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				got := map[string]bool{}
+				for _, s := range page.By["modelAt"] {
+					got[s.ID] = true
+				}
+				if len(got) != len(tc.want) {
+					t.Fatalf("modelAt = %+v, want keys %v", page.By["modelAt"], tc.want)
+				}
+				for _, k := range tc.want {
+					if !got[k] {
+						t.Fatalf("modelAt missing %q: %+v", k, page.By["modelAt"])
+					}
+				}
+			})
+		}
 	}
 }
 

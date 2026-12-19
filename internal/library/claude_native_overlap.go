@@ -177,9 +177,11 @@ func claudeCode(t *Target) bool {
 	return t != nil && t.Agent != nil && t.Agent.ID == "claude" && t.Agent.WSL == ""
 }
 
-// claudeAside takes Claude Code out of the agents of every part of the
-// plugins it loads natively user-wide, for one step of a sync: the
-// returned func puts each back as it was, before the library is saved.
+// claudeAside takes Claude Code, and cc-haha, which reads Claude Code's
+// files and loads its plugins the same, out of the agents of every part of
+// the plugins Claude Code loads natively user-wide, for one step of a
+// sync: the returned func puts each back as it was, before the library is
+// saved.
 func (l *Library) claudeAside() func() {
 	natives := l.claudeNatives("")
 	if len(natives) == 0 {
@@ -187,9 +189,9 @@ func (l *Library) claudeAside() func() {
 	}
 	var undo []func()
 	take := func(agents *[]string) {
-		if i := slices.Index(*agents, "claude"); i >= 0 {
+		if slices.Contains(*agents, "claude") || slices.Contains(*agents, "cc-haha") {
 			old := *agents
-			*agents = slices.Delete(slices.Clone(old), i, i+1)
+			*agents = slices.DeleteFunc(slices.Clone(old), func(a string) bool { return a == "claude" || a == "cc-haha" })
 			undo = append(undo, func() { *agents = old })
 		}
 	}
@@ -225,8 +227,21 @@ func (l *Library) claudeAside() func() {
 
 // claudeHubNatives are the plugins Claude Code loads natively where the
 // hub serves agent id, in project p or (nil) user-wide: none for any
-// other agent.
+// other agent but Codex, which has the plugins magpie installed in it
+// as its own (plugin_native.go), user-wide.
 func (l *Library) claudeHubNatives(id string, p *Project) map[string]string {
+	if id == "codex" {
+		var out map[string]string
+		for _, name := range codexMagpiePlugins("") {
+			if l.plugin(name) != nil {
+				if out == nil {
+					out = map[string]string{}
+				}
+				out[name] = name + "@" + nativeMarket
+			}
+		}
+		return out
+	}
 	if id != "claude" {
 		return nil
 	}

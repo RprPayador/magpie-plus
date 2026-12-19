@@ -10,8 +10,9 @@ import (
 	"github.com/yetone/magpie/internal/settings"
 )
 
-// Complete models.dev model entries saved on 2026-11-29, limited to the
-// models these checks use, with each catalog's original provider metadata.
+// Complete models.dev model entries saved on 2026-11-29 (the two Token Plan
+// catalogs' glm-5.4 on 2026-12-06), limited to the models these checks use,
+// with each catalog's original provider metadata.
 func usePlanRegionCatalogs(t *testing.T) {
 	t.Helper()
 	home := t.TempDir()
@@ -189,7 +190,7 @@ func useConflictingPlanCatalogs(t *testing.T) {
 	const data = `{
 		"volcengine-coding-plan":{"id":"volcengine-coding-plan","name":"Plan","models":{
 			"glm-5.3-flash":{"id":"glm-5.3-flash","name":"Plan GLM","limit":{"context":1000000,"output":131072},"modalities":{"input":["text"],"output":["text"]}},
-				"glm-5.4":{"id":"glm-5.4","name":"Catalog GLM","limit":{"context":1000000,"output":131072},"modalities":{"input":["text","image"],"output":["text"]}},
+			"minimax-m3":{"id":"minimax-m3","name":"Catalog MiniMax","limit":{"context":1000000,"output":131072},"modalities":{"input":["text","image"],"output":["text"]}},
 			"deepseek-v4-pro":{"id":"deepseek-v4-pro","name":"Plan DeepSeek","limit":{"context":1000000,"output":131072},"modalities":{"input":["text","image"],"output":["text"]}}
 		}},
 		"volcengine":{"id":"volcengine","name":"API","models":{
@@ -233,11 +234,11 @@ func TestPlanCatalogFallbackUsesOwnLimits(t *testing.T) {
 	}
 }
 
-// models.dev listed glm-5.4 for Volcengine's plans on 11-29, while the
-// vendor's plan pages cached in the comments above still stopped at
-// glm-5.3. A catalog-only model is not a documented plan model and must
-// not be offered until Volcengine names it (#8169, second item).
-func TestPlanCatalogDoesNotAddVolcengineCatalogOnlyGLM54(t *testing.T) {
+// A model in models.dev's plan catalog that the vendor's plan pages don't
+// name is not a documented plan model and is never offered (#8169, second
+// item). models.dev listed glm-5.4 on 11-29, before Volcengine's pages did;
+// minimax-m3 left those pages on 12-04 and stands for any such model here.
+func TestPlanCatalogDoesNotAddVolcengineCatalogOnlyModel(t *testing.T) {
 	useConflictingPlanCatalogs(t)
 	p := normalize(planRegionProvider(t, "volcengine", "coding", "unused"))
 	p.Models = nil
@@ -245,8 +246,8 @@ func TestPlanCatalogDoesNotAddVolcengineCatalogOnlyGLM54(t *testing.T) {
 		name   string
 		models []catalog.Model
 	}{{"Available", p.Available()}, {"Exposed", p.Exposed()}} {
-		if slices.ContainsFunc(surface.models, func(m catalog.Model) bool { return m.ID == "glm-5.4" }) {
-			t.Errorf("%s added glm-5.4 from models.dev without Volcengine documentation", surface.name)
+		if slices.ContainsFunc(surface.models, func(m catalog.Model) bool { return m.ID == "minimax-m3" }) {
+			t.Errorf("%s added minimax-m3 from models.dev without Volcengine documentation", surface.name)
 		}
 	}
 }
@@ -399,5 +400,46 @@ func TestTencentPlanReadsCatalogAliases(t *testing.T) {
 	}
 	if price, ok := global.ListPrice("minimax-m3"); ok {
 		t.Errorf("Global Enterprise took China plan's price: %+v", price)
+	}
+}
+
+// GLM-5.4 joined all four Token Plans after the 11-18 read of their
+// overviews (plugins#2085). With no list fetched from the plan's host, the
+// documented list is the whole offer, so it has to name it, and the plan's
+// models.dev catalog gives it its image input and limits (the entry as
+// models.dev had it on 12-06).
+func TestTokenPlanOffersGLM54(t *testing.T) {
+	usePlanRegionCatalogs(t)
+	for _, c := range []struct{ preset, provider string }{
+		{"qwen-token-plan", "alibaba-token-plan-cn"},
+		{"bailian-token-plan", "alibaba-token-plan-cn"},
+		{"alibaba-token-plan", "alibaba-token-plan"},
+		{"qwencloud-token-plan", "alibaba-token-plan"},
+	} {
+		t.Run(c.preset, func(t *testing.T) {
+			p := planRegionProvider(t, c.preset, "", "glm-5.4")
+			if err := Save(p); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := Find(p.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p = *saved
+			if _, _, ok := p.live(); ok {
+				t.Fatal("a fetched list; this is about the documented one")
+			}
+			if !slices.ContainsFunc(p.Available(), func(m catalog.Model) bool { return m.ID == "glm-5.4" }) {
+				t.Fatalf("glm-5.4 not offered: %v", p.Available())
+			}
+			ms := p.Exposed()
+			if len(ms) != 1 {
+				t.Fatalf("exposed models = %+v", ms)
+			}
+			m := ms[0]
+			if m.Provider != c.provider || !m.Images || m.Context != 1048576 || m.Output != 131072 {
+				t.Errorf("glm-5.4 = %+v, want %s image input, 1048576 context and 131072 output", m, c.provider)
+			}
+		})
 	}
 }

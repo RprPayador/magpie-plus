@@ -19,31 +19,92 @@
 // the provider has). Posted to keys/accesskey; the key's plan is read
 // with them, on a card of its own (provider/key_access_key.go). A key
 // without one keeps the provider's.
+//
+// And on Baidu Qianfan's Token Plan Personal (p.qianfanPlan), with more
+// than one key, a fold that takes the Baidu Cloud console sign-in of the
+// key's own account (enocxzlw on X: two accounts' keys in one provider,
+// its one sign-in showing one account's usage), pasted as the provider's
+// is in its Token Plan usage field. Posted to qianfan/{id}/session with
+// the key's ref; its plan is read with it, on a card of its own
+// (provider/qianfan_plan.go). A key without one keeps the provider's.
 window.keyEdit = (row, p, k, name) => {
   if (row.querySelector(".key-value-in")) return;
+  row.querySelector(".key-note")?.remove();
   const i = input("", t("Paste the key's new value"), "password");
   i.className = "rename-in key-value-in";
   let over = false;
-  const done = (save) => {
+  let ni = null;
+  const done = async (save) => {
     if (over) return;
     over = true;
-    if (save && i.value.trim()) accountAction("keys/replace", { id: p.id, ref: k.id, key: i.value }, t("{key} now uses its new value", { key: k.name || k.masked }));
-    else renderProviders();
+    const nextKey = i.value.trim();
+    const nextName = ni ? ni.value.trim() : (k.name || "").trim();
+    const nameChanged = !!ni && nextName !== (k.name || "").trim();
+    if (!save || (!nextKey && !nameChanged)) {
+      renderProviders();
+      return;
+    }
+    if (nextKey && !nameChanged) {
+      accountAction("keys/replace", { id: p.id, ref: k.id, key: nextKey }, t("{key} now uses its new value", { key: keyShown(k) }));
+      return;
+    }
+    if (!nextKey && nameChanged) {
+      accountAction("keys/rename", { id: p.id, ref: k.id, name: nextName });
+      return;
+    }
+    // rename first while ref is still k.id; ReplaceKey keeps the new name
+    try {
+      await api("keys/rename", { id: p.id, ref: k.id, name: nextName });
+    } catch (e) {
+      statusErr(e);
+      renderProviders();
+      return;
+    }
+    accountAction("keys/replace", { id: p.id, ref: k.id, key: nextKey }, t("{key} now uses its new value", { key: nextName || k.masked }));
   };
   const adv = p.keyBalanceAuth ? balanceAuth(p, k, () => done(false))
-    : p.keyAccessKey && ((p.keyList || []).length > 1 || k.accessKey) ? accessKey(p, k, () => done(false)) : null;
-  i.onkeydown = (ev) => { ev.stopPropagation(); if (ev.key === "Enter") done(true); else if (ev.key === "Escape") done(false); };
-  // focus going into the fold leaves the box open
-  i.onblur = (ev) => (adv && adv.contains(ev.relatedTarget)) || done(!!i.value.trim());
+    : p.keyAccessKey && ((p.keyList || []).length > 1 || k.accessKey) ? accessKey(p, k, () => done(false))
+    : p.qianfanPlan && ((p.keyList || []).length > 1 || k.qianfan) ? qianfanSignIn(p, k, () => done(false)) : null;
+  // also let the pencil edit the key's note/name beside rotating the key
+  // (marovole on X); keep a named row that also opens a tall Advanced fold
+  // compact so narrow viewports don't wrap the fold off-screen
+  if (!adv || !k.name) {
+    ni = input(k.name || "", t("Name (optional), e.g. Team"));
+    ni.className = "rename-in key-name-in";
+    ni.setAttribute("aria-label", t("Rename"));
+  }
+  const onKey = (ev) => { ev.stopPropagation(); if (ev.key === "Enter") done(true); else if (ev.key === "Escape") done(false); };
+  i.onkeydown = onKey;
+  if (ni) ni.onkeydown = onKey;
+  // focus going into the fold leaves the box open, and so does a press on
+  // its bookmarklet, which WebKit doesn't focus and a drag needs: the
+  // focus comes back to the key's field when it ends
+  let held = false;
+  const back = () => {
+    if (!held) return;
+    held = false;
+    if (i.isConnected && document.activeElement !== ni && !adv.contains(document.activeElement)) i.focus(NO_SCROLL);
+  };
+  adv?.addEventListener("mousedown", (e) => {
+    if (!e.target.closest("a.bookmarklet")) return;
+    held = true;
+    document.addEventListener("mouseup", back, { once: true, capture: true });
+  });
+  adv?.addEventListener("dragend", back);
+  const keepOpen = (t) => t === i || (ni && t === ni) || (adv && (held || adv.contains(t)));
+  const onBlur = (ev) => keepOpen(ev.relatedTarget) || done(!!i.value.trim() || (!!ni && ni.value.trim() !== (k.name || "").trim()));
+  i.onblur = onBlur;
+  if (ni) ni.onblur = onBlur;
   const shown = row.querySelector(".plan.mono");
   if (shown) shown.replaceWith(i);
   else name.after(i);
+  if (ni) i.after(ni);
   if (adv) row.append(adv);
   i.focus(NO_SCROLL);
 };
 
 function balanceAuth(p, k, cancel) {
-  const a = k.balanceAuth, who = k.name || k.masked;
+  const a = k.balanceAuth, who = keyShown(k);
   const [box, inner] = advFold({ cls: "key-bal-auth", editor: true, open: !!a });
   const user = input(a?.user || "", t("User ID"));
   user.inputMode = "numeric";
@@ -72,7 +133,7 @@ function balanceAuth(p, k, cancel) {
 }
 
 function accessKey(p, k, cancel) {
-  const a = k.accessKey, who = k.name || k.masked;
+  const a = k.accessKey, who = keyShown(k);
   const [box, inner] = advFold({ cls: "key-access-key", editor: true, open: !!a });
   const id = input(a?.id || "", t("AccessKey ID"));
   id.setAttribute("aria-label", t("AccessKey ID"));
@@ -97,5 +158,37 @@ function accessKey(p, k, cancel) {
   }
   // as in balanceAuth: a click on the fold keeps the key's box open
   box.onmousedown = (e) => e.target.closest("input") || e.preventDefault();
+  return box;
+}
+
+function qianfanSignIn(p, k, cancel) {
+  const a = k.qianfan, who = keyShown(k), route = "qianfan/" + encodeURIComponent(p.id);
+  const [box, inner] = advFold({ cls: "key-qianfan", editor: true, open: !!a });
+  const rm = () => {
+    const b = el("button", "text quiet", t("Remove"));
+    b.onclick = () => accountAction(route + "/signout", { ref: k.id }, t("{key}'s plan is read with the provider's console sign-in", { key: who }));
+    return b;
+  };
+  if (a && !a.ended) inner.append(el("span", "state", t("Signed in to the Baidu Cloud console")), rm());
+  else {
+    // the provider's own steps and why (qianfanplan.js, which the editor
+    // has loaded), for the account this key belongs to: the bookmarklet is
+    // dragged to the bookmarks bar from here as from there
+    const fill = () => {
+      const steps = qianfanSteps({ ...p.qianfanPlan, signedIn: false }, p.id, a?.ended, {
+        ref: k.id, paste: t("This key's account's console sign-in"), cancel,
+        ok: t("{key}'s plan is read with its own console sign-in", { key: who }),
+      });
+      steps.querySelector("input").title = t("Sign in to the Baidu Cloud console as the account this key belongs to, run the bookmarklet there and paste what it copied: this key's plan usage is read with it");
+      inner.append(steps, el("div", "hint", qianfanWhy()));
+      if (a) inner.append(rm());
+    };
+    if (window.qianfanSteps) fill();
+    else import("./qianfanplan.js").then(fill, () => {});
+  }
+  // as in balanceAuth: a click on the fold keeps the key's box open; the
+  // bookmarklet takes the press, or it couldn't be dragged (keyEdit keeps
+  // the box open through it)
+  box.onmousedown = (e) => e.target.closest("input, a.bookmarklet") || e.preventDefault();
   return box;
 }

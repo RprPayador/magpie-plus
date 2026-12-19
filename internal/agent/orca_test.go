@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -214,8 +215,9 @@ func TestOrcaWithNothingToRun(t *testing.T) {
 
 // Orca is found by its Electron userData folder or its app on each
 // system: Orca.app (com.stablyai.orca), Orca.exe in
-// %LOCALAPPDATA%\Programs\orca, /opt/Orca/orca-ide. Never by `orca` alone,
-// GNOME's screen reader.
+// %LOCALAPPDATA%\Programs\orca, /opt/Orca/orca-ide. On Windows its app
+// alone says it is installed (#9712). Never by `orca` alone, GNOME's
+// screen reader.
 func TestOrcaFound(t *testing.T) {
 	home := syncHome(t)
 	cfg := filepath.Join(home, ".config")
@@ -258,7 +260,7 @@ func TestOrcaFound(t *testing.T) {
 			}
 			os.MkdirAll(data, 0o700)
 			t.Cleanup(func() { os.RemoveAll(data) })
-			if got := orca(home, cfg).Detected(); got != (goos != "darwin") {
+			if got := orca(home, cfg).Detected(); got != (goos == "linux") {
 				t.Errorf("by its data folder alone: %v", got)
 			}
 			var app string
@@ -286,10 +288,151 @@ func TestOrcaFound(t *testing.T) {
 	}
 }
 
+// #9712 (X-SCI-TECH): Orca's Windows uninstaller leaves its Electron
+// userData folder behind. With neither Orca.exe in the per-user Programs
+// folder nor a registered installation that still has the executable, that
+// leftover folder is not Orca.
+func TestOrcaWindowsDataFolderNeedsItsApp(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows installation paths")
+	}
+	home := syncHome(t)
+	t.Setenv("PATH", t.TempDir())
+	home, cfg := homes()
+	a := orca(home, cfg)
+	data := orcaDataDir(home, cfg)
+	if err := os.MkdirAll(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(data, "settings.json"), "{}\n", 0o600)
+	programs := filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "orca")
+	if err := os.MkdirAll(programs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	wasRegistered := windowsRegisteredApp
+	t.Cleanup(func() { windowsRegisteredApp = wasRegistered })
+	windowsRegisteredApp = func(string) (string, string) { return "", "" }
+	found := func(want bool) {
+		t.Helper()
+		if got := a.Detected(); got != want {
+			t.Fatalf("Orca detected %v, want %v", got, want)
+		}
+	}
+	found(false)
+	exe := filepath.Join(programs, "Orca.exe")
+	writeTestFile(t, exe, "MZ", 0o755)
+	found(true)
+	if err := os.Remove(exe); err != nil {
+		t.Fatal(err)
+	}
+	found(false)
+
+	// A one-click NSIS install can be elsewhere: the registered folder
+	// counts only while Orca.exe is still there.
+	registered := filepath.Join(home, "installed", "Orca")
+	windowsRegisteredApp = func(guid string) (string, string) {
+		return registeredIn(guid, func(hive, key, name string) string {
+			if hive == "HKCU" && guid == desktopApps["orca"].guid && key == `Software\`+guid && name == "InstallLocation" {
+				return registered
+			}
+			return ""
+		})
+	}
+	found(false)
+	writeTestFile(t, filepath.Join(registered, "Orca.exe"), "MZ", 0o755)
+	found(true)
+	if err := os.Remove(filepath.Join(registered, "Orca.exe")); err != nil {
+		t.Fatal(err)
+	}
+	found(false)
+}
+
 // Orca is on the Agents page.
 func TestOrcaListed(t *testing.T) {
 	h := t.TempDir()
 	if !slices.ContainsFunc(onMachine(h, filepath.Join(h, ".config")), func(a *Agent) bool { return a.ID == "orca" && a.Name == "Orca" }) {
 		t.Error("Orca isn't an agent")
+	}
+}
+
+// The .claude.json of each Claude Code account Orca manages, on each
+// system: <userData>/claude-profiles/<account>/home, the legacy
+// .config.json where it is there (Claude Code and Orca read that one
+// first), never a profile set up as a link to the user's own file, nor
+// one Orca hasn't set up yet.
+func TestOrcaClaudeConfigs(t *testing.T) {
+	home := syncHome(t)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("APPDATA", "")
+	was := orcaOS
+	t.Cleanup(func() { orcaOS = was })
+	for goos, data := range map[string]string{
+		"darwin":  filepath.Join(home, "Library", "Application Support", "Orca"),
+		"windows": filepath.Join(home, "AppData", "Roaming", "Orca"),
+		"linux":   filepath.Join(home, ".config", "Orca"),
+	} {
+		orcaOS = goos
+		root := filepath.Join(data, "claude-profiles")
+		put := func(p string) {
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			os.WriteFile(p, []byte("{}\n"), 0o600)
+		}
+		put(filepath.Join(root, "a1", "home", ".claude.json"))
+		put(filepath.Join(root, "b2", "home", ".config.json"))
+		put(filepath.Join(root, "b2", "home", ".claude.json"))
+		os.MkdirAll(filepath.Join(root, "c3", "home"), 0o755) // not set up yet
+		put(filepath.Join(root, "selected-host"))             // Orca's pointer, a file
+		want := []string{filepath.Join(root, "a1", "home", ".claude.json"), filepath.Join(root, "b2", "home", ".config.json")}
+		os.MkdirAll(filepath.Join(root, "d4", "home"), 0o755)
+		if err := os.Symlink(filepath.Join(home, ".claude.json"), filepath.Join(root, "d4", "home", ".claude.json")); err != nil {
+			t.Logf("%s: no link made (%v), so none tried", goos, err)
+		}
+		if got := OrcaClaudeConfigs(home); !slices.Equal(got, want) {
+			t.Errorf("%s: %q, want %q", goos, got, want)
+		}
+	}
+}
+
+// "Send Codex requests as Codex TUI" (ALL on Discord) is a switch of
+// magpie's own under Advanced in Orca's Settings, off until the user
+// turns it on, read by the gateway on each request: `magpie orca
+// codex_as_tui true` and the row set it, and Orca's Disconnect leaves it.
+func TestOrcaCodexAsTUISwitch(t *testing.T) {
+	a, _, _ := orcaSandbox(t)
+	f := a.Field("codex_as_tui")
+	if f == nil || !f.Own || !f.Live || f.CLI || f.Setting == nil || f.Setting.Type != "toggle" || !f.Setting.Advanced || f.Setting.DefaultText() != "false" || f.Setting.File != "" {
+		t.Fatalf("the switch is %+v", f)
+	}
+	for _, lang := range []string{"zh", "zh-TW", "ja", "de", "ko"} {
+		if f.Setting.Labels[lang] == "" {
+			t.Errorf("no %s label", lang)
+		}
+	}
+	if v := a.Values()["codex_as_tui"]; v != "" || provider.OrcaCodexAsTUI() {
+		t.Fatalf("off by default, read %q", v)
+	}
+	if err := f.Set("maybe"); err == nil {
+		t.Fatal("took maybe")
+	}
+	if err := f.Set("true"); err != nil {
+		t.Fatal(err)
+	}
+	if v := a.Values()["codex_as_tui"]; v != "true" || !provider.OrcaCodexAsTUI() {
+		t.Fatalf("set on, read %q", v)
+	}
+	if err := a.Disconnect(); err != nil && !errors.As(err, new(*FollowsError)) {
+		t.Fatal(err)
+	}
+	if !provider.OrcaCodexAsTUI() {
+		t.Fatal("Orca's Disconnect turned it off")
+	}
+	if err := f.Set("false"); err != nil {
+		t.Fatal(err)
+	}
+	if provider.OrcaCodexAsTUI() {
+		t.Fatal("set off, still on")
 	}
 }

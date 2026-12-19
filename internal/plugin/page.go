@@ -3,7 +3,6 @@ package plugin
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -36,7 +35,7 @@ type WindowSpec struct {
 type PageSpec struct {
 	Title string // "" when it names none
 	// Titles are its title in other languages, by the window's language
-	// ("zh", "zh-TW", "ja", "de"): magpie.page.titles
+	// ("zh", "zh-TW", "ja", "de", "ko"): magpie.page.titles
 	Titles map[string]string
 	Icon   string // a file in the page's folder, relative to it, or ""
 	File   string // the page's HTML, inside the plugin's folder
@@ -146,11 +145,11 @@ const maxPanels = 8
 // can't be replaced. only is whether it is nothing else: no OpenCode
 // plugin for the host to load (no main, no exports).
 func Window(target string) (w *WindowSpec, only bool) {
-	st, err := os.Stat(target)
+	st, err := statAt(target, target)
 	if err != nil || !st.IsDir() {
 		return nil, false
 	}
-	b, err := os.ReadFile(filepath.Join(target, "package.json"))
+	b, err := readAt(target, filepath.Join(target, "package.json"))
 	if err != nil {
 		return nil, false
 	}
@@ -239,6 +238,34 @@ func Window(target string) (w *WindowSpec, only bool) {
 	return w, pkg.Main == "" && len(pkg.Exports) == 0
 }
 
+// pageKeyword is the keyword a page plugin's package.json gives itself.
+// Every page in the plugins repository says it, and a provider or
+// middleware with a page of settings beside it says it nowhere
+// (plugins#1226).
+const pageKeyword = "magpie-page"
+
+// SaysPage is whether the plugin at target is a page plugin, as Discover
+// reads a tagged repository (readTagged): it adds a page, and says
+// "magpie-page" in its keywords. A module of its own (main, exports) is
+// then the service its page talks to, not a provider, so its row on the
+// Plugins page is a page's (NG_shiyu on X: a page with a local service
+// was listed as a provider that signs in to nothing). The host still
+// loads that module; this only says what the plugin is.
+func SaysPage(target string) bool {
+	w, _ := Window(target)
+	if w == nil || w.Page == nil {
+		return false
+	}
+	b, err := readAt(target, filepath.Join(target, "package.json"))
+	if err != nil {
+		return false
+	}
+	var pkg struct {
+		Keywords any `json:"keywords"`
+	}
+	return json.Unmarshal(b, &pkg) == nil && keyword(pkg.Keywords, pageKeyword)
+}
+
 // service is a page's magpie.page.service, or nil when it names none or
 // names it wrong: {"port": a TCP port, "option": the plugin's option that
 // moves it, optional}. One that is wrong leaves the page as it is.
@@ -305,7 +332,7 @@ func htmlInside(dir, rel string) (string, bool) {
 	if !ok || !strings.HasSuffix(strings.ToLower(file), ".html") {
 		return "", false
 	}
-	if st, err := os.Stat(file); err != nil || st.IsDir() {
+	if st, err := statAt(dir, file); err != nil || st.IsDir() {
 		return "", false
 	}
 	return file, true
@@ -348,7 +375,7 @@ func FileIn(dir, rel string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if st, err := os.Stat(f); err != nil || st.IsDir() {
+	if st, err := statAt(dir, f); err != nil || st.IsDir() {
 		return "", false
 	}
 	return f, true
@@ -359,6 +386,9 @@ func FileIn(dir, rel string) (string, bool) {
 // it was; any other (a middleware, an agent, a gateway hook, a provider) is SetOptions, which
 // starts the host again for it.
 func SetPageOptions(spec string, opts map[string]any) error {
+	if err := optionsFit(opts); err != nil {
+		return err
+	}
 	t := Target(spec)
 	if p, _ := PrivacyModels(t); p != nil {
 		return SetOptions(spec, opts)

@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -19,6 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/skillscan"
 )
 
 // A bundle is a Claude Code plugin kept in the library as one item
@@ -89,6 +89,9 @@ type Plugin struct {
 	// this one fetches it from, hasn't been fetched here yet: it was
 	// synced in and the fetch failed (plugin_carry.go). Update tries again
 	Pending bool `json:"pending,omitempty"`
+	// Hash is the hash of its own files as fetched (pluginHash): a check
+	// compares its source's with it (plugin_check.go)
+	Hash string `json:"hash,omitempty"`
 }
 
 // PluginLeft is a part of a plugin that wasn't carried.
@@ -567,11 +570,16 @@ func isDirLink(p string) bool {
 	return err == nil && fi.IsDir()
 }
 
+var (
+	subagentSlugRe = lazyre.New(`[^a-z0-9]+`)
+	quoteRootRe    = lazyre.New(`(["']?)(\$\{CLAUDE_PLUGIN_ROOT\}|\$CLAUDE_PLUGIN_ROOT)([^\s"']*)`)
+)
+
 // subagentName is the name a subagent goes by in every agent: lowercase
 // letters, digits and -.
 func subagentName(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
-	s = strings.Trim(regexp.MustCompile(`[^a-z0-9]+`).ReplaceAllString(s, "-"), "-")
+	s = strings.Trim(subagentSlugRe.ReplaceAllString(s, "-"), "-")
 	if len(s) > 50 {
 		s = strings.Trim(s[:50], "-")
 	}
@@ -921,8 +929,7 @@ func quoteRoot(cmd, root string) string {
 	if !strings.ContainsAny(root, " \t") {
 		return cmd
 	}
-	re := regexp.MustCompile(`(["']?)(\$\{CLAUDE_PLUGIN_ROOT\}|\$CLAUDE_PLUGIN_ROOT)([^\s"']*)`)
-	return re.ReplaceAllStringFunc(cmd, func(s string) string {
+	return quoteRootRe.ReplaceAllStringFunc(cmd, func(s string) string {
 		if s[0] == '"' || s[0] == '\'' {
 			return s
 		}
@@ -957,6 +964,9 @@ type PluginCandidate struct {
 	// Have: the library has it already
 	Have bool         `json:"have,omitempty"`
 	Left []PluginLeft `json:"left,omitempty"`
+	// Scan is the plugin check of its files (plugin_scan.go), when they
+	// are here to read
+	Scan *skillscan.Report `json:"scan,omitempty"`
 	// where it is, in the probe's folder
 	dir  string
 	over map[string]any
@@ -1000,7 +1010,7 @@ func resolvePluginRoot(input string) (root, tmp string, err error) {
 		}
 		return dir, "", nil
 	}
-	root, tmp, _, err = fetchSourceRoot(input)
+	root, tmp, _, _, err = fetchSourceRoot(input)
 	if err != nil {
 		return "", "", err
 	}
@@ -1013,33 +1023,36 @@ func resolvePluginRoot(input string) (root, tmp string, err error) {
 
 // fetchSourceRoot downloads the GitHub or git repository input names, whole,
 // and gives back the folder or file in it the link points to, the download
-// to remove after, and the repository with the path in it.
-func fetchSourceRoot(input string) (root, tmp string, src Source, err error) {
+// to remove after, and the repository with the path in it. A git
+// repository too big to fetch whole is fetched only for that folder;
+// skillsOnly is a GitHub one of which only the skills' folders were
+// (fetchFolder).
+func fetchSourceRoot(input string) (root, tmp string, src Source, skillsOnly bool, err error) {
 	sweepStaleDownloads()
 	src, ok := githubSource(input)
 	if !ok {
 		if src, ok, err = gitSource(input); err != nil {
-			return "", "", Source{}, err
+			return "", "", Source{}, false, err
 		} else if !ok {
-			return "", "", Source{}, errors.New("that's neither a git repository's link (GitHub, GitLab or another host) nor a folder's full path")
+			return "", "", Source{}, false, errors.New("that's neither a git repository's link (GitHub, GitLab or another host) nor a folder's full path")
 		}
 	}
 	path := src.Path
 	src.Path = ""
-	tmp, err = fetch(src)
+	tmp, skillsOnly, err = fetchFolder(src, path)
 	if err != nil {
-		return "", "", Source{}, userLeftOut(input, err)
+		return "", "", Source{}, false, userLeftOut(input, err)
 	}
 	src.Path = path
 	if path == "" {
-		return tmp, tmp, src, nil
+		return tmp, tmp, src, skillsOnly, nil
 	}
 	sub, ok := inside(tmp, path)
 	if _, err := os.Stat(sub); !ok || err != nil {
 		os.RemoveAll(tmp)
-		return "", "", Source{}, fmt.Errorf("%s has no folder %s", src.Repo, path)
+		return "", "", Source{}, false, fmt.Errorf("%s has no folder %s", src.Repo, path)
 	}
-	return sub, tmp, src, nil
+	return sub, tmp, src, skillsOnly, nil
 }
 
 // rootName is the name a plugin at root goes by when nothing in it names it:
@@ -1239,6 +1252,7 @@ func ProbePlugins(input string) (*PluginProbe, error) {
 			p.Candidates[i].Have = l.plugin(p.Candidates[i].Name) != nil
 		}
 	}
+	scanPluginCandidates(p)
 	if tmp != "" {
 		// the install that follows uses this download; it is removed
 		// with the probe's life, as a skill's is
@@ -1342,7 +1356,7 @@ func installPlugins(p *PluginProbe, input string, names, agents []string, as str
 	for _, c := range picked {
 		d := c.dir
 		if c.Remote {
-			tmp, err := fetch(*c.src)
+			tmp, _, err := fetchFolder(*c.src, c.path)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", c.Name, err)
 			}
@@ -1368,18 +1382,27 @@ func installPlugins(p *PluginProbe, input string, names, agents []string, as str
 		}
 		ones = append(ones, one{c, pl, d})
 	}
-	var done []string
+	var done, current []string
 	var skipped []Problem
 	res, err := change(func(l *Library) error {
-		done, skipped = nil, nil
+		done, current, skipped = nil, nil, nil
 		for _, o := range ones {
 			pick := ""
 			if len(p.Candidates) > 1 {
 				pick = o.pl.name
 			}
+			was := ""
+			if b := l.plugin(o.pl.name); b != nil {
+				was = b.Hash
+			}
 			sk, err := installPlugin(l, o.pl, o.d, input, pick, agents)
 			if err != nil {
 				return fmt.Errorf("%s: %w", o.pl.name, err)
+			}
+			// fetched again with the files it had: an update that found
+			// nothing new says so
+			if b := l.plugin(o.pl.name); b != nil && was != "" && b.Hash == was {
+				current = append(current, o.pl.name)
 			}
 			skipped = append(skipped, sk...)
 			done = append(done, o.pl.name)
@@ -1387,7 +1410,12 @@ func installPlugins(p *PluginProbe, input string, names, agents []string, as str
 		return nil
 	})
 	if res != nil {
-		res.Installed, res.Skipped = done, skipped
+		res.Installed, res.Skipped, res.Current = done, skipped, current
+	}
+	if err == nil {
+		for _, n := range done {
+			forgetPluginCheck(n)
+		}
 	}
 	return res, err
 }
@@ -1443,7 +1471,7 @@ func installPlugin(l *Library, pl *plLoaded, dir, input, pick string, agents []s
 	}
 	b := &Plugin{Name: pl.name, Description: pl.description, Version: pl.version, Source: input, Pick: pick,
 		Agents: orNone(slices.Compact(slices.Sorted(slices.Values(agents)))), Installed: time.Now().Format(time.RFC3339),
-		Extensions: pl.extensions, Commands: pl.commands}
+		Extensions: pl.extensions, Commands: pl.commands, Hash: pluginHash(dir)}
 	b.SkillNames, b.MCPNames = map[string][]string{}, map[string][]string{}
 	if old != nil {
 		b.Agents, b.Off = old.Agents, old.Off
@@ -1780,6 +1808,7 @@ func RemovePlugin(name string) (*Result, error) {
 	})
 	if err == nil {
 		os.RemoveAll(pluginDir(name))
+		forgetPluginCheck(name)
 	}
 	return res, err
 }
@@ -1844,15 +1873,23 @@ type PluginView struct {
 	// while it is given to Claude Code too: magpie gives Claude Code none
 	// of its parts (claude_native_overlap.go)
 	ClaudeNative string `json:"claudeNative,omitempty"`
+	// Native are the agents magpie installed it in as a plugin of their
+	// own, whole (plugin_native.go)
+	Native []string `json:"native,omitempty"`
+	// Check is what the last check for updates found of it
+	// (plugin_check.go)
+	Check *PluginCheck `json:"check,omitempty"`
 }
 
 func (l *Library) pluginsView() []PluginView {
 	out := []PluginView{}
 	natives := l.claudeNatives("")
+	given := nativeGiven()
 	for _, b := range l.Plugins {
-		v := PluginView{Plugin: b, Dir: pluginDir(b.Name)}
-		if slices.Contains(b.Agents, "claude") {
-			v.ClaudeNative = natives[b.Name]
+		v := PluginView{Plugin: b, Dir: pluginDir(b.Name), Check: lastPluginCheck(b.Name), Native: given[b.Name]}
+		if id := natives[b.Name]; slices.Contains(b.Agents, "claude") && !strings.HasSuffix(id, "@"+nativeMarket) {
+			// magpie's own install of it is Native's
+			v.ClaudeNative = id
 		}
 		// the parts the user took out one by one aren't listed as its
 		c := *b

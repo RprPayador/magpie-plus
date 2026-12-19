@@ -69,7 +69,6 @@ import (
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/gwbudget"
 	"github.com/yetone/magpie/internal/provider"
-	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/usage"
 )
 
@@ -163,8 +162,20 @@ type held struct {
 // finishes after the next one has started.
 type window struct {
 	key   string
-	start int64  // the window's start as Unix seconds
+	start int64 // the window's start as Unix seconds
+	// the limit's Since to the nanosecond, 0 for none: a limit set or
+	// reset again in the same second starts a window of its own, which
+	// a request in flight in the one before doesn't hold (#6082)
+	since int64
 	scope string // the limit's models (access.Limit.Scope), "" for the whole key
+}
+
+func windowOf(keyID string, start time.Time, l *access.Limit) window {
+	var since int64
+	if !l.Since.IsZero() {
+		since = l.Since.UnixNano()
+	}
+	return window{slot(keyID), start.Unix(), since, l.Scope()}
 }
 
 var state = struct {
@@ -245,9 +256,13 @@ func Forget() {
 // Append writes rec to usage.jsonl and, for a key's call, counts it
 // against the key's window. The two happen together so a window read from
 // the file meanwhile counts the call once.
-func Append(rec usage.Record) {
+func Append(rec usage.Record) { AppendWith(rec, usage.Extra{}) }
+
+// AppendWith is Append for a row with an Extra to tell on its line
+// (usage.AppendWith).
+func AppendWith(rec usage.Record, x usage.Extra) {
 	if rec.CallerKeyID == "" {
-		usage.Append(rec)
+		usage.AppendWith(rec, x)
 		return
 	}
 	state.Lock()
@@ -255,7 +270,7 @@ func Append(rec usage.Record) {
 	if rec.Time.IsZero() {
 		rec.Time = time.Now()
 	}
-	usage.Append(rec)
+	usage.AppendWith(rec, x)
 	if !counts(rec) {
 		return
 	}
@@ -504,7 +519,7 @@ func statusesOf(keys []access.Key, lists [][]*access.Limit, now time.Time) [][]S
 			start, reset := l.Window(now)
 			resets[i] = append(resets[i], reset)
 			shares[i] = append(shares[i], shareOf(l, now))
-			w := window{slot(k.ID), start.Unix(), l.Scope()}
+			w := windowOf(k.ID, start, l)
 			x := seen[w]
 			if x == nil {
 				x = &want{w: w}
@@ -513,9 +528,9 @@ func statusesOf(keys []access.Key, lists [][]*access.Limit, now time.Time) [][]S
 					x.prefix.models = scopeModels(l)
 				}
 				kept.Lock()
-				// window keys a start by its second: what was kept is
-				// another limit's when that one started in the same
-				// second (a 10-day limit made a 5-hour one at once)
+				// window keys a start by its second: what was kept can
+				// be of another start in that second (an account's
+				// window read again)
 				if e, ok := kept.of[w]; ok && e.prefix.start.Equal(start) {
 					x.prefix, x.cur = e.prefix, e.cur
 				}
@@ -818,13 +833,20 @@ func reserve(who access.Identity, body int64, model string, now time.Time) (rele
 	}
 	all := who.Limits()
 	allStarts, allResets, allShares := windowsAt(all, now)
+	// what a token of it is held at against a cost cap before the window
+	// has a price of its own, looked up before the lock: it reads the
+	// settings and the providers' lists
+	var perToken float64
+	if slices.ContainsFunc(all, func(l *access.Limit) bool { return l.Cost > 0 }) {
+		perToken = holdPrice(model, max(body, 0)/4, now)
+	}
 	state.Lock()
 	defer state.Unlock()
 	ls, starts, resets, shares, ss := windowsOf(who.KeyID, all, allStarts, allResets, allShares, func(l *access.Limit) bool { return !l.Scoped() || scopeHas(l, served) })
 	if len(ls) == 0 {
 		return func() {}, nil
 	}
-	heldAt := func(i int) *held { return state.held[window{slot(who.KeyID), starts[i].Unix(), ls[i].Scope()}] }
+	heldAt := func(i int) *held { return state.held[windowOf(who.KeyID, starts[i], ls[i])] }
 	// every limit is asked: of those with nothing left, the one that
 	// resets last is the one the client is told, as it is refused until then
 	for i, l := range ls {
@@ -853,7 +875,7 @@ func reserve(who access.Identity, body int64, model string, now time.Time) (rele
 	}
 	var holds []hold
 	for i, l := range ls {
-		k := window{slot(who.KeyID), starts[i].Unix(), l.Scope()}
+		k := windowOf(who.KeyID, starts[i], l)
 		j := slices.IndexFunc(holds, func(x hold) bool { return x.k == k })
 		if j < 0 {
 			s := ss[i]
@@ -869,8 +891,8 @@ func reserve(who access.Identity, body int64, model string, now time.Time) (rele
 			s, used := ss[i], ss[i].allTokens()
 			if used > 0 && s.cost > 0 {
 				x.cost = float64(x.est) * s.cost / float64(used)
-			} else if p, ok := priceOf(model); ok {
-				x.cost = float64(x.est) * p
+			} else {
+				x.cost = float64(x.est) * perToken
 			}
 		}
 	}
@@ -962,7 +984,7 @@ func spentOf(who access.Identity, now time.Time) []access.SpentScope {
 	ls, starts, resets, shares, ss := windowsOf(who.KeyID, all, allStarts, allResets, allShares, (*access.Limit).Scoped)
 	var out []access.SpentScope
 	for i, l := range ls {
-		s, h := ss[i], state.held[window{slot(who.KeyID), starts[i].Unix(), l.Scope()}]
+		s, h := ss[i], state.held[windowOf(who.KeyID, starts[i], l)]
 		var ht int64
 		var hc float64
 		if h != nil {
@@ -994,21 +1016,6 @@ func windowsOf(keyID string, all []*access.Limit, allStarts, allResets []time.Ti
 		}
 	}
 	return ls, starts, resets, shares, ss
-}
-
-// priceOf is the input price per token of model when it names its
-// provider ("provider/model").
-func priceOf(model string) (float64, bool) {
-	p, m, ok := strings.Cut(model, "/")
-	if !ok || p == "" || m == "" {
-		return 0, false
-	}
-	pr, ok := provider.EffectivePriceIn(settings.Load(), p, m)
-	if !ok {
-		return 0, false
-	}
-	// the call is made now, at this hour's price (Price.In)
-	return pr.In(time.Now()).Input / 1e6, true
 }
 
 // ModelOf is the model a JSON request body names, "" for none.

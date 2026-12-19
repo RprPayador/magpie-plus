@@ -580,3 +580,55 @@ func TestRedactModelDirKept(t *testing.T) {
 		t.Fatalf("cleared: %v %q", err, Load().RedactModelDir)
 	}
 }
+
+// Where Privacy Filter runs is this computer's too: a GPU's id from
+// another computer's sync names a card this one may not have.
+func TestRedactModelDeviceKept(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := SetRedactModelDevice("Vulkan1"); err != nil {
+		t.Fatal(err)
+	}
+	cur := Load()
+	if cur.RedactModelDevice != "Vulkan1" {
+		t.Fatalf("not saved: %q", cur.RedactModelDevice)
+	}
+	from := Settings{RedactModelDevice: "cpu"}
+	from.KeepOwn(cur)
+	if from.RedactModelDevice != "Vulkan1" {
+		t.Fatalf("a sync took the device: %q", from.RedactModelDevice)
+	}
+	none := Settings{}
+	none.KeepOwn(Settings{})
+	if none.RedactModelDevice != "" {
+		t.Fatalf("unset became %q", none.RedactModelDevice)
+	}
+	if err := SetRedactModelDevice(""); err != nil || Load().RedactModelDevice != "" {
+		t.Fatalf("cleared: %v %q", err, Load().RedactModelDevice)
+	}
+}
+
+// Whether images are read by the system's reader while PP-OCR is on
+// disk is this computer's, as the download is: a sync from a computer
+// that turned it off doesn't turn it off here, nor one that didn't on.
+func TestImageReaderSystemKept(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if Load().ImageReaderSystem {
+		t.Fatal("on by default: a downloaded local model would stop reading images")
+	}
+	if err := SetImageReaderSystem(true); err != nil || !Load().ImageReaderSystem {
+		t.Fatalf("not saved: %v", err)
+	}
+	from := Settings{}
+	from.KeepOwn(Load())
+	if !from.ImageReaderSystem {
+		t.Fatal("a sync took it")
+	}
+	other := Settings{ImageReaderSystem: true}
+	other.KeepOwn(Settings{})
+	if other.ImageReaderSystem {
+		t.Fatal("another computer's turned it off here")
+	}
+	if err := SetImageReaderSystem(false); err != nil || Load().ImageReaderSystem {
+		t.Fatalf("cleared: %v", err)
+	}
+}

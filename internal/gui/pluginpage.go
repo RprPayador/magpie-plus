@@ -537,6 +537,67 @@ func pluginPageRoutes(mux *http.ServeMux, web bool) {
 		}
 		writeJSON(rw, settingsState())
 	})
+	// the sidebar's Plugins group folded under its heading, or open
+	// a sidebar group folded or opened under its heading (pluginfold.js):
+	// Work, Models, Insights, Extend or Plugins, the last kept as before
+	mux.HandleFunc("POST /api/nav/fold", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Group  string
+			Folded *bool
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, 4<<10)).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if in.Folded == nil || !slices.Contains(navGroups, in.Group) {
+			http.Error(rw, `send "group" (work, models, insights, extend or plugins) and "folded"`, http.StatusBadRequest)
+			return
+		}
+		s, err := settings.LoadChecked()
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		if in.Group == "plugins" {
+			s.PluginPagesFolded = *in.Folded
+		} else {
+			s.NavFolded = slices.DeleteFunc(s.NavFolded, func(g string) bool { return g == in.Group })
+			if *in.Folded {
+				s.NavFolded = append(s.NavFolded, in.Group)
+			}
+			if len(s.NavFolded) == 0 {
+				s.NavFolded = nil
+			}
+		}
+		if err := settings.Save(s); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
+	// the Plugins group's alone, what a window before nav/fold sends
+	mux.HandleFunc("POST /api/plugin-pages/fold", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Folded *bool }
+		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, 4<<10)).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if in.Folded == nil {
+			http.Error(rw, `send "folded"`, http.StatusBadRequest)
+			return
+		}
+		s, err := settings.LoadChecked()
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		s.PluginPagesFolded = *in.Folded
+		if err := settings.Save(s); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
 	mux.HandleFunc("GET /api/plugin-panels", func(rw http.ResponseWriter, r *http.Request) {
 		_, out := windowParts()
 		if out == nil {
@@ -574,6 +635,29 @@ func pluginPageRoutes(mux *http.ServeMux, web bool) {
 		}
 		writeJSON(rw, v)
 	})
+	// whether a page's local service keeps the desktop window out of its
+	// frame (pageframed.go): asked once the page said hello
+	mux.HandleFunc("POST /api/plugin-pages/framed", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Spec string `json:"spec"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, 64<<10)).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		out := map[string]string{}
+		if window := windowOrigin(r); window != nil && !web {
+			for _, p := range pluginPages() {
+				if p.Spec == in.Spec {
+					if v := framedRefusal(r.Context(), &p, window); v != "" {
+						out["refused"] = v
+					}
+					break
+				}
+			}
+		}
+		writeJSON(rw, out)
+	})
 	// a page's or a panel's own options, as plugins.json keeps them: no
 	// other plugin's
 	mux.HandleFunc("POST /api/plugin-pages/options", func(rw http.ResponseWriter, r *http.Request) {
@@ -581,8 +665,8 @@ func pluginPageRoutes(mux *http.ServeMux, web bool) {
 			Spec    string          `json:"spec"`
 			Options json.RawMessage `json:"options"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, 64<<10)).Decode(&in); err != nil {
-			fail(rw, err)
+		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, optionsBody)).Decode(&in); err != nil {
+			fail(rw, optionsRead(err))
 			return
 		}
 		if _, _, ok := windowOf(in.Spec); !ok {
@@ -620,6 +704,22 @@ func pluginPageRoutes(mux *http.ServeMux, web bool) {
 	})
 }
 
+// optionsBody is how much a request that sets a plugin's options may
+// carry: plugin.MaxOptions, and room for the rest of the request.
+const optionsBody = plugin.MaxOptions + 64<<10
+
+// optionsRead is a request's read error, the request one that sets a
+// plugin's options: one cut off at optionsBody is options over the limit,
+// said as such (413, options_too_large), never Go's "http: request body
+// too large" (#5688).
+func optionsRead(err error) error {
+	var cut *http.MaxBytesError
+	if errors.As(err, &cut) {
+		return &plugin.OptionsTooLargeError{}
+	}
+	return err
+}
+
 var pageSets = struct {
 	sync.Mutex
 	at map[string]time.Time
@@ -641,14 +741,27 @@ func pageSetAllowed(spec string, now time.Time) bool {
 func pageRead(read string, params map[string]any) (any, error) {
 	switch read {
 	case "providers:list":
-		// a name and an id each: no key, no account, no address
+		// a name, an id and the logo the Providers page draws each: no key,
+		// no account, no address. The logo is a data: picture (pageIconOf),
+		// a page's only kind, and none for a provider with no logo of its
+		// own (chen on Discord: page-chat's model menu drew a letter for
+		// every built-in logo, which its service can't read out of magpie)
 		type prov struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
+			ID   string    `json:"id"`
+			Name string    `json:"name"`
+			Icon *pageIcon `json:"icon,omitempty"`
 		}
 		out := []prov{}
+		icons := map[string]*pageIcon{}
 		for _, p := range provider.All() {
-			out = append(out, prov{ID: p.ID, Name: p.Name})
+			ic, seen := icons[p.Icon]
+			if !seen {
+				if got, ok := pageIconOf(p.Icon); ok {
+					ic = &got
+				}
+				icons[p.Icon] = ic
+			}
+			out = append(out, prov{ID: p.ID, Name: p.Name, Icon: ic})
 		}
 		return out, nil
 	case "usage:day":
@@ -717,4 +830,20 @@ func pageRead(read string, params map[string]any) (any, error) {
 func isHTML(rel string) bool {
 	ext := strings.ToLower(filepath.Ext(rel))
 	return ext == ".html" || ext == ".htm"
+}
+
+// navGroups are the sidebar's groups a heading folds (index.html's
+// data-gl, and Plugins)
+var navGroups = []string{"work", "models", "insights", "extend", "plugins"}
+
+// navFolded is what boot.js says is folded: the groups settings.json
+// keeps, in the sidebar's order, a name it doesn't know left out
+func navFolded(s settings.Settings) []string {
+	var out []string
+	for _, g := range navGroups {
+		if g == "plugins" && s.PluginPagesFolded || g != "plugins" && slices.Contains(s.NavFolded, g) {
+			out = append(out, g)
+		}
+	}
+	return out
 }

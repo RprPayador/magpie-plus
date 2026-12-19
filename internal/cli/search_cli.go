@@ -11,6 +11,7 @@ import (
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/termsafe"
 )
 
 // The web search APIs, from the terminal: magpie search (#419).
@@ -23,6 +24,8 @@ const searchUsage = `usage:
                                              or with pick=order the first until it is refused)
   magpie search add searxng url=<address> [<key>]
   magpie search add you [<key>]              You.com: free with no key (100 searches a day)
+  magpie search add contextdev [<key>]       Context.dev: with no key, rate limited and never
+                                             billed; a free key has 1,000 credits a month
   magpie search off <api>                    keep one, key and all, but never ask it
   magpie search on <api>                     ask it again
   magpie search move <api> <n>               put one at place n in the order they are asked
@@ -35,7 +38,8 @@ const searchUsage = `usage:
                                              Codex's web_search): 1 to 20, 6 by default;
                                              "magpie search count default" puts 6 back
 
-  apis: tavily, brave, exa, firecrawl, you, deepseek, volcengine, wsa, tinyfish, jina, searxng
+  apis: tavily, brave, exa, firecrawl, you, deepseek, ollama, volcengine, wsa, tinyfish, jina,
+        contextdev, searxng
         and the ones a plugin gives (its search hook), as <plugin>:<id> in magpie's Settings
         › Models › Web search; a plugin that is off gives none. The plugin's name or the
         id alone will do when it names one of them (magpie search add agy-cli)
@@ -76,7 +80,7 @@ func searchCmd(args []string) error {
 	if len(args) == 0 {
 		as := provider.StoredSearchAPIs()
 		if len(as) == 0 {
-			fmt.Println(muted.Render("  no search API · magpie search add <tavily|brave|exa|firecrawl|you|deepseek|volcengine|wsa|tinyfish|jina|searxng> <key>"))
+			fmt.Println(muted.Render("  no search API · magpie search add <tavily|brave|exa|firecrawl|you|deepseek|ollama|volcengine|wsa|tinyfish|jina|contextdev|searxng> <key>"))
 			// the plugins' too, which no list of magpie's own names (#7632)
 			if ids := pluginSearchIDs(); len(ids) > 0 {
 				fmt.Println(muted.Render("  from a plugin · magpie search add <" + strings.Join(ids, "|") + ">"))
@@ -142,6 +146,8 @@ func searchCmd(args []string) error {
 				if a.Pick = p; p == "" {
 					a.Pick = "turns"
 				}
+			} else if isFlag(v) {
+				return fmt.Errorf("%s is a flag, not a key: nothing was changed", v)
 			} else if a.Key == "" {
 				a.Key = v
 			} else {
@@ -329,13 +335,13 @@ func quotaLine(q gateway.SearchKeyQuota) string {
 	var line string
 	switch {
 	case !q.Known:
-		line = amber.Render("unknown") + muted.Render(" · "+q.Err)
+		line = amber.Render("unknown") + muted.Render(" · "+termsafe.Text(q.Err))
 	case q.Unlimited:
 		line = fmt.Sprintf("%s used · no limit", thousands(q.Used))
 	default:
 		line = fmt.Sprintf("%s / %s used", thousands(q.Used), thousands(q.Limit))
 		if q.Of == "plan" && q.Plan != "" {
-			line += muted.Render(" (" + q.Plan + " plan)")
+			line += muted.Render(" (" + termsafe.Text(q.Plan) + " plan)")
 		} else if q.Of == "plan" {
 			line += muted.Render(" (plan)")
 		}

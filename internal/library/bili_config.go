@@ -201,13 +201,32 @@ func putBili(text string, kept *backups) (bool, error) {
 	return wrote, nil
 }
 
+// RekeyBili puts the key magpie's recipe is sent with into bili's store
+// again, when billion-context.json has magpie's recipe: after a key was
+// asked of this computer's callers, or no longer was, which changes it
+// (biliKey).
+func RekeyBili() error {
+	biliCfgMu.Lock()
+	defer biliCfgMu.Unlock()
+	text, there, err := biliText(BiliConfigFile())
+	if err != nil || !there {
+		return err
+	}
+	if r, ok := biliParse(text); !ok || !biliOurs(r) {
+		return nil
+	}
+	return biliKey()
+}
+
 // biliKey puts the key magpie's recipe is sent with into bili's private
 // store, the way bili writes it: under the store's lock file, a 0600 file
 // renamed in, every other entry as it was. Magpie's gateway takes any key
-// from this computer, so the key only says who is asking.
+// from this computer, so the key says who is asking, unless a key is asked
+// of this computer's callers too (gateway.KeyHere): then it is the local
+// key, which says it as well (gateway.OwnKeyFor).
 func biliKey() error {
 	p := biliCredFile()
-	want := gateway.TokenFor(biliRecipeAgent)
+	want := gateway.OwnKeyFor(biliRecipeAgent)
 	have, err := readBiliCreds(p)
 	if err != nil {
 		return err
@@ -354,6 +373,19 @@ type BiliSettings struct {
 	Reloaded int `json:"reloaded,omitempty"`
 	Running  int `json:"running,omitempty"`
 }
+
+// biliGatewayBudget is the external-summary budget magpie writes when the
+// first summary target is a model its gateway serves and the file has no
+// budget. bili's own (src/external-summary-settings.ts) gives each target
+// 25s and the batch 50s, and its summary call doesn't stream, so nothing
+// arrives until the whole summary is written: a free reasoning model
+// (OpenCode Zen's Hy4 flash Free, 百威 on Discord) timed out at 25s on
+// every compress, and with one target there was nothing to fall through
+// to. The gateway itself may hold a busy or rate-limited model's request
+// for a provider's patience (60s, provider.PatienceDefault) before it
+// answers, so a target gets two minutes and the batch, whose ranges
+// share it, four. bili sizes its tool bridges' wait to totalTimeoutMs.
+var biliGatewayBudget = map[string]any{"totalTimeoutMs": 240_000, "targetTimeoutMs": 120_000}
 
 // BiliGrowthDefault is bili's nudge step when none is set.
 const BiliGrowthDefault = 50000
@@ -539,6 +571,13 @@ func setBiliSettings(p string, c BiliChange) (string, error) {
 			targets = targets[:16]
 		}
 		set = append(set, edit.KV{Path: "compress.externalSummary.targets", Value: targets})
+	}
+	if (key || biliOurs(r)) && len(targets) > 0 && strings.HasPrefix(targets[0], biliRecipe+"/") &&
+		!r.Get("compress.externalSummary.budget").Exists() {
+		// a summary sent to the gateway gets the time a gateway model
+		// takes, not bili's 25s: see biliGatewayBudget. A budget in the
+		// file, any of its keys, is the user's and stays as written
+		set = append(set, edit.KV{Path: "compress.externalSummary.budget", Value: biliGatewayBudget})
 	}
 	if c.Summary != nil {
 		if *c.Summary && len(targets) == 0 {

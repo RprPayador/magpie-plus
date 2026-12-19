@@ -138,7 +138,7 @@ func TestAgyDedupeAcrossCliAndOrcaSlot(t *testing.T) {
 
 	const convID = "f8dd5efd-4ce8-499e-8359-ac13b3b2dd03"
 	cliDir := filepath.Join(home, ".gemini", "antigravity-cli")
-	slotDir := filepath.Join(orcaUserDataForTest(home, appData), "agy-sessions", "aabbccdd11223344")
+	slotDir := orcaAgySlot(orcaUserDataForTest(home, appData), "duplicate-session")
 	copyTree(t, "testdata/agy-t3", cliDir)
 	copyTree(t, "testdata/agy-t3", slotDir)
 

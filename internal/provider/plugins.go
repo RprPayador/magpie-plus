@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -63,25 +64,32 @@ const FallbackHeader = "X-Magpie-Fallback"
 // (plugins#827). Like every X-Magpie- header it goes no further.
 const WaitHeader = "X-Magpie-Wait"
 
-// SessionToPluginHeader and SubagentToPluginHeader tell a plugin's fetch
-// the session the agent named (sessionOf: Claude Code's
-// x-claude-code-session-id and the rest; for an OpenCode 1 subagent that
-// names no separate root session, its x-opencode-parent-session-id unless
-// the caller set X-Magpie-Session) and the subagent the request is of:
-// Claude Code's x-claude-code-agent-id, Codex's spawn thread id
-// (collab_spawn / thread_spawn / agent_job), or OpenCode's
-// x-opencode-session-id when x-opencode-parent-session-id is set. The
-// agent's own headers never
-// reach a plugin, so a plugin that keeps state per conversation (Devin's
-// cache keepalive) had only the request's text to go by, and Claude Code
-// Auto's permission check, whose history grows in its one merged user
-// message, looked like a new conversation each time
+// SessionToPluginHeader, SubagentToPluginHeader, and
+// ParentSubagentToPluginHeader tell a plugin's fetch the session the
+// agent named (sessionOf: Claude Code's x-claude-code-session-id and the
+// rest; for an OpenCode 1 subagent that names no separate root session,
+// its x-opencode-parent-session-id unless the caller set
+// X-Magpie-Session), the subagent the request is of (Claude Code's
+// x-claude-code-agent-id, Codex's spawn thread id for collab_spawn /
+// thread_spawn / agent_job, or OpenCode's x-opencode-session-id when
+// x-opencode-parent-session-id is set), and, for a nested subagent, the
+// subagent that spawned it (Claude Code's x-claude-code-parent-agent-id,
+// Codex's parent_thread_id / x-codex-parent-thread-id when distinct from
+// the root session, or OpenCode's x-opencode-parent-session-id when
+// distinct from the native session). The agent's own headers never reach a
+// plugin, so a plugin that keeps state per conversation (Devin's cache
+// keepalive) had only the request's text to go by, and Claude Code Auto's
+// permission check, whose history grows in its one merged user message,
+// looked like a new conversation each time
 // (magpie-community/plugins#620). Each is left off when the agent named
-// none. The plugin host takes them off whatever the plugin sends on, as it
-// does the ones above.
+// none, and ParentSubagentToPluginHeader is left off for the lead, direct
+// children of the lead, non-spawn helper calls, and whenever
+// SubagentToPluginHeader is left off. The plugin host takes them off
+// whatever the plugin sends on, as it does the ones above.
 const (
-	SessionToPluginHeader  = "X-Magpie-Session"
-	SubagentToPluginHeader = "X-Magpie-Subagent"
+	SessionToPluginHeader        = "X-Magpie-Session"
+	SubagentToPluginHeader       = "X-Magpie-Subagent"
+	ParentSubagentToPluginHeader = "X-Magpie-Parent-Subagent"
 )
 
 // CallerAgentHeader, CallerNameHeader and CallerViaHeader tell a plugin's
@@ -283,6 +291,24 @@ func creditRateOf(pp plugin.Provider, model, key string) (float64, bool) {
 	return rate, found
 }
 
+// PluginPassesThrough is whether p is a plugin's provider whose config
+// hook says its upstream wants the agent's request as the agent sent it
+// (plugin.Provider.Passthrough).
+func (p Provider) PluginPassesThrough() bool {
+	return p.IsPlugin() && p.Account.plugin.Passthrough
+}
+
+// AnyPluginPassesThrough is whether a plugin's provider says so, for the
+// gateway to keep a request's bytes as they came only then.
+func AnyPluginPassesThrough() bool {
+	for _, pp := range heldPlugins() {
+		if pp.Passthrough {
+			return true
+		}
+	}
+	return false
+}
+
 // PluginProvider is the id OpenCode knows the plugin's provider p is by
 // (grok, kiro), whatever magpie names it; "" for one no plugin gives.
 func (p Provider) PluginProvider() string {
@@ -292,16 +318,29 @@ func (p Provider) PluginProvider() string {
 	return p.Account.plugin.ID
 }
 
+// DropsOutputCap says whether p's requests go without the reply limit
+// the client named: a ChatGPT sign-in's backend refuses max_output_tokens
+// (codexBody, siwcBody), so a reply asked for one token runs whole.
+func (p Provider) DropsOutputCap() bool { return p.Account != nil && p.Account.uncapped }
+
 // OpenAIBase is where p takes the OpenAI-shaped requests that are no chat
-// (embeddings, rerank, speech, transcriptions): its Chat base, and a
-// plugin's fetch under plugin://<id>/v1 whatever API its chat models are
-// spoken on, for the plugin to answer or put in its vendor's shape
-// (XYenon's Google AI Studio plugin: Gemini's embedContent, its TTS).
+// (embeddings, rerank, speech, transcriptions): its Chat base, or its
+// Responses base for a key provider with no Chat URL and no protocol
+// restriction (#10274), and a plugin's fetch under plugin://<id>/v1 whatever
+// API its chat models are spoken on, for the plugin to answer or put in its
+// vendor's shape (XYenon's Google AI Studio plugin: Gemini's embedContent,
+// its TTS).
 func (p Provider) OpenAIBase() string {
 	if p.IsPlugin() {
 		return pluginBase + p.Account.plugin.ID + "/v1"
 	}
-	return p.Base(Chat)
+	if b := p.Base(Chat); b != "" {
+		return b
+	}
+	if p.Account == nil && p.KeyProtocol == "" {
+		return p.Base(Responses)
+	}
+	return ""
 }
 
 // PluginOpenAICompatible is whether p is a plugin's provider that speaks
@@ -429,6 +468,16 @@ func pluginModel(pp plugin.Provider, id string) (plugin.Model, bool) {
 			return m, true
 		}
 	}
+	// an id the plugin listed a model by before (plugin_former.go): that
+	// model, asked under the id, which its plugin still takes
+	if now, ok := pluginNowID(pp, id); ok {
+		for _, m := range pp.Models {
+			if m.ID == now {
+				m.ID, m.APIID = id, id
+				return m, true
+			}
+		}
+	}
 	if len(settings.SharedModelIDs()) == 0 {
 		return plugin.Model{}, false
 	}
@@ -492,7 +541,10 @@ func pluginTierOn(provider string, m plugin.Model, tier string) bool {
 func pluginCatalog(pp plugin.Provider) []catalog.Model {
 	out := make([]catalog.Model, 0, len(pp.Models))
 	for _, m := range pp.Models {
-		if !pluginTalks(m) {
+		// a decision model gives answers, not text (magpie-bohr's dp-kev
+		// says output {text: false}, #10344): kept where its provider
+		// serves a decision API, as a decision model, never one to talk with
+		if !pluginTalks(m) && !(pp.Decide && m.Decides) {
 			continue
 		}
 		c := catalog.Model{
@@ -526,6 +578,9 @@ func pluginCatalog(pp plugin.Provider) []catalog.Model {
 				c.Context = n
 			}
 		}
+		if most := catalog.Window(m.MaxContext); c.Context > 0 && most > c.Context {
+			c.MaxContext = most
+		}
 		if c.Name == "" {
 			c.Name = m.ID
 		}
@@ -551,8 +606,14 @@ func pluginCatalog(pp plugin.Provider) []catalog.Model {
 		// (Raccoon's sn-kimi-k3 for kimi-k3) counted as known
 		// (levelsUnknown) with nothing borrowed, so Codex had no effort to
 		// pick (laomao04_65777 on Discord); a custom provider's same id
-		// borrows them (effortsOf)
-		if len(c.Efforts) == 0 && (m.Reasoning || PluginServes(pp.ID) || pp.ID == "cline") {
+		// borrows them (effortsOf).
+		// And one it says nothing of thinking about that thinks as most
+		// of the providers serving it say (catalog.Thinks): its entry
+		// tells every agent it thinks (sharedEntry, #402), and with no
+		// levels an agent offered its own whole ladder. CodeArts'
+		// kimi-k3.1-pro, which Moonshot gives low, high and max, showed
+		// the agent's own low to max (MisesStudio on X)
+		if len(c.Efforts) == 0 && (m.Reasoning || catalog.Thinks(m.ID) || PluginServes(pp.ID) || pp.ID == "cline") {
 			c.Efforts, c.EffortsBorrowed = borrowedEfforts(m.ID), true
 		}
 		// OpenCode's price of a model it has none for is 0, as the
@@ -588,6 +649,48 @@ func pluginTalks(m plugin.Model) bool {
 		return true
 	}
 	return slices.ContainsFunc(m.Outputs, func(k string) bool { return k == "text" || k == "image" || k == "video" })
+}
+
+// PluginServing is the audio or retrieval API model is made for on p's
+// plugin, as the plugin says what it gives, and found is whether the
+// plugin lists it at all (by its id, or by the apiId a local id stands
+// for). A model that gives audio alone is a speech model whatever its
+// id says (ElevenLabs' eleven_multilingual_v2, #8663); one that gives
+// audio beside something else, or says it gives no audio, is never one
+// because its id has "tts" in it, so a chat model that also speaks stays
+// a chat model. A model said nothing of is judged by its id
+// (catalog.ServesOf), as before.
+func PluginServing(p Provider, model string) (kind string, found bool) {
+	if !p.IsPlugin() {
+		return "", false
+	}
+	pp := *p.Account.plugin
+	if cur, ok := PluginOf(p.ID); ok {
+		pp = cur
+	}
+	m, ok := pluginModel(pp, model)
+	if !ok {
+		own := p.OwnModelID(model)
+		for _, listed := range pp.Models {
+			if listed.APIID != "" && listed.APIID == own {
+				m, ok = listed, true
+				break
+			}
+		}
+	}
+	if !ok {
+		return "", false
+	}
+	kind = catalog.ServesOf(m.ID)
+	if m.OutputsSaid {
+		if len(m.Outputs) == 1 && m.Outputs[0] == "audio" {
+			return catalog.ServesSpeech, true
+		}
+		if kind == catalog.ServesSpeech || slices.Contains(m.Outputs, "audio") {
+			return "", true
+		}
+	}
+	return kind, true
 }
 
 // pluginPrice is m's price as its plugin gives it (m.Cost), if it gives
@@ -681,7 +784,12 @@ func (a *Account) pluginLists(model string) bool {
 	}
 	for _, ac := range pp.Accounts {
 		if ac.Key == a.pluginKey && toldList(ac) != nil {
-			return slices.Contains(ac.Models, model)
+			if slices.Contains(ac.Models, model) {
+				return true
+			}
+			// an id the plugin listed a model by before (plugin_former.go)
+			now, ok := pluginNowID(pp, model)
+			return ok && slices.Contains(ac.Models, now)
 		}
 	}
 	return true
@@ -731,7 +839,10 @@ func pluginProviderServing(pp plugin.Provider, l pluginLogin, keys []string) Pro
 		return serves(pp)
 	}
 	a.fetch = func(ctx context.Context) ([]catalog.Model, error) {
-		ps, err := plugin.Providers(ctx)
+		// this provider is asked, though it acts only when asked
+		// (AskedOnly): a fetch of its list is the user's, or a
+		// request's routed to it (newDue leaves it alone)
+		ps, err := plugin.ProvidersAsking(ctx, pp.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -750,7 +861,7 @@ func pluginProviderServing(pp plugin.Provider, l pluginLogin, keys []string) Pro
 	}
 	a.sign = func(ctx context.Context, req *http.Request, body []byte) error { return nil }
 	a.transport = func(req *http.Request) (*http.Response, error) { return pluginFetch(pp, acct.Key, req) }
-	p := Provider{ID: id, Name: name, Icon: PluginIcon(pp), Account: a}
+	p := Provider{ID: id, Name: name, Icon: PluginIcon(pp), Website: pp.Website, Account: a}
 	if c, ok := movedCards[pp.ID]; ok && PluginServes(pp.ID) {
 		p.Name, p.Icon, p.Website = c.name, c.icon, c.site // as the built-in was
 		m, _ := MigrationOf(pp.ID)
@@ -872,6 +983,46 @@ func WithEffort(ctx context.Context, effort string) context.Context {
 	return context.WithValue(ctx, effortKey{}, effort)
 }
 
+type streamedArgsKey struct{}
+
+// WithStreamedArgs is ctx saying a plugin's Gemini request (Code Assist's
+// envelope, sent on as Gemini's own request) is from a client that asked
+// for its function call arguments in pieces (#9072). pluginFetch adds
+// streamFunctionCallArguments when the plugin sends it to Vertex AI, the
+// one API of Google's that takes it: Google's Gemini API, Code Assist and
+// Antigravity don't.
+func WithStreamedArgs(ctx context.Context) context.Context {
+	return context.WithValue(ctx, streamedArgsKey{}, true)
+}
+
+// vertexAPIHost is a host Vertex AI serves its API at (vertexHost).
+func vertexAPIHost(h string) bool {
+	if s, _, err := net.SplitHostPort(h); err == nil {
+		h = s
+	}
+	return h == "aiplatform.googleapis.com" || strings.HasSuffix(h, "-aiplatform.googleapis.com") ||
+		strings.HasPrefix(h, "aiplatform.") && strings.HasSuffix(h, ".rep.googleapis.com")
+}
+
+// withStreamedArgs is a Gemini request asking for its function call
+// arguments in pieces, in the functionCallingConfig it has; a request
+// without one (no tools, or tool_choice none) is left as it is. The rest
+// of the body keeps its bytes.
+func withStreamedArgs(body []byte) []byte {
+	fc := gjson.GetBytes(body, "toolConfig.functionCallingConfig")
+	if !fc.IsObject() || fc.Get("streamFunctionCallArguments").Exists() || fc.Index <= 0 || body[fc.Index] != '{' {
+		return body
+	}
+	field := `"streamFunctionCallArguments":true`
+	if len(fc.Map()) > 0 {
+		field += ","
+	}
+	out := make([]byte, 0, len(body)+len(field))
+	out = append(out, body[:fc.Index+1]...)
+	out = append(out, field...)
+	return append(out, body[fc.Index+1:]...)
+}
+
 // pluginFetch sends a request the gateway made for a plugin's provider
 // through the plugin: to the base URL its loader gave (else the model's,
 // the provider's, the AI SDK package's), with what the loader adds.
@@ -879,15 +1030,10 @@ func pluginFetch(pp plugin.Provider, account string, req *http.Request) (*http.R
 	ctx := req.Context()
 	var body []byte
 	if req.Body != nil {
-		// read into the length said: io.ReadAll grows from 512 bytes, so a
-		// 1 MB request was some 3 MB read (#3472)
-		buf := bytes.NewBuffer(make([]byte, 0, max(req.ContentLength, 0)+bytes.MinRead))
-		_, err := buf.ReadFrom(req.Body)
-		req.Body.Close()
-		if err != nil {
+		var err error
+		if body, err = requestBody(req); err != nil {
 			return nil, err
 		}
-		body = buf.Bytes()
 	}
 	rest := strings.TrimPrefix(req.URL.String(), pluginBase+pp.ID)
 	model := bodyModel(body)
@@ -931,6 +1077,9 @@ func pluginFetch(pp plugin.Provider, account string, req *http.Request) (*http.R
 	switch {
 	case codeAssist:
 		url = base + "/models/" + GeminiModelPath(api) + ":streamGenerateContent?alt=sse"
+		if on, _ := ctx.Value(streamedArgsKey{}).(bool); on && vertexAPIHost(HostOf(base)) {
+			body = withStreamedArgs(body)
+		}
 	case strings.HasPrefix(rest, "/v1/"):
 		// chat, responses and Anthropic's messages: the AI SDK's base
 		// ends where magpie's /v1 does
@@ -1049,6 +1198,18 @@ const SignInHeader = "X-Magpie-Sign-In"
 // only; like every X-Magpie- header it never reaches the agent.
 const SentModelHeader = "X-Magpie-Sent-Model"
 
+// ShapeRefusedHeader, "1" on an error, is how a plugin says it turned the
+// request away over something it alone can't send on (agy-tui's link to
+// an image, an audio part, a tool that isn't a function, a message longer
+// than agy types in one), not over a request no vendor would take: a
+// routing group then asks its next member, as for a vendor's own word
+// that it can't read the request's shape (the gateway's shapeRefused),
+// and the plugin doesn't rest (mayne_wong on X: a group ended at agy-tui's
+// 400 while agy-cli, next in it, took the same request). Only a plugin is
+// taken at its word; like every X-Magpie- header it never reaches the
+// agent.
+const ShapeRefusedHeader = "X-Magpie-Shape-Refused"
+
 // ModelUnserved are how a vendor says the model isn't one it serves this
 // key, or this way — words another provider, or key, may not answer with
 // (the gateway's unservedWords, read decoded: catalog.Words): ModelScope's
@@ -1061,8 +1222,16 @@ const SentModelHeader = "X-Magpie-Sent-Model"
 // may not exist or you may not have access to it.", from the API
 // {"type":"not_found_error","message":"model: claude-mythos-5-2"} — that
 // model rests on that account, not the account for all its models
-// (ZacharyZhang on X).
-var ModelUnserved = lazyre.New(`(?i)model.{0,80}(not (supported|accessible|available|found|enabled|allowed)|unsupported|does ?n[o']t exist|may not exist or you may not have access|unknown|invalid)|not_found_error.{0,40}"model: |(no such|unknown|invalid|unsupported) model|model_not_found|has no provider supported|deployment[ _]?not[ _]?found|deployment.{0,60}does ?n[o']t exist|模型.{0,12}(不存在|不支持|无权|未开通)`)
+// (ZacharyZhang on X). And a relay's 400 for a model the channel it
+// landed on doesn't know while its other channels serve it, code
+// invalid_model, words 「上游不认识这个模型」: an underscore isn't "invalid
+// model", and 不认识 wasn't among the Chinese words, so a group ended at
+// that member. And the agy plugin's bridge, refusing a model one signed-in
+// agy account lacks while another lists it, "agy bridge: model X is
+// unavailable to this agy account" (#9129): that account's model, not the
+// account or the request, so the next account is asked and only the model
+// rests there.
+var ModelUnserved = lazyre.New(`(?i)model.{0,80}(not (supported|accessible|available|found|enabled|allowed)|unsupported|does ?n[o']t exist|may not exist or you may not have access|unknown|invalid)|agy bridge: model [a-z0-9._:/-]+ is unavailable to this agy account|not_found_error.{0,40}"model: |(no such|unknown|invalid|unsupported) model|model_not_found|invalid_model|has no provider supported|deployment[ _]?not[ _]?found|deployment.{0,60}does ?n[o']t exist|模型.{0,12}(不存在|不支持|无权|未开通|不认识|无法识别)|(不认识|无法识别).{0,12}模型`)
 
 // signInWords are words of a refusal about the sign-in itself, which a
 // model named beside them doesn't make the model's: "model gpt-x: invalid
@@ -1137,6 +1306,7 @@ func init() {
 	// a plugin provider switched off in magpie isn't asked its models:
 	// Off means no request goes to it (ChangQiu on Discord)
 	plugin.ListingOff = pluginsOff
+	plugin.ListingAskedOnly = askedOnlyIDs
 	// a models hook saying its account's sign-in expired marks it, as a
 	// built-in whose model list the vendor refused marked the account
 	plugin.OnSignIn(signInToldByHost)

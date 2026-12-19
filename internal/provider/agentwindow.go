@@ -24,7 +24,11 @@ func agentKey(agent string) string { return strings.ToLower(strings.TrimSpace(ag
 // agentWindow is the window agent was given for e, and whether it has one.
 // The most specific key wins: the model as the catalog has it, its
 // provider's "*", the bare model id, then "*" for all, which only shortens
-// a window that is known (as a provider's "*" does).
+// a window that is known (as a provider's "*" does). A "*" at or past a
+// known window still says the user picked it for that model: it is told
+// its own window, typed (WindowSet), so Codex and Claude Code run to it
+// rather than to magpie's working window. Claude Desktop's sheet set to 1M
+// left a 1M DeepSeek and a 400K GPT compacting at 272K (Discord, 12-03).
 func agentWindow(own map[string]int, e Entry) (int, bool) {
 	if len(own) == 0 {
 		return 0, false
@@ -40,10 +44,66 @@ func agentWindow(own map[string]int, e Entry) (int, bool) {
 			return n, true
 		}
 	}
-	if n := own["*"]; n > 0 && e.Context > 0 && n < e.Context {
-		return n, true
+	// known as the most the model takes, its list's max_context_window
+	// above the window where it says one (MaxContext), as a provider's
+	// "*" is (Provider.WindowOf): "*" at 1M told GPT-6.2 Astra 272K
+	if n := own["*"]; n > 0 && e.Context > 0 {
+		return min(n, max(e.Context, e.MaxContext)), true
 	}
 	return 0, false
+}
+
+// withFullWindows gives the entries agent is told under Full window the
+// most their lists say they take (Entry.MaxContext), where that is above
+// the window they are listed at and the user set none for them: Codex's
+// max_context_window of 872K above GPT-6.2 Astra's 272K, a Copilot
+// model's long tier. Full window tells an agent a model's whole window,
+// and these were told the window their vendor serves by default, as with
+// Full window off (Mahiro on Discord). A window the user typed for the
+// model (Entry.WindowSet) stays theirs, and the longest context for every
+// model (settings.ContextCap) still holds.
+func withFullWindows(s settings.Settings, agent string, es []Entry) []Entry {
+	if !s.FullWindowChosen(agentKey(agent)) {
+		return es
+	}
+	cloned := false
+	for i := range es {
+		e := es[i]
+		if e.WindowSet || e.Context <= 0 || e.MaxContext <= e.Context {
+			continue
+		}
+		n := s.Capped(e.MaxContext)
+		if n <= e.Context {
+			continue
+		}
+		if !cloned {
+			// the list may be the catalog's own, which other agents read
+			es, cloned = slices.Clone(es), true
+		}
+		es[i].Context = n
+	}
+	return es
+}
+
+// WindowTypedFor is WindowTyped for agent: the window the user typed for
+// the model anywhere, or one set for this agent alone
+// (settings.AgentContexts) that reaches it, as CatalogFor marks it
+// (Entry.WindowSet). Claude Code then runs it to that window, as Codex
+// does (CompactFor), not to magpie's working window.
+func WindowTypedFor(agent, id string) bool {
+	if WindowTyped(id) {
+		return true
+	}
+	if len(heldSettings().AgentContexts[agentKey(agent)]) == 0 {
+		return false
+	}
+	id = catalogID(id)
+	for _, e := range catalogKept(agent).shown {
+		if strings.EqualFold(e.ID, id) {
+			return e.WindowSet
+		}
+	}
+	return false
 }
 
 // withAgentWindows gives the entries the windows agent was set.

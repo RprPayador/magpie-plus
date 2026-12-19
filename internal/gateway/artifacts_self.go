@@ -26,9 +26,11 @@ import (
 // (docs/subsystems/artifacts.md, "Page runtime").
 
 const (
-	// artifactPublishBody is the most a publish may be: a whole version,
-	// in base64, and the JSON around it
-	artifactPublishBody = artifact.MaxVersion*4/3 + 1<<20
+	// artifactPublishBody is the most a publish may be: what one carries
+	// inline, in base64, and the JSON around it. The body is read whole,
+	// so it stays at that while a version may hold more (MaxVersion): a
+	// page saves big files over several publishes, each keeping the rest.
+	artifactPublishBody = artifactInlineMost*4/3 + 1<<20
 	// a page publishes at most artifactPublishMost times a minute
 	artifactPublishMost = 30
 	// metadata names at most this many artifacts a call
@@ -58,6 +60,10 @@ type minuteLimit struct {
 	sync.Mutex
 	most int
 	at   map[string][]time.Time
+	// clock is what a call's time is read from: time.Now when nil. A test
+	// holds it, so calls it makes past a minute on a busy machine are
+	// still one minute's (#9053, #9054).
+	clock func() time.Time
 }
 
 func newMinuteLimit(most int) *minuteLimit {
@@ -66,9 +72,13 @@ func newMinuteLimit(most int) *minuteLimit {
 
 // allow spends one of key's calls this minute, or says there is none
 // left.
-func (l *minuteLimit) allow(key string, now time.Time) bool {
+func (l *minuteLimit) allow(key string) bool {
 	l.Lock()
 	defer l.Unlock()
+	now := time.Now()
+	if l.clock != nil {
+		now = l.clock()
+	}
 	keep := l.at[key][:0]
 	for _, t := range l.at[key] {
 		if now.Sub(t) < time.Minute {
@@ -108,7 +118,7 @@ func (s *Server) artifactPublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(body) > artifactPublishBody {
-		artifactAPIError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("a version is at most %d MiB", artifact.MaxVersion>>20))
+		artifactAPIError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("a publish carries at most %d MiB: save big files over several publishes; a version holds up to %d GiB", artifactInlineMost>>20, artifact.MaxVersion>>30))
 		return
 	}
 	var c artifactPublishCall
@@ -154,7 +164,7 @@ func (s *Server) artifactPublish(w http.ResponseWriter, r *http.Request) {
 	if p.Base <= 0 && p.IfMatch == nil {
 		p.Base = latest.N
 	}
-	if !artifactPublishes.allow(a.ID, time.Now()) {
+	if !artifactPublishes.allow(a.ID) {
 		artifactAPIError(w, http.StatusTooManyRequests, "rate_limited", fmt.Sprintf("a page publishes at most %d times a minute: save several changes at once", artifactPublishMost))
 		return
 	}

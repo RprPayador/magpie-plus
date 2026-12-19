@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"strings"
+	"sync/atomic"
 	"unicode"
 
 	"github.com/tidwall/gjson"
@@ -14,7 +15,7 @@ import (
 // notice). conversationLang tells the language from what the user wrote,
 // by its script: kana is Japanese, Hangul Korean, Han Chinese (Traditional
 // when its common characters are), and Latin German when its common words
-// are, else English. Those are the GUI's languages, and Korean.
+// are, else English. Those are the GUI's languages.
 
 // Languages a gateway text is written in.
 const (
@@ -38,6 +39,35 @@ func conversationLang(from provider.Protocol, body []byte) string {
 	return langOf(langWords(from, body))
 }
 
+// convLang is body's conversation language, read the first time it is
+// asked for. The loop guard wants it only for the notice of a loop it
+// found, which most replies never have, and reading it walks the whole
+// request for the user's turns: on every streamed try it was a parse of
+// the conversation and ~55 KB a request (Claude Code's, a 12-230 KB
+// conversation), for a language almost never used.
+type convLang struct {
+	from provider.Protocol
+	body []byte
+	lang string
+	read bool
+}
+
+// convLangReads counts the requests whose language was read, for a test
+// to tell it is read only for a loop.
+var convLangReads atomic.Int64
+
+// get is the language; a nil convLang's is the default's ("").
+func (c *convLang) get() string {
+	if c == nil {
+		return ""
+	}
+	if !c.read {
+		convLangReads.Add(1)
+		c.lang, c.body, c.read = conversationLang(c.from, c.body), nil, true
+	}
+	return c.lang
+}
+
 // langWords is up to langSample runes of the user's words in body, the
 // newest first.
 func langWords(from provider.Protocol, body []byte) string {
@@ -56,10 +86,19 @@ func langWords(from provider.Protocol, body []byte) string {
 		if s == "" || n >= langSample {
 			return
 		}
-		if r := []rune(s); n+len(r) > langSample {
-			s = string(r[:langSample-n])
+		// its first runes, counted where they lie: s as []rune was four
+		// times a pasted text's size to keep 4000 of them, on each
+		// streamed try (a 26 MB text took ~100 MB, precis1onz on X)
+		k, cut := 0, len(s)
+		for i := range s {
+			if k == langSample-n {
+				cut = i
+				break
+			}
+			k++
 		}
-		n += len([]rune(s))
+		n += k
+		s = s[:cut]
 		b.WriteString(s)
 		b.WriteByte('\n')
 	}

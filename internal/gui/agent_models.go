@@ -36,6 +36,11 @@ type modelCountJSON struct {
 	// when it takes fewer than magpie may list (agentMenus): the row says
 	// when the rest are left out
 	Menu int `json:"menu,omitempty"`
+	// Unleveled are the models the app's menu lists with no effort to
+	// pick though they have efforts (agentUnleveled), by the names it
+	// shows; Entries is how many entries the menu takes, one an effort
+	Unleveled []string `json:"unleveled,omitempty"`
+	Entries   int      `json:"entries,omitempty"`
 }
 
 // agentMenus is how many models an agent's app's menu takes. The Codex
@@ -50,6 +55,8 @@ type modelCountJSON struct {
 var agentMenus = map[string]func() int{
 	"codex":       func() int { return 100 },
 	"antigravity": gateway.AntigravityMenuModels,
+	// Infinitary's connection file refuses a connection of more (infinitary.go)
+	"infinitary": func() int { return agent.InfinitaryMaxModels },
 }
 
 // agentMenu is how many models agent id's app's menu takes, 0 for every
@@ -59,6 +66,31 @@ func agentMenu(id string) int {
 		return f()
 	}
 	return 0
+}
+
+// agentUnleveled is, for an agent whose app's menu lists each effort of
+// a model as an entry of its own, the models it lists with no effort to
+// pick for want of room, and how many entries it takes. Antigravity's
+// takes 32 (gateway.AntigravityMenuMax): its picker gave efforts to the
+// first models and none to the later ones with the same efforts on,
+// which read as a bug (Neo on Discord).
+var agentUnleveled = map[string]struct {
+	names   func() []string
+	entries int
+}{
+	"antigravity": {gateway.AntigravityUnleveled, gateway.AntigravityMenuMax},
+}
+
+// withMenu sets c's Menu, and its Unleveled while every model fits the
+// menu (past it, the row says first that the menu leaves models out).
+func withMenu(c *modelCountJSON, id string) *modelCountJSON {
+	c.Menu = agentMenu(id)
+	if u, ok := agentUnleveled[id]; ok && (c.Menu == 0 || c.Shown <= c.Menu) {
+		if c.Unleveled = u.names(); len(c.Unleveled) > 0 {
+			c.Entries = u.entries
+		}
+	}
+	return c
 }
 
 // countNames is how many models' names modelCount gives.
@@ -114,6 +146,23 @@ type agentModelJSON struct {
 	// (KindRemote), so by maker its models stand under its name, as the
 	// routing groups do, not among the makers' (maohy915 on X)
 	Server bool `json:"server,omitempty"`
+	// Route: one of a Remote magpie's routing groups, as its list said
+	// (provider.Entry.RemoteGroup): still its provider's model here, which
+	// its visibility and order go by, but drawn with the routing groups,
+	// under the provider's name, not among its models (maohy915 on X)
+	Route bool `json:"route,omitempty"`
+	// Local: a server on one of the user's computers runs it
+	// (provider.Entry.LocalServer): its provider is one here (Ollama, LM
+	// Studio, ...: KindLocal), or, with RunBy, one there runs a Remote
+	// magpie's model, which the list draws as a group of their own, after
+	// the user's own, named RunBy · the Remote's name (maohy915 on X:
+	// 远程magpie中Ollama的还没有单独列出)
+	Local bool `json:"local,omitempty"`
+	// RunBy and RunIcon: the server there that runs a Remote magpie's
+	// model, as its list said: its name (magpie_by) and logo
+	// (magpie_local)
+	RunBy   string `json:"runBy,omitempty"`
+	RunIcon string `json:"runIcon,omitempty"`
 }
 
 // takesCatalog reports whether an agent picks among magpie's catalog: some
@@ -145,15 +194,19 @@ func fieldsOf(a *agent.Agent, vals map[string]string, own bool) []fieldJSON {
 	// read once an agent, for a field that offers routing groups
 	unserved := sync.OnceValue(func() []provider.UnservedGroup { return provider.UnservedGroups(a.ListsFor()) })
 	for i, f := range a.Fields {
-		if f.Own != own {
+		if f.Own != own || f.CLI {
 			continue
 		}
 		opts := a.Picks(f, vals)
 		if opts == nil {
 			opts = []agent.Option{}
 		}
+		gone := ""
+		if f.Gone != nil {
+			gone = f.Gone()
+		}
 		out = append(out, fieldJSON{Key: f.Key, Label: f.Label, Value: vals[f.Key], Options: opts,
-			Unserved: unservedIn(opts, i == 0 && !own, unserved), Setting: settingOf(f.Setting)})
+			Unserved: unservedIn(opts, i == 0 && !own, unserved), Setting: settingOf(f.Setting), Gone: gone})
 	}
 	return out
 }
@@ -212,16 +265,13 @@ func unservedIn(opts []agent.Option, first bool, unserved func() []provider.Unse
 func agentModelCount(a *agent.Agent, fields []fieldJSON) *modelCountJSON {
 	id := a.ListsFor()
 	if takesCatalog(fields) || a.ListsModels {
-		c := modelCount(id)
-		c.Menu = agentMenu(a.ID)
-		return c
+		return withMenu(modelCount(id), a.ID)
 	}
 	if _, only := provider.PickedModels(id); !only && len(provider.HiddenModels(id)) == 0 && len(provider.AgentsOff()) == 0 {
 		return nil
 	}
 	if c := modelCount(id); c.Shown < c.Listed {
-		c.Menu = agentMenu(a.ID)
-		return c
+		return withMenu(c, a.ID)
 	}
 	return nil
 }
@@ -272,6 +322,7 @@ func countModels(id string) modelCountJSON {
 	listed, _ := provider.ListedFor(id)
 	off := provider.ModelOff(id)
 	c := &modelCountJSON{Listed: len(listed)}
+	set := settings.Shared() // Model IDs as names, read once for the list
 	at := map[string]int{}
 	for _, e := range listed {
 		if off(e.ID) {
@@ -279,7 +330,7 @@ func countModels(id string) modelCountJSON {
 		}
 		c.Shown++
 		if len(c.Names) < countNames {
-			c.Names = append(c.Names, cmp.Or(e.Name, e.Model, e.ID))
+			c.Names = append(c.Names, cmp.Or(e.Shown(set), e.Model, e.ID))
 		}
 		g := modelGroupJSON{Name: e.Provider.Name, Icon: e.Provider.Icon}
 		if e.Group != "" {
@@ -319,6 +370,7 @@ func agentModelList(a *agent.Agent) []agentModelJSON {
 	listed, kept := provider.ListedFor(id)
 	off, every := provider.ModelOff(id), provider.AgentsOff()
 	vals := a.Values()
+	set := settings.Shared() // Model IDs as names, read once for the list
 	out := []agentModelJSON{}
 	// the ones its visibility keeps after the rest, off, so a provider
 	// added after the agent was narrowed is still in its list to tick
@@ -326,7 +378,7 @@ func agentModelList(a *agent.Agent) []agentModelJSON {
 	same := settings.Shared().ModelSameAs
 	for i, e := range append(listed, kept...) {
 		key, name, maker := agent.PickerIdentity(e, same)
-		m := agentModelJSON{ID: e.ID, Name: e.Name, Group: e.Provider.Name, Icon: e.RouteIcon(), Context: e.Context, ModelKey: key, ModelName: name,
+		m := agentModelJSON{ID: e.ID, Name: e.Shown(set), Group: e.Provider.Name, Icon: e.RouteIcon(), Context: e.Context, ModelKey: key, ModelName: name,
 			Hidden: off(e.ID), InUse: usedBy(a, vals, e), Own: id == "codex" && provider.CodexOwn(e), Off: every[e.ID]}
 		if i >= n {
 			m.Hidden, m.Kept = true, true
@@ -348,22 +400,30 @@ func agentModelList(a *agent.Agent) []agentModelJSON {
 			}
 			m.Server = p.Kind == provider.KindLocal || p.Kind == provider.KindRemote
 		}
+		if e.RemoteGroup() {
+			// a group has no maker: a name like a model's doesn't make one
+			m.Route, m.Logo, m.Maker, m.Released = true, "", "", ""
+		}
+		if lg := e.LocalServer(); lg != "" {
+			m.Local = true
+			if e.Provider.IsRemoteMagpie() {
+				// named as that magpie names it, else by its logo
+				m.RunBy, m.RunIcon = cmp.Or(e.By, lg), lg
+			}
+		}
 		out = append(out, m)
 	}
 	return out
 }
 
-// leftOutJSON is a provider none of whose models an agent's list has,
-// as they serve only through routing groups: set "Only through routing
-// groups" (Provider.Unlisted), or kept out by groups listing alone
-// (Group.Unlists). The list names it rather than leave it out without a
-// word (Sec_211 on X: a provider and its copy on the Providers page, with
-// 16 models each, were nowhere in Codex's list).
+// leftOutJSON names a provider missing from an agent's list and says why.
 type leftOutJSON struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	Icon string `json:"icon,omitempty"`
-	// Models are its models' names
+	// Reason is "off" or "usage" for a provider serving no models. Only
+	// the providers left out for routing groups have a list to count.
+	Reason string   `json:"reason,omitempty"`
 	Models []string `json:"models"`
 	// Unlisted: its own "Only through routing groups"; else By are the
 	// groups listing alone that keep its models out
@@ -376,13 +436,12 @@ type leftOutJSON struct {
 	Via []string `json:"via"`
 }
 
-// agentLeftOut is every provider with models served only through routing
-// groups, none of them in agent's list (models), in the providers' order.
+// agentLeftOut is every provider missing from an agent's list: first those
+// serving only through routing groups (in providers' order), then those
+// switched off or set to Usage only without fetching their catalogs (#10181).
 func agentLeftOut(models []agentModelJSON) []leftOutJSON {
-	es := provider.Unlisted()
-	if len(es) == 0 {
-		return []leftOutJSON{}
-	}
+	out := []leftOutJSON{}
+	at := map[string]int{}
 	// the providers some model of which the list has: a provider's id
 	// has no slash, so a model's "provider/model" starts with it
 	shown := map[string]bool{}
@@ -391,58 +450,77 @@ func agentLeftOut(models []agentModelJSON) []leftOutJSON {
 			shown[pid] = true
 		}
 	}
-	// the groups agents are listed, by the "group/<id>" MemberGroups names
-	// them as: a group magpie found is listed as auto/<model> (Ref), so
-	// by its entry's Group; a hidden or turned off one isn't here
-	groups, _ := provider.CatalogGroups()
-	names := make(map[string]provider.Entry, len(groups))
-	for _, g := range groups {
-		names[provider.GroupPrefix+g.Group] = g
+	if es := provider.Unlisted(); len(es) > 0 {
+		// the groups agents are listed, by the "group/<id>" MemberGroups names
+		// them as: a group magpie found is listed as auto/<model> (Ref), so
+		// by its entry's Group; a hidden or turned off one isn't here
+		groups, _ := provider.CatalogGroups()
+		names := make(map[string]provider.Entry, len(groups))
+		for _, g := range groups {
+			names[provider.GroupPrefix+g.Group] = g
+		}
+		in, by := provider.MemberGroups(), provider.GroupKept()
+		named := map[string]bool{}
+		set := settings.Shared() // Model IDs as names, read once for the list
+		for _, e := range es {
+			pid := e.Provider.ID
+			if shown[pid] {
+				continue
+			}
+			i, ok := at[pid]
+			if !ok {
+				i, at[pid] = len(out), len(out)
+				out = append(out, leftOutJSON{ID: pid, Name: e.Provider.Name, Icon: e.Provider.Icon, Models: []string{}, Unlisted: e.Provider.Unlisted, Via: []string{}})
+			}
+			l := &out[i]
+			l.Models = append(l.Models, cmp.Or(e.Shown(set), e.Model))
+			for _, g := range in[e.ID] {
+				if ge, ok := names[g]; ok {
+					if n := cmp.Or(ge.Name, ge.Group); !slices.Contains(l.Via, n) {
+						l.Via = append(l.Via, n)
+						named[n] = ge.Named
+					}
+				}
+			}
+			if !l.Unlisted {
+				for _, n := range by[e.ID] {
+					if !slices.Contains(l.By, n) {
+						l.By = append(l.By, n)
+					}
+				}
+			}
+		}
+		// the user's own groups before those magpie found (one a model the
+		// same on several providers), which the list may name only in part
+		for i := range out {
+			slices.SortStableFunc(out[i].Via, func(a, b string) int {
+				switch {
+				case named[a] == named[b]:
+					return 0
+				case named[a]:
+					return -1
+				}
+				return 1
+			})
+		}
 	}
-	in, by := provider.MemberGroups(), provider.GroupKept()
-	named := map[string]bool{}
-	out := []leftOutJSON{}
-	at := map[string]int{}
-	for _, e := range es {
-		pid := e.Provider.ID
-		if shown[pid] {
+	for _, p := range provider.All() {
+		if shown[p.ID] {
 			continue
 		}
-		i, ok := at[pid]
-		if !ok {
-			i, at[pid] = len(out), len(out)
-			out = append(out, leftOutJSON{ID: pid, Name: e.Provider.Name, Icon: e.Provider.Icon, Models: []string{}, Unlisted: e.Provider.Unlisted, Via: []string{}})
+		if _, dup := at[p.ID]; dup {
+			continue
 		}
-		l := &out[i]
-		l.Models = append(l.Models, cmp.Or(e.Name, e.Model))
-		for _, g := range in[e.ID] {
-			if ge, ok := names[g]; ok {
-				if n := cmp.Or(ge.Name, ge.Group); !slices.Contains(l.Via, n) {
-					l.Via = append(l.Via, n)
-					named[n] = ge.Named
-				}
-			}
+		var reason string
+		switch {
+		case p.Off:
+			reason = "off"
+		case p.ServesNone():
+			reason = "usage"
+		default:
+			continue
 		}
-		if !l.Unlisted {
-			for _, n := range by[e.ID] {
-				if !slices.Contains(l.By, n) {
-					l.By = append(l.By, n)
-				}
-			}
-		}
-	}
-	// the user's own groups before those magpie found (one a model the
-	// same on several providers), which the list may name only in part
-	for i := range out {
-		slices.SortStableFunc(out[i].Via, func(a, b string) int {
-			switch {
-			case named[a] == named[b]:
-				return 0
-			case named[a]:
-				return -1
-			}
-			return 1
-		})
+		out = append(out, leftOutJSON{ID: p.ID, Name: p.Name, Icon: p.Icon, Models: []string{}, Reason: reason})
 	}
 	return out
 }
@@ -483,12 +561,14 @@ func agentModelsAPI(mux *http.ServeMux) {
 		// own: its pickers offer models of the agent's own beside
 		// magpie's, which ownHidden leaves out (#1642); joins: shown only
 		// its picks, it takes in a provider's too (provider.PicksJoin)
-		// left: the providers its list leaves out, as they serve only
-		// through routing groups, which the list names (agentLeftOut)
+		// left: the providers its list leaves out and why (agentLeftOut)
 		models := agentModelList(a)
-		writeJSON(rw, map[string]any{"models": models, "left": agentLeftOut(models), "ordered": len(provider.ModelOrder(a.ListsFor())) > 0, "only": only,
-			"joins": provider.PicksJoin(a.ListsFor()),
-			"own":   a.OwnModels(a.Values()), "ownHidden": provider.OwnModelsHidden(a.ListsFor())})
+		id := a.ListsFor()
+		writeJSON(rw, map[string]any{"models": models, "left": agentLeftOut(models), "ordered": len(provider.ModelOrder(id)) > 0, "only": only,
+			"disabledRules": len(provider.DisabledModels()),
+			"joins":         provider.PicksJoin(id),
+			"own":           a.OwnModels(a.Values()), "ownHidden": provider.OwnModelsLeftOut(id),
+			"tierRows": id == "claude", "tierRowsHidden": provider.PickerTiersHidden(id)})
 	})
 	// hidden is every entry to take out of the agent's lists; the others
 	// are shown, and one the agent is set to is kept in whatever is asked
@@ -516,8 +596,9 @@ func agentModelsAPI(mux *http.ServeMux) {
 			Order  *[]string
 			Only   *bool
 			// OwnHidden, sent as ownHidden
-			OwnHidden *bool
-			Joins     *bool
+			OwnHidden      *bool
+			TierRowsHidden *bool
+			Joins          *bool
 			// Widen: models its visibility keeps that were ticked, whose
 			// providers or groups it is shown from now on
 			Widen []string
@@ -548,7 +629,15 @@ func agentModelsAPI(mux *http.ServeMux) {
 				fail(rw, err)
 				return
 			}
-			writeJSON(rw, map[string]any{"ownHidden": provider.OwnModelsHidden(a.ListsFor())})
+			writeJSON(rw, map[string]any{"ownHidden": provider.OwnModelsLeftOut(a.ListsFor())})
+			return
+		}
+		if in.TierRowsHidden != nil {
+			if err := provider.SetPickerTiersHidden(a.ListsFor(), *in.TierRowsHidden); err != nil {
+				fail(rw, err)
+				return
+			}
+			writeJSON(rw, map[string]any{"tierRowsHidden": provider.PickerTiersHidden(a.ListsFor())})
 			return
 		}
 		if in.Joins != nil {

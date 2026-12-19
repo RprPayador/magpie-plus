@@ -37,9 +37,24 @@ Rules:
   refused (`ErrConflict`), so an agent never writes over a change it
   didn't read.
 - The title is the page's own `<title>` (`PageTitle`), else the one given.
-- Sizes: a page up to `MaxPage`, a file up to `MaxFile`, a version up to
-  `MaxVersion`, at most `MaxFiles` files. A path is cleaned (`CleanPath`):
-  relative, no `..`, no backslash or drive, never `index.html` (the page).
+- Sizes: a page up to `MaxPage` (16 MiB), an HTML file beside it the
+  same (both are read whole to put the runtime in each time they are
+  served), any other file up to `MaxFile` (512 MiB), a version up to
+  `MaxVersion` (1 GiB, the page and every file, kept ones included), at
+  most `MaxFiles` files. These were 16 MiB a file and 64 MiB a version
+  until eric0x42 on X asked for more. What holds memory down is the
+  route, not the limit: a file given by its path (`Publish.From`, an
+  agent's `files` path) is copied into the version (`copyIn`), never held,
+  and a version over `MaxVersion` is refused by the sizes on disk before a
+  byte is copied; a file other than HTML is served from the disk a range
+  at a time (`serveArtifact`). The two routes that read a body whole keep
+  it small: the MCP message (`artifactsMCPBody`, 96 MiB) and a page's own
+  publish (`artifactPublishBody`) carry at most `artifactInlineMost`
+  (64 MiB) inline, so content past that comes by path, or over several
+  publishes that each keep the files before. A kept file is a hard link,
+  so a version costs the disk only the files it changes. A path is
+  cleaned (`CleanPath`): relative, no `..`, no backslash or drive, never
+  `index.html` (the page).
 - A meta.json that can't be read is left out of `List`, named in its error,
   and never written over. A folder with no meta.json (a publish or delete
   cut off) is skipped.
@@ -64,7 +79,24 @@ reads files the agent names, so a remote caller or a browser page gets 403
 is its stdio bridge, which sends the folder the agent started it in and
 the client name its `initialize` gave, as Magpie Memory's does
 (`withFolder`). It is listed among the gateway's own servers (`ownMCP`),
-so the MCP router offers it too.
+so the MCP router offers it too. A WSL agent on Windows gets the bridge
+directly, with `--wsl` and the distro's drive mount and home from the
+Library. The bridge maps Linux paths and local file URIs in a publish's
+page and supporting files to their Windows paths. Relative paths still
+use the agent's working folder.
+
+Behind the router, the bridge is run once for every agent, in magpie's
+own folder, so the folder and client name it sends are magpie's.
+`publish_artifact` is a Roots tool of the router's
+([MCP router](mcp-router.md), `wantsCaller`): each call is made with
+`_meta` `magpie/client` (the agent's User-Agent, else the agent the
+router's address is for) and `magpie/roots` (the roots it answers, none
+when it answers none), which the server takes before the bridge's
+headers (`newArtifactCaller`, `artifactCaller.dir`). A version Pi
+publishes through the router is kept as Pi's with no folder, not as
+nobody's in magpie's folder, so a comment goes to Pi's session
+(`TestArtifactPublishedThroughTheRouterGoesBackToItsAgent`, czr on
+Discord).
 
 An agent on another computer reaches it only through the router, with a
 gateway key (#7890: magpie in Docker, the agent in another container).
@@ -96,11 +128,12 @@ An agent on this computer is told no base and answered as before.
 | Tool | Does |
 | --- | --- |
 | `publish_artifact` | Publishes a page from `file_path` (read on magpie's computer, relative to the agent's folder, `~` and `file://` read) or `html`, with `files` (a local path, `{text}`, `{base64}`, or null to remove one), `title`, `description`, `label` and `capabilities` ([Page runtime](#page-runtime)). With `id` it adds a version; with `version` it refuses a publish over a newer one. Answers the page's address. |
-| `artifact_guide` | How a page calls each capability (`db`, `user`, `artifact`, `assets`, `sample`, `comments`, `downloads`, `tts`, `dictation`, `mcp`, `files`, `room`, `permissions`): the calls' shapes, answers and error codes as the page runtime serves them, and what differs from claude.ai, for the ones `capabilities` names (a list or a declaration) or all of them ([guide.go](../../internal/artifact/guide.go), `Guide`). Publish's `capabilities` points to it, and a db rule that doesn't read names the levels. `TestGuideNamesWhatRuntimeServes` fails when `runtime.js` serves a namespace (its `impls`) or a `user` call the guide lacks. The guide's opening says what a shared link serves its visitors (db, user and room, [Live sharing](#live-sharing)). |
+| `artifact_guide` | How a page calls each capability (`db`, `user`, `artifact`, `assets`, `sample`, `comments`, `downloads`, `tts`, `dictation`, `mcp`, `files`, `room`, `permissions`): the calls' shapes, answers and error codes as the page runtime serves them, and what differs from claude.ai, for the ones `capabilities` names (a list or a declaration) or all of them ([guide.go](../../internal/artifact/guide.go), `Guide`). Publish's `capabilities` names each capability in a few words and points to it for the calls and declarations, and a db rule that doesn't read names the levels. Unlike publish it is not marked always loaded: an agent's tool search finds it when a page uses a capability (czr on Discord: both marked, the two cost ~2.4K tokens every turn of sessions that never made a page). `TestArtifactsAlwaysLoadedStaySmall` fails when another artifacts tool is marked or publish's `tools/list` entry passes 4000 bytes (6458 before the page calls moved here, 3836 after). `TestGuideNamesWhatRuntimeServes` fails when `runtime.js` serves a namespace (its `impls`) or a `user` call the guide lacks. The guide's opening says what a shared link serves its visitors (db, user and room, [Live sharing](#live-sharing)). |
 | `read_artifact` | What it is, its versions and files, its capabilities and how many documents its data holds, and the page as published, or one file with `path`, of the newest or a given version. |
 | `artifact_data` | The page's data, as its owner: `get`, `list`, `query`, `set`, `update`, `str_replace`, `delete`, `batch`, with the same paths, limits and errors as the page. A write is told to every open view of the page. |
 | `list_artifacts` | Newest first, with `query` over title and description and a `limit`. |
 | `open_artifact` | Opens it in the user's browser (`proc.OpenBrowser`). |
+| `share_artifact` | Shares its newest version on usemagpie.ai, as Work › Artifacts' Share… does (`ShareLatest`), or with `stop` takes the link down (`Unshare`), only when the user asks; it answers the link. Shared already, it brings the link up to the newest version. It refuses an `@<n>`, and a link taken down on the site says so and isn't shared again by the same call ([Sharing](#sharing)). |
 | `delete_artifact` | Deletes it with every version, for good. |
 
 The server's `instructions` and the publish tool's description tell the
@@ -116,7 +149,7 @@ An ask for a page reaches `publish_artifact` without naming it, as Claude
 Code's own Artifact tool is reached, only if the model is shown the tool:
 an agent that defers MCP tools behind a search shows a server as one line,
 and a skill of the user's for diagrams then wins (Pi 1.6 with archify,
-owner 11-24). So the publish tool (and the guide and the data tool, below) is declared like a built-in tool
+owner 11-24). So the publish tool is declared like a built-in tool
 wherever it goes: its `_meta` marks it always loaded (`anthropic/alwaysLoad`
 for Claude Code, `antigravity/alwaysLoad` for Antigravity), the MCP router
 lists it beside `find_tools` and `call_tool` when it gives tools on demand
@@ -124,7 +157,9 @@ lists it beside `find_tools` and `call_tool` when it gives tools on demand
 `_meta`, is given `toolExposure` with `"direct"` for `publish_artifact`,
 `artifact_guide` and `artifact_data` (their router names on the router's
 entry, `artifactsDirect`, `piDirect`), while the entry has no `exposure`
-or `toolExposure` of the user's. Behind codemode, a Pi writing a poll page
+or `toolExposure` of the user's. The guide and the data tool carry no
+`_meta` mark: Claude Code's and Antigravity's tool search find them by
+name, which publish's description gives. Behind codemode, a Pi writing a poll page
 never found the guide or the data tool: it read the runtime's source for
 the calls and seeded the data with curl and the page's token (11-24). A
 `toolExposure` naming some of those tools, each `"direct"`, and nothing
@@ -159,19 +194,22 @@ address, so:
 - A local caller is served at a loopback Host only (`local`,
   `loopbackHost`), so a page rebound to 127.0.0.1 by its DNS reads nothing.
 - Another computer's browser is served while magpie is on the network
-  (`remoteKeyed`: shared on the LAN, or `MAGPIE_ADDR` beyond loopback, as
-  in the Docker image), without a key: `lanGuard` lets a GET or HEAD under
+  (`keyedFrom`: shared on the LAN, `MAGPIE_ADDR` beyond loopback, as
+  in the Docker image, or a tunnel on this computer while Answer tunnels
+  on this computer is on), without a key: `lanGuard` lets a GET or HEAD under
   `/a/<ref>/` with no key through (`artifactPageAsked`), but not under
   `_api/`. Its page gets the runtime a shared copy gets
   (`artifact.SharedRuntime`): no token, each capability null. Its store
-  (`_api/*`) and assets (`/_blob/`) stay this computer's, so a page that
+  (`_api/*`) and assets (`/_blob/`) are not served to it, so a page that
   keeps data or assets shows what it shows without them there. `magpie
   web`'s port hands `/a/` to the gateway too (`clientPrefixes` in
   [oneport.go](../../internal/gateway/oneport.go), `_api/` left out), so
   the browser UI behind a proxy or in a container opens one at its own
-  address, judged there as from another computer. Off the network the
-  port keeps `/a/` for its own sign-in instead (`onePort`,
-  `gateway.ArtifactsOpenAway`; [In magpie web](#in-magpie-web-signed-in)).
+  address, judged there as from another computer, except a tab signed in
+  to `magpie web`, which gets the whole runtime there (`onePort`,
+  `webSignedIn`). Off the network the port keeps `/a/` for its own
+  sign-in instead (`gateway.ArtifactsOpenAway`;
+  [In magpie web](#in-magpie-web-signed-in)).
 - `nosniff`, `Referrer-Policy: no-referrer`. A numbered version is
   immutable and cached for a year; the newest is `no-cache` with an ETag
   of its version.
@@ -303,7 +341,8 @@ The page publishing itself (`artifact`):
   `live`, and goes to the winner. Other refusals: `not_declared` (the
   newest version no longer declares it), `not_granted` (`publish:
   false`, which `sync` and `edit` refuse too, or another page's token),
-  `too_large`, `invalid_content` (with `limit` for the file count),
+  `too_large` (a body over 64 MiB inline, a file or a version over the
+  store's sizes), `invalid_content` (with `limit` for the file count),
   `rate_limited` (30 a minute per artifact). `edit()` always refuses: a
   page here changes itself with `publish`. `sync(fn)` runs `fn` and saves
   nothing, and refuses a page using `<artifact-sync>`.
@@ -325,7 +364,10 @@ Assets (`assets`), the files a page keeps for the people using it:
   /a/<ref>/_api/upload?t=<token>&type=<type>`, as `text/plain` so the
   opaque origin needs no preflight; the type is `options.type`, else the
   blob's, else `invalid_request`. It answers `{id, url, sizeBytes,
-  contentType}`; `url` is `/_blob/<id>`. `list()` and `delete(id or url)`
+  contentType}`; `url` is `/_blob/<id>`, or the page's token folder's
+  `_api/blob/<id>` for a browser signed in to `magpie web` from another
+  computer ([In magpie web](#in-magpie-web-signed-in)). `list()` and
+  `delete(id or url)`
   are `POST /a/<ref>/_api/assets` with `op`; `delete` answers
   `{deleted}`, false when there is none by that id.
 - The types are the contract's 18 (`AssetTypes`), spelled exactly, no
@@ -485,10 +527,21 @@ The viewer shell:
   place). A pin shows while its anchor is in the frame, dropped or moved
   to stay inside it at an edge (`drawPins`). A card replies, resolves, reopens and deletes (asking once);
   the list holds Open and Resolved and a composer for the whole page.
-  ⌘↩ posts, ⌘⇧↩ sends to the agent.
+  ⌘↩ posts, ⌘⇧↩ sends to the agent picked.
 - `<page>/_api/shell?t=<shell token>` is its stream: `{"comments":true}`
   when threads change, in this process or another, and `{"version":n}`
-  when one is published, so a shell on the newest loads it.
+  when one is published, so a shell on the newest loads it and reloads
+  its list (which also carries `versions`, newest first, with `n`, `at`,
+  `label`, `agent` and `agentName` — no local paths).
+- Version switcher (requested on X): when an artifact has more than one
+  version (or is opened at a pinned version), the bar shows a `v<n>`
+  button beside Comments (after Add comments and Comments, before
+  Install as app). Its menu lists every version newest first with a
+  Latest tag on the newest, label, agent name (or "Saved from the page")
+  and relative time; picking an older version navigates to
+  `<base><id>@<n>/` and picking the newest navigates to `<base><id>/`
+  (unpinned, following future publishes), using `ShellConfig.Base`
+  (`/a/` locally, or `ArtifactViewer.At` when signed in to `magpie web`).
 
 The store and API:
 
@@ -525,20 +578,62 @@ The store and API:
 Sending to the agent:
 
 - The agent is the publisher's (`sendAgentOf`: claude-cli and
-  claude-code are Claude Code, opencode and pi by prefix) when its
-  command is installed, else the first installed of Claude Code, Codex,
-  OpenCode, Pi. With none, `canSendToClaude` is `no_session` and a send
+  claude-code are Claude Code, opencode and pi by prefix,
+  dsh-mcp-client is DeepSeek Harness, antigravity-client is Antigravity
+  CLI) when its command is installed, else the first installed of
+  Claude Code, Codex, OpenCode, Pi, dsh, agy. With none, `canSendToClaude` is `no_session` and a send
   is `claude_unavailable`, with nothing posted.
+- The viewer may send to another (shenggxhz on X: Pi rather than the
+  page's own). `list`'s `agent.agents` are every one installed here,
+  the page's own first; with two or more, a menu beside the Send button
+  (「选择 agent」, "Choose an agent") picks which, and the button names
+  it (「发给 Pi」). Picking sends nothing; the pick is kept in
+  localStorage (`magpie.artifact.<id>.agent`), and a card's reply box
+  starts at the agent its thread went to. create, reply and send carry
+  `agent` (`commentSendAgent`): one not installed here, or not one of
+  the six, is `claude_unavailable`, with nothing posted. Without one, a
+  send goes to the thread's last run's agent (Try again goes where the
+  failed run went) while it is installed, else the page's own. The
+  queue carries the agent to its run (`sendJob`). Another agent than the
+  publisher's has no session of the publisher's to resume, so it starts
+  a new one in the publisher's folder.
 - The publisher's session is found among the agent's sessions, in its
   folder, active when it published, with the artifact's id in its file,
   and resumed without a window: `claude -p --resume` (acceptEdits, the
   artifacts tools and Read/Glob/Grep/Edit/Write only), `codex exec
   resume` (workspace-write), `opencode run --session`, `pi -p
-  --session`. None found: a new session, in the publisher's folder or
-  one of the artifact's own under `.runs`.
+  --session`, `dsh --profile headless --session-id`, `agy
+  --conversation`. None found: a new session, in the publisher's folder
+  or one of the artifact's own under `.runs`. dsh won't take up a
+  session recorded in another folder, under an agent preset, a
+  subagent's or one a dsh open elsewhere runs: it says `dsh: session
+  "<id>" …`, and a new session in the same folder takes the comment;
+  so does a new agy conversation when agy says `conversation "<id>" not
+  found`.
+- agy runs with `--input-format stream-json --output-format
+  stream-json` (`-p` reads no stdin), started as `magpie agy run`
+  starts it (`SendStart`, set by internal/agent: the gateway's
+  variables and `--model`). Its permission rules come from a settings
+  file of the run's: magpie-settings.json, settings.json's allow rules
+  and `agySendAllow` (write_file and the artifact tools, on
+  magpie-artifacts and through the hub; never a command), since a second
+  `--settings` would replace the first and its allow rules take the
+  place of settings.json's; settings.json's deny rules still hold. What
+  agy is refused without a window is named in the error posted.
+- The run signs in on its own. Claude Desktop marks the whole tree it
+  starts as signed in by the host (`CLAUDE_CODE_HOST_AUTH_ENV_VAR`,
+  `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`) and hands the credential only
+  to its own child; magpie takes those marks out of its environment as
+  it starts ([hostauth.go](../../internal/proc/hostauth.go),
+  `LeaveHostAuth`), so neither this run nor anything else it starts
+  inherits them, and nothing is put in their place.
 - The prompt (`sendPrompt`) names no product. The thread's spot, label
   and quote come from the page, so they are quoted as data; the comments
-  are the viewer's. One run at a time per artifact, a later send waiting
+  are the viewer's. Every agent takes it on stdin (`codex exec -`; `pi
+  -p`, `opencode run` and dsh's headless profile read a piped stdin as
+  the message; agy a stream-json user event), never as an argument: it
+  has line breaks, which cmd.exe can't be handed for the batch file an
+  npm-installed pi.cmd, opencode.cmd or dsh.cmd is (proc's `batch`). One run at a time per artifact, a later send waiting
   (`waiting`); Stop cancels it; at most 20 minutes. What the agent says
   at the end is posted in the thread, and a version it published shows
   in the shell at once.
@@ -583,10 +678,11 @@ Like downloads it is served only in the shell.
 - The route takes the shell's token alone, for a version that declares
   `tts`. It reads the line as plain text (`plainOfMarkdown`, 1 to 2000
   characters), maps the contract's voices onto OpenAI's (buttery nova,
-  airy shimmer, glassy alloy, rounded onyx), and asks the first speech
-  model (`FirstServing(catalog.ServesSpeech)`) through `speak` as the
+  airy shimmer, glassy alloy, rounded onyx), and asks Settings › Models
+  › Speech's text-to-speech model (`AudioModel(catalog.ServesSpeech)`,
+  Automatic the first one a provider serves) through `speak` as the
   `artifacts` agent, so masking, routing and Usage are the speech
-  route's. With no speech model it answers `unavailable`, and at most 60
+  route's. With no speech model, or with it off, it answers `unavailable`, and at most 60
   lines a minute per artifact (`rate_limited`, Retry-After).
 - While it reads, the shell shows "Reading aloud" and Stop at the bottom.
   Stop, Escape in the shell, or an Escape in the page that nothing there
@@ -627,10 +723,11 @@ served only in the shell, in a browser with `MediaRecorder`.
 - The route takes the shell's token alone, for a version that declares
   `dictation`, a recording of 1 byte to 8 MiB in a browser's format
   (webm, ogg, mp4, wav), and a language of two letters with an optional
-  region. It asks the first speech-to-text model
-  (`FirstServing(catalog.ServesTranscription)`) through `transcribe` as
+  region. It asks Settings › Models › Speech's
+  speech-to-text model (`AudioModel(catalog.ServesTranscription)`,
+  Automatic the first one a provider serves) through `transcribe` as
   the `artifacts` agent, so masking, routing and Usage are the
-  transcription route's. With no such model it answers `unavailable`,
+  transcription route's. With no such model, or with it off, it answers `unavailable`,
   and at most 120 pieces a minute per artifact (`rate_limited`).
 - While it listens, the shell shows "Listening" and Stop at the bottom.
   Stop, Escape in the shell, or an Escape in the page that nothing there
@@ -851,21 +948,38 @@ them. The
 Library's settings stay on its first page (`builtinsState` takes the first
 `nav.page`).
 
-The tray panel's Agents tab shows the five newest under its list
+The tray panel's Artifacts tab, beside Agents, shows the five newest
 (`#panelArt`, [plugins/library/panelart.js](../../internal/gui/assets/plugins/library/panelart.js);
-asked on X by @WJaunita45604): each row is the page's glyph, its title
-cut to the panel's width and when it was last updated, and a click or
-Enter opens it in the browser as a row of the page does. *Open Artifacts*
-in its head opens the window on the page (`window/main?view=artifacts`).
+asked on X by @WJaunita45604, and moved out of the Agents tab's list for
+Phoen1xCode on Discord): each row is the page's glyph, its title cut to
+the panel's width and when it was last updated, and a click or Enter
+opens it in the browser as a row of the page does. *Open Artifacts* in
+its head opens the window on the page (`window/main?view=artifacts`).
 With none, or with the Library off (`data-feature="library"`, and then
-nothing is read), the section isn't there. It reads
+nothing is read), the tab isn't there, and a panel on it goes to Agents,
+as the Allowances tab does with no plan; until the first read says none
+the tab is there, so a panel left on it opens on it again. It reads
 `GET /api/artifacts?recent=5` each time the panel is shown, at most once
 in two seconds: `recent` (held to 20) keeps the newest that many and
 leaves out an empty list's `agents`, so a show reads no Library
 (`TestArtifactsRecent`). What it shows is what the page shows, read from
-this computer. The section is the Agents tab's alone: `fit` counts it for
-that tab only, and app.css hides it on the others
+this computer. The section is its tab's alone: `fit` counts it for that
+tab only (`art`), and app.css hides it on the others
 (`panel-artifacts.test.cjs`).
+
+It is there by default, and a user who would rather not have it
+(Phoen1xCode on Discord) turns it off: a right-click on the tab, or on
+the list's head, opens the app's menu (`openRowMenu`) with *Hide in
+panel*, which saves `panelArtHidden` (`POST /api/settings/panel-art`,
+kept through a save of the Settings page by `settingsapi.Merge`,
+`TestPanelArtHidden`). While it is set the tab isn't there and nothing is
+read. The first read waits for the settings: `load()` calls
+`window.panelArt` once the kept state is drawn and again with the fresh
+one, so a panel opened with it hidden reads nothing, and a show after the
+window brought it back reads again. Settings › General has a row beside
+the tray's options, `#panelArtRow`, with *Show*, there only while it is
+hidden (`panelArtBack`, drawn with Get started's row by navpages.js;
+`panel-artifacts-hide.test.cjs`).
 
 `magpie artifacts` does the same in a terminal
 ([internal/cli/artifacts_cli.go](../../internal/cli/artifacts_cli.go)):
@@ -879,12 +993,17 @@ answers to agents do (below), so `docker exec magpie magpie artifacts`
 lists the addresses a browser away opens (`artifactLink`, #8014); `open`
 opens this computer's browser at this computer's address.
 
-Work › Artifacts' addresses are this computer's (127.0.0.1). A viewer of `magpie web`
-from another computer (`remotePage` in app.js) opens, copies and installs
-them at the page's own address instead (`at` in artifacts.js), which its
-port hands to the gateway: the page reads there as a shared copy, while
-magpie is on the network (above), and through the page's sign-in off it
-(below). An agent away is given its own address, above.
+Work › Artifacts' addresses are this computer's (127.0.0.1). A viewer of
+`magpie web` from another computer (`remotePage` in app.js), or whose
+browser origin matches the explicitly configured `ArtifactsAt` address
+(given to the Web page in `boot.js`), opens, copies and installs them at
+the page's own address instead (`at` in artifacts.js). For an SSH tunnel
+that forwards only the Web port, set `MAGPIE_WEB_URL` to the browser's
+forwarded address, even when it is localhost (#7913). Other local browsers
+keep the gateway's address and full runtime. At the Web address the page
+reads as a shared copy, while magpie is on the network (above), and
+through the page's sign-in off it (below). An agent away is given its own
+address, above.
 
 ## In magpie web, signed in
 
@@ -906,37 +1025,71 @@ magpie itself listens on loopback (#7665,
   address takes the sign-in or, on the network, no key.
   `open_artifact` opens this computer's browser, so it keeps this
   computer's address (`ArtifactLocalURL`), as Work › Artifacts' list does
-  (artifacts.js moves it to the page's address away). It holds only when
-  the gateway runs in `magpie web`'s process (`magpie serve`, the Docker
-  image); a gateway another magpie serves gives this computer's
+  (artifacts.js chooses the page's address as described above). It holds
+  only when the gateway runs in `magpie web`'s process (`magpie serve`, the
+  Docker image); a gateway another magpie serves gives this computer's
   addresses. `magpie artifacts` lists them at `ArtifactsAt` itself
   (above).
 - **Sign-in.** Off the network, `onePort` leaves `/a/` to the page, behind
-  `webGuard` (the page's cookie, or a LazyCat box's sign-in). Signed in, a
-  navigation is sent on (302, `no-store`, `no-referrer`) to
-  `/_magpie/a/<token>/<ref>/<file>` (`webArtifactLinks`); any other
-  request mode (a script of a page on the same site, with the Lax cookie)
-  gets 403 and no token.
+  `webGuard` (the page's cookie, or a LazyCat box's sign-in). On the
+  network it leaves `/a/` to the gateway's shared copy, except a tab
+  (a GET or HEAD navigation, `webArtifactTab`) from a browser signed in
+  to the page (`webSignedIn`: the page's cookie, or a LazyCat box's
+  sign-in), which it hands to the page as well (Norcleeh on Discord:
+  magpie in Docker, reached at its LAN address, its key entered once and
+  remembered by the cookie). Signed in, a navigation is sent on (302,
+  `no-store`, `no-referrer`) to `/_magpie/a/<token>/<ref>/<file>`
+  (`webArtifactLinks`); off the network any other request mode (a script
+  of a page on the same site, with the Lax cookie) gets 403 and no token,
+  and on it the shared copy.
 - **The token.** The page runs in the gateway's sandbox, an opaque origin
   whose own requests carry no cookie, so the token in its folder's path
   lets its files in (`webArtifactPages`, ahead of `webGuard`, as a plugin
   page's token is). It is an HMAC of the artifact's id under this run's
-  `pageSecret`: that artifact, every version, GET and HEAD only. A wrong
-  one gets 404; a navigation with one (a tab from before a restart) goes
-  back to `/a/<ref>/`, through the sign-in.
-- **What is served.** `gateway.ServeArtifactElsewhere`: the files,
-  `artifactPageCSP`, `nosniff` and `no-referrer` of `artifactPage`, the
-  page alone (no viewer shell), and the shared copy's runtime
-  (`SharedRuntime`, every capability null). No `_api/` is served there,
-  so a page that keeps data or assets shows without them, and
-  `publish_artifact` says so when the version declares one.
+  `pageSecret`: that artifact, every version. A wrong one gets 404; a
+  navigation with one (a tab from before a restart) goes back to
+  `/a/<ref>/`, through the sign-in.
+- **What is served.** With the gateway in the page's process (`served`:
+  `magpie serve`, the Docker image), `gateway.ServeArtifactSignedIn`:
+  what this computer's browser gets. The viewer shell in a tab (no app
+  to install), the page in its frame with its runtime and token, and
+  each `_api/` call through the gateway's own handlers
+  (`artifactAPIRoutes`), the request marked as a signed-in viewer's by a
+  context value that only this call sets (`artifactViewerOK`; no header
+  decides it, and the gateway's own port never carries it, so a call
+  there from another computer or at a rebound Host is refused as
+  before). Each call still needs the page's or the shell's token, and an
+  Origin of the page's own (the shell's), none, or `null` for the calls
+  and reads `corsGuard` lets a page's sandbox make; any other page,
+  `*.localhost` too, gets `not_granted`. A page's files are GET and HEAD
+  only.
+- **Assets there.** Chrome sends a sandboxed frame's requests without
+  the cookie, so `/_blob/<id>` is refused to the frame there (Safari sends
+  it). The token folder serves the artifact's own assets at
+  `<ref>/_api/blob/<id>` (`artifact.AssetFile`: another artifact's is not
+  found), upload and list give that url, and the runtime sends an
+  element's `src`, `href`, `poster` or `data` and a `fetch` at
+  `/_blob/<id>` there (`RuntimeConfig.Blobs`). A CSS `url(/_blob/…)` is
+  not rewritten, so in Chrome it shows nothing there. `/_blob/<id>` at
+  the page's port answers a signed-in tab (`ServeArtifactBlobSignedIn`).
+- **Not there.** Dictation needs a secure context, which plain http at
+  a LAN address isn't; the app to install is this computer's alone. With
+  the address alone (no sign-in), on the network, the shared copy, and
+  `publish_artifact` says so when the version declares a capability.
+- **Another magpie's gateway.** When the page serves a gateway it doesn't
+  run, `gateway.ServeArtifactElsewhere`: the files, `artifactPageCSP`,
+  `nosniff` and `no-referrer` of `artifactPage`, the page alone (no viewer
+  shell), and the shared copy's runtime (`SharedRuntime`, every
+  capability null), GET and HEAD only.
 
 ## Sharing
 
-Only the user shares an artifact, from Work › Artifacts or
-`magpie artifacts share`; no tool lets an agent do it, and the publish
-tool's description says so. A shared artifact opens for anyone with its
-link on usemagpie.ai ([internal/artifact/share.go](../../internal/artifact/share.go),
+The user shares an artifact from Work › Artifacts or `magpie artifacts
+share`, or asks an agent to, which calls `share_artifact`. Its
+description and the server's instructions say to share or stop sharing
+only when the user asks, and what goes public (the page, its files and
+assets, and a db page's data). Publish never shares. A shared artifact
+opens for anyone with its link on usemagpie.ai ([internal/artifact/share.go](../../internal/artifact/share.go),
 [site/shares.js](../../site/shares.js)).
 
 The site:
@@ -1083,9 +1236,9 @@ usemagpie.ai, so its visitors use it together
 
 ```sh
 go test -tags nogui ./internal/artifact
-go test -tags nogui ./internal/gateway -run 'TestArtifact|TestAssets|TestSample|TestSendAgentOf|TestHubTellsArtifacts'   # TestArtifactPage* hold the page runtime's API, TestArtifactComment* comments, TestArtifactLive* the room, TestArtifactApp installing
+go test -tags nogui ./internal/gateway -run 'TestArtifact|TestAssets|TestSample|TestSendAgentOf|TestHubTellsArtifacts|TestHubNamelessClient'   # TestArtifactPage* hold the page runtime's API, TestArtifactComment* comments, TestArtifactLive* the room, TestArtifactApp installing
 go test -tags nogui ./internal/library -run 'TestArtifacts|TestHubTellsMagpieArtifacts'
-go test -tags nogui ./internal/gui -run 'TestArtifactsAPI|TestArtifactsShareAPI|TestBuiltin'
+go test -tags nogui ./internal/gui -run 'TestArtifactsAPI|TestArtifactsShareAPI|TestBuiltin|TestBootArtifactWebBase'
 go test -tags nogui ./internal/cli -run 'TestArtifacts|TestEveryRouteHasACommandOrIsNamed'
 node --test internal/gui/tests/artifacts-page.test.cjs
 node --test internal/gui/tests/artifact-runtime.test.cjs

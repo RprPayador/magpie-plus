@@ -23,18 +23,23 @@ import (
 // Client is an agent as the usage JSON names it.
 type Client struct{ ID, Name, Icon string }
 
-// Clients are the agents magpie knows, for their names and logos: set by
-// the GUI (internal/agent imports the gateway, which imports this). Unset,
-// an agent is named by its id.
+// Clients are the agents magpie knows, for their names and logos, then
+// the clients the user named (settings.ClientLooks): set by the GUI
+// (internal/agent imports the gateway, which imports this). Unset, an
+// agent is named by its id.
 var Clients func() []Client
 
+// clients are Clients by id. The first of an id is kept, so a name the
+// user gave never stands over an agent magpie knows.
 func clients() map[string]*Named {
 	out := map[string]*Named{}
 	if Clients == nil {
 		return out
 	}
 	for _, c := range Clients() {
-		out[c.ID] = &Named{ID: c.ID, Name: c.Name, Icon: c.Icon}
+		if out[c.ID] == nil {
+			out[c.ID] = &Named{ID: c.ID, Name: c.Name, Icon: c.Icon}
+		}
 	}
 	return out
 }
@@ -53,6 +58,15 @@ type Group struct {
 	Name string `json:"name"`
 	Sub  string `json:"sub,omitempty"`  // models: the provider's name
 	Icon string `json:"icon,omitempty"` // a real logo, or "generic" for an unknown client
+	// Asked is the router a model's calls asked for when the model is the
+	// one it picked (usage.Picked): Name says both, "auto → …", and the
+	// row's price and clear act on the router's calls, which is what they
+	// were made under
+	Asked string `json:"asked,omitempty"`
+	// Named says an account's Name is the one the user gave it
+	// (provider.AccountNameOf), not the vendor's: the page shows the
+	// vendor's beside it (quentin_hsu on X).
+	Named bool `json:"named,omitempty"`
 }
 
 type Usage struct {
@@ -71,7 +85,9 @@ type Usage struct {
 	Peer            *peerUsage `json:"peerUsage,omitempty"`
 }
 
-// State summarizes this gateway's ledger in its usage time zone.
+// State is the Usage page's gateway summary of a period: what /api/usage
+// and the gateway's GET /v1/magpie/usage answer. Calls read from agents'
+// own session files are in the request ledger instead (LedgerPage).
 func State(p usage.Period) Usage { return stateOf(usage.Summarize(p)) }
 
 // StateLocal answers a peer using this gateway's ledger alone.
@@ -124,7 +140,7 @@ func PageInContext(ctx context.Context, p usage.Period, zone *time.Location) Usa
 	if zone == nil {
 		zone = usage.Zone("")
 	}
-	out := stateOf(usage.SummarizeTopIn(p, PageSessions, zone))
+	out := stateOf(pageSummary(p, zone))
 	appendRemoteUsage(ctx, &out, p, zone.String())
 	return out
 }
@@ -132,9 +148,15 @@ func PageInContext(ctx context.Context, p usage.Period, zone *time.Location) Usa
 // PageRequest passes through the browser's zone name, even when it resolves
 // to time.Local on this computer or its day boundaries are shifted here.
 func PageRequest(p usage.Period, r *http.Request) Usage {
-	out := stateOf(usage.SummarizeTopIn(p, PageSessions, ZoneOf(r)))
+	out := stateOf(pageSummaryWith(p, ZoneOf(r), r.URL.Query().Get("via") == "all"))
 	appendRemoteUsage(r.Context(), &out, p, r.URL.Query().Get("tz"))
 	return out
+}
+
+// PageAllIn is PageIn with this computer's local agent session calls (not
+// through magpie) merged in, matching the Requests tab's scope.
+func PageAllIn(p usage.Period, zone *time.Location) Usage {
+	return stateOf(pageSummaryWith(p, zone, true))
 }
 
 // ZoneOf is the reader's time zone, which the Usage page names in ?tz= (its
@@ -164,13 +186,23 @@ func stateOf(s usage.Summary) Usage {
 	}
 	all := provider.All()
 	which := providerFaces(all)
+	names := newModelNames()
 	out.Providers = providerGroups(s.Models, all)
 	out.CreditSuppliers = localCreditSuppliers(s.SupplierUsage, which)
 	for _, g := range s.Models {
 		p := which(g.Provider)
-		ug := Group{Group: g, Name: g.Model, Sub: p.Name, Icon: p.Icon}
+		ug := Group{Group: g, Name: g.PickedName(), Sub: p.Name, Icon: p.Icon, Asked: g.Asked()}
+		// as the Providers page names the model; a router's pick after
+		// the router as it was asked for
+		if name := names.of(g.Provider, g.Model); name != "" {
+			ug.Name = name
+			if ug.Asked != "" {
+				ug.Name = ug.Asked + " → " + name
+			}
+		}
 		if g.Host != "" {
-			ug.Sub += " · " + g.Host
+			// an account by the name the user gave it; a host as it is
+			ug.Sub += " · " + provider.AccountShownOf(g.Provider, g.Host)
 		}
 		out.Models = append(out.Models, ug)
 	}
@@ -182,6 +214,7 @@ func stateOf(s usage.Summary) Usage {
 	for _, g := range s.Accounts {
 		p := which(g.Provider)
 		ug := Group{Group: g, Name: provider.AccountShownOf(g.Provider, g.Account), Sub: p.Name, Icon: p.Icon}
+		ug.Named = provider.AccountNameOf(g.Provider, g.Account) != ""
 		out.Accounts = append(out.Accounts, ug)
 	}
 	out.CallerKeys = callerGroups(s)
@@ -336,12 +369,21 @@ func viaOf(s string) string {
 // Row is a usage.Row with the names the page shows it by.
 type Row struct {
 	usage.Row
+	// what the gateway's line tells beside its record (usage.Extra,
+	// #6060): a 200 that counted nothing, the effort asked, the vendor's
+	// status and whether a stream was asked; zero for every other row
+	usage.Extra
 	CallerKeyLabel string `json:"callerKeyLabel,omitempty"`
 	AgentName      string `json:"agentName"`
 	Icon           string `json:"icon"` // the agent's
 	ProviderName   string `json:"providerName"`
 	Access         string `json:"access,omitempty"` // known account/route type, independent of model maker
 	PricingModel   string `json:"pricing_model,omitempty"`
+	// ModelName and ReqName are the names the Providers page shows the
+	// model and the model asked for by, when they have one beside their id
+	// (modelNames)
+	ModelName string `json:"model_name,omitempty"`
+	ReqName   string `json:"req_name,omitempty"`
 	// ComputerName is the other computer a call was made on, shared through sync (#542)
 	ComputerName string `json:"computerName,omitempty"`
 	// Canceled: its agent canceled it before it was answered
@@ -474,11 +516,15 @@ type namer struct {
 	// the ledger keeps group/auto-<slug> (provider.CanonicalRef)
 	pub func(string) string
 	agy agySignIns
+	// extra: a row's usage.Extra, read from the log's index
+	extra func(usage.Row) usage.Extra
+	// models: the names the Providers page shows models by
+	models modelNames
 }
 
 func newNamer() namer {
 	all := provider.All()
-	n := namer{agents: clients(), which: providerFaces(all), access: map[string]string{}, pub: provider.PublicRefs(), agy: readAgySignIns()}
+	n := namer{agents: clients(), which: providerFaces(all), access: map[string]string{}, pub: provider.PublicRefs(), agy: readAgySignIns(), models: newModelNames(), extra: usage.ExtraLookup()}
 	for _, pr := range all {
 		if pr.Account != nil {
 			n.access[pr.ID] = "subscription"
@@ -499,9 +545,13 @@ func (n namer) who(id string) Named {
 func (n namer) row(r usage.Row, callerLabels, computerNames map[string]string) Row {
 	a := n.who(r.Agent)
 	lr := Row{Row: r, AgentName: a.Name, Icon: a.Icon, ProviderName: n.which(r.Provider).Name, Canceled: r.Canceled()}
+	if n.extra != nil {
+		lr.Extra = n.extra(r)
+	}
 	if n.pub != nil {
 		lr.Model, lr.Requested = n.pub(r.Model), n.pub(r.Requested)
 	}
+	lr.ModelName, lr.ReqName = n.models.of(r.Provider, r.Model), n.models.asked(r.Requested, r.Provider, r.Model)
 	if r.Source != "log" && r.Source != usage.SourceReported {
 		lr.Access = n.access[r.Provider]
 	}
@@ -511,11 +561,18 @@ func (n namer) row(r usage.Row, callerLabels, computerNames map[string]string) R
 		}
 	}
 	lr.CallerKeyLabel = callerLabels[r.CallerKeyID]
-	if r.Computer != "" {
-		lr.ComputerName = computerNames[r.Computer]
-		if lr.ComputerName == "" {
-			lr.ComputerName = r.Computer
+	id := r.OriginComputer()
+	if id != "" {
+		lr.ComputerName = computerNames[id]
+		if lr.ComputerName == "" && r.Via == "" {
+			lr.ComputerName = id
 		}
+	}
+	if label := usage.DeviceLabel(r.Device); label != "" && (lr.ComputerName == "" || lr.ComputerName == id) {
+		lr.ComputerName = label
+	}
+	if path := r.RequestPath(); path != r.Provider {
+		lr.RoutePath = path
 	}
 	n.agySignedIn(&lr)
 	return lr
@@ -542,7 +599,7 @@ func ledgerOf(p usage.Period, f usage.Filter, offset int, l usage.RequestPage) L
 	offset = max(0, min(offset, l.Total))
 	page := l.Rows
 	names := newNamer()
-	which, who, pub := names.which, names.who, names.pub
+	which, who, pub, models := names.which, names.who, names.pub, names.models
 	out := Ledger{Period: p, Rows: make([]Row, 0, len(page)), Offset: offset, Total: l.Total, Totals: l.Sum, Agents: []Named{}, Providers: []Named{}, Accounts: []Account{}}
 	out.Through, out.Direct, out.Reported = l.Through, l.Direct, l.Reported
 	out.Bucket, out.Series = l.Bucket, l.Series
@@ -585,6 +642,7 @@ func ledgerOf(p usage.Period, f usage.Filter, offset int, l usage.RequestPage) L
 	// what each is of: the rows of the filter, or, for the dimension the
 	// filter has picked, of the rows without that pick
 	var modelCatalog *usage.RequestModelCatalog
+	upstreams := provider.ShownUpstreams()
 	sharesJSON := func(by map[string][]usage.Share) map[string][]Share {
 		out := map[string][]Share{}
 		keyNames := map[string]string{}
@@ -616,6 +674,7 @@ func ledgerOf(p usage.Period, f usage.Filter, offset int, l usage.RequestPage) L
 					a := who(s.ID)
 					ls.Name, ls.Icon = a.Name, a.Icon
 				case "model":
+					ls.Name = cmp.Or(models.any[s.ID], s.ID)
 					if f.UnifiedModels && s.ID != "" {
 						if keyRoutes[s.ID] || !strings.HasPrefix(s.ID, provider.GroupPrefix) {
 							ls.ModelKey = s.ID
@@ -629,7 +688,10 @@ func ledgerOf(p usage.Period, f usage.Filter, offset int, l usage.RequestPage) L
 					// the model, and the provider it went to
 					prov, model, _ := strings.Cut(s.ID, "/")
 					a := which(prov)
-					ls.Name, ls.Icon = model+" · "+a.Name, a.Icon
+					ls.Name, ls.Icon = models.or(prov, model)+" · "+a.Name, a.Icon
+					if up := upstreams[s.ID]; up != "" {
+						ls.Name += " › " + up
+					}
 					if modelCatalog == nil {
 						modelCatalog = usage.RequestModels()
 					}
@@ -658,11 +720,24 @@ func ledgerOf(p usage.Period, f usage.Filter, offset int, l usage.RequestPage) L
 	}
 	out.Speeds = []ModelSpeed{}
 	out.SpeedMin = usage.MinRankTokens
+	// a router's pick after the router, as the Models list names it:
+	// "auto → GLM 5.3"
+	picked := func(s usage.ModelSpeed, name string) string {
+		if s.Asked == "" {
+			return name
+		}
+		asked := s.Asked
+		if pub != nil {
+			asked = pub(asked)
+		}
+		return asked + " → " + name
+	}
 	for _, s := range l.Speeds {
 		name := s.Model
 		if pub != nil {
 			name = pub(name)
 		}
+		name = picked(s, cmp.Or(models.any[s.Model], name))
 		out.Speeds = append(out.Speeds, ModelSpeed{ModelSpeed: s, Name: name})
 	}
 	out.ProviderSpeeds = []ProviderSpeed{}
@@ -671,6 +746,7 @@ func ledgerOf(p usage.Period, f usage.Filter, offset int, l usage.RequestPage) L
 		if pub != nil {
 			name = pub(name)
 		}
+		name = picked(s.ModelSpeed, cmp.Or(models.of(s.Provider, s.Model), name))
 		a := which(s.Provider)
 		out.ProviderSpeeds = append(out.ProviderSpeeds, ProviderSpeed{ProviderSpeed: s, Name: name, ProviderName: a.Name, Icon: a.Icon})
 	}

@@ -10,9 +10,9 @@ import (
 	"slices"
 	"sort"
 
-	toml "github.com/pelletier/go-toml/v2"
 	"github.com/tidwall/jsonc"
 
+	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/gateway"
 )
 
@@ -75,6 +75,9 @@ var projectMCPFiles = map[string]struct {
 	// one file for both, as their user-wide one is
 	"agy":         {".agents/mcp_config.json", fmtAntigravity},
 	"antigravity": {".agents/mcp_config.json", fmtAntigravity},
+	// a stdio server there starts once the user trusts it in Juggler
+	// (loadMergedConfig and trust.go in cmd/juggler/mcp, v0.8.5)
+	"juggler": {".juggler/mcp.json", fmtJuggler},
 }
 
 // ProjectMCPFile is the file, in a project, an agent reads the project's
@@ -165,7 +168,7 @@ func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(
 						readers = append(readers, o)
 					}
 				}
-				want[rel] = append(want[rel], forSerena(through(s, gateway.URL()), readers...))
+				want[rel] = append(want[rel], forSerena(noTrack(through(s, gateway.URL())), readers...))
 			}
 		}
 	}
@@ -322,7 +325,7 @@ func blankFile(path string, format mcpFormat) bool {
 	}
 	var doc map[string]any
 	if format == fmtCodex {
-		err = toml.Unmarshal(raw, &doc)
+		err = edit.UnmarshalTOML(raw, &doc)
 	} else {
 		err = json.Unmarshal(jsonc.ToJSON(raw), &doc)
 	}

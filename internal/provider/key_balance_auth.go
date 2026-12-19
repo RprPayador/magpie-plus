@@ -185,7 +185,7 @@ func keyAccountQuery(ctx context.Context, q Provider) Provider {
 		if !probesBalance(plain) {
 			return q
 		}
-		u, found, _ := probeBalance(ctx, plain)
+		u, found, _ := probeBalance(plain.Via(ctx), plain)
 		if !found {
 			return q
 		}
@@ -264,10 +264,7 @@ func keyBalanceAuthJobs(p Provider, known bool) []keyBalanceJob {
 				return
 			}
 		}
-		if name == "" {
-			name = Mask(key)
-		}
-		cards = append(cards, card{keyBalanceJob{q, name, account}, group})
+		cards = append(cards, card{keyBalanceJob{q, KeyShown(name, key), account}, group})
 	}
 	add(p.Key, p.KeyName, p.KeyPlan)
 	for _, k := range p.Keys {

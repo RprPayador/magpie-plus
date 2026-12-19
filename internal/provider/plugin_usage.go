@@ -88,17 +88,18 @@ func pluginAskableLogins(pp plugin.Provider) []Login {
 }
 
 // usageWithheld are the plugin providers whose allowance magpie doesn't
-// ask for: Antigravity's (agy-cli, agy-tui, and the withdrawn Antigravity
-// plugin). Reading it is agy's /usage per account, about a dozen calls to
-// Google, asked again every few minutes, and in agy-cli's case through
-// `agy -p`, the one way of running agy that Google can tell apart from its
-// own TUI; developers said it puts the account at risk (xuanwo on X). T3
-// Code, which runs agy as agy-cli does (agy acp), asks Google nothing of
-// its own either. No card, account row, routing or warm-up reads it on its
-// own. "Switch agy's account automatically", which the user turns on, reads
-// the account agy is on (agySwitchReading), and a refresh of agy-cli's
-// card or account row reads it once (agy_asked.go).
-var usageWithheld = map[string]bool{agyCLIID: true, "agy-tui": true, "antigravity": true}
+// ask for: those that act only when asked (askedOnly), Antigravity's.
+// Reading it is agy's /usage per account, about a dozen calls to Google,
+// asked again every few minutes, and in agy-cli's case before agy 1.5.22
+// through `agy -p`, the one way of running agy that Google can tell apart
+// from its own TUI; developers said it puts the account at risk (xuanwo on
+// X). No account row, routing or warm-up reads it on its own. "Switch
+// agy's account automatically", which the user turns on, reads the account
+// agy is on (agySwitchReading), a refresh of agy-cli's card or account row
+// reads it once (agy_asked.go), and where agy has its own read-only
+// `agy usage` (1.5.22), agy-cli's card reads the account agy is on every
+// ten minutes (agy_auto_read.go).
+var usageWithheld = askedOnly
 
 // UsageWithheld says magpie asks plugin provider id for no account's
 // usage (usageWithheld), so the editor says so in place of a reading.
@@ -130,9 +131,15 @@ func UsageUnread(agent string) string {
 			return ""
 		}
 		why := "usage not read: asking Google for it every few minutes puts the account at risk"
-		if pp.ID == agyCLIID {
-			// read when the user asks, the account agy is on (agy_asked.go)
-			why = "usage read only when you ask, for the account agy is on: magpie quota refresh agy-cli"
+		switch pp.ID {
+		case agyCLIID:
+			// the account agy is on by itself where agy has `agy usage`
+			// (agy_auto_read.go); each account when the user asks
+			// (agy_asked.go)
+			why = "usage read when you ask (magpie quota refresh agy-cli [<account>]), and for the account agy is on every 10 minutes with agy " + agyUsageCmdMin + " or later"
+		case agyTUIID:
+			// read when the user asks, each account (agyTUICardFetches)
+			why = "usage read only when you ask: magpie quota refresh agy-tui <account>"
 		}
 		if pp.ID == agyCLIID && agyAutoSwitching() {
 			why += "; Switch by itself reads the account agy is on, and app.log says why it didn't switch"
@@ -160,6 +167,24 @@ func isAgySwitchReading(ctx context.Context) bool {
 	return on
 }
 
+// agyAutoReadKey marks a context as magpie's own ten-minute reading of the
+// account agy is on (agyAutoReading), where an agy-cli that knows
+// usageCmdOnly checks the agy it runs itself. Switch automatically uses
+// agySwitchReadKey alone, so its reads stay on printOnly without
+// usageCmdOnly.
+type agyAutoReadKey struct{}
+
+// agyAutoReadCtx is ctx as agyAutoReading's own usageCmdOnly read.
+func agyAutoReadCtx(ctx context.Context) context.Context {
+	return context.WithValue(ctx, agyAutoReadKey{}, true)
+}
+
+// isAgyAutoReadCtx says ctx is agyAutoReadCtx's.
+func isAgyAutoReadCtx(ctx context.Context) bool {
+	on, _ := ctx.Value(agyAutoReadKey{}).(bool)
+	return on
+}
+
 // errUsageWithheld is a usageWithheld provider's reading asked for anyway.
 const errUsageWithheld = "magpie doesn't read this provider's usage"
 
@@ -176,8 +201,14 @@ func pluginLoginQuota(ctx context.Context, l Login) SubscriptionQuota {
 		q.Error = "no such plugin provider"
 		return q
 	}
-	asked := pp.ID == agyCLIID && isAgyAsked(ctx)
-	if usageWithheld[pp.ID] && !isAgySwitchReading(ctx) && !asked {
+	// asked through the account's own proxy, whoever called: loginQuota
+	// sets it for its own reads, and a refresh of agy-tui's or agy-cli's
+	// card (agyTUICardFetches, agyAskedCard) and Switch automatically's
+	// read come here with the provider's alone (#10413)
+	ctx = ViaLogin(ctx, PluginID(pp.ID), l.User)
+	asked := readWhenAsked(pp.ID) && isAgyAsked(ctx)
+	autoOnly := pp.ID == agyCLIID && isAgyAutoReadCtx(ctx)
+	if usageWithheld[pp.ID] && !isAgySwitchReading(ctx) && !autoOnly && !asked {
 		q.Error = errUsageWithheld
 		return q
 	}
@@ -191,10 +222,12 @@ func pluginLoginQuota(ctx context.Context, l Login) SubscriptionQuota {
 		q.Error = "not signed in"
 		return q
 	}
-	// a read of agy's usage, the user's or Switch automatically's, runs
-	// `agy -p /usage` alone (agy_asked.go), never agy acp or agy's TUI;
-	// an agy-cli too old to be asked so isn't asked
-	printOnly := pp.ID == agyCLIID && (asked || isAgySwitchReading(ctx))
+	// a read of agy's usage, the user's or magpie's own (Switch
+	// automatically's, agy_auto_read.go's), runs agy's own /usage alone
+	// (`agy usage` on agy 1.5.22 and later, `agy -p /usage` before;
+	// agy_asked.go), never agy acp or agy's TUI; an agy-cli too old to be
+	// asked so isn't asked
+	printOnly := pp.ID == agyCLIID && (asked || isAgySwitchReading(ctx) || autoOnly)
 	if printOnly && agyPluginOld(pp) {
 		q.Error = errAgyPluginOld
 		return q
@@ -203,12 +236,24 @@ func pluginLoginQuota(ctx context.Context, l Login) SubscriptionQuota {
 	defer cancel()
 	began := pluginSignInAt()
 	read := plugin.AccountUsage
-	if printOnly {
+	switch {
+	case asked:
+		// the user's refresh: agy-cli may let agy renew an ended sign-in,
+		// which Switch automatically's reading never does (plugins#1923);
+		// agy-tui reads with `agy usage` in the account's home either way
+		read = plugin.AccountUsageAsked
+	case autoOnly:
+		read = plugin.AccountUsageCmdOnly
+	case printOnly:
 		read = plugin.AccountUsagePrintOnly
 	}
 	u, err := read(ctx, pp.ID, key)
 	if err != nil {
 		q.Error = err.Error()
+		return q
+	}
+	if u.NotRead {
+		q.notRead = true
 		return q
 	}
 	// the plugin says what the read means for the sign-in, as a built-in's
@@ -316,7 +361,7 @@ func quotaOfPlugin(q SubscriptionQuota, u plugin.Usage) SubscriptionQuota {
 			q.Resets.Until = &t
 		}
 		for _, e := range r.Each {
-			c := ResetCard{Window: e.Window}
+			c := ResetCard{Window: e.Window, ID: e.ID}
 			if t, err := time.Parse(time.RFC3339, e.Until); err == nil {
 				c.Until = &t
 			}
@@ -333,6 +378,14 @@ func quotaOfPlugin(q SubscriptionQuota, u plugin.Usage) SubscriptionQuota {
 			// a wallet's balance: a reading, though it tells no share (#3950)
 			b := *x.Balance
 			w.Balance = &b
+			// told in the plugin's words, the figure still a reading
+			// (#9532)
+			w.BalanceText = x.BalanceText
+		}
+		if x.Marker != nil {
+			// a line on the meter, display only (#9314)
+			m := max(0, min(100, *x.Marker))
+			w.Marker = &m
 		}
 		used := x.Used
 		if used == nil && x.Limit > 0 && x.Amount > 0 && x.Balance == nil {
@@ -380,6 +433,7 @@ func quotaOfPlugin(q SubscriptionQuota, u plugin.Usage) SubscriptionQuota {
 			w.RunsOutAt, w.RunsOut = &t, x.RunsOut
 		}
 		w.Outlasts = max(0, x.Outlasts)
+		w.Free = x.Free
 		w.matches, w.models, w.notModels = windowMatches(x.Models, x.NotModels)
 		q.Windows = append(q.Windows, w)
 	}

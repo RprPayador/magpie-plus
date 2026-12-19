@@ -8,6 +8,7 @@ package provider
 // else that talks to the vendor reads it as before.
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -85,6 +86,10 @@ type KeyInfo struct {
 	// with, where it isn't the provider's (key_access_key.go); nil with
 	// none.
 	AccessKey *KeyAccessKeyInfo `json:"accessKey,omitempty"`
+	// Qianfan is the Baidu Cloud console sign-in of its own account its
+	// Token Plan is read with, where it isn't the provider's
+	// (qianfan_plan.go); nil with none.
+	Qianfan *KeySignInInfo `json:"qianfan,omitempty"`
 }
 
 // KeySpend is a key's spend cap as its row tells it: the cap, what magpie
@@ -104,7 +109,7 @@ type KeySpend struct {
 // counts, still go to the key (xzhih on X, #7773).
 type KeyCapState struct {
 	Used float64   `json:"used"`
-	Cap  int       `json:"cap"`
+	Cap  float64   `json:"cap"`
 	Back time.Time `json:"back,omitzero"`
 	Free []string  `json:"free,omitempty"`
 }
@@ -120,8 +125,11 @@ type KeyRest struct {
 	// rest as soon as it answers (gateway/rest_probe.go)
 	Probed bool `json:"probed,omitempty"`
 	// By: what set how long (gateway.Rest.By): "resets" or "retry-after"
-	// when the vendor named the time
+	// when the vendor named the time, "disabled" for an account its
+	// vendor disabled, out until the user acts
 	By string `json:"by,omitempty"`
+	// Vendor: who disabled it, for a "disabled" rest (gateway.Rest.Vendor)
+	Vendor string `json:"vendor,omitempty"`
 	// Model: the one model resting, the account still answering its
 	// others; "" for the whole account or key
 	Model string `json:"model,omitempty"`
@@ -169,6 +177,92 @@ func (p Provider) severalOn() bool {
 	return false
 }
 
+// KeyShown is how a key is shown: by the name the user gave it, else
+// masked. Every list, card, log and message names a key through it (or
+// KeyInfo.Shown, KeyShownOf), so a key reads the same everywhere
+// (quentin_hsu on X: a named key still read as its mask in places).
+func KeyShown(name, key string) string {
+	if name != "" {
+		return name
+	}
+	return Mask(key)
+}
+
+// Shown is KeyShown of a listed key: its name, else masked, else its
+// fingerprint.
+func (k KeyInfo) Shown() string {
+	if k.Name != "" {
+		return k.Name
+	}
+	if k.Masked != "" {
+		return k.Masked
+	}
+	return k.ID
+}
+
+// KeyShownOf is how the key of fingerprint kid, one of the provider pid's,
+// is shown now: by its name as it is now, so a rename reaches what was
+// recorded before it; else kept, what the record kept of it (its name or
+// mask then); else kid.
+func KeyShownOf(pid, kid, kept string) string {
+	if p := lookIn(sharedAll(), pid); p != nil && kid != "" {
+		if p.Key != "" && keyID(p.Key) == kid {
+			return KeyShown(p.KeyName, p.Key)
+		}
+		for _, k := range p.Keys {
+			if k.Key != "" && keyID(k.Key) == kid {
+				return KeyShown(k.Name, k.Key)
+			}
+		}
+	}
+	return cmp.Or(kept, kid)
+}
+
+// RestParts are the parts of a rest or checkpoint id as the gateway makes
+// them (RestKey, ServedID): "pid@user" an account's, "pid#kid" a key's,
+// "pid" a provider's with one key, each with "/model" after it for a
+// rest of one model. A provider's id holds none of the marks, nor an
+// account or a fingerprint a "/", so the first mark ends the id and the
+// first "/" the account, whatever the model's id holds.
+func RestParts(id string) (pid, user, kid, model string) {
+	i := strings.IndexAny(id, "@#/")
+	if i < 0 {
+		return id, "", "", ""
+	}
+	pid, mark, rest := id[:i], id[i], id[i+1:]
+	if mark == '/' {
+		return pid, "", "", rest
+	}
+	who, model, _ := strings.Cut(rest, "/")
+	if mark == '#' {
+		return pid, "", who, model
+	}
+	return pid, who, "", model
+}
+
+// RestShown is a rest or checkpoint id (RestParts) as a message shows
+// it: the provider's name, and the account or key by how it is shown
+// now ("Claude Code (work)", "DeepSeek (team key) · deepseek-v4").
+func RestShown(id string) string {
+	pid, user, kid, model := RestParts(id)
+	name := pid
+	if p := lookIn(sharedAll(), pid); p != nil && p.Name != "" {
+		name = p.Name
+	} else if n, _ := KnownFace(pid); n != "" {
+		name = n
+	}
+	switch {
+	case user != "":
+		name += " (" + AccountShownOf(pid, user) + ")"
+	case kid != "":
+		name += " (" + KeyShownOf(pid, kid, "") + ")"
+	}
+	if model != "" {
+		name += " · " + model
+	}
+	return name
+}
+
 func keyID(key string) string {
 	sum := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(sum[:5])
@@ -181,10 +275,10 @@ func KeyID(key string) string { return keyID(key) }
 func (p Provider) KeyList() []KeyInfo {
 	var out []KeyInfo
 	if p.Key != "" {
-		out = append(out, KeyInfo{ID: keyID(p.Key), Name: p.KeyName, Masked: Mask(p.Key), Active: true, On: true, Protocol: p.KeyProtocol, Weight: p.KeyWeight, Plan: p.KeyPlan, BalanceAuth: p.keyBalanceAuthInfo(p.Key), AccessKey: p.keyAccessKeyInfo(p.Key)})
+		out = append(out, KeyInfo{ID: keyID(p.Key), Name: p.KeyName, Masked: Mask(p.Key), Active: true, On: true, Protocol: p.KeyProtocol, Weight: p.KeyWeight, Plan: p.KeyPlan, BalanceAuth: p.keyBalanceAuthInfo(p.Key), AccessKey: p.keyAccessKeyInfo(p.Key), Qianfan: p.qianfanKeyInfo(p.Key)})
 	}
 	for _, k := range p.Keys {
-		out = append(out, KeyInfo{ID: keyID(k.Key), Name: k.Name, Masked: Mask(k.Key), On: !k.Off, OffUntil: keyOffUntil(k), Protocol: k.Protocol, Weight: k.Weight, Plan: k.Plan, BalanceAuth: p.keyBalanceAuthInfo(k.Key), AccessKey: p.keyAccessKeyInfo(k.Key)})
+		out = append(out, KeyInfo{ID: keyID(k.Key), Name: k.Name, Masked: Mask(k.Key), On: !k.Off, OffUntil: keyOffUntil(k), Protocol: k.Protocol, Weight: k.Weight, Plan: k.Plan, BalanceAuth: p.keyBalanceAuthInfo(k.Key), AccessKey: p.keyAccessKeyInfo(k.Key), Qianfan: p.qianfanKeyInfo(k.Key)})
 	}
 	return out
 }
@@ -650,12 +744,18 @@ func RemoveKey(id, keyRef string) error {
 	if !ok {
 		return fmt.Errorf("%s has no such key", p.Name)
 	}
+	gone := p.Key
 	if i >= 0 {
+		gone = p.Keys[i].Key
 		p.Keys = append(p.Keys[:i], p.Keys[i+1:]...)
 	} else if _, ok := promote(p); !ok {
 		return errors.New("that's the only key in use; turn another on before removing it")
 	}
-	return Save(*p)
+	if err := Save(*p); err != nil {
+		return err
+	}
+	// its own account's sign-in goes with it (qianfan_plan.go)
+	return forgetQianfanKeys(id, keyID(gone))
 }
 
 // RemoveKeys forgets several keys at once (361 on Discord: hundreds of
@@ -672,9 +772,11 @@ func RemoveKeys(id string, refs []string) (removed int, err error) {
 		gone[r] = true
 	}
 	var kept []KeyAccount
+	var goneIDs []string
 	for _, k := range p.Keys {
 		if gone[keyID(k.Key)] {
 			removed++
+			goneIDs = append(goneIDs, keyID(k.Key))
 			continue
 		}
 		kept = append(kept, k)
@@ -682,6 +784,7 @@ func RemoveKeys(id string, refs []string) (removed int, err error) {
 	firstGone := p.Key != "" && gone[keyID(p.Key)]
 	if firstGone {
 		removed++
+		goneIDs = append(goneIDs, keyID(p.Key))
 	}
 	if removed == 0 {
 		return 0, fmt.Errorf("%s has none of these keys", p.Name)
@@ -693,7 +796,11 @@ func RemoveKeys(id string, refs []string) (removed int, err error) {
 			return 0, errors.New("those are all the keys in use; keep one on")
 		}
 	}
-	return removed, Save(*p)
+	if err := Save(*p); err != nil {
+		return 0, err
+	}
+	// their own accounts' sign-ins go with them (qianfan_plan.go)
+	return removed, forgetQianfanKeys(id, goneIDs...)
 }
 
 // RenameKey names one of a provider's keys, "Personal", "Team".
@@ -749,11 +856,14 @@ func ReplaceKey(id, keyRef, key string) (was, now string, err error) {
 	moveKeyed(p.AccountModels, keyRef, now)
 	moveKeyed(p.AccountModelsAll, keyRef, now)
 	moveKeyed(p.AccountModelsSeen, keyRef, now)
+	moveKeyed(p.AccountAdded, keyRef, now)
 	moveKeyed(p.AccountProxies, keyRef, now)
 	moveKeyed(p.AccountConcurrency, keyRef, now)
 	moveKeyed(p.KeySpendCaps, keyRef, now)
 	moveKeyed(p.AccountCaps, keyRef, now)
 	moveKeyed(p.AccountWindowCaps, keyRef, now)
+	moveKeyed(p.AccountCapsPermille, keyRef, now)
+	moveKeyed(p.AccountWindowCapsPermille, keyRef, now)
 	moveKeyed(p.AccountWindowAmounts, keyRef, now)
 	moveKeyed(p.KeyOwnBalances, keyRef, now)
 	moveKeyed(p.KeyPriceRates, keyRef, now)
@@ -765,7 +875,11 @@ func ReplaceKey(id, keyRef, key string) (was, now string, err error) {
 			p.AgentAccounts[agent] = now // the agent set to the key keeps it
 		}
 	}
-	return keyRef, now, Save(*p)
+	if err := Save(*p); err != nil {
+		return "", "", err
+	}
+	// its own account's sign-in, kept apart, follows it (qianfan_plan.go)
+	return keyRef, now, moveQianfanKey(id, keyRef, now)
 }
 
 // moveKeyed moves m's entry for the key was, if it has one, to now.

@@ -11,7 +11,35 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/usage"
 )
+
+func TestOrcaUsageIdentity(t *testing.T) {
+	for ua, want := range map[string]string{
+		"orca_desktop/0.130.0 (Windows 10.0.26100; x86_64)": "codex",
+		"claude-cli/2": "claude", "pi/1": "pi", "agy/1": "agy",
+		"orca/1 (codex)": "orca", "orca_desktop_extra/1": "orca", "": "orca",
+	} {
+		req := httptest.NewRequest("POST", "/", nil)
+		req.Header.Set("User-Agent", "magpie/1")
+		req.Header.Set(AgentHeader, "orca")
+		req.Header.Set(ClientUAHeader, ua)
+		c := callerFrom(req)
+		if c.agent != "orca" || usage.ReportedAs(orcaUsageAgent(c.ua)) != want {
+			t.Errorf("%q routed as %q and reported as %q", ua, c.agent, usage.ReportedAs(orcaUsageAgent(c.ua)))
+		}
+	}
+}
+
+func TestOrcaWrittenUsage(t *testing.T) {
+	uaSetup(t, true, nil)
+	server := New()
+	askAs(t, server, uaRoutes[0].path, uaRoutes[0].body, "orca_desktop/0.130.0")
+	page := usage.QueryPage(usage.All, usage.Filter{Agent: "codex", Provider: "ua"}, 0, 5)
+	if page.Total != 1 || page.Rows[0].Agent != "codex" || page.Rows[0].Client != "orca" {
+		t.Fatalf("Codex rows %d, agents %v", page.Total, page.Agents)
+	}
+}
 
 // uaVendor is a key+URL vendor on every API magpie forwards to one: it
 // keeps the User-Agent each path was asked with, and answers each as its

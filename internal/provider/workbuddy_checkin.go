@@ -24,7 +24,9 @@ package provider
 // reached WorkBuddy (a machine just woken, its network not back yet), a
 // minute later, and twice as long each time it still doesn't.
 //
-// Only the Chinese build has the event: WorkBuddy AI ships with it off.
+// This check-in covers WorkBuddy (China) only. WorkBuddy AI has had the
+// same check-in since its 5.12.5 (2026-12-15), and its plugin presses it
+// itself from 0.2.71 (plugins#2538), through plugin_checkin.go.
 
 import (
 	"cmp"
@@ -76,6 +78,13 @@ const (
 	// CheckinCaptcha is a plugin's check-in the vendor asked a captcha
 	// of: the user checks in in its own app, magpie never solves one
 	CheckinCaptcha = "captcha"
+	// CheckinActionRequired is a plugin's check-in that found something
+	// to claim only the user can finish on the vendor's page (AI
+	// Studio's first monthly credits ask for a billing account and its
+	// terms, which a plugin never takes for them; #9960). Not claimed,
+	// not a failure: it stands for the day until the user, having acted,
+	// presses Check in now.
+	CheckinActionRequired = "action_required"
 	// CheckinOwnApp is a check-in the user is to do in the vendor's own
 	// app: an answer for the day. WorkBuddy's check-in answered 401 while
 	// the sign-in works; Trae CN refused the claim with 9074, which says
@@ -101,7 +110,10 @@ func wbCheckinDay(t time.Time) string { return t.In(beijing).Format("2006-01-02"
 // WorkBuddyCheckin is what came of a WorkBuddy account's check-in on Day
 // (Beijing): the credits it gave and the streak it made, or why none.
 type WorkBuddyCheckin struct {
-	User    string    `json:"user,omitempty"` // as listed now; never kept
+	User string `json:"user,omitempty"` // as listed now; never kept
+	// Name is User by the name the user gave it (checkinName), "" for
+	// none; never kept.
+	Name    string    `json:"name,omitempty"`
 	Day     string    `json:"day"`
 	At      time.Time `json:"at"`
 	Outcome string    `json:"outcome"`
@@ -136,6 +148,47 @@ type WorkBuddyCheckin struct {
 	// the vendor again later that day. Worked out when shown, never
 	// kept.
 	Again bool `json:"again,omitempty"`
+	// Past is how each of the checkinPastDays days before Day ended, the
+	// newest first; a day magpie didn't ask is not in it. The Usage card
+	// shows the week from it (Jiabubu on Discord: whether yesterday's and
+	// the day before's check-in went through, with a late check-in time).
+	Past []CheckinPast `json:"past,omitempty"`
+}
+
+// CheckinPast is an account's check-in on an earlier day (Beijing): the
+// last answer that day.
+type CheckinPast struct {
+	Day     string  `json:"day"`
+	Outcome string  `json:"outcome"`
+	Credit  float64 `json:"credit,omitempty"`
+	Msg     string  `json:"msg,omitempty"`
+}
+
+// checkinPastDays is how many days before its own a record keeps.
+const checkinPastDays = 7
+
+// pastBefore is r's days before day, for the record of day that replaces
+// r: r itself when it is of an earlier day, then what it kept, those
+// within checkinPastDays before day, newest first.
+func (r WorkBuddyCheckin) pastBefore(day string) []CheckinPast {
+	d, err := time.ParseInLocation("2006-01-02", day, beijing)
+	if err != nil {
+		return nil
+	}
+	from := d.AddDate(0, 0, -checkinPastDays).Format("2006-01-02")
+	all := r.Past
+	if r.Day != "" && r.Day < day {
+		all = append([]CheckinPast{{Day: r.Day, Outcome: r.Outcome, Credit: r.Credit, Msg: r.Msg}}, all...)
+	}
+	var out []CheckinPast
+	for _, p := range all {
+		// newest first, each day once
+		if p.Day >= day || p.Day < from || len(out) > 0 && p.Day >= out[len(out)-1].Day {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
 }
 
 // checkinSureHour is the Beijing hour from which a done, inactive or
@@ -346,6 +399,8 @@ func (c wbCheckiner) checkinNow(ctx context.Context, soon bool) []WorkBuddyCheck
 
 func (c wbCheckiner) clock() time.Time { return c.now() }
 
+func (wbCheckiner) checkinBys() []string { return []string{""} }
+
 func (c wbCheckiner) checkiner() checkiner {
 	return checkiner{path: c.path, now: c.now, mu: &wbCheckinMu, label: "workbuddy", accounts: func() []checkinAcct {
 		var out []checkinAcct
@@ -449,8 +504,10 @@ func wbCheckinFailed(err error) WorkBuddyCheckin {
 // unanswered is Bun's and Node's words for a fetch that got no reply: no
 // name lookup, no connection, or one closed or mangled before the answer
 // (EPROTO: Bun 1.4.4's word for a TLS stream broken under it, which 1.4.3
-// said as ECONNRESET).
-var unanswered = lazyre.New(`\b(ECONNRESET|EPROTO|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ConnectionRefused|ConnectionClosed|FailedToOpenSocket)\b|Unable to connect|socket connection was closed unexpectedly`)
+// said as ECONNRESET), or one that waited past its own timeout
+// (AbortSignal.timeout: "The operation timed out." in Bun, "The operation
+// was aborted due to timeout" in Node; undici's connect timeout).
+var unanswered = lazyre.New(`\b(ECONNRESET|EPROTO|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ConnectionRefused|ConnectionClosed|FailedToOpenSocket|UND_ERR_CONNECT_TIMEOUT)\b|Unable to connect|socket connection was closed unexpectedly|The operation timed out|The operation was aborted due to timeout`)
 
 // CheckInWorkBuddy checks each WorkBuddy (China) account in use in for
 // today now, those not in yet, and says how each stands.
@@ -468,7 +525,7 @@ func WorkBuddyCheckins() []WorkBuddyCheckin {
 		key := wbCheckinKey(a)
 		if r, ok := st[key]; ok && a.On && !listed[key] {
 			listed[key] = true
-			r.User = a.User
+			r.User, r.Name = a.User, checkinName(cmp.Or(a.card, a.site.id), a.User)
 			out = append(out, r)
 		}
 	}
@@ -487,7 +544,7 @@ func WithCheckins(qs []SubscriptionQuota) []SubscriptionQuota {
 	qs = markCheckins(qs, traeCards(traeCheckinAccounts()), shownCheckins(traeCheckinPath()), "trae")
 	qs = markCheckins(qs, miniMaxCards(miniMaxCheckinAccounts()), shownCheckins(miniMaxCheckinPath()), "minimax")
 	qs = markCheckins(qs, qoderCards(qoderCheckinAccounts()), shownCheckins(qoderCheckinPath()), "qoder")
-	return pluginCheckinMarks(qs)
+	return relayCheckinMarks(pluginCheckinMarks(qs))
 }
 
 // LoginCheckins is m, agent's accounts' readings by user (LoginUsage),
@@ -565,7 +622,7 @@ func markCheckins(qs []SubscriptionQuota, on []checkinCard, st map[string]WorkBu
 		}
 		out[i].Checkins, out[i].CheckinBy, out[i].CheckinOff, out[i].CheckinKey = true, by, off[a.key], a.key
 		if r, ok := st[a.key]; ok {
-			r.User, r.By = a.User, by
+			r.User, r.By, r.Name = a.User, by, checkinName(a.card, a.User)
 			out[i].Checkin = &r
 		}
 	}
@@ -672,7 +729,7 @@ func (l *wbCheckinLoop) tick(ctx context.Context, c checkinRunner) []WorkBuddyCh
 	}
 	rs := c.checkinNow(cx, false)
 	// and at the user's time of day, when the day's first ask waits for it
-	if g := checkinGate(now); g.After(now) && (l.again.IsZero() || g.Before(l.again)) {
+	if g := nextCheckinGate(c, now); !g.IsZero() && (l.again.IsZero() || g.Before(l.again)) {
 		l.again = g
 	}
 	for _, r := range rs {

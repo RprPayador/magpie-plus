@@ -17,7 +17,7 @@ import (
 func init() {
 	movers["devin"] = &mover{
 		pkg:    "@magpie-community/opencode-devin-auth",
-		min:    "0.1.49", // 0.1.49: a Gemini step's thought signature goes to the client on its first call's extra_content.google.thought_signature and comes back from the client's history first, so a restart mid tool loop or a step another provider answered no longer leaves Devin's Gemini models answering empty (plugins#1769, Darkatse); the reasons for earlier mins are in this line's git history
+		min:    "0.1.52", // 0.1.52: an image-only tool result from OpenCode goes to Devin on its tool message, not as "(no output)" with the image in a user turn of its own (plugins#1979); the reasons for earlier mins are in this line's git history
 		agents: []string{"devin"},
 		out: func() ([]Moving, error) {
 			var out []Moving
@@ -97,7 +97,7 @@ func init() {
 	// names, as the built-in does: the homes stay where they are.
 	movers["grok"] = &mover{
 		pkg:    "@magpie-community/opencode-grok-auth",
-		min:    "0.2.13", // 0.2.13: a renewal Grok Build logs as Failed(SelfHealing) (auth.x.ai slow or unreachable within its ~5 s) is told as one that passes by itself, after 30 min, once, and the backoff survives a restart (plugins#1711); the reasons for earlier mins are in this line's git history
+		min:    "0.2.16", // 0.2.16: a replayed custom_tool_call or tool search item without an id gets one made from its call_id, which Grok requires (plugins#2150); the reasons for earlier mins are in this line's git history
 		agents: []string{"grok"},
 		out: func() ([]Moving, error) {
 			var out []Moving
@@ -139,7 +139,7 @@ func init() {
 
 	movers[CommandCodePlanID] = &mover{
 		pkg:    "@magpie-community/opencode-commandcode-auth",
-		min:    "0.1.27", // 0.1.27: the 12 models Command Code runs the web search tool for (#1590) say searchTool, so a client's web_search reaches them as sent (plugins#1836); the reasons for earlier mins are in this line's git history
+		min:    "0.1.32", // 0.1.32: drop non-empty tools on MUSE Responses when tool_choice is none (plugins#2633); earlier mins in git history
 		agents: []string{CommandCodePlanID},
 		out: func() ([]Moving, error) {
 			var out []Moving
@@ -210,7 +210,7 @@ func init() {
 	// the plugin reads cursor-agent's token as the built-in does.
 	movers["cursor"] = &mover{
 		pkg:    "@magpie-community/opencode-cursor-auth",
-		min:    "0.2.63", // 0.2.63: asked with own, the plugin lists its own conversations' calls marked own, which magpie keeps as served by its gateway and shares with the computers reading the same account, so they don't count them again (plugins#1835, fivvvvvv); the reasons for earlier mins are in this line's git history
+		min:    "0.2.88", // 0.2.88: cursor-agent's sign-in read from the OS secret store (Windows auth.dpapi, Linux Secret Service), and cursor-agent.cmd run through cmd.exe (plugins#2598); the reasons for earlier mins are in this line's git history
 		agents: []string{"cursor"},
 		out: func() ([]Moving, error) {
 			if CursorExecutable() == "" || cursorSignedOut() {

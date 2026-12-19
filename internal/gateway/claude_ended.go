@@ -13,15 +13,15 @@ import (
 // given two minutes late, 305K for two retried sub-agents and their delayed
 // AgentSummary). The session as Claude Code wrote it, with where each call
 // of the client's tools is in it (lines) and the conversation each reply
-// answered, is what a branch is cut from (branch, retryBranch) as from a
-// live run's: each takes a copy of its own, so the file is never written
+// answered, is what a branch is cut from (branch, retryBranch, turnBranch)
+// as from a live run's: each takes a copy of its own, so the file is never written
 // again, and a later request on the same history (the AgentSummary that
 // comes after the retry) branches off it too.
 //
 // endedMost is how many ended runs are kept so; endedLongest how long each
 // is, as long as Anthropic's cache keeps what it asked (claudeCacheTTL).
-// The gateway stopping keeps none (abortAll), and its files are swept at
-// the next start (sweepSessions).
+// The gateway stopping writes them to the shelf for its successor
+// (keepShelf).
 const endedMost = 16
 
 var endedLongest = idleLongest
@@ -33,15 +33,16 @@ type endedRun struct {
 }
 
 // keepable says the session of a run that just ended can be kept for a
-// branch to be cut from: a session on disk with a line or a turn to cut
-// at, Claude Code's own record of its conversation — not one on the shelf
-// already, one whose turn was taken back (rewound, which the file may not
-// say), or one the client marks its own cache in.
+// branch to be cut from: a session on disk with a line, a turn or a turn's
+// start (turns, turnBranch) to cut at, Claude Code's own record of its
+// conversation — not one on the shelf already, one whose turn was taken
+// back (rewound, which the file may not say), or one the client marks its
+// own cache in.
 func (r *subscriptionRun) keepable() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.sessionID != "" && len(r.sessions) > 0 && !r.shelved && !r.clientMarks && !r.rewound &&
-		(len(r.lines) > 0 || r.backLine != "" || r.backMsg != "")
+		(len(r.lines) > 0 || r.backLine != "" || r.backMsg != "" || len(r.turns) > 0)
 }
 
 // keepEnded keeps the session of a run that just ended (keepable) for a
@@ -81,10 +82,18 @@ func (b *subscriptionBridge) dropEnded(run *subscriptionRun) {
 	b.mu.Lock()
 	e, ok := b.ended[run]
 	delete(b.ended, run)
+	shelved := false
+	if ok {
+		run.mu.Lock()
+		shelved = run.shelved
+		run.mu.Unlock()
+	}
 	b.mu.Unlock()
 	if ok {
 		e.timer.Stop()
-		run.removeFiles()
+		if !shelved {
+			run.removeFiles()
+		}
 	}
 }
 
@@ -97,7 +106,12 @@ func (b *subscriptionBridge) dropAllEnded() {
 	b.mu.Unlock()
 	for run, e := range ended {
 		e.timer.Stop()
-		run.removeFiles()
+		run.mu.Lock()
+		shelved := run.shelved
+		run.mu.Unlock()
+		if !shelved {
+			run.removeFiles()
+		}
 	}
 }
 

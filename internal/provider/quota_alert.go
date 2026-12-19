@@ -40,17 +40,23 @@ type QuotaAlert struct {
 	Balance  string // the balance as the vendor tells it
 	// Kind is "" for the alerts above; "renews" for a long window renewing
 	// within the reminder's hours with much of it left, "expires" for
-	// reset credits running out by then, Credits of them (#720)
+	// reset credits running out by then, Credits of them (#720); "lapses"
+	// for a window's credits lost on their own day (QuotaWindow.RunsOutAt,
+	// a Kiro bonus), Amount of them in Unit, by ResetsAt
 	Kind    string
 	Credits int
+	Amount  float64
+	Unit    string
 }
 
 // alertMark is what was said of one window or balance: when, and for a
 // window the reset it was said before, which is how a new run of the window
-// is told from the same one read again.
+// is told from the same one read again. For an account told of as signed
+// out, Usable is since when it has read usable again (signInSettles).
 type alertMark struct {
-	At    time.Time  `json:"at"`
-	Until *time.Time `json:"until,omitempty"`
+	At     time.Time  `json:"at"`
+	Until  *time.Time `json:"until,omitempty"`
+	Usable *time.Time `json:"usable,omitempty"`
 }
 
 // alertSameRun is how far apart two readings of a window's reset may be and
@@ -189,12 +195,33 @@ func dueReminders(qs []SubscriptionQuota, marks map[string]alertMark, lead time.
 			}
 			out = append(out, QuotaAlert{Provider: q.Provider, Name: q.Name, User: q.User, Window: w.Name, Group: w.Group, Used: w.Used, ResetsAt: at, Kind: "renews"})
 		}
+		// credits set aside that lapse on their own day, apart from any
+		// reset (a Kiro bonus), with some left: what is left then is lost
+		for _, w := range q.Windows {
+			if !lapsesAlone(w) || !due(alertPrefix(q)+"l|"+w.Name+"|"+w.Model, *w.RunsOutAt) {
+				continue
+			}
+			at := *w.RunsOutAt
+			out = append(out, QuotaAlert{Provider: q.Provider, Name: q.Name, User: q.User, Window: w.Name, Group: w.Group, Used: w.Used, ResetsAt: &at,
+				Kind: "lapses", Amount: w.RunsOut, Unit: w.Unit})
+		}
 		if r := q.Resets; r != nil && r.Count > 0 && r.Until != nil && due(alertPrefix(q)+"c", *r.Until) {
 			at := *r.Until
 			out = append(out, QuotaAlert{Provider: q.Provider, Name: q.Name, User: q.User, ResetsAt: &at, Kind: "expires", Credits: r.Count})
 		}
 	}
 	return out
+}
+
+// lapsesAlone is whether w is credits of their own, shown beside the
+// windows that are weighed (aside), that lapse on a day of their own with
+// some left (RunsOutAt, RunsOut): a Kiro bonus, Cursor's free credit. A
+// window that renews (a reset, a span) is the renewal reminder's, and its
+// lapse is often each day's (Loomy's daily credits at midnight), as is a
+// weighed pool's soonest batch (Raccoon's daily pool): reminded of, they
+// would be told every day.
+func lapsesAlone(w QuotaWindow) bool {
+	return w.RunsOutAt != nil && w.RunsOut > 0 && w.Aside && !w.Text && w.ResetsAt == nil && w.ResetSecs <= 0 && w.Span <= 0
 }
 
 // alertPrefix begins the keys of one card's marks: its provider and account.
@@ -286,7 +313,9 @@ func WatchQuotas(ctx context.Context, wake <-chan struct{}, send func(QuotaAlert
 		}
 		if s := settings.Load(); s.UsageAlert > 0 || s.BalanceAlert > 0 || s.ResetReminder > 0 || QuotaGroupAlerts() {
 			cx, cancel := context.WithTimeout(ctx, time.Minute)
-			qs := Quotas(cx)
+			// what the menu bar or the background refresh read in this
+			// while stands (quota_clock.go)
+			qs := Quotas(ReadEvery(cx, quotaAlertEvery))
 			cancel()
 			lead := time.Duration(s.ResetReminder) * time.Hour
 			for _, a := range checkAlerts(quotaAlertPath(), qs, s.UsageAlert, s.BalanceAlert, lead, time.Now()) {

@@ -68,7 +68,7 @@ import (
 // Anthropic Messages.
 
 // zcodeOS is the OS ZCode's home is found for, so a test can ask for
-// Windows' (appdir.ZCodeHomeOn).
+// Windows' (appdir.ZCodeHomeOn), and the one its detection judges for.
 var zcodeOS = runtime.GOOS
 
 func zcode(home string) *Agent {
@@ -77,15 +77,31 @@ func zcode(home string) *Agent {
 	dir := filepath.Join(appdir.ZCodeDataIn(appdir.ZCodeHomeOn(zcodeOS, home)), ".zcode")
 	path := filepath.Join(dir, "v2", "config.json")
 	rules := filepath.Join(dir, "v2", "provider_config.json")
+	// the models of ZCode's built-in subagents (zcodeSetSubagents)
+	subagents := filepath.Join(dir, "v2", "agents-state.json")
 	key := "provider." + magpieID
 	wired := func() bool {
-		_, ok := edit.GetJSON(path, key)
+		ok := edit.HasJSON(path, key)
 		return ok || zcodeRuled(rules)
 	}
-	return &Agent{
+	var a *Agent
+	a = &Agent{
 		ID: "zcode", Name: "ZCode", Icon: "zcode", Aliases: []string{"z-code"},
 		UA:  []string{"zcode"},
 		Dir: dir, Path: path,
+		// its app, or its ~/.zcode where an uninstall can't be told from
+		// it (Linux's AppImage); on Windows and a Mac the app is what
+		// says it is installed, never the folder an uninstall leaves
+		// behind (King_ FuFu on Discord, as Orca's #9712)
+		detect: func() bool {
+			if a.HasApp() {
+				return true
+			}
+			if zcodeOS == "windows" || macAppRemoved("zcode") || Taken(dir) {
+				return false
+			}
+			return a.configHere()
+		},
 		// its picker lists the models picked for it, in both files (#1508)
 		ListsModels: true,
 		Sync: func() error {
@@ -114,6 +130,10 @@ func zcode(home string) *Agent {
 					return err
 				}
 				if v == "" {
+					// magpie's model isn't left on a subagent with magpie gone
+					if err := zcodeSetSubagents(subagents, ""); err != nil {
+						return err
+					}
 					if _, ok := stashShared()[zcodeSearchedKey]; ok {
 						forget(zcodeSearchedKey)
 					}
@@ -124,8 +144,21 @@ func zcode(home string) *Agent {
 			Options: func(map[string]string) []Option {
 				return []Option{{Value: magpieID, Label: "magpie", Icon: "magpie", Note: "every magpie model in ZCode's picker"}}
 			},
+		}, {
+			// general-purpose's and Explore's model (#8609), which ZCode
+			// reads as it starts each subagent: no restart
+			Key: "subagent", Label: "subagent model", Quiet: true, Live: true,
+			Get: func() string { return zcodeSubagentModel(subagents) },
+			Set: func(v string) error { return zcodeSetSubagents(subagents, v) },
+			Options: func(map[string]string) []Option {
+				if !wired() {
+					return nil
+				}
+				return viaMagpie("zcode", "")
+			},
 		}},
 	}
+	return a
 }
 
 // zcodeProviderJSON is magpie's provider in config.json at path; one

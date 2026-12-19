@@ -5,9 +5,9 @@ import (
 	"context"
 	"errors"
 	"log"
-	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -64,7 +64,7 @@ func TestAgyProcKind(t *testing.T) {
 // counts, unless it is magpie's own on a system that tells no
 // environment.
 func TestAgyRunningOwn(t *testing.T) {
-	me := os.Getpid()
+	me := agySelfPID() // TestMain's, never a PID a fake list gives
 	env, envErr := agyRunning(t,
 		proc.Kin{PID: me, PPID: 1, Args: "/x/magpie serve"},
 		proc.Kin{PID: 10, PPID: 1, Args: "/Applications/Antigravity.app/Contents/MacOS/Electron"},
@@ -117,20 +117,32 @@ func agyPoolWindow(pool string, used float64, resets time.Time) QuotaWindow {
 	return QuotaWindow{Name: pool, Pool: pool, Aside: true, Used: used, ResetsAt: &resets}
 }
 
+// agyAskedCount counts the reads a watched loop made. Both the reading
+// stand-in (called from the loop's goroutine) and the test polling the
+// count use it, so the count is kept behind a mutex: a plain slice read
+// from the test while the loop's goroutine appends is a data race (#9600).
+type agyAskedCount struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (c *agyAskedCount) add()       { c.mu.Lock(); c.n++; c.mu.Unlock() }
+func (c *agyAskedCount) count() int { c.mu.Lock(); defer c.mu.Unlock(); return c.n }
+
 // agyUsage stands in for the agy-cli accounts' readings, counting what
 // each read asked for.
-func agyUsage(t *testing.T, by map[string]SubscriptionQuota) *[]string {
+func agyUsage(t *testing.T, by map[string]SubscriptionQuota) *agyAskedCount {
 	t.Helper()
-	var asked []string
+	asked := &agyAskedCount{}
 	LoginUsageVia(func(_ context.Context, agent string) map[string]SubscriptionQuota {
 		if agent != agyCLIID {
 			return nil
 		}
-		asked = append(asked, "read")
+		asked.add()
 		return by
 	})
 	t.Cleanup(func() { LoginUsageVia(nil) })
-	return &asked
+	return asked
 }
 
 // With Switch by itself on, agy is signed in to the next account when a

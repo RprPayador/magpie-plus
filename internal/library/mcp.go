@@ -428,6 +428,25 @@ const (
 	// fmtScience is Claude Science's local-mcp.json: a list of servers,
 	// each by its name, a command alone (science.go)
 	fmtScience
+	// fmtFreehand is FreeHand's ~/.freehand/config.json, the file magpie
+	// sets its model in: mcp_servers of command/args/env or url/headers,
+	// no type or transport, and a url is streamable HTTP alone
+	// (freehand/mcp.py; the file is read with json.loads, session.py)
+	fmtFreehand
+	// fmtJuggler is Juggler's mcp.json in its config folder: transport (or
+	// type, an alias it folds onto transport) says http or sse beside a
+	// url, and an entry with neither is stdio, a url or not
+	// (cmd/juggler/mcp/config.go, juggler-ai/juggler v0.8.5)
+	fmtJuggler
+	// fmtFx is fx's ~/.fx/mcp.json (fx.go): a command with no type, a url
+	// with type http or sse, under "mcp" or mcpServers (key)
+	fmtFx
+	// fmtAnte is Ante's ~/.ante/mcp.json ($ANTE_HOME/mcp.json), the file
+	// shared by every profile that Ante reads and never writes: mcpServers
+	// of command/args/env or url/headers, no type or transport (v0.4 says
+	// to remove them), a url streamable HTTP and legacy SSE unsupported
+	// (docs.antigma.ai, extend/mcp)
+	fmtAnte
 )
 
 // mcpFile is the file an agent keeps its user-wide MCP servers in.
@@ -440,8 +459,9 @@ type mcpFile struct {
 	Key string
 	// Also are files given the same servers, read from Path: dsh's other
 	// profiles, pi-mcp-extension's mcp.json beside pi-mcp-adapter's file,
-	// Claude Desktop's Claude-3p file (each with the user's own fields in
-	// its entry kept).
+	// Claude Desktop's Claude-3p file, the .claude.json of each Claude
+	// Code account Orca manages (each with the user's own fields in its
+	// entry kept).
 	Also []string
 	// Extra are files servers are found in too, for bringing into the
 	// library, but not written: Pi's mcp.json that pi-mcp-adapter no longer
@@ -464,6 +484,9 @@ type mcpFile struct {
 	// Call is the agent's own tool timeout key, where it isn't its
 	// format's (OmO's, AtomCode's)
 	Call *callKey
+	// locked: Claude Code saves the file under its lock, as it does
+	// claudeJSON (an Orca account's, Also of that)
+	locked bool
 	// Managed are Claude Desktop's profiles of magpie's, where a remote
 	// server goes (desktop_managed.go): none while it is off magpie's
 	// gateway, which then reaches no remote server
@@ -493,7 +516,7 @@ func (f *mcpFile) key() string {
 	switch f.Format {
 	case fmtOi:
 		return "servers"
-	case fmtCodex, fmtHermes, fmtGrok:
+	case fmtCodex, fmtHermes, fmtGrok, fmtFreehand:
 		return "mcp_servers"
 	case fmtOpenCode, fmtCrush:
 		return "mcp"
@@ -519,7 +542,7 @@ func (f *mcpFile) supports(s *Server) error {
 			return errDesktopURL
 		}
 	}
-	if s.Transport == "sse" && (f.Format == fmtCodex || f.Format == fmtGoose || f.Format == fmtDsh || f.Format == fmtPiNative || f.Format == fmtGrok || f.Format == fmtCommandCode || f.Format == fmtZed || f.Format == fmtKiro || f.Format == fmtTrae || f.Format == fmtLiveAgent || f.Format == fmtPIDesktop || f.Format == fmtOi) {
+	if s.Transport == "sse" && (f.Format == fmtCodex || f.Format == fmtGoose || f.Format == fmtDsh || f.Format == fmtPiNative || f.Format == fmtGrok || f.Format == fmtCommandCode || f.Format == fmtZed || f.Format == fmtKiro || f.Format == fmtTrae || f.Format == fmtLiveAgent || f.Format == fmtPIDesktop || f.Format == fmtOi || f.Format == fmtFreehand || f.Format == fmtAnte) {
 		return errNoSSE
 	}
 	if f.Format == fmtOi {
@@ -529,6 +552,11 @@ func (f *mcpFile) supports(s *Server) error {
 	}
 	if f.Format == fmtScience {
 		if err := scienceTakes(s); err != nil {
+			return err
+		}
+	}
+	if f.Format == fmtFx {
+		if err := fxTakes(s); err != nil {
 			return err
 		}
 	}
@@ -581,7 +609,8 @@ var errNoRemote = errors.New("no-remote")
 // type = "sse" is taken, but it speaks streamable HTTP to it all the same,
 // Command Code, whose own add refuses sse, Zed, whose only remote transport
 // POSTs to the url: crates/context_server/src/transport/http.rs, Kiro CLI,
-// whose docs name no SSE at all).
+// whose docs name no SSE at all, FreeHand, whose client speaks streamable
+// HTTP alone: freehand/mcp.py).
 var errNoSSE = errors.New("no-sse")
 
 // ordered is a JSON object that keeps its keys in the order given, so an
@@ -660,9 +689,18 @@ func selfTimeout(s *Server, def int) int {
 }
 
 // callWait is how long the MCP hub waits for a call of one of s's tools:
-// its CallTimeout, 0 for the hub's own.
+// its callSecs, 0 for the hub's own.
 func (s *Server) callWait() time.Duration {
-	return time.Duration(s.CallTimeout) * time.Second
+	return time.Duration(s.callSecs()) * time.Second
+}
+
+// callSecs is s's call timeout in seconds: its CallTimeout, else a plugin
+// tools server's pluginCallWait; 0 for none.
+func (s *Server) callSecs() int {
+	if s.CallTimeout == 0 && s.Plugin != "" {
+		return pluginCallWait()
+	}
+	return s.CallTimeout
 }
 
 // idleFor is how long a server magpie runs is kept with no call: its own
@@ -694,8 +732,20 @@ func (f *mcpFile) startupKey() string {
 		return "connect_timeout"
 	case fmtCrush:
 		return "timeout"
+	case fmtFx:
+		// how long its start may take, in milliseconds, 30s unless set
+		// (mcp_host/config.zig start_ms, mcp_contract.zig)
+		return "startup_timeout_ms"
 	}
 	return ""
+}
+
+// startupPer is how many of the startup key's unit make a second.
+func (f *mcpFile) startupPer() int {
+	if f.Format == fmtFx {
+		return 1000
+	}
+	return 1
 }
 
 // startupTheirs says whether old has a startup timeout magpie didn't
@@ -708,7 +758,7 @@ func (f *mcpFile) startupTheirs(s *Server, old map[string]any) bool {
 		}
 	}
 	v, ok := old[f.startupKey()]
-	return ok && (s.startupWrote == 0 || !isNumber(v, s.startupWrote))
+	return ok && (s.startupWrote == 0 || !isNumber(v, s.startupWrote*float64(f.startupPer())))
 }
 
 // startupWritten records magpie's startup timeout in seconds for its next
@@ -731,7 +781,7 @@ func (f *mcpFile) startupBehind(s *Server, old map[string]any) bool {
 	if s.StartupTimeout == 0 {
 		return ok
 	}
-	return !isNumber(v, float64(s.StartupTimeout))
+	return !isNumber(v, float64(s.StartupTimeout*f.startupPer()))
 }
 
 // timesWrote is what magpie last wrote in a server's entry of the timeouts it
@@ -861,6 +911,13 @@ var callKeys = map[mcpFormat]callKey{
 	// request's (amazon-q-developer-cli custom_tool.rs, 120000 unless
 	// set)
 	fmtKiro: {key: "timeout", per: 1000},
+	// docs.antigma.ai extend/mcp: timeout, in milliseconds, how long one
+	// tool call may run (ten minutes when unset or 0)
+	fmtAnte: {key: "timeout", per: 1000},
+	// fx's operation_timeout_ms: how long a request may go without an
+	// answer, in milliseconds (mcp_host/config.zig idle_ms, five minutes
+	// unless set)
+	fmtFx: {key: "operation_timeout_ms", per: 1000},
 	// Claude Code's mcpServers: timeout, in milliseconds, a tool call's
 	// whole (MCP_TOOL_TIMEOUT unless set; it lifts the five minutes a
 	// call over HTTP may go without a word too). Droid reads the same
@@ -937,14 +994,14 @@ func (f *mcpFile) callKeyName() string {
 }
 
 // callFor is the tool timeout magpie gives s in an entry of the agent's,
-// in the entry's unit: s's CallTimeout, else selfTimeout's where the agent
+// in the entry's unit: s's callSecs, else selfTimeout's where the agent
 // is given those; 0 for none, and for an agent with no such key.
 func (f *mcpFile) callFor(s *Server) int {
 	k, ok := f.callKey()
 	if !ok {
 		return 0
 	}
-	sec := s.CallTimeout
+	sec := s.callSecs()
 	if sec == 0 && k.self {
 		sec = selfTimeout(s, k.def)
 	}
@@ -1207,6 +1264,30 @@ func (f *mcpFile) encode(s *Server) ordered {
 				add("transport", "stdio")
 			}
 		}
+	case fmtJuggler:
+		// as Juggler's own MCP settings write one: transport only for a
+		// url, a command's left out as stdio is its default
+		if s.Remote() {
+			add("url", s.URL)
+			add("transport", s.Transport)
+			optional("headers", s.Headers)
+		} else {
+			add("command", s.Command)
+			add("args", list(s.Args))
+			optional("env", s.Env)
+		}
+	case fmtFx:
+		// as `fx mcp add` writes one (mcp_host/config_file.zig): a
+		// command's type is left out, stdio being fx's default
+		if s.Remote() {
+			add("type", s.Transport)
+			add("url", s.URL)
+			optional("headers", s.Headers)
+		} else {
+			add("command", s.Command)
+			add("args", list(s.Args))
+			optional("env", s.Env)
+		}
 	case fmtOpenClaw:
 		// as `openclaw mcp set` takes one: a url with no transport is
 		// SSE to OpenClaw, so streamable HTTP is named, and `type: "http"`
@@ -1246,10 +1327,12 @@ func (f *mcpFile) encode(s *Server) ordered {
 				add("env", oiRefs(s.Env))
 			}
 		}
-	case fmtKiro, fmtTrae:
+	case fmtKiro, fmtTrae, fmtFreehand, fmtAnte:
 		// as the docs show them: command/args/env, or url/headers — no
 		// type, the entry's shape saying which (kiro.dev/docs/mcp/
-		// configuration); an SSE server never comes this far
+		// configuration); an SSE server never comes this far. FreeHand's
+		// own example writes the same keys (freehand/mcp.py), and Ante's
+		// docs (docs.antigma.ai, extend/mcp)
 		if s.Remote() {
 			add("url", s.URL)
 			optional("headers", s.Headers)
@@ -1396,7 +1479,7 @@ func (f *mcpFile) encode(s *Server) ordered {
 		}
 	}
 	if k := f.startupKey(); k != "" && s.StartupTimeout > 0 {
-		add(k, s.StartupTimeout)
+		add(k, s.StartupTimeout*f.startupPer())
 	}
 	switch f.Format {
 	case fmtCodex, fmtGoose, fmtOpenClaw:
@@ -1542,6 +1625,55 @@ func (f *mcpFile) decode(name string, m map[string]any) (*Server, bool) {
 		} else {
 			local(str(m, "command"), m["args"], m["env"])
 		}
+	case fmtJuggler:
+		// transport, else type, decides (normalize in its config.go), and
+		// the four spellings of streamable HTTP are one; an entry naming
+		// neither is stdio even with a url, and one naming a kind Juggler
+		// can't start is no server
+		t := strings.ToLower(strings.TrimSpace(str(m, "transport")))
+		if t == "" {
+			t = strings.ToLower(strings.TrimSpace(str(m, "type")))
+		}
+		switch t {
+		case "", "stdio":
+			local(str(m, "command"), m["args"], m["env"])
+		case "http", "streamable", "streamable-http", "streamablehttp":
+			remote("http", str(m, "url"), m["headers"])
+		case "sse":
+			remote("sse", str(m, "url"), m["headers"])
+		}
+	case fmtFx:
+		// as fx reads one (project_config.zig parseServerEntry): no type,
+		// local or stdio is a command, whole or an array with its args, its
+		// environment, else env; http and streamable-http are streamable
+		// HTTP. A url with no type, or a type fx doesn't know, is no server
+		_, typed := m["type"]
+		switch t := str(m, "type"); {
+		case t == "http" || t == "streamable-http":
+			remote("http", str(m, "url"), m["headers"])
+		case t == "sse":
+			remote("sse", str(m, "url"), m["headers"])
+		case t == "local" || t == "stdio" || !typed && m["url"] == nil:
+			env := m["environment"]
+			if env == nil {
+				env = m["env"]
+			}
+			if c, ok := m["command"].([]any); ok {
+				all := make([]string, 0, len(c))
+				for _, v := range c {
+					if w, ok := v.(string); ok {
+						all = append(all, w)
+					}
+				}
+				if len(all) == 0 || len(all) != len(c) {
+					break
+				}
+				local(all[0], nil, env)
+				s.Args = all[1:]
+			} else {
+				local(str(m, "command"), m["args"], env)
+			}
+		}
 	case fmtCline:
 		// the flat shape Cline's extension wrote is read too, a url with
 		// no type being SSE there
@@ -1607,10 +1739,12 @@ func (f *mcpFile) decode(name string, m map[string]any) (*Server, bool) {
 		} else {
 			local(str(m, "command"), m["args"], env)
 		}
-	case fmtKiro, fmtTrae:
+	case fmtKiro, fmtTrae, fmtFreehand, fmtAnte:
 		// a url is streamable HTTP: the docs give no way to name SSE
 		// (kiro.dev/docs/mcp/configuration), so no transport in the entry
-		// is read as one
+		// is read as one; FreeHand speaks streamable HTTP to a url too
+		// (freehand/mcp.py), and so does Ante, which ignores a type or
+		// transport (docs.antigma.ai, extend/mcp)
 		if u := str(m, "url"); u != "" {
 			remote("http", u, m["headers"])
 		} else {
@@ -1726,7 +1860,7 @@ func (f *mcpFile) parseEntries(raw []byte) (map[string]map[string]any, error) {
 	switch f.Format {
 	case fmtCodex, fmtGrok:
 		// only the servers' tables are read: not Codex's thousands of projects
-		err = toml.Unmarshal(edit.TOMLWithout(raw, "projects"), &doc)
+		err = edit.UnmarshalTOML(edit.TOMLWithout(raw, "projects"), &doc)
 	case fmtGoose, fmtHermes:
 		err = yaml.Unmarshal(raw, &doc)
 	default:
@@ -1862,9 +1996,9 @@ func (f *mcpFile) read() (map[string]*Server, error) {
 			out[name] = s
 		}
 	}
-	if (f.Format == fmtPi || f.Format == fmtPiNative || f.Format == fmtDesktop) && err == nil {
-		// Pi's (or Desktop's) other files, the one magpie writes first
-		// winning a name
+	if (f.Format == fmtPi || f.Format == fmtPiNative || f.Format == fmtDesktop || f.Format == fmtClaude) && err == nil {
+		// Pi's (or Desktop's, or Orca's Claude Code accounts') other files,
+		// the one magpie writes first winning a name
 		for _, p := range append(slices.Clone(f.Also), f.Extra...) {
 			more, _ := (&mcpFile{Path: p, Format: f.Format}).read()
 			for name, s := range more {
@@ -1879,12 +2013,14 @@ func (f *mcpFile) read() (map[string]*Server, error) {
 
 // also is the file of each of Also, for formats written file by file.
 func (f *mcpFile) also() []*mcpFile {
-	if f.Format != fmtPi && f.Format != fmtDesktop {
+	if f.Format != fmtPi && f.Format != fmtDesktop && f.Format != fmtClaude {
 		return nil
 	}
 	var out []*mcpFile
 	for _, p := range f.Also {
-		out = append(out, &mcpFile{Path: p, Format: f.Format})
+		// a Claude Code account's .claude.json (Orca's), saved under its
+		// own lock like the user's
+		out = append(out, &mcpFile{Path: p, Format: f.Format, locked: f.Format == fmtClaude})
 	}
 	return out
 }
@@ -1943,6 +2079,13 @@ var owned = map[mcpFormat][]string{
 	fmtOmp:    {"type", "url", "headers", "command", "args", "env"},
 	fmtKimi:   {"transport", "type", "url", "headers", "command", "args", "env"},
 	fmtDevin:  {"transport", "type", "url", "headers", "command", "args", "env"},
+	// enabled, tools, defaultArguments, autoApprove and lazyTools are the
+	// user's, set in Juggler's MCP settings
+	fmtJuggler: {"transport", "type", "url", "headers", "command", "args", "env"},
+	// enabled, shared, required, restart_limit, oauth, header_env,
+	// bearer_token_env and a timeout magpie didn't write are the user's;
+	// environment goes, as fx would read it over magpie's env
+	fmtFx: {"type", "url", "headers", "command", "args", "env", "environment"},
 	// enabled, startup_timeout_sec and a tool_timeout_sec magpie didn't
 	// write (callKeys) are the user's
 	fmtGrok: {"type", "url", "headers", "command", "args", "env"},
@@ -1958,6 +2101,13 @@ var owned = map[mcpFormat][]string{
 	// cwd, oauth, disabled and fromGalleryId are the user's (TRAE CN's
 	// own entries); a transport names nothing TRAE CN reads
 	fmtTrae: {"transport", "url", "headers", "command", "args", "env"},
+	// FreeHand reads neither a type nor a transport: the entry's shape
+	// says which, and a url is streamable HTTP (freehand/mcp.py)
+	fmtFreehand: {"url", "headers", "command", "args", "env"},
+	// enabled_tools and a timeout magpie didn't write (callKeys) are the
+	// user's; Ante ignores a type or transport, and its v0.4 notes say to
+	// remove them (docs.antigma.ai, start/update)
+	fmtAnte: {"type", "transport", "url", "headers", "command", "args", "env"},
 	// description and oauth are the user's; a type or transport names
 	// only SSE to oi, which it refuses
 	fmtOi: {"type", "transport", "url", "headers", "command", "args", "env"},
@@ -2136,7 +2286,29 @@ func (f *mcpFile) putEntry(s *Server, o ordered) error {
 		return sciencePut(f.Path, s.Name, o)
 	case fmtPIDesktop:
 		return piDesktopPut(f.Path, s.Name, o)
+	case fmtJuggler, fmtFx:
+		// Juggler keeps its mcp.json, with its headers' tokens and env's
+		// secrets, owner-only (writePrivateFile in cmd/juggler/mcp), and fx
+		// its own (config_file.zig replaceProfile): one
+		// magpie makes is so too from its first byte (the write keeps an
+		// existing file's mode), and one there keeps its own
+		if err := os.MkdirAll(filepath.Dir(f.Path), 0o755); err != nil {
+			return err
+		}
+		if nf, err := os.OpenFile(f.Path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
+			_, werr := nf.WriteString("{}\n")
+			if err := errors.Join(werr, nf.Close()); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, fs.ErrExist) {
+			return err
+		}
 	}
+	return f.putJSON(s, o)
+}
+
+// putJSON writes the entry o for the server into a JSON file.
+func (f *mcpFile) putJSON(s *Server, o ordered) error {
 	// Claude Code saves the file under its own lock: read and written
 	// back under it, or a save of its own between the two is lost (#4747)
 	release, err := f.claudeLock()
@@ -2230,11 +2402,12 @@ func (f *mcpFile) del(name string) error {
 // claudeLock takes the lock Claude Code saves its .claude.json under,
 // when the file f writes is that one (claudeJSON): held while it is read
 // and written back, or a save of its own between the two is lost
-// (#4747). No other file of the library's has a lock of Claude Code's to
-// take, and a distro's copy isn't this machine's file: the Claude Code
-// there saves under a lock in the distro's own files.
+// (#4747); the same for an Orca account's (locked). No other file of the
+// library's has a lock of Claude Code's to take, and a distro's copy
+// isn't this machine's file: the Claude Code there saves under a lock in
+// the distro's own files.
 func (f *mcpFile) claudeLock() (func(), error) {
-	if f.Format != fmtClaude || filepath.Clean(f.Path) != filepath.Clean(claudeJSON()) {
+	if f.Format != fmtClaude || !f.locked && filepath.Clean(f.Path) != filepath.Clean(claudeJSON()) {
 		return func() {}, nil
 	}
 	return claudelock.Config(f.Path)

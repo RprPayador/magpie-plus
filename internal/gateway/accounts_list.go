@@ -22,7 +22,7 @@ import (
 // testing each model wants the whole list). ?models=full gives the same
 // models as /v1/models' rows (modelRows), not ids: their names, levels,
 // windows and prices, which a model past the 24 has nowhere else.
-const AccountsPath = "/v1/magpie/accounts"
+const AccountsPath = provider.RemoteAccountsPath
 
 // listedAccount is one account or key as AccountsPath tells it.
 type listedAccount struct {
@@ -116,7 +116,7 @@ func (s *Server) accountsList(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		for _, a := range p.AccountIDs() {
-			if scope != nil && !scope.who.AllowsAccount(p.ID, a.ID) {
+			if !scope.account(p.ID, a) {
 				continue
 			}
 			l := listedAccount{Provider: p.ID, ProviderName: p.Name, ID: a.ID, Pin: p.ID + "/" + a.ID, Label: a.Shown(p), Plan: a.Plan}

@@ -24,6 +24,7 @@ import (
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 // Headless config generation (#7002, Geequlim): an agent's config files
@@ -193,13 +194,13 @@ func genBase(agent string) string {
 
 // catalogShown is provider.CatalogFor's shown list for the agent a model
 // list is asked for, and that agent: a generation's list holds the run's
-// models only.
+// models only. Read only: it is the list kept (provider.ShownFor).
 func catalogShown(agent string) (string, []provider.Entry) {
 	base, tok, marked := strings.Cut(agent, genListMark)
-	shown, _ := provider.CatalogFor(base)
 	if !marked {
-		return base, shown
+		return base, provider.ShownFor(base)
 	}
+	shown, _ := provider.CatalogFor(base)
 	if r := genActive.Load(); r != nil && r.tok == tok && r.models != nil {
 		shown = slices.DeleteFunc(shown, func(e provider.Entry) bool { return !slices.Contains(r.models, e.ID) })
 	}
@@ -499,6 +500,7 @@ func Generate(req GenRequest) (GenResult, error) {
 			return GenResult{}, err
 		}
 	}
+	res.Notes = append(res.Notes, genOwnCompact(k.id)...)
 	if req.KeyEnv != "" {
 		notes, err := k.env(run.home, run.key, req.KeyEnv)
 		if err != nil {
@@ -698,11 +700,11 @@ func genFiles(run *genRun) ([]GenFile, error) {
 // genClean checks nothing of this computer's is in the files: the run's
 // own address, key or home left in them (a spelling of them the agent
 // writes that wasn't put back), this magpie's own address or a key of its
-// own (the sharing key, WSL's, the gateway's token) that isn't the
+// own (the sharing key, WSL's, the local key, the gateway's token) that isn't the
 // caller's.
 func genClean(files []GenFile, run *genRun, gw string, req GenRequest) error {
 	var secrets []string
-	for _, s := range []string{access.LANSecret(), gateway.WSLKeyMade(), gateway.Token} {
+	for _, s := range []string{access.LANSecret(), gateway.WSLKeyMade(), gateway.LocalKeyMade(), gateway.Token} {
 		if len(s) >= 8 && s != req.Key {
 			secrets = append(secrets, s)
 		}
@@ -859,4 +861,20 @@ func genLines(path string) []string {
 		}
 	}
 	return out
+}
+
+// genOwnCompact says when the agent has a Long conversations of its own
+// (settings.AgentCompacts), which its files follow in place of the one for
+// every agent: a gateway in Docker shows no Agents page, so nothing there
+// said why Claude Code's stayed at 272K (zjy040525 on X).
+func genOwnCompact(kind string) []string {
+	s := settings.Load()
+	if _, own := s.AgentCompacts[kind]; !own {
+		return nil
+	}
+	what := "the model's whole window"
+	if a := s.ForAgent(kind); !a.FullContext {
+		what = fmt.Sprintf("compacts at %dK", a.Compact()/1000)
+	}
+	return []string{fmt.Sprintf("Long conversations: %s has its own (%s), not every agent's; magpie model compact %s every follows that one", kind, what, kind)}
 }

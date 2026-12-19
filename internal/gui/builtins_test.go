@@ -231,7 +231,7 @@ func TestBuiltinConfig(t *testing.T) {
 	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/boot.js", nil))
-	if !strings.Contains(rec.Body.String(), `"pluginConfig":{"gateway":{"callsPage":50},"library":{"hide":"hooks,env"}}`) {
+	if !strings.Contains(rec.Body.String(), `"pluginConfig":{"gateway":{"callsPage":50},"library":{"hide":"hooks,env"},"sessions":{"preferredWorkspaces":""}}`) {
 		t.Fatalf("boot.js: %s", rec.Body)
 	}
 }
@@ -300,7 +300,7 @@ func TestBuiltinsTranslated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, lang := range []string{"zh: {", `"zh-TW": {`, "ja: {", "de: {"} {
+	for _, lang := range []string{"zh: {", `"zh-TW": {`, "ja: {", "de: {", "ko: {"} {
 		_, block, ok := strings.Cut(string(src), "\n  "+lang+"\n")
 		if !ok {
 			t.Fatalf("no %s block", lang)

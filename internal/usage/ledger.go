@@ -170,7 +170,7 @@ func (f Filter) keepsRow(r *Row) bool {
 	// These picks can come from opposite ends of the same request.
 	if f.Provider != "" && !r.matchesProvider(f.Provider) && !alt.matchesProvider(f.Provider) ||
 		f.RoutePath != "" && r.RequestPath() != f.RoutePath && alt.RequestPath() != f.RoutePath ||
-		!f.computer(&r.Record) && !f.computer(&alt.Record) ||
+		!f.keepsComputer(r.OriginComputer()) ||
 		f.Account != "" && r.Account() != f.Account && alt.Account() != f.Account ||
 		!f.callerKey(&r.Record) && !f.callerKey(&alt.Record) {
 		return false
@@ -194,15 +194,19 @@ const OtherComputers = "others"
 
 // computer is whether r is of the computers Computer picks.
 func (f Filter) computer(r *Record) bool {
+	return f.keepsComputer(r.usageComputer())
+}
+
+func (f Filter) keepsComputer(id string) bool {
 	switch f.Computer {
 	case "":
 		return true
 	case ThisComputer:
-		return r.usageComputer() == ""
+		return id == ""
 	case OtherComputers:
-		return r.usageComputer() != ""
+		return id != ""
 	}
-	return r.usageComputer() == f.Computer
+	return id == f.Computer
 }
 
 func (f Filter) keeps(r Record) bool {
@@ -235,7 +239,7 @@ func (f Filter) keepsRecord(r *Record, codexIdentity bool, subagent, parentAgent
 	if f.RouteID != 0 && r.RouteID != f.RouteID {
 		return false
 	}
-	if f.Model != "" && r.Model != f.Model && !sameGroupModel(r.Model, f.Model) {
+	if f.Model != "" && !strings.EqualFold(r.Model, f.Model) && !sameGroupModel(r.Model, f.Model) {
 		return false
 	}
 	if f.Agent != "" && ReportedAs(r.Agent) != f.Agent {
@@ -502,7 +506,7 @@ func gatewayMatchesDetails(recs []Record, logs []sessions.Call) (map[int]bool, m
 		responsePairs[rowRef{gateway, record}] = rowRef{local, call}
 	}
 	matched := map[int]bool{}
-	for ref := range matchedBlocks([]*rowChunk{gateway}, []*rowChunk{local}, deduplicate, responsePairs, time.Time{}, false).all() {
+	for ref := range matchedBlocks([]*rowChunk{gateway}, []*rowChunk{local}, deduplicate, withMessagePairs([]*rowChunk{gateway}, []*rowChunk{local}, deduplicate, responsePairs), time.Time{}, false).all() {
 		matched[ref.Index] = true
 	}
 	for index := range duplicates {
@@ -574,12 +578,8 @@ func ledgerMatched(since, until time.Time, f Filter, recs []Record, logs []sessi
 		if !f.keepsRow(&row) {
 			return
 		}
-		if r.Input+r.Output+r.CacheRead+r.CacheWrite > 0 {
-			if r.OwnCost != nil {
-				row.Cost, row.Priced = *r.OwnCost, true
-			} else if pr != nil {
-				row.Cost, row.Priced = r.CostAt(*pr), true
-			}
+		if r.pricedBy(pr) {
+			row.Cost, row.Priced = r.costBy(pr), true
 		}
 		row.Agent, row.Client = reportedAs(r.Agent)
 		if !r.IsRejected() {
@@ -587,6 +587,7 @@ func ledgerMatched(since, until time.Time, f Filter, recs []Record, logs []sessi
 		}
 		rows = append(rows, row)
 	}
+	var self string
 	for i := len(recs) - 1; i >= 0; i-- {
 		r := recs[i]
 		if !since.IsZero() && r.Time.Before(since) || after(until, r.Time) {
@@ -607,8 +608,11 @@ func ledgerMatched(since, until time.Time, f Filter, recs []Record, logs []sessi
 			copy.Record.renameBy(renamed)
 			alt = &Row{Record: copy.Record, Source: copy.Source}
 		}
-		if r.deviceComputer == "" && r.Via == "" && r.Device != "" {
-			r.deviceComputer = DeviceComputerID(r.Device)
+		if r.deviceComputer == "" && (r.Device != "" || r.ViaComputer != "") {
+			if self == "" {
+				self, _ = Computer()
+			}
+			r.deviceComputer = r.clientComputer(self)
 		}
 		add(r, priceOf(r), r.Source, actor, alt)
 	}
@@ -996,18 +1000,24 @@ func timeline(p Period, now, first time.Time) (since time.Time, bucket string, p
 	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	bucket, pts = "day", []Point{}
 	var n, hours int
-	// a rolling window ends now: an hour each of two days or less, else a
-	// day each from when it began (#2075)
+	// a rolling window ends now: clock hours (:00) through now's hour for two
+	// days or less, else calendar days from its first day (#2075). Call
+	// filtering still uses exact p.Since(now) = now-d.
 	if d := p.Last(); d > 0 {
 		since = now.Add(-d)
 		if d <= 48*time.Hour {
 			bucket = "hour"
-			for h := 0; h <= int(d.Hours()); h++ {
-				t := since.Add(time.Duration(h) * time.Hour)
+			floorHour := func(t time.Time) time.Time {
+				return t.Add(-time.Duration(t.Minute())*time.Minute - time.Duration(t.Second())*time.Second - time.Duration(t.Nanosecond()))
+			}
+			since = floorHour(since)
+			end := floorHour(now)
+			for t := since; !t.After(end); t = t.Add(time.Hour) {
 				pts = append(pts, Point{Label: hourLabel(t), Time: t})
 			}
 		} else {
-			n = int(d.Hours())/24 + 1
+			since = time.Date(since.Year(), since.Month(), since.Day(), 0, 0, 0, 0, since.Location())
+			n = calendarDays(since, day) + 1
 			for i := 0; i < n; i++ {
 				t := since.AddDate(0, 0, i)
 				pts = append(pts, Point{Label: t.Format("Jan 2"), Time: t})
@@ -1132,7 +1142,7 @@ func (t *Totals) addRow(r Row) {
 	switch {
 	case r.Priced:
 		t.Cost += r.Cost
-	case r.Input+r.Output > 0:
+	case r.billable():
 		t.Unpriced++
 	}
 }
@@ -1313,19 +1323,19 @@ func (r *Row) key(by string) string {
 	case "agent":
 		return r.Agent
 	case "modelAt":
-		return ModelAtKey(r.Provider, r.Model)
+		return ModelAtKey(r.Provider, strings.ToLower(r.Model))
 	case "callerKey":
 		if r.CallerKeyID == "" {
 			return NoCallerKey
 		}
 		return r.CallerKeyID
 	case "computer":
-		if id := r.usageComputer(); id != "" {
+		if id := r.OriginComputer(); id != "" {
 			return id
 		}
 		return ThisComputer
 	}
-	return r.Model
+	return strings.ToLower(r.Model)
 }
 
 // keyer is Row.key for many rows, made once for each provider and model:
@@ -1360,14 +1370,14 @@ func (m keyer) key(r *Row, by string) string {
 	if by != "modelAt" && by != "model" {
 		return r.key(by)
 	}
-	model := r.Model
-	if m.public != nil {
-		var ok bool
-		model, ok = m.models[r.Model]
-		if !ok {
-			model = m.public(r.Model)
-			m.models[r.Model] = model
+	model, ok := m.models[r.Model]
+	if !ok {
+		model = r.Model
+		if m.public != nil {
+			model = m.public(model)
 		}
+		model = strings.ToLower(model)
+		m.models[r.Model] = model
 	}
 	if by == "model" {
 		if m.catalog != nil {

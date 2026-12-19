@@ -81,6 +81,10 @@ type To struct {
 	Name    string `json:"name"`
 	Account string `json:"account,omitempty"` // the subscription's kind (claude, antigravity, …); empty for a key
 	Model   string `json:"model"`             // the model asked of it, by its id there
+	// Origin is the scheme://host[:port] the provider is sent to, with no
+	// userinfo, path, query or fragment (provider.UpstreamOrigin); empty for a
+	// plugin, or a provider whose protocols go to different hosts.
+	Origin string `json:"origin,omitempty"`
 }
 
 // Tried is a Run that also changes the body each provider the request is
@@ -128,11 +132,20 @@ type Masker interface {
 // placeholder, what was done with it (Action: "" masked, "warn" sent as
 // written, "block" masked and the request to be held back), and as much
 // of it as may be kept where it may not (Head, its first character or a
-// key's prefix, and Len, how many it has).
+// key's prefix, and Len, how many it has). Image says it was found in the
+// text of an image the request carries, where masked means covered with
+// its placeholder drawn in the box (put back in the answer as in text); an
+// image whose text couldn't be read is a hit of its own, Action Unread
+// and Kind "IMAGE", sent as written with nothing found in it.
 type Hit struct {
 	Kind, By, Placeholder, Action, Head string
 	Len                                 int
+	Image                               bool
 }
+
+// Unread is a Hit's Action for an image sent as written because its text
+// couldn't be read: nothing in it was looked for.
+const Unread = "unread"
 
 // Blocks says hits have a value the user asked to hold a request back
 // for.

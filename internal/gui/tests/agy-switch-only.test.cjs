@@ -85,7 +85,7 @@ const K = {
   head: "Switch accounts only",
   only: "Only switch {agent}'s sign-in",
   tip: "Using an account signs agy and the Antigravity app in to it. Requests on these accounts don't go through magpie.",
-  onlyLine: "Not connected · switching accounts only",
+  onlyLine: "Switching accounts only",
   manage: "Manage accounts…",
   served: "magpie serves no requests on these accounts",
   auto: "Switch {agent}'s account automatically",
@@ -93,7 +93,7 @@ const K = {
   note: "magpie only switches {agent}'s own sign-in between these accounts; no requests go through magpie.",
   waits: "{from} has used its allowance. magpie signs agy in to {to} once agy and the Antigravity app have quit",
   waitsPlugin: "{from} has used its allowance. magpie signs agy in to {to} when the Antigravity CLI plugin's agy has ended, within ten minutes",
-  offLine: "Not connected · once connected, start it with magpie's command",
+  offLine: "Once connected, start it with magpie's command",
   turnOn: "Turn on",
   refusedBoth: "Quit the Antigravity app and agy (pid {pids}) first: while they run they keep the account they started on and write it back over a switch. Nothing was changed",
   turn: "agy or the Antigravity app is in the middle of a turn; switch once it has finished",
@@ -136,7 +136,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         for (const k of Object.values(K)) await tr(k);
         const prow = page.locator(".row.provider", { hasText: "Antigravity CLI" }).first();
         await prow.waitFor({ timeout: 60000 });
-        await prow.click();
+        await prow.click({ timeout: 30000 });
         await page.locator(".editor .acc").first().waitFor();
         const only = page.locator(".editor .accts .switch-only label");
         assert.equal((await only.textContent()).trim(), await tr(K.only, { agent: "agy" }));
@@ -177,7 +177,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const { page, errors, tr } = await open(engine, lang, width, w, "providers", t);
         const prow = page.locator(".row.provider", { hasText: "Antigravity CLI" }).first();
         await prow.waitFor({ timeout: 60000 });
-        await prow.click();
+        await prow.click({ timeout: 30000 });
         const wait = page.locator(".editor .accts .auto-switch .as-wait");
         await wait.waitFor();
         assert.equal(await wait.textContent(), await tr(K.waits, { from: "work@example.com", to: "home@example.com" }));
@@ -207,7 +207,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.ok(wide <= 0, `the page scrolls sideways by ${wide}px`);
         const top = await scrolled();
         const who = page.locator(`${row("antigravity")} .ag-st button.ag-who`);
-        await who.click();
+        await who.click({ timeout: 30000 });
         const menu = page.locator(".proto-menu");
         await menu.waitFor();
         assert.equal(await menu.locator(".pm-head").textContent(), await tr(K.head));
@@ -237,7 +237,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           assert.ok(r.sw <= r.cw + 1 && r.sh <= r.ch + 1, `the line isn't cut: ${JSON.stringify(r)}`);
         };
         const pick = async (user) => {
-          await page.locator(`${row("antigravity")} .ag-st button.ag-who`).click();
+          await page.locator(`${row("antigravity")} .ag-st button.ag-who`).click({ timeout: 30000 });
           const menu = page.locator(".proto-menu");
           await menu.waitFor();
           await menu.locator(".pm-item", { hasText: user }).click();
@@ -296,7 +296,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.ok(wide <= 0, `the page scrolls sideways by ${wide}px`);
         const top = await scrolled();
         const pick = async () => {
-          await page.locator(`${row("antigravity")} .ag-st button.ag-who`).click();
+          await page.locator(`${row("antigravity")} .ag-st button.ag-who`).click({ timeout: 30000 });
           const menu = page.locator(".proto-menu");
           await menu.waitFor();
           assert.equal(await menu.locator(".pm-head").textContent(), await tr(K.head));

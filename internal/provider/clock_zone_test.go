@@ -42,7 +42,7 @@ func TestCheckinAtInItsZone(t *testing.T) {
 			clockZoneSet(t, settings.ClockCheckin, tc.zone)
 			// Beijing 11-05 08:30, and its day's start (11-04 16:00 UTC)
 			now := time.Date(2026, 11, 5, 0, 30, 0, 0, time.UTC)
-			if got := checkinGate(now); !got.Equal(tc.want) {
+			if got := checkinGate(now, ""); !got.Equal(tc.want) {
 				t.Fatalf("gate %s, want %s", got.UTC().Format(time.RFC3339), tc.want.Format(time.RFC3339))
 			}
 			// and the loop asks then, each day
@@ -89,7 +89,7 @@ func TestWarmAtInItsZone(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "codex-warmup.json")
 			f := &fakeWarm{errs: map[string]error{}}
 			w := f.warmer(path)
-			w.ownAt, w.zone = codexWarmAtOf, warmZone(settings.ClockCodexWarm)
+			w.ownAt, w.zone = codexWarmAtOf, warmZone(settings.ClockCodexWarm, settings.ClockCodexWarmOf)
 			var got []string
 			start := time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC)
 			for now := start; now.Before(start.Add(24 * time.Hour)); now = now.Add(5 * time.Minute) {

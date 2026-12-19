@@ -4,7 +4,6 @@ package main
 
 import (
 	_ "embed"
-	"strconv"
 
 	"github.com/yetone/magpie/internal/cli"
 	"github.com/yetone/magpie/internal/notices"
@@ -31,6 +30,6 @@ var thirdParty string
 
 func main() {
 	notices.Text = thirdParty
-	update.Pinned, _ = strconv.ParseBool(pinned)
+	update.Pinned = pinned != "false"
 	cli.Main(version)
 }

@@ -190,7 +190,7 @@
     <p>キーは <code>~/.config/magpie/providers.json</code> に保存され、あなただけが読めます。magpie はシェルの環境変数からキーを読みません。追加したものだけが使われます。</p>
 
     <h2 id="agents"><a class="anchor" href="#agents">2 · エージェントごとにモデルを選ぶ</a></h2>
-    <p><span class="ui">Agents</span> タブには、このマシンにインストールまたは設定されているエージェントごとに行があります。magpie が対応しているのは Claude Code、Codex、Gemini CLI、OpenCode、MiMo Code、DevEco Code、Pi、Goose、Cursor CLI、Copilot CLI、Crush、DeepSeek Harness、Command Code、omp、OmO、Devin、Hermes Agent、MiniMax Code、Grok Build、ZCode、OpenHanako、Alma です。</p>
+    <p><span class="ui">Agents</span> タブには、このマシンにインストールまたは設定されているエージェントごとに行があります。magpie が対応しているのは Claude Code、Codex、Gemini CLI、OpenCode、MiMo Code、DevEco Code、Pi、Goose、Cursor CLI、Copilot CLI、Crush、DeepSeek Harness、Command Code、omp、OmO、Devin、Hermes Agent、MiniMax Code、Grok Build CLI、ZCode、OpenHanako、Alma です。</p>
 
     <figure class="figure">
       <img class="for-light" src="/img/agents-ja-light.png" width="2080" height="1290" loading="lazy" alt="エージェントタブ：エージェントごとに使用中のモデルを示す行と、下部に保存済みのプロファイル">
@@ -207,6 +207,7 @@
     <div class="table-wrap"><table>
       <tr><th>エージェント</th><th>magpie 経由のモデルで書き込まれる内容</th></tr>
       <tr><td>Claude Code</td><td><code>~/.claude/settings.json</code>：<code>env</code> ブロック内の <code>ANTHROPIC_BASE_URL</code>、<code>ANTHROPIC_AUTH_TOKEN</code> とモデル関連の変数</td></tr>
+      <tr><td>cc-haha</td><td><code>~/.claude/cc-haha/providers.json</code>：モデルとその上限付きの、cc-haha 自身の Magpie プリセットのプロバイダを追加し、使用中に設定</td></tr>
       <tr><td>Codex</td><td><code>~/.codex/config.toml</code>：<code>[model_providers.magpie]</code> テーブルとモデル、一覧は <code>magpie-models.json</code>。ChatGPT のサインインには手を加えません</td></tr>
       <tr><td>OpenCode、MiMo Code、DevEco Code、Pi、Crush</td><td><code>magpie</code> プロバイダのエントリと <code>magpie/provider/model</code></td></tr>
       <tr><td>oi</td><td><code>~/.config/oi/config.json</code>：モデル一覧付きの <code>magpie</code> プロバイダを追加し、<code>model</code> を <code>magpie/プロバイダ/モデル</code> に設定</td></tr>
@@ -246,7 +247,7 @@
       <tr><td>期限前に一つずつ使い切る <code>pace-drain</code></td><td>「期限前に使い切る」と同じく、失われるまでの 1 時間あたりの残りが最も多いアカウントを選び、使い切るかエラーになるまですべてのリクエストをそこへ送ります。その後、同じ方法で次を選びます。使用中に他のアカウントの順位が上がっても、他のアカウントが回復しても移りません。</td></tr>
       <tr><td>持ち回り <code>rotate</code></td><td>メッセージを送るたびに、次のメンバーのアカウントやキーへ回します。そのメッセージのためのツール呼び出しは同じものに残ります。維持を「セッション」にすると、会話全体が一つに留まります。</td></tr>
       <tr><td>使用量の少ない順 <code>usage</code></td><td>利用枠の残りが最も多いアカウントやキー。</td></tr>
-      <tr><td>期限前に使い切る <code>pace</code></td><td>更新までの 1 時間あたりの週の枠の残りが最も多いアカウント、つまりリセット時に失う分が最も多いもの。これにより各メンバーの週の枠がリセットで無駄になりにくくなります。週の枠がなく 5 時間枠だけのアカウント（Claude Enterprise）は、更新までの 1 時間あたりの 5 時間枠の残りで判断されるので、ほぼ常に最初になります。リセットより早く期限切れになるクレジットがあるアカウントは、最初に期限切れになる分を期限までの 1 時間あたりで数え、そのほうが多ければそれで判断します（WorkBuddy のチェックインで得たクレジットなど）。使用率が 90% 以上のものは、他が応答できなくなるまで待ちます。キーは最近送ったトークン数で判断します。</td></tr>
+      <tr><td>期限前に使い切る <code>pace</code></td><td>更新までの 1 時間あたりの週の枠の残りが最も多いアカウント、つまりリセット時に失う分が最も多いもの。これにより各メンバーの週の枠がリセットで無駄になりにくくなります。週の枠がなく 5 時間枠だけのアカウント（Claude Enterprise）は、更新までの 1 時間あたりの 5 時間枠の残りで判断されるので、ほぼ常に最初になります。週の枠があるアカウントでも、5 時間枠はリセットまでに使える量の上限になります。その残りを週の枠に対する割合にし、リセットまでの 1 時間あたりで数えた値が低ければそれで判断するので、5 時間枠をほぼ使い切ったアカウントは 5 時間枠に余裕のあるものの後になります。週の枠は 5 時間枠 7 つ分とみなします（ベンダーの数値や magpie 自身の呼び出しから比率がわかる場合はそれを使います）。リセットより早く期限切れになるクレジットがあるアカウントは、最初に期限切れになる分を期限までの 1 時間あたりで数え、そのほうが多ければそれで判断します（WorkBuddy のチェックインで得たクレジットなど）。使用率が 90% 以上のものは、他が応答できなくなるまで待ちます。キーは最近送ったトークン数で判断します。</td></tr>
       <tr><td>重み順 <code>weight</code></td><td>グループ編集画面で各モデルの横に設定した重み（1〜1000、未設定は 1）に応じてリクエストを分けます。重み 3 のモデルは重み 1 のモデルが 1 件受けるごとに 3 件受け、まとめてではなく均等に散らします。各モデルは自分のプロバイダーのルーティングで自分のアカウントやキーを使い、グループ内のグループは 1 つとして数えます。失敗して休んでいるものはその回から外れ、失敗したときは次のモデルが代わりに答えます。</td></tr>
       <tr><td>速度優先 <code>fast</code></td><td>このモデルに最近いちばん速く応答したメンバー、アカウント、キーが先です。最初のトークンまでの時間と出力の速さで比べ、新しい応答ほど重く数えます。差が 1 割以内のものは並び順のままです。1 時間測っていないものには 5 件に 1 件を回すので、一度遅かったチャネルもまた試されます。失敗して休んでいるものは最後です。測るのはストリーミングの応答だけで、再起動すると測り直します。</td></tr>
       <tr><td>最安優先 <code>cheap</code></td><td>ルーティンググループのみ。いまモデルが最も安いメンバーが先です。Usage が数えるのと同じく、この時間帯の入力・出力 100 万トークンあたりの価格で比べます：自分で設定した価格、なければ定価に、プロバイダの価格倍率と時間帯倍率をかけたもの。DeepSeek 公式 API、Command Code と OpenCode Go の DeepSeek モデルはピーク時間帯（平日 UTC 01:00–04:00 と 06:00–10:00）に、Ollama Cloud の DeepSeek V4.1 Flash と V4 Pro は自社のピーク時間帯（平日 UTC 12:00–18:00、それ以外は半額）に 2 倍になるので、2 つのプロバイダにある同じ DeepSeek モデルはその時間に安い方へ送られます。同じ価格のものは順番どおり、価格が分からないものは最後です。</td></tr>
@@ -319,7 +320,7 @@ magpie claude group/opus-anywhere    <span class="c"># これを使う</span></p
       <img class="for-dark" src="/img/usage-ja-dark.png" width="2080" height="1004" loading="lazy" alt="使用量タブ：残高、トークンとコストの合計、30 日間のグラフ">
       <figcaption>ゲートウェイを通ったすべての呼び出しの残高、トークン、キャッシュヒット、コスト。</figcaption>
     </figure>
-    <p><b>コンテキスト。</b> Usage の <span class="ui">Context</span> タブでは、ゲートウェイを通るときに読み取った各エージェントのプロンプトの中身を表示します。システムプロンプト、ツール定義（MCP サーバーのツールはまとめて 1 つ）、指示ファイルと skills、ツールが読み込んだファイル、ツールのその他の出力、会話が、モデルのコンテキストウィンドウのどれだけを占めるかがわかります。各エージェントには 100 点満点のスコア（プロンプトのうちキャッシュから読まれた割合、スタートの軽さ、埋まる速さ、失敗の頻度）と、スコアの根拠を示す「軽いスタート」「MCP が重い」などのタグが付きます。セッションを開くと最新リクエストのウィンドウをマスごとに見られ、<span class="ui">Routing</span> ページでも選んだリクエストについて同じものが表示されます。部分・マス・項目をクリックすると、magpie が送ったままの本文を読めます（マスクがオンならマスク済み）。本文は直近 10 件のリクエスト分だけ、magpie の実行中にメモリに置かれます。保存するのは名前だけで、プロンプトの本文は保存せず、どこにも送りません。</p>
+    <p><b>コンテキスト。</b> Usage の <span class="ui">Context</span> タブでは、ゲートウェイを通るときに読み取った各エージェントのプロンプトの中身を表示します。システムプロンプト、ツール定義（MCP サーバーのツールはまとめて 1 つ）、指示ファイルと skills、ツールが読み込んだファイル、ツールのその他の出力、会話が、モデルのコンテキストウィンドウのどれだけを占めるかがわかります。各エージェントには 100 点満点のスコア（プロンプトのうちキャッシュから読まれた割合、スタートの軽さ、埋まる速さ、失敗の頻度）と、スコアの根拠を示す「軽いスタート」「MCP が重い」などのタグが付きます。セッションを開くと最新リクエストのウィンドウをマスごとに見られ、<span class="ui">Routing</span> ページでも選んだリクエストについて同じものが表示されます。部分・マス・項目をクリックすると、エージェントが magpie に送ったままの本文を読めます（マスクがオンならマスク済み）。magpie やプラグインがプロバイダ向けに加えた変更（モデルに設定したシステムプロンプトなど）は含みません。本文は直近 10 件のリクエスト分だけ、magpie の実行中にメモリに置かれます。保存するのは名前だけで、プロンプトの本文は保存せず、どこにも送りません。</p>
     <p><b>プロファイル。</b> <span class="ui">Agents</span> タブの下部にある <span class="ui">＋ Save current</span> で、全エージェントの設定を名前を付けて保存できます。チップをクリックすれば、すべてを一度に元に戻せます。使用中のプロファイルには ✓ が付き、トレイパネルの <span class="ui">プロファイル</span> ボタンにもその名前が表示されます。その後に設定を手で変えると ✓ は外れます。</p>
 
     <h2 id="cli"><a class="anchor" href="#cli">ターミナルから</a></h2>
@@ -345,7 +346,7 @@ magpie claude group/opus-anywhere    <span class="c"># これを使う</span></p
       <tr><td><code>magpie log</code> · <code>magpie log -f</code></td><td>magpie のログの場所。不具合の報告に添えます。<code>-n 200</code> でアプリのログの末尾を表示、<code>-f</code> で追いかけます</td></tr>
     </table></div>
 
-    <p><a href="/docs/ja/sync">複数のコンピュータで magpie を同期：WebDAV・S3・GitHub</a></p>
+    <p><a href="/docs/ja/sync">複数のコンピュータで magpie を同期：WebDAV・S3・Azure Blob・GitHub</a></p>
 
     <h2 id="faq"><a class="anchor" href="#faq">よくある質問</a></h2>
     <h3><code>OPENAI_BASE_URL</code> や <code>ANTHROPIC_BASE_URL</code> を export する必要はありますか？</h3>
@@ -372,7 +373,7 @@ magpie claude group/opus-anywhere    <span class="c"># これを使う</span></p
     <p>magpie をもう削除した（アプリをゴミ箱に入れた、フォルダーを消した）のに、エージェントが接続できないと言う場合：macOS と Linux では同じ <code>--uninstall</code> の行を実行してください。magpie が見つからないと最新版を一時フォルダーにダウンロードし（インストールと同じく検証します）、<code>~/.config/magpie</code> に各エージェントの元の設定が残っているうちに、それが元に戻します。Windows では magpie をもう一度ダウンロードして <span class="ui">Settings</span> → <span class="ui">magpie をアンインストール</span> を使います。Codex を手で戻すには、Codex を終了し、<code>~/.codex/config.toml</code> で <code># magpie:</code> コメントの下の行（<code>openai_base_url</code>、<code>model_provider = "magpie"</code>、<code>model_catalog_json</code>）を削除して、<code>model</code> を Codex 自身のモデルに戻します。magpie で始めたスレッドを残さないなら <code>[model_providers.magpie]</code> の表も消せます。<code>~/.codex/magpie-models.json</code> を削除し、Codex を開き直します。</p>
 
     <h3 id="data-folder"><a class="anchor" href="#data-folder">magpie のファイルを別のディスクに置いて、システムを再インストールしても失わないようにできますか？</a></h3>
-    <p>インストール版の magpie は、設定・プロバイダ・使用量・ライブラリを <code>~/.config/magpie</code>（Windows では <code>C:\Users\&lt;ユーザー&gt;\.config\magpie</code>）に保存します。1 日 1 回自動でバックアップしますが、その保存先は同じフォルダ内の <code>auto-backups</code> なので、システムを再インストールするとバックアップも一緒に失われます。<span class="ui">設定</span> → <span class="ui">同期とバックアップ</span> の <span class="ui">バックアップフォルダ</span> の下にもそう表示されます。そこで <span class="ui">変更…</span> を押し、別のディスク上のフォルダ（<code>D:\magpie-backups</code> など）か、クラウドドライブが同期するフォルダを選んでください。再インストール後は magpie を入れ、同じ場所で同じフォルダを選び、最新の版を <span class="ui">復元…</span> します。バックアップに API キーは含まれません。<span class="ui">バックアップにサインインを含める</span> を有効にすると、サブスクリプションのアカウントとプラグインのサインインもパスフレーズで暗号化して含めます。キーも持ち出すには、同じ場所で WebDAV フォルダ、S3 バケット、GitHub リポジトリへの同期をパスフレーズ付きで設定してください。</p>
+    <p>インストール版の magpie は、設定・プロバイダ・使用量・ライブラリを <code>~/.config/magpie</code>（Windows では <code>C:\Users\&lt;ユーザー&gt;\.config\magpie</code>）に保存します。1 日 1 回自動でバックアップしますが、その保存先は同じフォルダ内の <code>auto-backups</code> なので、システムを再インストールするとバックアップも一緒に失われます。<span class="ui">設定</span> → <span class="ui">同期とバックアップ</span> の <span class="ui">バックアップフォルダ</span> の下にもそう表示されます。そこで <span class="ui">変更…</span> を押し、別のディスク上のフォルダ（<code>D:\magpie-backups</code> など）か、クラウドドライブが同期するフォルダを選んでください。再インストール後は magpie を入れ、同じ場所で同じフォルダを選び、最新の版を <span class="ui">復元…</span> します。バックアップに API キーは含まれません。<span class="ui">バックアップにサインインを含める</span> を有効にすると、サブスクリプションのアカウントとプラグインのサインインもパスフレーズで暗号化して含めます。キーも持ち出すには、同じ場所で WebDAV フォルダ、S3 バケット、Azure Blob コンテナー、GitHub リポジトリへの同期をパスフレーズ付きで設定してください。</p>
     <p>magpie 自身のファイルをそのディスク（外付け SSD など）に置くなら、同じ場所の <span class="ui">データフォルダ</span> の <span class="ui">移動…</span> を押し、そのディスク上のフォルダを選びます。magpie は再起動し、ファイルとキャッシュをその中の <code>magpie</code> フォルダに移し、元の場所にリンクを残すので、ほかは何も変わりません。ディスクはつないだままにしてください。外すと、戻すまで magpie は開きません。<span class="ui">元に戻す</span> で元の場所に戻ります。ターミナルでは <code>magpie data move &lt;フォルダ&gt;</code> で同じことができます。Windows では、そのフォルダから動いているもの（エージェントが起動した MCP サーバーなど）があると移動できません。magpie がそれを一覧するので、先にそのエージェントを終了してください。</p>
     <p>すべてをそのディスクに置くなら、ポータブルで使います。<code>magpie.exe</code> をそのディスク上のフォルダに置き、隣に <code>data</code> という空のフォルダを作ります（<code>D:\magpie\magpie.exe</code> と <code>D:\magpie\data</code>）。magpie はキャッシュやログも含めてすべてを <code>data</code> に保存し、ユーザーフォルダには自分のファイルを書きません。<span class="ui">設定</span> → <span class="ui">情報</span> → <span class="ui">設定フォルダ</span> にポータブルと表示されます。それを開き、上の手順でバックアップを復元します。再インストール後は <code>D:\magpie\magpie.exe</code> をもう一度開くだけです。各エージェント自身の設定（<code>~/.claude</code>、<code>~/.codex</code>…）は、それぞれが読む場所に残ります。</p>
 

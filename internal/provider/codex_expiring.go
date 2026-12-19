@@ -139,7 +139,7 @@ func (e *expiringResets) check(user string, now time.Time, look func() ([]QuotaW
 		return ResetOutcome{}, nil
 	}
 	q := SubscriptionQuota{Windows: windows}
-	at := expiringResetSpent(until, now, usedUp(q, now), BackAt(q, now))
+	at := expiringResetSpent(until, now, usedUp(q, now), backAt(q, now, false))
 	if at.IsZero() || at.After(now) || !windowsUsed(windows) {
 		// not yet, or nothing to start again yet: the account may be used,
 		// or held up, before it runs out; or out of the days set for a
@@ -281,9 +281,21 @@ func SpendExpiringCodexResets(ctx context.Context) {
 	if leftAlone("codex") {
 		return // switched off or removed: its allowance isn't read nor a reset spent (#2226)
 	}
-	for _, user := range settings.Load().CodexAutoReset {
+	users := settings.Load().CodexAutoReset
+	if len(users) == 0 {
+		return
+	}
+	usable := map[string]bool{}
+	for _, l := range Logins("codex") {
+		key := strings.ToLower(l.User)
+		usable[key] = usable[key] || l.Lapsed == ""
+	}
+	for _, user := range users {
 		if ctx.Err() != nil {
 			return
+		}
+		if ok, known := usable[strings.ToLower(user)]; known && !ok {
+			continue // a lapsed sign-in waits for a new import or sign-in
 		}
 		if _, expiring := CodexAutoResetWhen(user); !expiring {
 			continue // kept to its week used up (#2078)
@@ -344,7 +356,7 @@ func spendExpiringNow(windows []QuotaWindow, resets *ResetCredits, now time.Time
 		return "", false
 	}
 	q := SubscriptionQuota{Windows: windows}
-	at := expiringResetSpent(resets.Until.Round(0), now, usedUp(q, now), BackAt(q, now))
+	at := expiringResetSpent(resets.Until.Round(0), now, usedUp(q, now), backAt(q, now, false))
 	if at.IsZero() || at.After(now) {
 		return "", false
 	}

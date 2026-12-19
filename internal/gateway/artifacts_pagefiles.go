@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/yetone/magpie/internal/artifact"
 	"github.com/yetone/magpie/internal/lazyre"
@@ -222,8 +221,8 @@ func (s *Server) artifactFiles(w http.ResponseWriter, r *http.Request) {
 		artifactFilesError(w, http.StatusBadRequest, "bad_request", "a call is a small JSON object", nil)
 		return
 	}
-	if !local(r) || !loopbackHost(r.Host) {
-		artifactFilesError(w, http.StatusForbidden, "not_found", "an artifact reads files in a browser on this computer, at "+URL(), nil)
+	if !artifactViewerOK(r) {
+		artifactFilesError(w, http.StatusForbidden, "not_found", "an artifact reads files in "+artifactViewerWhere(), nil)
 		return
 	}
 	id, n, ok := ArtifactRef(r.PathValue("ref"))
@@ -255,7 +254,7 @@ func (s *Server) artifactFiles(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"folder": v.FilesDir, "name": filepath.Base(v.FilesDir)})
 		return
 	}
-	if !artifactFilesCalls.allow(id, time.Now()) {
+	if !artifactFilesCalls.allow(id) {
 		artifactFilesError(w, http.StatusTooManyRequests, "rate_limited", fmt.Sprintf("a page makes at most %d file calls a minute", artifactFilesMost), map[string]any{"retryAfterMs": 5000})
 		return
 	}

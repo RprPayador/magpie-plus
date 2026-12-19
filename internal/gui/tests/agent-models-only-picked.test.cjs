@@ -11,12 +11,13 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { saved, currentState, redrawn } = require("./agent-models-waits.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
 // the server as magpie's is (internal/gui/agent_models.go): shown only its
 // picks, a model it hasn't seen is off; the one in use always stays
-function fixture(lang) {
+function fixture(lang, own = false) {
   const list = [
     ...["gpt-5.5", "gpt-5.4", "o4-mini"].map((m, i) => ({ id: "openai/" + m, name: m.toUpperCase(), group: "OpenAI", icon: "openai", inUse: i === 0 })),
     ...["m1", "m2"].map((m) => ({ id: "relay/" + m, name: "Relay " + m, group: "Relay", icon: "generic" })),
@@ -51,7 +52,7 @@ function fixture(lang) {
         } else for (const m of list) m.hidden = (body.hidden || []).includes(m.id) && !m.inUse;
         return json({ models: list, count: count(), only });
       }
-      return json({ models: list, ordered: false, only, joins });
+      return json({ models: list, ordered: false, only, joins, own });
     }
     if (url.pathname === "/api/groups") return json({ groups: [] });
     if (url.pathname === "/api/providers") return json({ providers: [], gateway: { running: true, window: true } });
@@ -76,6 +77,44 @@ const W = {
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
+    test(`${engine} ${lang}: room for models with Pick halfway down the window (#10185)`, async (t) => {
+      const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+      t.after(() => browser.close());
+      for (const width of [1100, 420]) {
+        const page = await browser.newPage({ viewport: { width, height: 600 }, reducedMotion: "reduce" });
+        page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
+        const fx = fixture(lang, true);
+        for (let i = 0; i < 10; i++) fx.arrive({ id: `other${i}/x`, name: `Model ${i}`, group: `Other ${i}`, icon: "generic" });
+        await page.route("**/*", fx.serve);
+        await page.goto("http://magpie.test/");
+        const row = page.locator('.row.agent[data-id="codex"]');
+        await row.locator(".ag-link").click();
+        const entry = row.locator(".ag-exp .ag-chips .ag-quiet");
+        await entry.waitFor();
+        await entry.evaluate((button) => {
+          const r = button.getBoundingClientRect();
+          button.style.transform = `translateY(${(innerHeight - r.height) / 2 - r.top}px)`;
+        });
+        await entry.click();
+        const pop = page.locator(".am-pop:not(.leaving)");
+        await pop.locator(".am-only .lib-switch").click();
+        await saved(page);
+        await pop.locator(".am-join").waitFor();
+        const list = pop.locator(".am-list");
+        const height = await list.evaluate((e) => e.clientHeight);
+        t.diagnostic(`${width}px: ${height}px for models`);
+        assert(height >= 150, `${width}px: only ${height}px left to browse the models`);
+        if (width === 1100) assert((await pop.locator(".am-rail").boundingBox()).height >= 150);
+        const box = await pop.boundingBox();
+        assert(box.y >= 8 && box.y + box.height <= 592, JSON.stringify(box));
+        await list.locator(".am-mr", { hasText: "Model 9" }).click();
+        await saved(page);
+        assert(!fx.posts.at(-1).shown.includes("other9/x"));
+        await page.close();
+      }
+    });
+
     for (const width of [420, 1100]) {
       test(`${engine} ${lang} ${width}: only the models picked for an agent`, async (t) => {
         const w = W[lang];
@@ -107,20 +146,21 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await pop.waitFor();
         };
         const close = async () => {
+          const before = await currentState(page);
           await page.keyboard.press("Escape");
           await pop.waitFor({ state: "detached" });
           // the state is read again once the writes are in
-          await page.waitForTimeout(200);
+          await redrawn(page, before);
         };
         const sw = pop.locator(".am-only .lib-switch");
         const ticked = async (name) => (await pop.locator(".am-mr", { hasText: name }).first().getAttribute("aria-checked")) === "true";
-        const settle = () => page.waitForTimeout(150);
+        const settle = () => saved(page);
 
         await open();
         // the foot: the switch and its words, off, on the screen whole beside
         // Hide all · Show all
         const only = pop.locator(".am-only");
-        assert.equal(await only.innerText(), w.only);
+        assert.equal((await only.innerText()).trim(), w.only);
         assert.equal(await sw.getAttribute("aria-checked"), "false");
         assert.equal(await sw.getAttribute("role"), "switch");
         const pb = await pop.boundingBox(), ob = await only.boundingBox(), rb = await pop.locator(".am-foot .am-hide").boundingBox();
@@ -145,7 +185,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert(!(await ticked("Relay m2")) && (await ticked("Relay m1")));
         // under it, its own row, off, its words whole inside the box
         assert(await join.isVisible());
-        assert.equal(await join.innerText(), w.join);
+        assert.equal((await join.innerText()).trim(), w.join);
         assert.equal(await joinSw.getAttribute("aria-checked"), "false");
         const jb = await join.boundingBox(), nb = await pop.boundingBox(), fb = await pop.locator(".am-foot .am-hide").boundingBox(), js = await join.locator("span").evaluate((e) => e.scrollWidth <= e.clientWidth);
         assert(jb.y >= fb.y + fb.height - 1 && jb.x >= nb.x && jb.x + jb.width <= nb.x + nb.width, `join ${JSON.stringify(jb)} under ${JSON.stringify(fb)} in ${JSON.stringify(nb)}`);

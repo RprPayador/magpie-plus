@@ -9,9 +9,12 @@
 // the presets: magpie's own first, then a few quiet ones
 const ACCENTS = () => [["", t("Default"), "#4f46e5"], ["#2563eb", t("Blue")], ["#0d9488", t("Teal")], ["#16a34a", t("Green")], ["#ea580c", t("Orange")], ["#db2777", t("Pink")], ["#52525b", t("Graphite")]];
 
+let lookVersion = 0;
 window.lookPaint = async function () {
+  const version = ++lookVersion;
   try {
-    const r = await (await fetch("/api/appearance/css")).json();
+    const r = await (await fetch("api/appearance/css")).json();
+    if (version !== lookVersion) return;
     let st = document.getElementById("lookCSS");
     if (!st) document.head.append((st = Object.assign(document.createElement("style"), { id: "lookCSS" })));
     st.textContent = r.css || "";
@@ -43,6 +46,7 @@ window.drawLook = function (s, keep) {
   $("#reduceMotionSegs").replaceChildren(segsOO(s.reduceMotion, (v) => savePrefs({ ...keep, reduceMotion: v })));
   $("#birdSegs").title = t("magpie's bird hops on what is still loading; Off keeps it away, and magpie stops looking for it");
   $("#birdSegs").replaceChildren(segsOO(!s.noBird, (v) => savePrefs({ ...keep, noBird: !v })));
+  $("#savingsSegs")?.replaceChildren(segsOO(!s.noSavings, (v) => savePrefs({ ...keep, noSavings: !v }).then(() => window.routingSavedShown?.())));
   drawAccent(s, keep);
   drawWallpaper(s);
 };
@@ -236,7 +240,7 @@ function drawWallpaper(s) {
   if (!s.wallpaper) { box.replaceChildren(choose, file); return; }
   const thumb = el("img", "wall-thumb");
   thumb.alt = "";
-  thumb.src = "/api/appearance/wallpaper?v=" + s.wallpaper;
+  thumb.src = "api/appearance/wallpaper?v=" + s.wallpaper;
   thumb.onerror = () => thumb.remove(); // a stamp whose file is gone (another computer's settings)
   const remove = el("button", "text", t("Remove"));
   remove.type = "button";

@@ -268,7 +268,15 @@ for (const engine of [process.env.BROWSER || "chromium"]) {
         await compare.locator(".allowance-units button").nth(2).click();
         assert.match(await row("rates").locator("td").first().innerText(), /\$130.*部分/);
         assert.equal(await row("rates").locator("td").nth(1).innerText(), "$2.1666667");
-        await compare.locator(".allowance-model-pick").click();
+        const openVisibleMenu = async (button) => {
+          const bounds = await button.boundingBox();
+          if (bounds.y < 80 || bounds.y > 760) {
+            await page.keyboard.press("Tab");
+            await button.scrollIntoViewIfNeeded();
+          }
+          await button.click();
+        };
+        await openVisibleMenu(compare.locator(".allowance-model-pick"));
         await page.getByRole("menuitemradio", { name: /Reference Two/ }).click();
         await compare.locator(".allowance-units button").nth(1).click();
         assert.match(await row("rates").locator("td").first().innerText(), /65M.*部分/);
@@ -289,7 +297,7 @@ for (const engine of [process.env.BROWSER || "chromium"]) {
           assert.ok(requests.slice(before).some(([kind, value]) => kind === "spend" && value === period));
         }
         const beforeCustom = requests.length;
-        await spend.locator("button").nth(5).click();
+        await openVisibleMenu(spend.locator("button").nth(5));
         await page.locator(".range-menu .rm-span").first().click();
         await spend.locator(".credit-consumption-row").waitFor();
         assert.ok(requests.slice(beforeCustom).some(([kind, value]) => kind === "spend" && /^\d{4}-\d\d-\d\d\.\.\d{4}-\d\d-\d\d$/.test(value)));

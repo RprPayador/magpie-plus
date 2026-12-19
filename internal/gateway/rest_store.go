@@ -17,9 +17,11 @@ import (
 // restingUntil, which is memory: a restart of magpie started it over at
 // 30 minutes, its rest gone too (PaulT on Discord). Each such rest — its
 // rung (Failures) and when it ends — is kept in rests.json beside
-// providers.json, and read back once at start (loadRests). The same file
-// holds definitive credit exhaustion and account restrictions until they
-// expire or are lifted.
+// providers.json, and read back once at start (loadRests), so the key
+// rests out what is left and climbs on from its rung. Only the ladder's
+// rests, and an account its vendor disabled (disabledKept), are kept: the
+// others are a minute to a few hours, or end when the vendor said, and a
+// reading finds them again.
 
 // restsPath is the file the ladder's rests are kept in.
 func restsPath() string { return filepath.Join(filepath.Dir(provider.Path()), "rests.json") }
@@ -33,6 +35,14 @@ const restsKeep = longestMonthly
 func persistedRest(r Rest) bool {
 	return !r.DurableAt.IsZero() || r.Why == failCredit && r.By == "credit" && r.Failures > 0
 }
+
+// disabledKept says r is an account's rest as one its vendor disabled
+// (disabledRest): kept too, or a restart asked it again and its row
+// said nothing until then.
+func disabledKept(r Rest) bool { return r.Why == failRestricted && r.By == "disabled" }
+
+// keptRest says r is kept in rests.json.
+func keptRest(r Rest) bool { return persistedRest(r) || disabledKept(r) }
 
 // savedRest holds the information needed to return a rest after restart.
 type savedRest struct {
@@ -71,7 +81,7 @@ func saveRests() {
 	restingUntil.Lock()
 	for k, until := range restingUntil.m {
 		r, ok := restingUntil.note[k]
-		if !ok || !persistedRest(r) || now.Sub(until) > restsKeep {
+		if !ok || !keptRest(r) || now.Sub(until) > restsKeep {
 			continue
 		}
 		r.Until = until
@@ -134,6 +144,21 @@ func loadRests() {
 	restingUntil.Lock()
 	for k, v := range saved {
 		r := v.Rest
+		if disabledKept(r) && !r.Until.IsZero() && r.Until.After(now) {
+			// an account its vendor disabled: by provider@user, which
+			// providers.json doesn't list; a removed one has no row to
+			// show it, and its rest ends with disabledRest
+			if _, ok := restingUntil.m[k]; !ok {
+				if longest := now.Add(disabledRest); r.Until.After(longest) {
+					r.Until = longest // a clock set back since is no longer rest
+				}
+				r.Key = k
+				r.agent, r.user, r.said = v.Agent, v.User, v.Said
+				restingUntil.m[k] = r.Until
+				restingUntil.note[k] = r
+			}
+			continue
+		}
 		if !persistedRest(r) || r.Until.IsZero() || now.Sub(r.Until) > restsKeep || !(known(k) || v.Agent != "" && v.User != "" && !r.DurableAt.IsZero()) {
 			continue
 		}

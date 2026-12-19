@@ -9,7 +9,6 @@ import (
 	"maps"
 	"mime"
 	"net"
-	"net/http"
 	"path"
 	"slices"
 	"sort"
@@ -59,6 +58,8 @@ type cRequest struct {
 		} `json:"function"`
 	} `json:"tools,omitempty"`
 	ToolChoice          json.RawMessage `json:"tool_choice,omitempty"`
+	ToolConfig          json.RawMessage `json:"toolConfig,omitempty"`
+	ExtraBody           json.RawMessage `json:"extra_body,omitempty"`
 	WebSearchOptions    json.RawMessage `json:"web_search_options,omitempty"`
 	MaxTokens           int             `json:"max_tokens,omitempty"`
 	MaxCompletionTokens int             `json:"max_completion_tokens,omitempty"`
@@ -118,20 +119,42 @@ func parseChat(body []byte) (*Request, error) { return readChat(body, false) }
 // tools' outputs, and the copies of raw values a parse kept would need. A
 // plugin's request is read for its work folder on every try (tellWorkPlace),
 // and a long conversation's history was most of what that allocated (#3472).
+//
+// The body is read as a view (decodeJSONView) either way: every message's
+// content is read into strings of its own (chatParts, toolOutput,
+// stringOrText), so a copy of each raw value first was a second copy of
+// the conversation, 12 of the 25 GB readChat allocated in 2.5 hours of a
+// user's gateway. The raw values the Request keeps (keep) are copied as
+// decodeJSON would have.
 func readChat(body []byte, facts bool) (*Request, error) {
-	decode := decodeJSON
-	if facts {
-		decode = decodeJSONView
+	keep := func(raw json.RawMessage) json.RawMessage {
+		if facts || len(raw) == 0 || inHeldBody(raw) {
+			return raw
+		}
+		return bytes.Clone(raw)
 	}
 	body = liftMessageTools(body) // a request handle didn't see (#2322)
 	body = shapeChatTools(body)   // and its tools in another API's shape (#2622)
 	var c cRequest
+	decode := decodeJSONView
+	if facts {
+		decode = decodeJSONFacts
+	}
 	if err := decode(body, &c); err != nil {
 		return nil, fmt.Errorf("invalid request: %v", err)
 	}
 	r := &Request{Model: c.Model, MaxTokens: c.MaxCompletionTokens, Temp: c.Temperature, TopP: c.TopP,
 		Stream: c.Stream, Effort: chatEffort(&c), Parallel: c.ParallelToolCalls, Fast: c.ServiceTier == "priority" || c.ServiceTier == "ultrafast", Ultrafast: c.ServiceTier == "ultrafast", Tier: c.ServiceTier,
-		CacheKey: c.PromptCacheKey, Format: openAIFormat(c.ResponseFormat), AccessPrograms: c.AccessPrograms}
+		CacheKey: c.PromptCacheKey, Format: openAIFormat(c.ResponseFormat), AccessPrograms: keep(c.AccessPrograms)}
+	// Only an opt-in on the client's stream, before a whole reply may
+	// itself be asked streamed. Leave tool_choice in charge of the mode.
+	if c.Stream && (len(c.ToolConfig) > 0 || len(c.ExtraBody) > 0) {
+		flag := gjson.GetBytes(c.ToolConfig, "functionCallingConfig.streamFunctionCallArguments")
+		if !flag.Exists() {
+			flag = gjson.GetBytes(c.ExtraBody, "google.tool_config.function_calling_config.stream_function_call_arguments")
+		}
+		r.streamFunctionCallArguments = flag.Type == gjson.True
+	}
 	if r.MaxTokens == 0 {
 		r.MaxTokens = c.MaxTokens
 	}
@@ -147,11 +170,32 @@ func readChat(body []byte, facts bool) (*Request, error) {
 	}
 	var sys []string
 	replied := false
+	if len(c.Messages) > 0 {
+		r.Messages = make([]Message, 0, len(c.Messages))
+	}
+	// The one-part messages (a tool's result, a system turn after a
+	// reply) take their part from one slab, each capped at its own, so an
+	// append to one can't write over the next: a slice of its own each
+	// was an allocation for every tool round of the conversation.
+	var slab []Part
+	one := func(p Part) []Part {
+		if len(slab) == cap(slab) {
+			n := 0
+			for _, m := range c.Messages {
+				if m.Role == "tool" || m.Role == "system" || m.Role == "developer" {
+					n++
+				}
+			}
+			slab = make([]Part, 0, max(n, 1))
+		}
+		slab = append(slab, p)
+		return slab[len(slab)-1 : len(slab) : len(slab)]
+	}
 	for _, m := range c.Messages {
 		switch m.Role {
 		case "system", "developer":
 			// a rule's system condition reads every one (systemTexts)
-			r.systemRaw = append(r.systemRaw, m.Content)
+			r.systemRaw = append(r.systemRaw, keep(m.Content))
 			if replied {
 				// One after a reply or a tool's result (ZCode's reminder
 				// on each turn and tool round) stays where it came, for
@@ -162,12 +206,16 @@ func readChat(body []byte, facts bool) (*Request, error) {
 				// conversation, and every turn was a full cache write
 				// with no read (#7204).
 				if t := stringOrText(m.Content); t != "" {
-					r.Messages = append(r.Messages, Message{Role: m.Role, Parts: []Part{{Kind: Text, Text: t}}})
+					r.Messages = append(r.Messages, Message{Role: m.Role, Parts: one(Part{Kind: Text, Text: t})})
 				}
 				continue
 			}
 			sys = append(sys, stringOrText(m.Content))
 		case "user":
+			if facts {
+				r.Messages = append(r.Messages, Message{Role: "user", Parts: chatFactParts(m.Content)})
+				continue
+			}
 			r.Messages = append(r.Messages, Message{Role: "user", Parts: chatParts(m.Content)})
 		case "assistant":
 			replied = true
@@ -179,16 +227,21 @@ func readChat(body []byte, facts bool) (*Request, error) {
 			// an earlier turn's thinking comes back in any of
 			// messageReasoning's spellings, and every upstream that
 			// thinks wants it as the thinking part
-			if think := reasoningText(map[string]json.RawMessage{
-				"reasoning_content": m.ReasoningContent,
-				"reasoning":         m.Reasoning,
-				"reasoning_text":    m.ReasoningText,
-				"reasoning_details": m.ReasoningDetails,
-			}); think != "" {
-				msg.Parts = append(msg.Parts, Part{Kind: Thinking, Text: think})
+			think := chatReasoning(m.ReasoningContent, m.Reasoning, m.ReasoningText, m.ReasoningDetails)
+			said := chatParts(m.Content)
+			sig := textSignature(m.ReasoningDetails)
+			// the turn's parts at their size at once, where three appends
+			// grew them (thinking, words, calls) twice or more a turn
+			if n := len(said) + len(m.ToolCalls) + boolInt(think != "") + boolInt(sig != ""); n > len(said) {
+				msg.Parts = make([]Part, 0, n)
+				if think != "" {
+					msg.Parts = append(msg.Parts, Part{Kind: Thinking, Text: think})
+				}
+				msg.Parts = append(msg.Parts, said...)
+			} else if len(said) > 0 {
+				msg.Parts = said // chatParts' own
 			}
-			msg.Parts = append(msg.Parts, chatParts(m.Content)...)
-			if sig := textSignature(m.ReasoningDetails); sig != "" {
+			if sig != "" {
 				// Gemini's signature on the turn's text, given in
 				// reasoning_details (textSigDetail): on the text it signed,
 				// or a text of its own when the client kept none
@@ -212,11 +265,11 @@ func readChat(body []byte, facts bool) (*Request, error) {
 		case "tool":
 			replied = true
 			if facts {
-				r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: m.ToolCallID}}})
+				r.Messages = append(r.Messages, Message{Role: "user", Parts: one(Part{Kind: ToolResult, CallID: m.ToolCallID})})
 				continue
 			}
 			out, images, audio := toolOutput(m.Content)
-			r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: m.ToolCallID, Text: out, Images: images, Audio: audio}}})
+			r.Messages = append(r.Messages, Message{Role: "user", Parts: one(Part{Kind: ToolResult, CallID: m.ToolCallID, Text: out, Images: images, Audio: audio})})
 		}
 	}
 	r.System = strings.Join(sys, "\n\n")
@@ -241,7 +294,7 @@ func readChat(body []byte, facts bool) (*Request, error) {
 		if t.Type != "" && t.Type != "function" {
 			continue
 		}
-		r.Tools = append(r.Tools, Tool{Name: t.Function.Name, Description: t.Function.Description, Schema: t.Function.Parameters, Strict: t.Function.Strict != nil && *t.Function.Strict})
+		r.Tools = append(r.Tools, Tool{Name: t.Function.Name, Description: t.Function.Description, Schema: keep(t.Function.Parameters), Strict: t.Function.Strict != nil && *t.Function.Strict})
 	}
 	var tc string
 	if decodeJSON(c.ToolChoice, &tc) == nil {
@@ -260,10 +313,169 @@ func readChat(body []byte, facts bool) (*Request, error) {
 	return r, nil
 }
 
+// chatFactParts reads the part kinds and text of a Chat message for readFacts
+// without unquoting or copying inline image/file/video/audio payloads.
+func chatFactParts(raw json.RawMessage) []Part {
+	trimmed := trimJSON(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if trimmed[0] == '"' {
+		if s, ok := factStringView(trimmed); ok && s != "" {
+			return []Part{{Kind: Text, Text: s}}
+		}
+		return nil
+	}
+	if trimmed[0] != '[' {
+		return nil
+	}
+	var out []Part
+	fallback := false
+	eachElement(trimmed, func(el []byte) bool {
+		if len(el) == 0 || string(el) == "null" {
+			return true
+		}
+		if el[0] != '{' {
+			fallback = true
+			return false
+		}
+		var typ, textRaw, fileRaw, videoRaw, audioRaw, dataRaw, mediaTypeRaw []byte
+		eachMember(el, func(k, v []byte) bool {
+			switch {
+			case keyIs(k, "type"):
+				if v[0] != '"' && v[0] != 'n' {
+					fallback = true
+					return false
+				}
+				if s, ok := stringBytes(v); ok {
+					typ = s
+				}
+			case keyIs(k, "text"):
+				if v[0] != '"' && v[0] != 'n' {
+					fallback = true
+					return false
+				}
+				textRaw = v
+			case keyIs(k, "file"):
+				fileRaw = v
+			case keyIs(k, "video_url"):
+				videoRaw = v
+			case keyIs(k, "input_audio"):
+				audioRaw = v
+			case keyIs(k, "data"):
+				dataRaw = v
+			case keyIs(k, "mediaType"):
+				mediaTypeRaw = v
+			case isFoldOnlyKey(k, "type"), isFoldOnlyKey(k, "text"),
+				isFoldOnlyKey(k, "file"), isFoldOnlyKey(k, "video_url"),
+				isFoldOnlyKey(k, "input_audio"), isFoldOnlyKey(k, "data"),
+				isFoldOnlyKey(k, "mediaType"):
+				fallback = true
+				return false
+			}
+			return true
+		})
+		if fallback {
+			return false
+		}
+		switch string(typ) {
+		case "text":
+			var t string
+			if len(textRaw) > 0 && textRaw[0] == '"' {
+				var ok bool
+				if t, ok = factStringView(textRaw); !ok {
+					fallback = true
+					return false
+				}
+			}
+			out = append(out, Part{Kind: Text, Text: t})
+		case "image_url":
+			out = append(out, Part{Kind: Image})
+		case "file":
+			var fd, fid []byte
+			if len(fileRaw) > 0 && fileRaw[0] == '{' {
+				eachMember(fileRaw, func(k, v []byte) bool {
+					switch {
+					case keyIs(k, "file_data"):
+						fd = v
+					case keyIs(k, "file_id"):
+						fid = v
+					case isFoldOnlyKey(k, "file_data"), isFoldOnlyKey(k, "file_id"):
+						fallback = true
+						return false
+					}
+					return true
+				})
+				if fallback {
+					return false
+				}
+			}
+			if jsonDataNonEmpty(fd) || jsonStringNonEmpty(fid) {
+				out = append(out, Part{Kind: File})
+			} else if len(mediaTypeRaw) > 0 && mediaTypeRaw[0] == '"' {
+				mt, ok := factStringView(mediaTypeRaw)
+				if !ok {
+					fallback = true
+					return false
+				}
+				if strings.HasPrefix(strings.ToLower(mt), "video/") && jsonDataNonEmpty(dataRaw) {
+					out = append(out, Part{Kind: File})
+				}
+			}
+		case "video_url":
+			var u []byte
+			if len(videoRaw) > 0 && videoRaw[0] == '{' {
+				eachMember(videoRaw, func(k, v []byte) bool {
+					switch {
+					case keyIs(k, "url"):
+						u = v
+					case isFoldOnlyKey(k, "url"):
+						fallback = true
+						return false
+					}
+					return true
+				})
+				if fallback {
+					return false
+				}
+			}
+			if jsonDataNonEmpty(u) {
+				out = append(out, Part{Kind: File})
+			}
+		case "input_audio":
+			var d []byte
+			if len(audioRaw) > 0 && audioRaw[0] == '{' {
+				eachMember(audioRaw, func(k, v []byte) bool {
+					switch {
+					case keyIs(k, "data"):
+						d = v
+					case isFoldOnlyKey(k, "data"):
+						fallback = true
+						return false
+					}
+					return true
+				})
+				if fallback {
+					return false
+				}
+			}
+			if jsonStringNonEmpty(d) {
+				out = append(out, Part{Kind: File})
+			}
+		}
+		return true
+	})
+	if fallback {
+		return chatParts(raw)
+	}
+	return out
+}
+
 // chatParts reads a message's content: a string, or an array of parts.
 func chatParts(raw json.RawMessage) []Part {
+	trimmed := trimJSON(raw)
 	var s string
-	if decodeJSON(raw, &s) == nil {
+	if (len(trimmed) == 0 || trimmed[0] != '[') && decodeJSON(raw, &s) == nil {
 		if s == "" {
 			return nil
 		}
@@ -447,9 +659,12 @@ var failedAsText = map[string]bool{"devin": true, "qoder": true, "qoder-cn": tru
 // (#388), the model named as the provider names it (OpenCode Go's
 // deepseek-v4.1-flash, whose host doesn't say so), Command Code's
 // plugin, which replays it for a Go key as the built-in did to
-// /alpha/generate, and Qoder's, which sends it on as Qoder's own client
-// does (uk.jent on Discord; plugin 0.2.42). Each of these is sent
-// noReasoning on a tool turn that has none (chatWantsReasoning).
+// /alpha/generate, Qoder's, which sends it on as Qoder's own client
+// does (uk.jent on Discord; plugin 0.2.42), and an official Moonshot or
+// Kimi API host (kimiOfficialHost): its thinking models keep a turn's
+// reasoning_content on the turns after (Preserved Thinking). Each of
+// these is sent noReasoning on a tool turn that has none
+// (chatWantsReasoning).
 //
 // Devin's plugin reads it too (0.1.36, plugins#703) and gives it to a
 // model that isn't Claude as the turn's thinking: swe-2 thinks on a tool
@@ -467,10 +682,35 @@ func chatReplaysReasoning(host, model string) bool {
 // chatWantsReasoning is whether a Chat upstream that has a turn's
 // reasoning back (chatReplaysReasoning) wants some on every tool turn,
 // noReasoning when the client kept none: DeepSeek refuses a request
-// without it (#1462), and Command Code's and Qoder's plugins read the
-// space as none.
+// without it (#1462), Command Code's and Qoder's plugins read the space
+// as none, and an official Moonshot or Kimi host asks for the field
+// back in the same words (thinkingBackRefusal).
 func chatWantsReasoning(host, model string) bool {
-	return strings.Contains(host, "deepseek") || strings.Contains(strings.ToLower(model), "deepseek") || host == provider.CommandCodePlanID || host == "qoder" || host == "qoder-cn"
+	return strings.Contains(host, "deepseek") || strings.Contains(strings.ToLower(model), "deepseek") || host == provider.CommandCodePlanID || host == "qoder" || host == "qoder-cn" || kimiOfficialHost(host)
+}
+
+// kimiOfficialHost is one of the four official Moonshot or Kimi API
+// hosts, whatever its case or port. A hostname with one of their names
+// as a label or suffix, and a model whose name contains kimi served from
+// there, is not one.
+func kimiOfficialHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if name, port, err := net.SplitHostPort(h); err == nil {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return false
+		}
+		h = name
+	} else if strings.Contains(h, ":") {
+		return false
+	}
+	h = strings.Trim(h, "[]")
+	switch h {
+	case "api.moonshot.ai", "api.moonshot.cn", "api.kimi.com", "api.kimi.ai":
+		return true
+	default:
+		return false
+	}
 }
 
 // joinTexts joins text parts once, at their joined size: a long turn
@@ -653,6 +893,16 @@ func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
 					content = append(content, chatVideo(p))
 					break
 				}
+				if r.audioOn && isAudio(p) && p.Data != "" && m.Role == "user" {
+					plain = false
+					content = append(content, chatAudioPart(p, r.chatAudio))
+					break
+				}
+				if r.pdfOn && isPDF(p) && p.Data != "" && m.Role == "user" {
+					plain = false
+					content = append(content, chatPDFPart(p))
+					break
+				}
 				// told of, not carried: Chat upstreams' file support is
 				// uneven, and a 400 here loses the whole turn (#934) — the
 				// Responses and Messages tongues carry it whole (#5452)
@@ -772,6 +1022,9 @@ func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
 		out["plugins"] = []map[string]any{{"id": "web"}}
 	}
 	b, _ := marshalBody(out, "messages")
+	if r.openCodeOut > 0 {
+		b = openCodeChatBody(b, r.openCodeOut)
+	}
 	return b
 }
 
@@ -1301,10 +1554,11 @@ type cUsage struct {
 	// its model is Usage.Counted (quotaModel). Raw, so a quota of another
 	// shape spoils none of the counts above. It is read, never told.
 	Quota json.RawMessage `json:"quota,omitempty"`
-	// what a plugin's step collected of its conversation's earlier steps,
-	// which their own replies couldn't count (the Cursor plugin's usage
-	// events that showed late, yetone/magpie#1053): billed with the step,
-	// never its prompt, which a client reads as how full its context is
+	// what a plugin's step or multi-call turn collected of earlier calls
+	// (the Cursor plugin's usage events that showed late, yetone/magpie#1053):
+	// billed with the step and told apart as magpie_deferred (billable,
+	// never context, #9584), never added to prompt_tokens, which a client
+	// reads as how full its context is
 	MagpieDeferred *struct {
 		PromptTokens     int `json:"prompt_tokens"`
 		CompletionTokens int `json:"completion_tokens"`
@@ -1326,6 +1580,12 @@ type cUsage struct {
 	// token_usage naming no cache field (yetone/magpie#3991, #3979).
 	// It is read, never told: chat() leaves it out.
 	MagpieCacheUnknown bool `json:"magpie_cache_unknown"`
+	// MagpieSearches: how many web searches a plugin's vendor ran inside
+	// this reply (the Cursor plugin's web_search_tool_call completions,
+	// #9584). Read into Usage.searches and searchTally, and told on every
+	// Chat reply under the same name (chat(); a relayed one as it came,
+	// toldSearches): for billing only, never context, left out at zero.
+	MagpieSearches int `json:"magpie_searches"`
 }
 
 func (u cUsage) usage() Usage {
@@ -1337,7 +1597,7 @@ func (u cUsage) usage() Usage {
 // from the cache and written to it (OpenAI's way, and every other's but
 // a relay's in Anthropic's names that counts less than its cache).
 func (u cUsage) counted() (Usage, bool) {
-	out := Usage{Output: u.CompletionTokens, cacheUnknown: u.MagpieCacheUnknown}
+	out := Usage{Output: u.CompletionTokens, cacheUnknown: u.MagpieCacheUnknown, searches: max(u.MagpieSearches, 0)}
 	if d := u.PromptTokensDetails; d != nil {
 		out.CacheRead, out.CacheWrite = d.CachedTokens, d.CacheWriteTokens
 	}
@@ -1391,9 +1651,21 @@ func (u cUsage) streamed(p *promptCount) Usage {
 
 func (u Usage) chat() map[string]any {
 	in := u.prompt()
-	return u.putRelayUsage(map[string]any{"prompt_tokens": in, "completion_tokens": u.Output, "total_tokens": in + u.Output,
+	out := map[string]any{"prompt_tokens": in, "completion_tokens": u.Output, "total_tokens": in + u.Output,
 		"prompt_tokens_details":     map[string]any{"cached_tokens": u.CacheRead, "cache_write_tokens": u.CacheWrite},
-		"completion_tokens_details": map[string]any{"reasoning_tokens": u.Reasoning}})
+		"completion_tokens_details": map[string]any{"reasoning_tokens": u.Reasoning}}
+	if d := u.Deferred; d != nil && d.prompt()+d.Output > 0 {
+		out["magpie_deferred"] = map[string]any{"prompt_tokens": d.prompt(), "completion_tokens": d.Output,
+			"cached_tokens": d.CacheRead, "cache_write_tokens": d.CacheWrite}
+	}
+	// the web searches that ran in this reply (Usage.searches, page
+	// fetches not among them), which Chat has no field of its own for:
+	// told as magpie_searches, the name a plugin's relayed reply carries
+	// (#9584), for billing only, never context, left out at zero
+	if u.searches > 0 {
+		out["magpie_searches"] = u.searches
+	}
+	return u.putRelayUsage(out)
 }
 
 // chatDecoder turns a Chat Completions stream into events. Tool calls come
@@ -1649,7 +1921,11 @@ func (d *chatDecoder) decode(data string, emit func(Event)) error {
 			} `json:"delta"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
-		Usage *cUsage `json:"usage"`
+		Usage        *cUsage `json:"usage"`
+		MagpieSearch *struct {
+			Query string `json:"query"`
+			Hits  []Hit  `json:"hits"`
+		} `json:"magpie_search"`
 		Error *struct {
 			Message string `json:"message"`
 		} `json:"error"`
@@ -1665,9 +1941,11 @@ func (d *chatDecoder) decode(data string, emit func(Event)) error {
 	if ch.Error != nil {
 		code, status, said := filterRefused(data)
 		if status == 0 {
-			status = namedEventStatus(data)
+			// its code and words, not its message alone (#9421)
+			status = eventStatus(data)
 		}
-		emit(Event{Kind: KError, Text: cmp.Or(ch.Error.Message, streamErrorText(data)), Code: code, Status: status, Said: said, Resets: saidResets(data, time.Now())})
+		emit(Event{Kind: KError, Text: cmp.Or(ch.Error.Message, streamErrorText(data)), Code: code, Status: status, Said: said,
+			Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code)})
 		return nil
 	}
 	if !d.started {
@@ -1681,6 +1959,19 @@ func (d *chatDecoder) decode(data string, emit func(Event)) error {
 			prompt = Usage{Input: u.Input, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Estimated: u.Estimated}
 		}
 		emit(Event{Kind: KStart, MsgID: ch.ID, Model: ch.Model, Usage: prompt})
+	}
+	if ch.MagpieSearch != nil {
+		var hits []Hit
+		for _, h := range ch.MagpieSearch.Hits {
+			if h.URL != "" {
+				hits = append(hits, h)
+			}
+		}
+		q := strings.TrimSpace(ch.MagpieSearch.Query)
+		if q != "" || len(hits) > 0 {
+			d.end(emit)
+			emit(Event{Kind: KSearch, Text: q, Hits: hits})
+		}
 	}
 	for _, c := range ch.Choices {
 		// Translation has one reply: lock onto the first readable choice
@@ -1741,7 +2032,7 @@ func (d *chatDecoder) decode(data string, emit func(Event)) error {
 			emit(Event{Kind: KStop, Stop: stopFromChat(c.FinishReason)})
 		}
 	}
-	if ch.Usage != nil && (ch.Usage.PromptTokens > 0 || ch.Usage.CompletionTokens > 0 || ch.Usage.MagpieDeferred != nil || ch.Usage.Credit != nil) {
+	if ch.Usage != nil && (ch.Usage.PromptTokens > 0 || ch.Usage.CompletionTokens > 0 || ch.Usage.MagpieDeferred != nil || ch.Usage.Credit != nil || ch.Usage.MagpieSearches > 0) {
 		emit(Event{Kind: KUsage, Usage: ch.Usage.streamed(&d.prompt)})
 	}
 	return nil
@@ -1835,6 +2126,12 @@ func chatChoiceIndex(raw json.RawMessage) (string, bool) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "", false
 	}
+	// nearly every chunk says 0: a lone digit is its own index, where
+	// the decodes below made an error, a number and a string of it on
+	// every chunk of a reply
+	if len(raw) == 1 && raw[0] >= '0' && raw[0] <= '9' {
+		return string(raw), true // one byte: a static string, no allocation
+	}
 	var text string
 	if decodeJSON(raw, &text) == nil {
 		raw = json.RawMessage(text)
@@ -1863,7 +2160,7 @@ func stopFromChat(s string) string {
 		return "length"
 	case "tool_calls", "function_call":
 		return "tool"
-	case "content_filter", "sensitive": // "sensitive": Zhipu's filter
+	case "content_filter", "content-filter", "sensitive": // "sensitive": Zhipu's filter
 		return "filter"
 	}
 	return "stop"
@@ -1891,6 +2188,9 @@ type chatEncoder struct {
 	tool    int
 	sigs    int // reasoning_details entries given
 	col     collector
+	// out is the array each delta's chunk is written in, again for the
+	// next: what it is written to copies what it keeps, as a Writer does
+	out []byte
 }
 
 func (e *chatEncoder) chunk(delta map[string]any, finish any, usage any) {
@@ -1902,7 +2202,42 @@ func (e *chatEncoder) chunk(delta map[string]any, finish any, usage any) {
 		choices = append(choices, map[string]any{"index": 0, "delta": delta, "finish_reason": finish})
 	}
 	e.w.event("", map[string]any{"id": e.id, "object": "chat.completion.chunk", "created": e.created,
-		"model": e.model, "choices": choices, "usage": usage})
+		"model": e.w.modelName(e.model), "choices": choices, "usage": usage})
+}
+
+// deltaChunk writes the chunk chunk writes for a delta of one string,
+// byte for byte: the reply's text, its reasoning (lead, the delta up to
+// the string), or a call's arguments (tool, its index; -1 for the other
+// two). These are nearly every event of a translated stream, and each was
+// a map in a slice in a map, marshalled through reflection: ~30
+// allocations an event, two thirds of what a long reply translated to
+// Chat allocated.
+func (e *chatEncoder) deltaChunk(lead, text string, tool int) {
+	const head = `data: {"choices":[{"delta":`
+	const mid = `,"finish_reason":null,"index":0}],"created":`
+	const tail = `,"object":"chat.completion.chunk","usage":null}` + "\n\n"
+	model := e.w.modelName(e.model)
+	b := slices.Grow(e.out[:0], len(head)+len(lead)+jsonStringSize(text)+len(mid)+20+
+		len(`},"index":}]}`)+20+len(`,"id":`)+jsonStringSize(e.id)+len(`,"model":`)+jsonStringSize(model)+len(tail))
+	b = append(b, head...)
+	b = append(b, lead...)
+	b = appendJSONString(b, text)
+	if tool >= 0 {
+		b = append(b, `},"index":`...)
+		b = strconv.AppendInt(b, int64(tool), 10)
+		b = append(b, `}]}`...)
+	} else {
+		b = append(b, '}')
+	}
+	b = append(b, mid...)
+	b = strconv.AppendInt(b, e.created, 10)
+	b = append(b, `,"id":`...)
+	b = appendJSONString(b, e.id)
+	b = append(b, `,"model":`...)
+	b = appendJSONString(b, model)
+	b = append(b, tail...)
+	e.out = b
+	e.w.raw(b)
 }
 
 func (e *chatEncoder) start(ev Event) {
@@ -1932,11 +2267,11 @@ func (e *chatEncoder) event(ev Event) {
 		e.start(ev)
 	case KText:
 		if ev.Text != "" {
-			e.chunk(map[string]any{"content": ev.Text}, nil, nil)
+			e.deltaChunk(`{"content":`, ev.Text, -1)
 		}
 	case KThink:
 		if ev.Text != "" {
-			e.chunk(map[string]any{"reasoning_content": ev.Text}, nil, nil)
+			e.deltaChunk(`{"reasoning_content":`, ev.Text, -1)
 		}
 	case KTextSig:
 		// Gemini's signature on its text, in reasoning_details for the
@@ -1955,18 +2290,14 @@ func (e *chatEncoder) event(ev Event) {
 			"function": map[string]any{"name": ev.Name, "arguments": ""}}}}, nil, nil)
 	case KToolArgs:
 		if e.tool >= 0 && ev.Text != "" {
-			e.chunk(map[string]any{"tool_calls": []map[string]any{{"index": e.tool,
-				"function": map[string]any{"arguments": ev.Text}}}}, nil, nil)
+			e.deltaChunk(`{"tool_calls":[{"function":{"arguments":`, ev.Text, e.tool)
 		}
 	case KError:
-		typ := "api_error"
-		if ev.Status == http.StatusRequestEntityTooLarge && ev.Code != "context_length_exceeded" {
-			// the same type a 413 JSON body carries (writeErrorSaid)
-			typ = "request_too_large"
-		}
-		failed := map[string]any{"message": ev.Text, "type": typ}
-		if ev.Code != "" {
-			failed["code"] = ev.Code // preserve the upstream error type, including refusals
+		failed := map[string]any{"message": ev.Text, "type": streamErrorType(ev)}
+		if code := cmp.Or(ev.Code, ev.VendorCode); code != "" {
+			// preserve the upstream error type, including refusals, and
+			// the vendor's own code for any other (#9421)
+			failed["code"] = code
 		}
 		saidError(failed, ev.Said)
 		resetsSaid(failed, ev.Resets)

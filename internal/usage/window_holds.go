@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
 	"github.com/yetone/magpie/internal/settings"
@@ -26,17 +27,35 @@ func init() { provider.ReckonHolds = WithWindowHolds }
 
 // WithWindowHolds is qs with each window's Holds reckoned from the log, as
 // it stood at now. qs itself, which the caller may share, is left as it is.
+//
+// A window whose whole Holds doesn't tell, where its vendor gives only a
+// share used, has its whole in money (Spend) from magpie's spend against
+// the share's fall instead, where the readings bear it out
+// (window_spend.go); the log is read once for both.
 func WithWindowHolds(qs []provider.SubscriptionQuota, now time.Time) []provider.SubscriptionQuota {
 	qs = WithCreditValues(qs)
+	hist := func(prov string) []provider.QuotaHistory {
+		return provider.QuotaHistories(now.Add(-spendKept), prov, "")
+	}
 	since, ok := holdsSince(qs, now)
 	if !ok { // none can be reckoned: each one only says why
-		return carryHolds(windowHolds(qs, now, time.Time{}, nil, provider.Renames{}, nil, nil, func(func(Record)) {}), now)
+		spends := planSpends(qs, now, time.Time{}, hist)
+		out := carryHolds(windowHolds(qs, now, time.Time{}, nil, provider.Renames{}, nil, nil, func(func(Record)) {}), now)
+		from, wait := spends.since()
+		if !wait {
+			return spends.apply(out, time.Time{})
+		}
+		s := readLogSnapshot()
+		priceOf, renamed, same := apiPricer(), provider.UsageRenames(), provider.SamePlanAccounts()
+		s.visit(from, func(r Record) { spends.see(qs, r, priceOf, renamed, same) })
+		return spends.apply(out, s.firstOwn)
 	}
 	s := readLogSnapshot()
-	hist := provider.QuotaHistories(since, "", "")
-	started := withRecordedWindowStarts(qs, hist, now)
-	dry := dryRuns(started, hist, now)
-	renames, same := provider.UsageRenames(), provider.SamePlanAccounts()
+	h := provider.QuotaHistories(since, "", "")
+	started := withRecordedWindowStarts(qs, h, now)
+	dry := dryRuns(started, h, now)
+	spends := planSpends(started, now, s.firstOwn, hist)
+	priceOf, renames, same := apiPricer(), provider.UsageRenames(), provider.SamePlanAccounts()
 	agy, nativeFirst, native := localAgyCalls(started, now)
 	firstOf := func(q provider.SubscriptionQuota) time.Time {
 		if q.Provider == agy.Provider && strings.EqualFold(q.User, agy.User) && q.From == "" &&
@@ -45,7 +64,7 @@ func WithWindowHolds(qs []provider.SubscriptionQuota, now time.Time) []provider.
 		}
 		return s.firstOwn
 	}
-	out := windowHoldsWithCoverage(started, now, firstOf, apiPricer(), renames, same, dry, func(fn func(Record)) {
+	out := windowHoldsWithCoverage(started, now, firstOf, priceOf, renames, same, dry, func(fn func(Record)) {
 		ids := map[string]bool{}
 		for _, c := range native {
 			if c.RequestID != "" {
@@ -53,7 +72,15 @@ func WithWindowHolds(qs []provider.SubscriptionQuota, now time.Time) []provider.
 			}
 		}
 		var routed []Record
-		s.visit(since, func(r Record) {
+		from := since
+		if earliest, wait := spends.since(); wait && earliest.Before(from) {
+			from = earliest
+		}
+		s.visit(from, func(r Record) {
+			spends.see(started, r, priceOf, renames, same)
+			if r.Time.Before(since) {
+				return
+			}
 			fn(r)
 			if len(native) == 0 || r.IsReported() || r.IsRejected() {
 				return
@@ -76,7 +103,7 @@ func WithWindowHolds(qs []provider.SubscriptionQuota, now time.Time) []provider.
 			}
 		}
 	})
-	return sharePlanHolds(carryHolds(withSpansOf(out, qs), now))
+	return spends.apply(sharePlanHolds(carryHolds(withSpansOf(out, qs), now)), s.firstOwn)
 }
 
 func agyWindowProvider(id string) bool {
@@ -218,7 +245,7 @@ func readAtOf(q provider.SubscriptionQuota, now time.Time) time.Time {
 // it can be, else the provider.Holds* reason it can't, or "-" for a window
 // whose whole is never told (no reason worth a line on the card).
 func holdsBounds(q provider.SubscriptionQuota, w provider.QuotaWindow, at time.Time) (start, end time.Time, why string) {
-	if q.Error != "" || q.From != "" || q.User == "" || q.Balance != "" {
+	if q.Error != "" || q.From != "" || q.User == "" {
 		return time.Time{}, time.Time{}, "-"
 	}
 	// An Antigravity pool's window is told, by its models' calls (max2020 on
@@ -230,11 +257,19 @@ func holdsBounds(q provider.SubscriptionQuota, w provider.QuotaWindow, at time.T
 	if w.Unlimited || w.Aside && !pool || w.Family != "" || w.Pool != "" && !pool || w.Balance != nil || math.IsNaN(w.Used) {
 		return time.Time{}, time.Time{}, "-"
 	}
+	if paidApart(q) {
+		return time.Time{}, time.Time{}, provider.HoldsBalance
+	}
 	if w.Used < windowHoldsFloor(q, pool) {
 		return time.Time{}, time.Time{}, provider.HoldsLow
 	}
 	start, end, ok := w.Bounds(at)
 	if !ok {
+		// a reset without a length (Command Code's Credits, chen in
+		// #help) is not a window with no reset: its card says when
+		if w.ResetsAt != nil || w.ResetSecs > 0 {
+			return time.Time{}, time.Time{}, provider.HoldsNoSpan
+		}
 		return time.Time{}, time.Time{}, provider.HoldsNoClock
 	}
 	if !end.After(at) || !start.Before(at) {
@@ -242,6 +277,49 @@ func holdsBounds(q provider.SubscriptionQuota, w provider.QuotaWindow, at time.T
 	}
 	return start, end, ""
 }
+
+// paidApart is whether q tells a balance of its own beside its windows,
+// one its calls may have been paid from instead (Codex's credits, a
+// ClinePass key's beside its limits): then no window of it is reckoned,
+// and the window says so (HoldsBalance). A balance that is what one of
+// its windows has left, in that window's unit, is that window told
+// again, not a purse beside it: Meoo's "0 积分" beside its 积分用量 of
+// 5,533 of 5,533 积分 (chen on Discord, v0.1.5874), which left all four
+// of its accounts out of a group's Tokens row with no reason.
+func paidApart(q provider.SubscriptionQuota) bool {
+	if q.Balance == "" {
+		return false
+	}
+	n, ok := provider.BalanceNumber(q.Balance)
+	unit := balanceUnit(q.Balance)
+	if !ok || unit == "" {
+		return true
+	}
+	for _, w := range q.Windows {
+		if w.Limit <= 0 || math.IsInf(w.Limit, 0) || w.Balance != nil || !strings.EqualFold(strings.TrimSpace(w.Unit), unit) {
+			continue
+		}
+		// read with the card, so the same number but for how either was
+		// rounded ("1.2k credits")
+		if left := max(0, w.Limit-max(0, w.Amount)); math.Abs(left-n) <= max(0.5, 0.01*w.Limit) {
+			return false
+		}
+	}
+	return true
+}
+
+// balanceUnit is what a balance is counted in, as told after its number
+// ("0 积分", "12.3k credits"); "" where something comes before the number
+// (a currency's sign) or nothing after it.
+func balanceUnit(s string) string {
+	m := balanceAmount.FindStringSubmatch(s)
+	if m == nil {
+		return ""
+	}
+	return strings.TrimSpace(m[1])
+}
+
+var balanceAmount = lazyre.New(`^\s*-?\d[\d,]*(?:\.\d+)?\s*[kKM]?\s+(\S.*)$`)
 
 // dryRun is a stretch in which one of an account's windows had nothing
 // left (#2010, NorethSea): from the last reading that still had some (zero
@@ -370,6 +448,13 @@ func windowHoldsWithCoverage(qs []provider.SubscriptionQuota, now time.Time, fir
 	why := map[slot]string{} // a window not reckoned, and why
 	byAccount := map[string][]slot{}
 	cards := map[string][]provider.QuotaWindow{} // account → its card's windows
+	owns := map[string]func(string) string{}
+	ownOf := func(pid string) func(string) string {
+		if owns[pid] == nil {
+			owns[pid] = provider.OwnModelIDs(pid)
+		}
+		return owns[pid]
+	}
 	for i, q := range qs {
 		cards[q.Provider+"\x00"+strings.ToLower(q.User)] = q.Windows
 		at, first := readAtOf(q, now), firstOf(q)
@@ -407,6 +492,7 @@ func windowHoldsWithCoverage(qs []provider.SubscriptionQuota, now time.Time, fir
 		}
 		// who answered, not who a merge shows it under (Renames.Own)
 		r.Provider = renamed.Own(r.Provider, r.Time)
+		own := ownOf(r.Provider)
 		// the call answers as the account it went out as, or, when it went
 		// on a key (which names no account, #557), as the key: a plan's
 		// card is on the key, named as the ledger names it (#3747)
@@ -420,7 +506,7 @@ func windowHoldsWithCoverage(qs []provider.SubscriptionQuota, now time.Time, fir
 		}
 		var runs []runKey
 		for i, d := range dry[acct] {
-			if !d.holds(r.Time) || !d.draws(cards[acct], r.Model, nil) {
+			if !d.holds(r.Time) || !d.draws(cards[acct], r.Model, own) {
 				continue
 			}
 			k := runKey{acct, i}
@@ -431,7 +517,7 @@ func windowHoldsWithCoverage(qs []provider.SubscriptionQuota, now time.Time, fir
 		}
 		for _, s := range byAccount[acct] {
 			b := want[s]
-			if r.Time.Before(b.start) || r.Time.After(b.end) || !qs[s.q].Windows[s.w].CountsIn(qs[s.q].Windows, r.Model) {
+			if r.Time.Before(b.start) || r.Time.After(b.end) || !qs[s.q].Windows[s.w].CountsCall(qs[s.q].Windows, r.Model, own) {
 				continue
 			}
 			q, w := qs[s.q], qs[s.q].Windows[s.w]

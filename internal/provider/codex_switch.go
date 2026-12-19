@@ -57,6 +57,12 @@ import (
 // process without the agent package.
 var ClaudeThroughMagpie = func() bool { return false }
 
+// ClaudeFolderThroughMagpie is ClaudeThroughMagpie for the Claude Code of
+// the config folder dir (CLAUDE_CONFIG_DIR): whether its settings.json
+// sends its requests to magpie's gateway. Set by the agent package; false
+// until then.
+var ClaudeFolderThroughMagpie = func(dir string) bool { return false }
+
 // claudeOnGateway says whether agent is Claude Code sending its requests
 // to the gateway, which serves them from magpie's accounts (not
 // SwitchOnly): its own sign-in is then the user's alone, and nothing
@@ -245,16 +251,38 @@ func usedUp(q SubscriptionQuota, now time.Time) bool {
 }
 
 // UsedUp is usedUp for the CLI's magpie quota wait, so what it waits out
-// is what stops an account here.
-func UsedUp(q SubscriptionQuota, now time.Time) bool { return usedUp(q, now) }
+// is what stops an account here. A window the account goes on past on
+// its credits (GoesOnCredits) doesn't stop it: a Kiro account whose month
+// is used up while a bonus has credits left is still answering, and
+// waiting for the month's reset would wait for nothing.
+func UsedUp(q SubscriptionQuota, now time.Time) bool {
+	for _, w := range q.Windows {
+		if !w.Aside && w.Model == "" && w.Used >= 100 && !resetPassed(w, now) && !GoesOnCredits(q, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// GoesOnCredits says whether the account of q goes on past w, used up,
+// on credits it holds (QuotaWindow.Credits): a plugin's account whose
+// plugin says so, or a ChatGPT account the user lets spend them
+// (CodexCredits).
+func GoesOnCredits(q SubscriptionQuota, w QuotaWindow) bool {
+	return w.Credits && (q.Provider != "codex" || CodexCredits(q.User))
+}
 
 // BackAt is when a used-up account has room again: when the last of the
-// windows that stop it (usedUp's) starts again, a window's seconds to go
+// windows that stop it (UsedUp's) starts again, a window's seconds to go
 // counted from now. Zero when one of them doesn't say.
-func BackAt(q SubscriptionQuota, now time.Time) time.Time {
+func BackAt(q SubscriptionQuota, now time.Time) time.Time { return backAt(q, now, true) }
+
+// backAt is BackAt; credits false counts a window the account goes on
+// past on its credits too, as usedUp does.
+func backAt(q SubscriptionQuota, now time.Time, credits bool) time.Time {
 	var back time.Time
 	for _, w := range q.Windows {
-		if w.Aside || w.Model != "" || w.Used < 100 || resetPassed(w, now) {
+		if w.Aside || w.Model != "" || w.Used < 100 || resetPassed(w, now) || credits && GoesOnCredits(q, w) {
 			continue
 		}
 		var at time.Time
@@ -303,8 +331,13 @@ func usedPast(q SubscriptionQuota, share float64, now time.Time) bool {
 // not read yet is read then (readSpare). ok is false when the agent should
 // stay.
 func NextLogin(ctx context.Context, agent string) (from, to string, back, ok bool) {
-	if leftAlone(agent) {
+	if leftAlone(agent) || claudeApart(agent) {
 		return "", "", false, false // magpie has no say in its sign-in, or was told to leave it be
+	}
+	if !autoSwitchOn(agent) {
+		// the user keeps the account to the picker: Codex (#8542), Claude
+		// Code used up on one account first (xiaoyumuxi on Discord)
+		return "", "", false, false
 	}
 	if agent == "claude" && claudeTokenInUse() != "" {
 		// on a setup-token the user switched it to, whose allowance can't
@@ -623,6 +656,9 @@ func readSpare(ctx context.Context, l Login) (SubscriptionQuota, bool) {
 // (NextLogin), and answers the account it signed it in to, "" when it
 // stayed.
 func SwitchWhenSpent(ctx context.Context, agent string) (string, error) {
+	if claudeApart(agent) {
+		return "", nil // no sign-in of Claude Code's to move (claude_isolated.go)
+	}
 	// a sign-in the user made since the last look is theirs (noteSignIn)
 	noteSignIn(agent)
 	from, to, back, ok := NextLogin(ctx, agent)

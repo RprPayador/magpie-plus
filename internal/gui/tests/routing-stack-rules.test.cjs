@@ -117,13 +117,14 @@ for (const [lang, theme, width] of [["en", "light", 1120], ["zh", "dark", 740], 
 
     const start = "free+expiring+credit-cheap";
     await preset(start).click();
+    assert.match(await row("expiring").locator(".rt-stack-name").innerText(), /^2\. /);
     assert.equal(await preset(start).getAttribute("aria-pressed"), "true");
     await add("rotate").focus();
     await page.keyboard.press("Enter");
     assert.deepEqual(await focus(), ["rotate", "rm"]);
     assert.equal(await button("rotate", "up").isDisabled(), true);
     assert.equal(await add("fast").count(), 0);
-    assert.equal(await page.locator(".rt-gedit .rot-wrap").isVisible(), true);
+    await page.locator(".rt-gedit .rot-wrap").waitFor({ state: "visible" });
     assert.equal(await page.locator(".rt-gedit .sink-wrap").isVisible(), false);
     await page.keyboard.press("Enter");
     assert.deepEqual(await focus(), ["credit-cheap", "rm"]);
@@ -161,5 +162,24 @@ test(`${browserType}: stack trace names the deciding rule and the paid fallback`
       assert.doesNotMatch(text, /Free first|Free plan first/);
     } else assert.match(text, /Free first put.*wb@example.com.*first/);
   }
+  const summary = await page.evaluate(() => {
+    const order = ["a", "b"].map((id) => ({ id, name: "Office", kind: "provider", routing: "free+usage+order", decidingRule: "usage" }));
+    const tries = [{ id: "a", status: 429, fail: "quota", done: true }, { id: "b", status: 200, done: true }];
+    const describe = (extra) => window.usageRouteSummary({ order, tries, done: true, ...extra });
+    return [describe({}), describe({ pinned: "a", order: order.slice(0, 1), tries: tries.slice(0, 1) }),
+      describe({ group: { routing: "manual" } }), describe({ order: null, tries: null, model: "demo" }),
+      describe({ tries: [{ id: "a", status: 200, done: false }] }), window.usageRouteSummary(null),
+      describe({ affinity: { why: "strict", last: "b", main: order[0] } })];
+  });
+  assert.match(summary[0].policy, /Free first → .* put Office #1 first/);
+  assert.match(summary[0].attempts, /#1.*429.*→.*#2/);
+  assert.equal(summary[0].answer, "Office #2");
+  assert.match(summary[1].policy, /Only the pinned account/);
+  assert.equal(summary[1].answer, undefined);
+  assert.equal(summary[2].policy, "Manual");
+  assert.match(summary[3].policy, /Nothing could take demo/);
+  assert.equal(summary[4].answer, undefined);
+  assert.deepEqual(summary[5], {});
+  assert.match(summary[6].policy, /Strict/);
   assert.deepEqual(errors, []);
 });

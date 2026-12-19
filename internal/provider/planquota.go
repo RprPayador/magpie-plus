@@ -4,16 +4,18 @@ package provider
 // Kimi Code, OpenCode Go, a Command Code plan, MiniMax's Coding (Token)
 // Plan, Ollama Cloud's included allowance, a Le Chat plan's month of Mistral
 // Vibe, Synthetic's subscription plans, StepFun's Step Plan, Volcengine Ark's
-// Coding and Agent Plans and Tencent Cloud's Token Plan 企业版 — has windows
-// of allowance like a subscription's, which the vendor tells to the key
-// (StepFun only to a sign-in, stepfun_plan.go, as is the Qwen AI platform's
-// Token Plan, qianwen_plan.go; Volcengine and Tencent Cloud only to the
+// Coding and Agent Plans, Tencent Cloud's Token Plan 企业版 and Xiaomi
+// MiMo's Token Plans — has windows of allowance like a subscription's,
+// which the vendor tells to the key (StepFun only to a sign-in,
+// stepfun_plan.go, as is the Qwen AI platform's Token Plan,
+// qianwen_plan.go; Volcengine and Tencent Cloud only to the
 // account's access key, volcengine_usage.go and tencent_usage.go): the
 // Usage page shows them beside the subscriptions'.
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -34,6 +36,10 @@ type planQuotaSource struct {
 	// pay-as-you-go GLM key has no windows to tell, and saying so on a card
 	// would only be noise
 	sure bool
+}
+
+func miniMaxChinaWalletKey(host, key string) bool {
+	return (host == "api.minimaxi.com" || host == "api.minimax.cn") && strings.HasPrefix(key, "sk-api-")
 }
 
 func planQuotaSourceOf(p Provider) (planQuotaSource, bool) {
@@ -60,6 +66,9 @@ func planQuotaSourceOf(p Provider) (planQuotaSource, bool) {
 			// a pay-as-you-go key has none, and no card
 			return planQuotaSource{"https://api.commandcode.ai/alpha/billing/credits", true, readCommandCodePlan, false}, true
 		case "api.minimaxi.com", "api.minimax.cn", "api.minimax.io":
+			if miniMaxChinaWalletKey(hostOf(base), p.Key) {
+				continue
+			}
 			// a Coding Plan key (sk-cp-…) is told its windows; a
 			// pay-as-you-go key isn't, and gets no card (#387).
 			// api.minimax.cn is MiniMax China's host since mmx-cli
@@ -70,6 +79,8 @@ func planQuotaSourceOf(p Provider) (planQuotaSource, bool) {
 			// Ollama Cloud's included allowance (#1888); a key with none
 			// gets no card
 			return planQuotaSource{ollamaBalanceURL, true, readOllamaPlan, false}, true
+		case "token-plan-cn.xiaomimimo.com", "token-plan-sgp.xiaomimimo.com", "token-plan-ams.xiaomimimo.com":
+			return planQuotaSource{"https://" + hostOf(base) + "/v1/platform/token_plan", true, readXiaomiTokenPlan, true}, true
 		case "api.mistral.ai":
 			// a Le Chat plan's Vibe key is told its month of Vibe
 			// (mistral_plan.go); a key with no Vibe budget gets no card
@@ -81,6 +92,54 @@ func planQuotaSourceOf(p Provider) (planQuotaSource, bool) {
 		}
 	}
 	return planQuotaSource{}, false
+}
+
+// readXiaomiTokenPlan reads a MiMo Token Plan's current period:
+//
+//	{"plan_code":"pro","period":{"start_at":"2026-09-21 23:59:59",
+//	  "end_at":"2027-09-21 23:59:59"},"quota":{"total_credits":10000000,
+//	  "used_credits":1500000,"remaining_credits":8500000}}
+//
+// Its times are UTC. The remaining credits are the documented
+// max(0, total-used), so the card keeps the counted amounts and their share.
+func readXiaomiTokenPlan(b []byte) (string, []QuotaWindow, error) {
+	var r struct {
+		Plan   string `json:"plan_code"`
+		Period struct {
+			StartAt string `json:"start_at"`
+			EndAt   string `json:"end_at"`
+		} `json:"period"`
+		Quota struct {
+			Total any `json:"total_credits"`
+			Used  any `json:"used_credits"`
+		} `json:"quota"`
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		return "", nil, err
+	}
+	total, tok := number(r.Quota.Total)
+	used, uok := number(r.Quota.Used)
+	if !tok || !uok || total <= 0 {
+		return "", nil, errors.New("no token plan quota in the reply")
+	}
+	used = max(0, used)
+	w := QuotaWindow{
+		Name:   "Credits",
+		Used:   min(100, used/total*100),
+		Amount: used,
+		Limit:  total,
+		Unit:   "credits",
+	}
+	const layout = "2006-01-02 15:04:05"
+	start, startErr := time.ParseInLocation(layout, strings.TrimSpace(r.Period.StartAt), time.UTC)
+	end, endErr := time.ParseInLocation(layout, strings.TrimSpace(r.Period.EndAt), time.UTC)
+	if endErr == nil {
+		w.ResetsAt = &end
+	}
+	if startErr == nil && endErr == nil && end.After(start) {
+		w.Span = end.Sub(start)
+	}
+	return r.Plan, []QuotaWindow{w}, nil
 }
 
 // readZhipuPlan reads
@@ -243,7 +302,11 @@ func readCommandCodePlan(b []byte) (string, []QuotaWindow, error) {
 //	          "weekly":{…},"monthly":{"status":"rate-limited","percent":100,…}}}
 //
 // A window at 0% gives now plus its length as resetsAt, a time nothing
-// happens at, so it is left out.
+// happens at, so it is left out. The month runs 30 days, as every
+// monthly window here does (cycleStart takes it back to the same day a
+// month before its reset): with no span it read as a rate cap to
+// Allowance.CapUsed, and a key at 90% of its month renewing in two days
+// was kept for last instead of spent first (#8594).
 func readOpenCodeGo(b []byte) (string, []QuotaWindow, error) {
 	type window struct {
 		Percent  *float64 `json:"percent"`
@@ -259,7 +322,7 @@ func readOpenCodeGo(b []byte) (string, []QuotaWindow, error) {
 	for _, x := range []struct {
 		key, name string
 		span      time.Duration
-	}{{"rolling", "5 hours", 5 * time.Hour}, {"weekly", "7 days", 7 * 24 * time.Hour}, {"monthly", "Month", 0}} {
+	}{{"rolling", "5 hours", 5 * time.Hour}, {"weekly", "7 days", 7 * 24 * time.Hour}, {"monthly", "Month", 30 * 24 * time.Hour}} {
 		w, ok := r.Usage[x.key]
 		if !ok || w.Percent == nil {
 			continue
@@ -274,6 +337,16 @@ func readOpenCodeGo(b []byte) (string, []QuotaWindow, error) {
 		return "", nil, fmt.Errorf("OpenCode Go's reply has no rolling, weekly or monthly window: %s", shapeOf(b))
 	}
 	return "", out, nil
+}
+
+// OpenCodeGoAllowanceForTest is the allowance an OpenCode Go key's usage
+// reply gives routing, for the gateway's tests.
+func OpenCodeGoAllowanceForTest(reply []byte, now time.Time) Allowance {
+	_, ws, err := readOpenCodeGo(reply)
+	if err != nil {
+		return nil
+	}
+	return allowanceOf(ws, now)
 }
 
 // readSyntheticPlan reads Synthetic's GET /v2/quotas
@@ -964,8 +1037,14 @@ func planKeyWindows(ctx context.Context, p Provider, src planQuotaSource, key st
 	plan, ws, err = planWindows(ctx, src, key)
 	// a key refused is refused as a team's too
 	if zhipu := strings.HasSuffix(src.url, "/api/monitor/usage/quota/limit"); zhipu && (err != nil || len(ws) == 0) && !zhipuKeyRefusedErr(err) {
-		if tplan, tws, terr := zhipuKeyTeamWindows(ctx, src.url, key, p.ZhipuTeam); terr == nil && len(tws) > 0 {
+		tplan, tws, terr := zhipuKeyTeamWindows(ctx, src.url, key, p.ZhipuTeam)
+		if terr == nil && len(tws) > 0 {
 			return tplan, tws, true, nil
+		}
+		if u, ok := terr.(zhipuTeamUnknown); ok {
+			// no plan of its own, and whether it is on a team's couldn't
+			// be told: unknown, not "no plan" (#10141)
+			err = u.after(err)
 		}
 	} else if zhipu && err == nil {
 		// a person's plan's booster packs; a team's plan has none
@@ -994,7 +1073,7 @@ func PlanQuotas(ctx context.Context) []SubscriptionQuota {
 	c.Lock()
 	// with allowances read only when asked, the cards stand as they were
 	// last read till the user asks (#1518)
-	if !again && c.data != nil && (time.Since(c.at) < time.Minute || heldRead(ctx)) {
+	if !again && c.data != nil && (time.Since(c.at) < time.Minute || servedKept(ctx)) {
 		defer c.Unlock()
 		return c.data
 	}
@@ -1021,15 +1100,14 @@ func PlanQuotas(ctx context.Context) []SubscriptionQuota {
 			// each key told at its own plan's source: a GLM Coding Plan
 			// key beside a pay-as-you-go one (KeyAccount.Plan)
 			q := p.atKeyPlan(k.Plan)
+			q.Key = k.Key
 			src, ok := planQuotaSourceOf(q)
 			if !ok {
 				continue
 			}
 			user := ""
 			if len(keys) > 1 {
-				if user = k.Name; user == "" {
-					user = Mask(k.Key)
-				}
+				user = KeyShown(k.Name, k.Key)
 			}
 			if wantsCard(ctx, p.ID, user) {
 				jobs = append(jobs, job{q, src, k.Key, user})
@@ -1107,6 +1185,9 @@ func PlanQuotas(ctx context.Context) []SubscriptionQuota {
 		if q != nil {
 			// Set this after keepReading, which can restore a card from disk.
 			q.glmPlan = strings.HasSuffix(jobs[i].src.url, "/api/monitor/usage/quota/limit")
+			if jobs[i].user != "" {
+				q.Key = keyID(jobs[i].key) // the key the card names (SubscriptionQuota.Key)
+			}
 			out = append(out, *q)
 		}
 	}
@@ -1161,13 +1242,36 @@ func TakesZhipuTeam(p Provider) bool {
 // zhipuKeyTeamWindows is a GLM key's windows on a team's GLM Coding Plan:
 // the quota asked with type=2 where ZCode asks it (bigmodel.cn, api.z.ai),
 // with the team's organization and project in the headers: those the user
-// gave the provider, else those of a ZCode account's team key magpie holds
-// (a key pasted alone is asked without them, which is a guess: ZCode
-// always sends them).
+// gave the provider, else those of a ZCode account's team key magpie holds,
+// else the team projects the key's own account lists (zhipuFoundTeam,
+// #10141). Last, a key is asked without them, which is a guess: ZCode
+// always sends them. err is a zhipuTeamUnknown when whether the key is on
+// a team's plan couldn't be told.
 func zhipuKeyTeamWindows(ctx context.Context, quotaURL, key string, team *ZhipuTeam) (plan string, ws []QuotaWindow, err error) {
-	// the key's own host first (open.bigmodel.cn, as CC Switch asks it),
-	// then where ZCode asks it
-	for _, root := range zhipuTeamRoots(quotaURL) {
+	roots := zhipuTeamRoots(quotaURL)
+	org, project := zhipuTeamOf(key)
+	if team != nil && team.Org != "" && team.Project != "" {
+		org, project = team.Org, team.Project
+	}
+	if org != "" && project != "" {
+		return zhipuTeamAsk(ctx, roots, quotaURL, key, &ZhipuTeam{org, project})
+	}
+	// one of the two typed in narrows what is looked up to it
+	plan, ws, err = zhipuFoundTeamWindows(ctx, roots, quotaURL, key, team)
+	if len(ws) > 0 {
+		return plan, ws, nil
+	}
+	if gplan, gws, gerr := zhipuTeamAsk(ctx, roots, quotaURL, key, nil); gerr == nil && len(gws) > 0 {
+		return gplan, gws, nil
+	}
+	return "", nil, err
+}
+
+// zhipuTeamAsk asks a team's quota at each of roots in turn: the key's own
+// host first (open.bigmodel.cn, as CC Switch asks it), then where ZCode
+// asks it. team nil asks with no team headers.
+func zhipuTeamAsk(ctx context.Context, roots []string, quotaURL, key string, team *ZhipuTeam) (plan string, ws []QuotaWindow, err error) {
+	for _, root := range roots {
 		if plan, ws, err = zhipuKeyTeamAt(ctx, root, quotaURL, key, team); err == nil && len(ws) > 0 {
 			return
 		}
@@ -1184,6 +1288,9 @@ func zhipuTeamRoots(quotaURL string) []string {
 	return []string{own}
 }
 
+// zhipuKeyTeamAt asks a team's quota at root, with the team's headers when
+// team names both. An error that tells nothing of the plan (the network,
+// a 429 or 5xx, a reply that isn't JSON) is a zhipuPassing.
 func zhipuKeyTeamAt(ctx context.Context, root, quotaURL, key string, team *ZhipuTeam) (string, []QuotaWindow, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, root+"/api/monitor/usage/quota/limit?type=2", nil)
 	if err != nil {
@@ -1192,25 +1299,30 @@ func zhipuKeyTeamAt(ctx context.Context, root, quotaURL, key string, team *Zhipu
 	req.Header.Set("Authorization", key)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Accept-Language", "en-US,en")
-	org, project := zhipuTeamOf(key)
 	if team != nil && team.Org != "" && team.Project != "" {
-		org, project = team.Org, team.Project
-	}
-	if org != "" {
-		for k, v := range zcodeTeamHeaders(quotaURL, org, project) {
+		for k, v := range zcodeTeamHeaders(quotaURL, team.Org, team.Project) {
 			req.Header.Set(k, v)
 		}
 	}
 	res, err := Keyed(http.DefaultClient).Do(req)
 	if err != nil {
-		return "", nil, err
+		return "", nil, zhipuPassing{err}
 	}
 	defer res.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500 {
+		return "", nil, zhipuPassing{fmt.Errorf("%s", res.Status)}
+	}
 	if res.StatusCode >= 300 {
 		return "", nil, fmt.Errorf("%s", res.Status)
 	}
+	if !json.Valid(b) {
+		return "", nil, zhipuPassing{fmt.Errorf("%s: the reply isn't JSON", res.Status)}
+	}
 	_, ws, err := readZhipuPlan(b)
+	if code, _, ok := zhipuEnvelope(b); err != nil && ok && code != 1113 && zhipuCodeStatus(code) == http.StatusTooManyRequests {
+		err = zhipuPassing{err}
+	}
 	return "GLM Coding Team", ws, err
 }
 

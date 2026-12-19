@@ -25,7 +25,10 @@ import (
 //
 // The record is of every value wanted, not only the last written: an
 // agent's block is also built to be compared (Drift) and never written,
-// and an old value of magpie's left in the file is still magpie's.
+// and an old value of magpie's left in the file is still magpie's. A model
+// handed none (want 0) is recorded as 0, so a limit the user types on it
+// after is theirs: dsh's routes list none for most models since 0
+// (mathfournity on X: a hand edit there went on the next refresh).
 
 // outputsWantedKey is where the stash keeps the reply limits magpie has
 // wanted in the file at path, as JSON: {model: [n, …]}, newest last.
@@ -38,6 +41,14 @@ const outputsRemembered = 8
 // at path, with have's, the file's own now, kept where it is the user's.
 // It records want's values as wanted.
 func outputsKept(path string, want, have map[string]int) map[string]int {
+	return outputsKeptSeed(path, want, have, 0)
+}
+
+// outputsKeptSeed is outputsKept where, for a key with no stash record yet,
+// a positive seed is treated as magpie's own prior default: a file holding
+// seed is updated to want, while any other positive value is kept as the
+// user's.
+func outputsKeptSeed(path string, want, have map[string]int, seed int) map[string]int {
 	key := outputsWantedKey(path)
 	rec := map[string][]int{}
 	if v := stashShared()[key]; v != "" && json.Unmarshal([]byte(v), &rec) != nil {
@@ -49,6 +60,9 @@ func outputsKept(path string, want, have map[string]int) map[string]int {
 	for id, w := range want {
 		out[id] = w
 		was, known := rec[id]
+		if !known && seed > 0 {
+			was, known = []int{seed}, true
+		}
 		if f := have[id]; known && f > 0 && f != w && !slices.Contains(was, f) {
 			if s == nil {
 				l := settings.Load()
@@ -58,7 +72,8 @@ func outputsKept(path string, want, have map[string]int) map[string]int {
 				out[id] = f
 			}
 		}
-		if w <= 0 || slices.Contains(was, w) {
+		w = max(w, 0)
+		if slices.Contains(was, w) {
 			next[id] = was
 			continue
 		}

@@ -58,6 +58,29 @@ func TestStackBandsAreLocalToEachPreviousTier(t *testing.T) {
 	}
 }
 
+func TestStackDecisivePriority(t *testing.T) {
+	rules, ok := provider.RoutingRules("free+usage+order")
+	if !ok {
+		t.Fatal("valid stack rejected")
+	}
+	seats := []Seat{
+		{Key: "paid", Known: true},
+		{Key: "busy", Free: true, Known: true, Used: 60},
+		{Key: "ready", Free: true, Known: true, Used: 10},
+		{Key: "blocked", Free: true, Known: true, Spent: true},
+	}
+	for _, want := range []struct {
+		order []int
+		rule  string
+	}{{[]int{2, 1, 0, 3}, "usage"}, {[]int{1, 0, 2, 3}, "free"}} {
+		order, decision := ApplyAt(stackStrategy(rules), t.Name(), seats, time.Now())
+		if !slices.Equal(order, want.order) || decision != want.rule {
+			t.Fatalf("order=%v rule=%q, want %v %q", order, decision, want.order, want.rule)
+		}
+		seats[2].Resting = true
+	}
+}
+
 func TestStackExpiryBoundariesAndEffectiveCost(t *testing.T) {
 	now := time.Unix(1000000, 0)
 	for _, tt := range []struct {

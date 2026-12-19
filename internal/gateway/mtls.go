@@ -150,9 +150,9 @@ func (t *tlsServer) config(strict bool) *tls.Config {
 		NextProtos: []string{"http/1.1"},
 	}
 	if t.files != nil {
-		cfg.GetCertificate = t.files.get
+		cfg.GetCertificate = localFirst(t.files.get)
 	} else {
-		cfg.GetCertificate = settingsCert
+		cfg.GetCertificate = localFirst(settingsCert)
 	}
 	if !on {
 		return cfg
@@ -228,11 +228,9 @@ func ownServerCert(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	slices.Sort(names)
 	names = slices.Compact(names)
 	ips := []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback}
-	if addrs, err := net.InterfaceAddrs(); err == nil {
-		for _, a := range addrs {
-			if n, ok := a.(*net.IPNet); ok && !n.IP.IsLoopback() {
-				ips = append(ips, n.IP)
-			}
+	for _, a := range ownAddrs() {
+		if !a.IsLoopback() {
+			ips = append(ips, net.IP(a.AsSlice()))
 		}
 	}
 	var key strings.Builder

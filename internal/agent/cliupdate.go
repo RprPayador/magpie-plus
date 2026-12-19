@@ -80,6 +80,10 @@ type CLI struct {
 	// fetched it.
 	InDesktop      bool   `json:"inDesktop,omitempty"`
 	DesktopVersion string `json:"desktopVersion,omitempty"`
+	// Uninstall is the command that takes the CLI away, as a person would
+	// type it: the package manager that installed it (uninstaller); ""
+	// when magpie can't be sure how it was installed
+	Uninstall string `json:"uninstall,omitempty"`
 }
 
 // cliSpec is where an agent's CLI is published.
@@ -176,6 +180,9 @@ var cliSpecs = map[string]cliSpec{
 	// to its package, and line keeps opencode upgrade to its version's.
 	"opencode": {npm: []string{"@opencode/cli", "opencode-ai"}, brew: []string{"opencode", "opencode-v2"}, target: true, scripts: true,
 		line: func(v string) string {
+			if OpenCodeChannelBuild(v) {
+				return "@opencode/cli"
+			}
 			major, _, _ := strings.Cut(strings.TrimPrefix(v, "v"), ".")
 			switch n, err := strconv.Atoi(major); {
 			case err != nil:
@@ -201,6 +208,17 @@ var cliSpecs = map[string]cliSpec{
 	"grok": {at: ".grok/bin/grok", latest: grokLatest, brew: []string{"grok-build"},
 		self: func(bin, real string) []string {
 			if l := strings.ToLower(real); strings.Contains(l, "/.grok/bin/") || strings.Contains(l, "/.grok/downloads/") {
+				return []string{bin, "update"}
+			}
+			return nil
+		}},
+	// ante: install.sh puts its own binary in ~/.ante/bin, which ante
+	// update replaces from the channel's manifest; brew install
+	// antigmalabs/tap/ante is the tap's ante formula (docs.antigma.ai,
+	// start/update)
+	"ante": {latest: anteLatest, brew: []string{"ante"},
+		self: func(bin, real string) []string {
+			if strings.Contains(strings.ToLower(real), "/.ante/bin/") {
 				return []string{bin, "update"}
 			}
 			return nil
@@ -541,12 +559,15 @@ func isDir(p string) bool  { dir, ok := statKind(p); return ok && dir }
 
 // ---- versions --------------------------------------------------------------
 
-var versionRe = lazyre.New(`(?:^|[^\w.])v?(\d+\.\d+(?:\.\d+)*(?:-[0-9A-Za-z][0-9A-Za-z.]*)?)`)
+// versionRe's pre-release takes hyphens, as semver's does: OpenCode 2's
+// dev build is 0.0.0-dev-1431 (OpenCodeChannelBuild), which was read as
+// 0.0.0-dev.
+var versionRe = lazyre.New(`(?:^|[^\w.])v?(\d+\.\d+(?:\.\d+)*(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?)`)
 
 // parseVersion is the first version in what a CLI printed.
 func parseVersion(out string) string {
 	if m := versionRe.FindStringSubmatch(ansiRe.ReplaceAllString(out, " ")); m != nil {
-		return strings.TrimRight(m[1], ".")
+		return strings.TrimRight(m[1], ".-")
 	}
 	return ""
 }
@@ -705,10 +726,22 @@ func installedVersion(bin string) string {
 // tests can fake it.
 var runVersion = proc.Version
 
+// latestFresh is how long the newest version from a registry or a release
+// channel is kept: the Agents page asks again each time the window is
+// shown, and a release seen elsewhere had no Update button for up to six
+// hours (CyberCaius on Discord). One small request per package a quarter
+// of an hour at most, and only while the window is read. brewFresh is
+// Homebrew's: brew info reads only what Homebrew last fetched itself, a
+// process each time, so it is kept longer.
+const (
+	latestFresh = 15 * time.Minute
+	brewFresh   = time.Hour
+)
+
 // latestVersion is the newest version where u would update from.
 func latestVersion(u *updater) string {
 	if u.via == "brew" {
-		return latests.get("brew:"+u.pkg, "", 6*time.Hour, 15*time.Minute, func() (string, error) { return brewLatest(u) })
+		return latests.get("brew:"+u.pkg, "", brewFresh, 15*time.Minute, func() (string, error) { return brewLatest(u) })
 	}
 	if u.latest != nil {
 		return u.latest()
@@ -716,7 +749,7 @@ func latestVersion(u *updater) string {
 	if u.pkg == "" {
 		return ""
 	}
-	return latests.get("npm:"+u.pkg, "", 6*time.Hour, 15*time.Minute, func() (string, error) { return npmLatest(u.pkg) })
+	return latests.get("npm:"+u.pkg, "", latestFresh, 15*time.Minute, func() (string, error) { return npmLatest(u.pkg) })
 }
 
 // npmLatest is pkg's latest version as the npm registry in use says it:
@@ -749,7 +782,7 @@ func grokLatest() string {
 	if cli, _ := edit.GetTOMLTable(filepath.Join(dir, "config.toml"), "cli"); cli["channel"] == "alpha" || cli["channel"] == "enterprise" {
 		channel = cli["channel"]
 	}
-	return latests.get("grok:"+channel, "", 6*time.Hour, 15*time.Minute, func() (v string, err error) {
+	return latests.get("grok:"+channel, "", latestFresh, 15*time.Minute, func() (v string, err error) {
 		for _, base := range grokReleases {
 			if v, err = channelVersion(base + channel); err == nil {
 				return v, nil
@@ -757,6 +790,59 @@ func grokLatest() string {
 		}
 		return "", err
 	})
+}
+
+// anteReleases is where Ante's install.sh and ante update read a channel's
+// manifest (<base><channel>/manifest.json); a var so tests can serve one.
+var anteReleases = "https://download.ante.run/channels/"
+
+// anteLatest is the newest Ante of the channel it follows, as ante update
+// reads it: "channel" in its settings.json, stable when empty, missing or
+// the retired "latest" (docs.antigma.ai, start/update). Nightly's versions
+// are builds (v20261215-0724-014006c), not numbers a release can be told
+// newer than, so its newest is left unknown, as is any other channel's.
+func anteLatest() string {
+	dir := appdir.Getenv("ANTE_HOME")
+	if dir == "" {
+		home, _ := os.UserHomeDir()
+		dir = filepath.Join(home, ".ante")
+	}
+	channel, _ := edit.GetJSON(filepath.Join(dir, "settings.json"), "channel")
+	switch strings.TrimSpace(channel) {
+	case "", "stable", "latest":
+	default:
+		return ""
+	}
+	return latests.get("ante:stable", "", latestFresh, 15*time.Minute, func() (string, error) {
+		return manifestVersion(anteReleases + "stable/manifest.json")
+	})
+}
+
+// manifestVersion is the version a release manifest names:
+// {"version":"v0.4.9","binaries":{…}}.
+func manifestVersion(url string) (string, error) {
+	c := &http.Client{Timeout: 8 * time.Second}
+	req, _ := http.NewRequest("GET", url, nil)
+	req.Header.Set("User-Agent", "magpie")
+	resp, err := source.Do(c, req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("%s answered %s", url, resp.Status)
+	}
+	var m struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&m); err != nil {
+		return "", fmt.Errorf("%s: %w", url, err)
+	}
+	v := strings.TrimSpace(m.Version)
+	if v == "" || parseVersion(" "+v) != strings.TrimPrefix(v, "v") {
+		return "", fmt.Errorf("%s: no version", url)
+	}
+	return strings.TrimPrefix(v, "v"), nil
 }
 
 // channelVersion is the version a release channel's pointer file names.
@@ -882,15 +968,12 @@ func (a *Agent) cliBin() (string, cliSpec) {
 		}
 		return "", spec
 	}
-	bin := binAt(a.Bin)
-	if !a.binsOwn(bin) {
-		// a launcher of another program's is not the CLI: where else a
-		// user's tools are installed, then (VS Code's copilot shim, #3269)
-		if at := proc.FindTool(a.Bin); a.binsOwn(at) {
-			bin = at
-		} else {
-			return "", spec
-		}
+	// a launcher of another program's is not the CLI: the next one on
+	// PATH, or where else a user's tools are installed (VS Code's copilot
+	// shim, #3269)
+	bin := a.ownBin()
+	if bin == "" {
+		return "", spec
 	}
 	if abs, err := filepath.Abs(bin); err == nil {
 		bin = abs
@@ -909,13 +992,7 @@ func (a *Agent) BinPath() string {
 		bin, _ := a.cliBin()
 		return bin
 	}
-	if bin := binAt(a.Bin); a.binsOwn(bin) {
-		return bin
-	}
-	if bin := proc.FindTool(a.Bin); a.binsOwn(bin) {
-		return bin
-	}
-	return ""
+	return a.ownBin()
 }
 
 // CLI is the agent's CLI: its version, the newest, and whether magpie can
@@ -948,6 +1025,9 @@ func (a *Agent) CLI() (c CLI, ok bool) {
 		return c, true
 	}
 	c.Via, c.Command, c.Admin = u.via, u.shown(), u.admin
+	if un := uninstaller(u); un != nil {
+		c.Uninstall = un.shown()
+	}
 	c.Latest = latestVersion(u)
 	c.Update = c.Version != "" && c.Latest != "" && Newer(c.Latest, c.Version)
 	return c, true
@@ -995,11 +1075,18 @@ func (a *Agent) InstalledVersion() string {
 	return installedVersion(real)
 }
 
+// lastCLI is each agent's CLI as it was last read in full (id → CLI).
+var lastCLI sync.Map
+
 // CLIs is every detected agent's CLI, as far as it is known within wait;
 // pending says some are still being asked, and will be ready next time.
+// One still being asked is the one read before, when there is one: its
+// newest version asked again (latestFresh) took its version and button
+// off the row for as long as the registry took to answer.
 func CLIs(wait time.Duration) (out map[string]CLI, pending bool) {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+	var asked []string
 	out = map[string]CLI{}
 	for _, a := range Detected() {
 		kind := a.ID
@@ -1010,14 +1097,19 @@ func CLIs(wait time.Duration) (out map[string]CLI, pending bool) {
 		if _, ok := cliSpecs[kind]; !ok {
 			continue
 		}
+		asked = append(asked, a.ID)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if c, ok := a.CLI(); ok {
-				mu.Lock()
-				out[a.ID] = c
-				mu.Unlock()
+			c, ok := a.CLI()
+			if !ok {
+				lastCLI.Delete(a.ID)
+				return
 			}
+			lastCLI.Store(a.ID, c)
+			mu.Lock()
+			out[a.ID] = c
+			mu.Unlock()
 		}()
 	}
 	done := make(chan struct{})
@@ -1032,6 +1124,16 @@ func CLIs(wait time.Duration) (out map[string]CLI, pending bool) {
 	snap := make(map[string]CLI, len(out))
 	for k, v := range out {
 		snap[k] = v
+	}
+	if pending {
+		for _, id := range asked {
+			if _, ok := snap[id]; ok {
+				continue
+			}
+			if c, ok := lastCLI.Load(id); ok {
+				snap[id] = c.(CLI)
+			}
+		}
 	}
 	return snap, pending
 }
@@ -1058,7 +1160,8 @@ var runAdmin = func(ctx context.Context, u *updater) ([]byte, error) {
 // didn't get one: the prompt declined (Canceled), or none to be had (Err).
 // The command never ran. Agent is what it installs (an agent, or RTK);
 // Prefix the folder only an administrator can change, "" when not known;
-// Via the tool, npm or winget, whose fix is said.
+// Via the tool, npm or winget, whose fix is said; uninstall for an
+// agent's uninstall (UninstallCLI), said as any but npm's.
 type AdminError struct {
 	Agent, Prefix, Command, Via string
 	Canceled                    bool
@@ -1074,7 +1177,7 @@ func (e *AdminError) Error() string {
 	if e.Prefix == "" {
 		where = e.Agent + " needs an administrator here"
 	}
-	if e.Via == "winget" {
+	if e.Via != "npm" {
 		return fmt.Sprintf("%s, and %s. Try again and allow it, or run %s in a terminal opened as administrator.", where, why, e.Command)
 	}
 	return fmt.Sprintf(`%s, and %s. Update again and allow it, run %s in a terminal opened as administrator, or move npm's global folder to one of your own (npm config set prefix "%%APPDATA%%\npm") and install %s again.`,
@@ -1153,6 +1256,8 @@ var updateTimeout = 10 * time.Minute
 // UpdateCLI brings the agent's CLI up to date the way it was installed, and
 // says what it is afterwards.
 func (a *Agent) UpdateCLI() (CLI, error) {
+	// the row read before is no stand-in for it afterwards (CLIs)
+	defer lastCLI.Delete(a.ID)
 	if a.WSL != "" {
 		return a.updateWSL()
 	}

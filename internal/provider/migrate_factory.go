@@ -14,7 +14,7 @@ import (
 func init() {
 	movers["factory"] = &mover{
 		pkg:    "@magpie-community/opencode-factory-auth",
-		min:    "0.1.64", // 0.1.64: requests say droid 1.24.0, the current release, as X-Client-Version and User-Agent factory-cli/1.24.0, read from its binary (0.242.0 was 33 releases behind; plugins #1823); the reasons for earlier mins are in this line's git history
+		min:    "0.1.68", // 0.1.68: droid 1.32.4's GPT-6.3 Astra and its Fast Mode; the plugin's model list is fixed in each version (droid has no endpoint that lists models), so a refresh can't bring a new model in and only this min does; the reasons for earlier mins are in this line's git history
 		agents: []string{"factory"},
 		out: func() ([]Moving, error) {
 			ls := factoryLogins()

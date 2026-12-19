@@ -109,7 +109,7 @@ func googleAppOf(agent string) (googleApp, bool) {
 // AntigravityRisk is what magpie says before an Antigravity account is
 // added, the built-in's or agy-cli's (WdBlink_ on X: an agy-cli account
 // was suspended after use from Claude Code). The window says it too
-// (AGY_RISK in app.js).
+// (AGY_RISK in riskmark.js).
 const AntigravityRisk = "Google may suspend an Antigravity account it sees used from another agent. Use one you can afford to lose."
 
 // ClaudeRisk is what magpie says before a Claude account is added, as the
@@ -117,7 +117,7 @@ const AntigravityRisk = "Google may suspend an Antigravity account it sees used 
 const ClaudeRisk = "Anthropic may suspend or ban a Claude account it sees used outside its own apps. magpie sends requests through Claude Code, but Anthropic may still act on them; you use it at your own risk. Use an account you can afford to lose."
 
 // WorkBuddyRisk is what magpie says before a WorkBuddy or WorkBuddy AI
-// account is added, as the window does (WORKBUDDY_RISK in app.js).
+// account is added, as the window does (WORKBUDDY_RISK in riskmark.js).
 const WorkBuddyRisk = "Tencent may suspend a WorkBuddy account it sees used outside WorkBuddy. Accounts of the international build, WorkBuddy AI, have been banned after use through other agents (DeepSeek Harness among them), and changing an agent's prompt doesn't prevent it. Use an account you can afford to lose."
 
 // geminiCLIVersion is the Gemini CLI magpie says it is.
@@ -478,15 +478,18 @@ func (g googleAccount) token(ctx context.Context) (string, error) {
 		ExpiresIn   int64  `json:"expires_in"`
 	}
 	if err := postToken(ctx, googleTokenURL, "application/x-www-form-urlencoded", []byte(form.Encode()), &fresh); err != nil || fresh.AccessToken == "" {
-		how := "sign in again from magpie"
-		if g.own {
-			how = "run gemini and sign in again"
-		} else if g.localAgy {
-			how = "sign in again from Antigravity"
-		}
 		msg := "no token"
 		if err != nil {
 			msg = err.Error()
+		}
+		// only Google turning the refresh token away signs it out; a 429,
+		// a 5xx or no answer is a renewal to try again, the sign-in kept
+		if !signInRefused(err) {
+			return "", fmt.Errorf("%s couldn't renew its sign-in with Google (%s); magpie tries again on the next request", g.app.name, msg)
+		}
+		how := "sign in again from magpie"
+		if g.own {
+			how = "run gemini and sign in again"
 		}
 		return "", fmt.Errorf("%s is signed out (%s); %s", g.app.name, msg, how)
 	}
@@ -815,7 +818,7 @@ func (g googleAccount) needsProject(why string) error {
 	if g.own {
 		msg += " or GOOGLE_CLOUD_PROJECT in ~/.gemini/.env"
 	}
-	msg += ". A personal Google account is served to Antigravity instead: add it to Antigravity (local agy CLI), from magpie's Plugins page or with `magpie accounts add antigravity`"
+	msg += ". A personal Google account is served to Antigravity instead: add it to " + AgyTUIName + ", from magpie's Plugins page or with `magpie accounts add antigravity`"
 	if why != "" {
 		msg = why + " — " + msg
 	}

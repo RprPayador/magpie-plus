@@ -65,10 +65,11 @@ func bareModel(m string) string {
 // is the member another magpie's routing group sent it to (GroupRouted),
 // nor a vendor's own name for the deployment serving the model
 // (ServingName), nor the model a relay sold under a name of its own
-// (RelayRenamed), nor the model at a region's deployment (RegionTail).
+// (RelayRenamed), nor the model at a region's deployment (RegionTail),
+// nor the OpenUncensored build answered under its base name (UncensoredTail).
 func Swapped(sent, served string) bool {
 	a, b := bareModel(sent), bareModel(served)
-	return a != "" && b != "" && squash(a) != squash(b) && a != "auto" && squash(bareModel(provider.EffortFamily(a))) != squash(b) && !GroupRouted(sent, served) && !ServingName(sent, served) && !RelayRenamed(sent, served) && !VendorAlias(sent, served) && !RegionTail(sent, served)
+	return a != "" && b != "" && squash(a) != squash(b) && a != "auto" && squash(bareModel(provider.EffortFamily(a))) != squash(b) && !GroupRouted(sent, served) && !ServingName(sent, served) && !RelayRenamed(sent, served) && !VendorAlias(sent, served) && !RegionTail(sent, served) && !UncensoredTail(sent, served)
 }
 
 // regionTail is a region a vendor's id names its deployment of a model
@@ -89,6 +90,25 @@ func RegionTail(sent, served string) bool {
 	}
 	ra, rb := regionTail.ReplaceAllString(a, ""), regionTail.ReplaceAllString(b, "")
 	return (ra != a) != (rb != b) && ra != "" && squash(ra) == squash(rb)
+}
+
+// uncensoredTail is the word OpenUncensored puts after the model it tuned
+// (OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored). A vLLM deployment
+// serves that build under the aliases its served-model-name names, one of
+// them the repo's name and one the base model's own (DeepSeek-V4.1-Flash-1214),
+// so a reply under the base name is the same model asked for, not a swap.
+var uncensoredTail = lazyre.New(`[-_](?:uncensored)$`)
+
+// UncensoredTail reports whether one of sent and served is the other with
+// -uncensored after it: the same model, not another swapped in. A qualifier
+// that names a model of its own (-thinking, -fast) is not this.
+func UncensoredTail(sent, served string) bool {
+	a, b := bareModel(sent), bareModel(served)
+	if a == "" || b == "" {
+		return false
+	}
+	ua, ub := uncensoredTail.ReplaceAllString(a, ""), uncensoredTail.ReplaceAllString(b, "")
+	return (ua != a) != (ub != b) && ua != "" && squash(bareModel(ua)) == squash(bareModel(ub))
 }
 
 // vendorAlias is a vendor's own alias for one of its models, as the
@@ -233,21 +253,43 @@ func ServingName(sent, served string) bool {
 
 // ClineServing reports whether served is ClinePass's name for the virtual
 // model config ("vmc/") serving the cline-pass/ model sent: the model's
-// own name, its version's dot written as "p". ClinePass answers
+// own name, its version's dot written as "p" or dropped, under the
+// config's own words around it. ClinePass answers
 // cline-pass/deepseek-v4.1-flash-1017 as vmc/deepseek-v4p1-flash-1017
 // whichever upstream served it, DeepSeek's own API included
 // (finalProvider "deepseek": hy125245 on X, 10-23), and the swap it was
 // marked read as the request going to another provider (zRain on
-// Discord, 10-24). It holds for ClinePass's models only, and for the same
-// model: vmc/deepseek-v4p1-flash for cline-pass/deepseek-v4-pro is still
-// a swap, as is a vmc/ name for a model not asked of ClinePass.
+// Discord, 10-24). The same request was answered as
+// vmc/deepseek-v4p1-flash-1017-contributor-fallbacks with finalProvider
+// deepseek as well as openai-compatible-private (#3713, plugins#351), so
+// that name doesn't tell a pool either, and from 11-30 every reply names
+// a config "cw-" before the model and "-fallbacks" after it, the dot
+// dropped: vmc/cw-deepseek-v41-flash-1017-fallbacks, vmc/cw-glm-53-fallbacks
+// and vmc/cw-glm-53-flash-fallbacks for deepseek-v4.1-flash-1017, glm-5.3
+// and glm-5.3-flash (leon38998 on Discord, 12-03). Which provider answered
+// is the reply's finalProvider (Upstream), not this name. It holds for
+// ClinePass's models only, and for the same model: vmc/deepseek-v4p1-flash
+// for cline-pass/deepseek-v4-pro, or vmc/cw-glm-53-flash-fallbacks for
+// cline-pass/glm-5.3, is still a swap, as is a vmc/ name for a model not
+// asked of ClinePass.
 func ClineServing(sent, served string) bool {
 	s := strings.ToLower(strings.TrimSpace(served))
 	if !strings.HasPrefix(s, "vmc/") || !strings.Contains(strings.ToLower(sent), "cline-pass/") {
 		return false
 	}
 	a := squash(bareModel(sent))
-	return a != "" && squash(bareModel(vmcPoint.ReplaceAllString(s, "$1.$2"))) == a
+	if a == "" {
+		return false
+	}
+	s = strings.TrimPrefix(vmcPoint.ReplaceAllString(s[len("vmc/"):], "$1.$2"), "cw-")
+	// the config's tail is its own word unless the model's name ends so
+	// (a cline-pass/…-contributor model's own config): each reading is tried
+	for _, name := range []string{s, strings.TrimSuffix(s, "-fallbacks"), strings.TrimSuffix(s, "-contributor-fallbacks")} {
+		if squash(bareModel(name)) == a {
+			return true
+		}
+	}
+	return false
 }
 
 // vmcPoint is a version's dot as ClinePass's vmc/ names write it (v4p1

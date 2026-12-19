@@ -62,29 +62,63 @@ type SearchCheck struct {
 // FirstServing is the first model of kind's API (catalog.ServesSpeech,
 // catalog.ServesTranscription) a provider that is on lists, in the
 // Providers order, as provider/model, which the gateway resolves to that
-// provider; "" when none does. Neither API has a default in Settings, so
-// a check takes this one. A model the user disabled is passed over.
+// provider; "" when none does. It is what Settings › Models › Speech's
+// Automatic takes (audioModel). A model the user disabled is passed over.
+//
+// One unticked in its provider's editor (provider.HiddenAPIModels) is
+// passed over too, as Images' Automatic passes over a hidden image model.
 func FirstServing(kind string) string {
+	ref := ""
+	servingEach(kind, func(r string) bool {
+		pid, id, _ := strings.Cut(r, "/")
+		if p, err := provider.Find(pid); err == nil && p.APIModelHidden(id) {
+			return true
+		}
+		ref = r
+		return false
+	})
+	return ref
+}
+
+// ServingAll is every model of kind's API FirstServing takes from, in its
+// order, each once: what Settings › Models › Speech offers.
+func ServingAll(kind string) []string {
+	var refs []string
+	servingEach(kind, func(r string) bool {
+		if !slices.Contains(refs, r) {
+			refs = append(refs, r)
+		}
+		return true
+	})
+	return refs
+}
+
+// servingEach calls fn with each model of kind's API a provider that is
+// on lists, in FirstServing's order, until fn says to stop.
+func servingEach(kind string, fn func(ref string) bool) {
 	off := provider.DisabledModels()
 	for _, p := range provider.All() {
 		if !p.On() || p.DecideOnly() || p.ServesNone() {
 			continue
 		}
 		var ids []string
+		// judged by what the user said of it first (provider.ServesOf)
 		for _, id := range p.Models {
-			if catalog.ServesOf(id) == kind {
+			if p.ServesOf(id) == kind {
 				ids = append(ids, id)
 			}
 		}
 		// A plugin's own list, of every account it is signed in to, in
 		// its order: its audio-only models (WorkBuddy's workbuddy-tts,
-		// workbuddy-transcribe) are in no chat list (#7969). An id is
-		// judged by the plugin's and listed by the user's local one.
+		// workbuddy-transcribe) are in no chat list (#7969). A model is
+		// judged by what the plugin says it gives, then by its id
+		// (provider.PluginServing, #8663), and listed by the user's local
+		// id.
 		if p.IsPlugin() {
 			if pp, ok := provider.PluginOf(p.ID); ok {
 				for _, m := range pp.Models {
-					if catalog.ServesOf(m.ID) == kind {
-						ids = append(ids, p.ListedModelID(m.ID))
+					if local := p.ListedModelID(m.ID); p.ServesOf(local) == kind {
+						ids = append(ids, local)
 					}
 				}
 			}
@@ -93,20 +127,24 @@ func FirstServing(kind string) string {
 			ids = append(ids, m.ID)
 		}
 		for _, m := range provider.KeptListing(p).Available {
-			if catalog.ServesOf(m.ID) == kind {
+			if p.ServesOf(m.ID) == kind {
 				ids = append(ids, m.ID)
 			}
 		}
 		for _, m := range p.PlanRetrieval(kind) {
 			ids = append(ids, m.ID)
 		}
+		if kind == catalog.ServesTranscription && !p.ListsOff() && p.TranscribesCodex() {
+			ids = append(ids, p.ListedModelID(provider.CodexTranscriber))
+		}
 		for _, id := range ids {
 			if !slices.ContainsFunc(off, func(pat string) bool { return provider.DisabledBy(pat, p.ID, id) }) {
-				return p.ID + "/" + id
+				if !fn(p.ID + "/" + id) {
+					return
+				}
 			}
 		}
 	}
-	return ""
 }
 
 // CheckPipeline makes the smallest real call kind's pipeline serves, as an
@@ -135,12 +173,18 @@ func (s *Server) CheckPipeline(ctx context.Context, kind string) PipelineCheck {
 		if kind == PipelineSpeech {
 			api = catalog.ServesSpeech
 		}
-		ref := FirstServing(api)
-		if ref == "" {
+		ref, ok := audioModel(api)
+		if !ok {
 			c.Unset = true
 			c.Error = "No provider lists a speech-to-text model"
 			if kind == PipelineSpeech {
 				c.Error = "No provider lists a text-to-speech model"
+			}
+			if AudioOff(api) {
+				c.Error = "Speech to text is off"
+				if kind == PipelineSpeech {
+					c.Error = "Text to speech is off"
+				}
 			}
 			return c
 		}
@@ -192,17 +236,7 @@ func (s *Server) checkSearch(ctx context.Context, c *PipelineCheck) {
 	}
 	var ones []one
 	for _, a := range provider.SearchAPIs() {
-		ones = append(ones, one{a.Name(), func(ctx context.Context) error {
-			q, err := maskedQuery(ctx, query, nil)
-			if err != nil {
-				return err
-			}
-			pages, err := s.askSearchAPIKeys(ctx, a, q)
-			if err == nil && len(pages) == 0 {
-				err = errFoundNothing
-			}
-			return err
-		}})
+		ones = append(ones, one{a.Name(), func(ctx context.Context) error { return s.checkSearchAPI(ctx, a, query) }})
 	}
 	if settings.Shared().Searcher != "off" {
 		if p, model, ok := searcher(); ok {
@@ -244,6 +278,50 @@ func (s *Server) checkSearch(ctx context.Context, c *PipelineCheck) {
 		}
 	}
 	c.OK, c.Error = len(bad) == 0, strings.Join(bad, "; ")
+}
+
+// checkSearchAPI asks one search API for query by the path a search takes
+// to it, its keys in turn; finding nothing is a failure.
+func (s *Server) checkSearchAPI(ctx context.Context, a provider.SearchAPI, query string) error {
+	q, err := maskedQuery(ctx, query, nil)
+	if err != nil {
+		return err
+	}
+	pages, err := s.askSearchAPIKeys(ctx, a, q)
+	if err == nil && len(pages) == 0 {
+		err = errFoundNothing
+	}
+	return err
+}
+
+// CheckSearchAPI checks the one search API of vendor, as Settings' row of
+// it asks: one real search, through its keys as a search goes. One
+// switched off is asked too, so it can be tried before it is turned on;
+// one missing its key or address says so without a call.
+func (s *Server) CheckSearchAPI(ctx context.Context, vendor string) PipelineCheck {
+	c := PipelineCheck{Kind: PipelineSearch}
+	all := provider.StoredSearchAPIs()
+	i := slices.IndexFunc(all, func(a provider.SearchAPI) bool { return a.Vendor == vendor })
+	if i < 0 {
+		c.Error = "no such search API: " + vendor
+		return c
+	}
+	a := all[i]
+	r := SearchCheck{Name: a.Name()}
+	if err := a.Problem(); err != nil {
+		r.Error = err.Error()
+	} else {
+		ctx = netproxy.With(context.WithValue(ctx, searchForKey{}, &CallFor{Agent: CheckAgent}), "")
+		start := time.Now()
+		err := s.checkSearchAPI(withSearchCount(ctx, 1), a, "magpie")
+		r.OK, r.Millis = err == nil, time.Since(start).Milliseconds()
+		if err != nil {
+			r.Error = err.Error()
+		}
+	}
+	c.Searches = []SearchCheck{r}
+	c.OK, c.Millis, c.Error = r.OK, r.Millis, r.Error
+	return c
 }
 
 // checkCall posts body to the gateway's own route, as CheckAgent, and

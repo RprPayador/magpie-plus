@@ -44,6 +44,15 @@ func TestPinnedBuildAsksNoFeed(t *testing.T) {
 	u.checkByClock()
 	u.recheck(true)
 	u.freshen()
+	if asset, state := u.PushAsset(); asset != "" || state.State != "unsupported" {
+		t.Fatalf("pinned build accepted a remote push: %q %+v", asset, state)
+	}
+	if err := u.TakePush(t.Context(), nil); err == nil {
+		t.Fatal("pinned build installed a pushed update")
+	}
+	if result := u.updateAsked("0.1.9999"); result.State != "unsupported" || result.Why != "source" {
+		t.Fatalf("remote update request on pinned build: %+v", result)
+	}
 	if n := asked.Load(); n != 0 {
 		t.Fatalf("the feed was asked %d times", n)
 	}

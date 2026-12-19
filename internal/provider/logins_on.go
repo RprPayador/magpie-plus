@@ -60,6 +60,12 @@ func setLoginOn(agent, user string, on bool) error {
 		if u := claudeStandIn(ls); u != "" {
 			live, ok = savedLogin{Agent: agent, User: u}, true
 		}
+	} else if !ok && agent == "codex" {
+		// Codex signed out, so is the account kept access token only
+		// served in its place (codexStandIn)
+		if l, found := codexStandIn(ls); found {
+			live, ok = l, true
+		}
 	}
 	if ok && strings.EqualFold(live.User, user) {
 		// the account the agent is signed in to stays so: off, it is
@@ -68,6 +74,16 @@ func setLoginOn(agent, user string, on bool) error {
 		// Pro account doing the work
 		if !on && !slices.ContainsFunc(ls, func(l savedLogin) bool { return l.Agent == agent && l.On && !strings.EqualFold(l.User, user) }) {
 			return fmt.Errorf("%s is the only %s account in use; turn another on first to pause it", user, agent)
+		}
+		if claudeApart(agent) {
+			// no account is Claude Code's own: off is off, and the next on
+			// in the order is first (claudeStandIn)
+			for i := range ls {
+				if ls[i].Agent == agent && strings.EqualFold(ls[i].User, user) {
+					ls[i].On, ls[i].Paused = on, false
+					return writeLogins(ls)
+				}
+			}
 		}
 		for i := range ls {
 			if ls[i].Agent == agent && strings.EqualFold(ls[i].User, user) {
@@ -315,6 +331,14 @@ func renewSaved(ctx context.Context, agent, user string, force bool, stale strin
 			return codexOwnAccessToken(*l, stale)
 		}
 		return tok, codexOwnWorkspace(*l, accountID), nil
+	}
+	if agent == "codex" && l.Pi {
+		// the account pi is signed in to: renewed in pi's auth.json, as
+		// pi renews it, never in a copy whose refresh token would sign
+		// pi out (pi_login.go)
+		if tok, accountID, held, err := piRenew(ctx, *l, force, stale); held {
+			return tok, accountID, err
+		}
 	}
 	var auth []byte
 	switch agent {

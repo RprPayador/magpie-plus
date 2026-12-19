@@ -105,11 +105,19 @@ func TestSavedProxiesAPI(t *testing.T) {
 	if err := provider.Save(provider.Provider{ID: "relay2", Name: "Relay2", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"m"}, Proxy: "@nope"}); err == nil {
 		t.Fatal("a provider saved with a proxy that isn't there")
 	}
-	// let go of both: it goes
+	// let go of both: Sync and backup's own proxy still holds it
 	cur = settings.Load()
-	cur.Proxy = ""
-	settings.Save(cur)
+	cur.Proxy, cur.SyncProxy = "", ref
+	if err := settings.Save(cur); err != nil {
+		t.Fatal(err)
+	}
 	provider.Save(provider.Provider{ID: "relay", Name: "Relay", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"m"}})
+	if code, body := call("/api/proxies/delete", `{"id":"`+px.ID+`"}`); code != 409 || !strings.Contains(body, `"sync"`) {
+		t.Fatalf("delete while sync uses it: %d %s", code, body)
+	}
+	cur = settings.Load()
+	cur.SyncProxy = ""
+	settings.Save(cur)
 	if code, body := call("/api/proxies/delete", `{"id":"`+px.ID+`"}`); code != 200 || len(state().SavedProxies) != 0 {
 		t.Fatalf("delete: %d %s", code, body)
 	}
@@ -275,5 +283,146 @@ func TestSavedSSHProxyThatWontForward(t *testing.T) {
 		if out.OK || !strings.Contains(out.Why, "won't forward") || out.Addr != srv.Addr {
 			t.Errorf("%s, unsaved: %s", how, body)
 		}
+	}
+}
+
+// A sign-in's Test checks the proxy it is about to go through, as it
+// would go (YaCo on Discord: set the proxy, test it, then sign in). One
+// that names a proxy is checked through that proxy alone: a dead one
+// fails, and nothing goes direct in its place. "direct" is checked
+// direct and says so; "" is the global proxy, dead or direct as set.
+func TestSignInProxyChoiceTest(t *testing.T) {
+	call, state := proxiesRig(t)
+	client, proxyURL, asked := proxyCheckRig(t)
+	old := proxyTestClient
+	proxyTestClient = client
+	t.Cleanup(func() { proxyTestClient = old })
+	test := func(choice string) proxyTestJSON {
+		t.Helper()
+		b, _ := json.Marshal(map[string]string{"choice": choice})
+		code, body := call("/api/proxies/test", string(b))
+		var out proxyTestJSON
+		if err := json.Unmarshal([]byte(body), &out); code != 200 || err != nil {
+			t.Fatalf("%q: %d %s", choice, code, body)
+		}
+		return out
+	}
+	const dead = "http://127.0.0.1:1"
+	if out := test(proxyURL); !out.OK || out.Direct || out.IP != "203.0.113.9" || *asked != 1 {
+		t.Fatalf("through the proxy: %+v, asked %d", out, *asked)
+	}
+	if out := test("direct"); !out.OK || !out.Direct || out.IP != "198.51.100.7" || *asked != 1 {
+		t.Fatalf("direct: %+v, asked %d", out, *asked)
+	}
+	// a dead proxy fails, its request never sent direct instead
+	if out := test(dead); out.OK || out.Direct || out.IP != "" || out.Error == "" {
+		t.Fatalf("a dead proxy: %+v", out)
+	}
+	call("/api/proxies/save", `{"name":"Up","url":"`+proxyURL+`"}`)
+	id := state().SavedProxies[0].ID
+	if out := test(settings.ProxyRef(id)); !out.OK || out.Direct || *asked != 2 {
+		t.Fatalf("a saved proxy: %+v, asked %d", out, *asked)
+	}
+	if out := test("@gone"); out.OK || out.IP != "" {
+		t.Fatalf("a saved proxy that isn't there: %+v", out)
+	}
+	if out := test("ftp://127.0.0.1:1"); out.OK || out.IP != "" {
+		t.Fatalf("a proxy magpie can't use: %+v", out)
+	}
+	// the global proxy, as Settings sets it
+	for _, c := range []struct {
+		global string
+		ok     bool
+		direct bool
+	}{{dead, false, false}, {"direct", true, true}, {settings.ProxyRef(id), true, false}} {
+		cur := settings.Load()
+		cur.Proxy = c.global
+		if err := settings.Save(cur); err != nil {
+			t.Fatal(err)
+		}
+		if out := test(""); out.OK != c.ok || out.Direct != c.direct || !c.direct && out.IP == "198.51.100.7" {
+			t.Fatalf("global %q: %+v", c.global, out)
+		}
+	}
+}
+
+// A failover group is saved from its proxies' ids, shown with them and
+// the one it goes through, tested through the group (the first one down,
+// the next carries it), and holds its proxies: one it holds can't be
+// deleted, and a group can't be made of groups or of one proxy.
+func TestSavedProxyGroup(t *testing.T) {
+	call, state := proxiesRig(t)
+	client, proxyURL, asked := proxyCheckRig(t)
+	old := proxyTestClient
+	proxyTestClient = client
+	t.Cleanup(func() { proxyTestClient = old })
+	call("/api/proxies/save", `{"name":"Down","url":"http://127.0.0.1:1"}`)
+	call("/api/proxies/save", `{"name":"Up","url":"`+proxyURL+`"}`)
+	ids := map[string]string{}
+	for _, p := range state().SavedProxies {
+		ids[p.Name] = p.ID
+	}
+	down, up := ids["Down"], ids["Up"]
+	for _, bad := range []string{
+		`{"name":"One","members":["` + up + `"]}`,
+		`{"name":"Gone","members":["` + up + `","pxnope"]}`,
+		`{"name":"Twice","members":["` + up + `","` + up + `"]}`,
+		`{"name":"Odd","members":["` + up + `","` + down + `"],"mode":"random"}`,
+	} {
+		if code, body := call("/api/proxies/save", bad); code != 400 {
+			t.Fatalf("%s saved: %d %s", bad, code, body)
+		}
+	}
+	code, body := call("/api/proxies/save", `{"name":"Either","members":["`+down+`","`+up+`"]}`)
+	if code != 200 {
+		t.Fatalf("save: %d %s", code, body)
+	}
+	var g savedProxyJSON
+	for _, p := range state().SavedProxies {
+		if p.Name == "Either" {
+			g = p
+		}
+	}
+	if strings.Join(g.Members, ",") != down+","+up || g.Mode != "" || g.URL != "" || g.Using != down {
+		t.Fatalf("the group: %+v", g)
+	}
+	if got := settings.Load().Proxies[2]; got.URL != "http://127.0.0.1:1" {
+		t.Fatalf("an older magpie reads it as its first proxy: %+v", got)
+	}
+	_, body = call("/api/proxies/test", `{"id":"`+g.ID+`"}`)
+	var out proxyTestJSON
+	if err := json.Unmarshal([]byte(body), &out); err != nil || !out.OK || *asked != 1 {
+		t.Fatalf("tested through the group: %s, asked %d", body, *asked)
+	}
+	if p := state().SavedProxies[2]; p.Using != up {
+		t.Fatalf("goes through %q after Down failed, not Up", p.Using)
+	}
+	// a proxy it holds is in use; the group isn't a proxy another holds
+	if code, body := call("/api/proxies/delete", `{"id":"`+up+`"}`); code != 409 || !strings.Contains(body, "group") {
+		t.Fatalf("delete a proxy the group holds: %d %s", code, body)
+	}
+	for _, p := range state().SavedProxies {
+		if p.ID == up && (len(p.Uses) != 1 || p.Uses[0].Where != "group" || p.Uses[0].Group != g.ID) {
+			t.Fatalf("Up's uses: %+v", p.Uses)
+		}
+	}
+	if code, body := call("/api/proxies/save", `{"name":"Nested","members":["`+g.ID+`","`+up+`"]}`); code != 400 {
+		t.Fatalf("a group of groups: %d %s", code, body)
+	}
+	if code, body := call("/api/proxies/save", `{"id":"`+up+`","name":"Up","members":["`+down+`","`+g.ID+`"]}`); code != 400 {
+		t.Fatalf("a proxy the group holds made a group: %d %s", code, body)
+	}
+	// in latency mode, then gone: its proxies are free
+	if code, body := call("/api/proxies/save", `{"id":"`+g.ID+`","name":"Either","members":["`+up+`","`+down+`"],"mode":"latency"}`); code != 200 {
+		t.Fatalf("edit: %d %s", code, body)
+	}
+	if got := settings.Load().Proxies[2]; got.Mode != settings.ProxyLowestLatency || got.Members[0] != up || got.URL != proxyURL {
+		t.Fatalf("after the edit: %+v", got)
+	}
+	if code, body := call("/api/proxies/delete", `{"id":"`+g.ID+`"}`); code != 200 {
+		t.Fatalf("delete the group: %d %s", code, body)
+	}
+	if code, body := call("/api/proxies/delete", `{"id":"`+up+`"}`); code != 200 {
+		t.Fatalf("delete Up once the group is gone: %d %s", code, body)
 	}
 }

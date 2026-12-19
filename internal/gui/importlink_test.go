@@ -101,8 +101,14 @@ func TestPluginLinkView(t *testing.T) {
 	if v, ok := pluginView("magpie://plugin?name=other", now.Add(pluginLinkGap)); !ok || v != "plugins&plugin=other" {
 		t.Fatalf("a link after the gap: %q, %v", v, ok)
 	}
-	if _, ok := pluginView("magpie://plugin?name=github%3Aowner%2Frepo", now.Add(time.Hour)); ok {
-		t.Fatal("a link naming no npm package opened Plugins")
+	if v, ok := pluginView("magpie://plugin?name=github%3Amiaocell%2Fmagpie-doubao-work-auth", now.Add(2*pluginLinkGap)); !ok || v != "plugins&plugin=github%3Amiaocell%2Fmagpie-doubao-work-auth" {
+		t.Fatalf("a github plugin link: %q, %v", v, ok)
+	}
+	if _, ok := pluginView("magpie://plugin?name=github%3Aowner%2Frepo%23main", now.Add(time.Hour)); ok {
+		t.Fatal("a link pinning a git ref opened Plugins")
+	}
+	if _, ok := pluginView("magpie://plugin?name=gitlab%3Aowner%2Frepo", now.Add(time.Hour)); ok {
+		t.Fatal("a link naming a non-GitHub repository opened Plugins")
 	}
 	if _, ok := pluginView("magpie://import?preset=deepseek", now.Add(time.Hour)); ok {
 		t.Fatal("an import link opened Plugins")
@@ -115,5 +121,64 @@ func TestPluginLinkView(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &in)
 	if !strings.Contains(in.Error, "npm package") || in.Provider.ID != "" {
 		t.Fatalf("a bad plugin link's dialog: %+v", in)
+	}
+}
+
+// A magpie://rule or magpie://instructions link opens the Library on its
+// market with the item; one whose id can't be read opens the import
+// dialog, which says so; and links come no faster than plugin links do.
+func TestLibLinkView(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	pluginLinks.Lock()
+	pluginLinks.at = time.Time{}
+	pluginLinks.Unlock()
+	t.Cleanup(func() { pluginLinks.Lock(); pluginLinks.at = time.Time{}; pluginLinks.Unlock() })
+
+	now := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	view, ok := libView("magpie://rule?id=abcdefgh2345", now)
+	if !ok || view != "library&libshared=rules:abcdefgh2345" {
+		t.Fatalf("libView = %q, %v", view, ok)
+	}
+	if v, ok := libView("magpie://instructions?id=abcdefgh2345", now.Add(pluginLinkGap/2)); !ok || v != "" {
+		t.Fatalf("a link soon after the last opened %q, %v; want nothing", v, ok)
+	}
+	if v, ok := libView("MAGPIE://Instructions?id=abcdefgh2345", now.Add(pluginLinkGap)); !ok || v != "library&libshared=instructions:abcdefgh2345" {
+		t.Fatalf("a link after the gap: %q, %v", v, ok)
+	}
+	later := now.Add(time.Hour)
+	for _, link := range []string{
+		"magpie://rule?id=ABC",                   // not an id
+		"magpie://rule?id=abcdefgh2345&x=1#frag", // ok: extra parts are ignored
+		"magpie://group?id=abcdefgh2345",         // the routing group's
+		"magpie://import?preset=deepseek",
+		"https://usemagpie.ai/r/abcdefgh2345", // a page, not a link the app is handed
+	} {
+		v, ok := libView(link, later)
+		want := link == "magpie://rule?id=abcdefgh2345&x=1#frag"
+		if ok != want || (want && v != "library&libshared=rules:abcdefgh2345") {
+			t.Fatalf("libView(%q) = %q, %v", link, v, ok)
+		}
+		later = later.Add(time.Hour)
+	}
+	// the dialog for one that can't be read, and the limiter left alone
+	pluginLinks.Lock()
+	at := pluginLinks.at
+	pluginLinks.Unlock()
+	mux := http.NewServeMux()
+	importRoutes(mux)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/api/import/"+stashImport("magpie://rule?id=nope"), nil))
+	var in importJSON
+	_ = json.Unmarshal(rec.Body.Bytes(), &in)
+	if !strings.Contains(in.Error, "names nothing shared") || in.Provider.ID != "" {
+		t.Fatalf("a bad rule link's dialog: %+v", in)
+	}
+	pluginLinks.Lock()
+	defer pluginLinks.Unlock()
+	if !pluginLinks.at.Equal(at) {
+		t.Fatalf("the dialog moved the link limiter from %v to %v", at, pluginLinks.at)
 	}
 }

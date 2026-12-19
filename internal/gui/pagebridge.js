@@ -4,12 +4,27 @@
 // page's own files.
 //
 //   await magpie.ready            the window's theme, once it has answered
-//   magpie.theme                  { dark, lang, tokens: { bg, fg, … } }
+//   magpie.theme                  { dark, lang, tokens: { bg, fg, … },
+//                                 wall }: wall is true while the window
+//                                 draws a picture behind its pages;
+//                                 tokens.pane is see-through then (below)
 //   magpie.onTheme(fn)            fn(theme) on each change of it
 //   await magpie.options.get()    the plugin's own options (plugins.json)
-//   await magpie.options.set(o)   sets them, and answers with them
+//   await magpie.options.set(o)   sets them, and answers with them;
+//                                 1 MiB of JSON at most, refused over
+//                                 it with an error whose code is
+//                                 "options_too_large" (and a message
+//                                 in the reader's language to show)
 //   await magpie.read(name, p)    a read its package.json's
 //                                 magpie.permissions declares
+//   await magpie.copy(text)       puts text on the clipboard, as
+//                                 magpie's own copy buttons do (the
+//                                 frame can't reach it), and answers
+//                                 { ok: true }. Only while the page is
+//                                 seen, on the reader's click or key
+//                                 in it (call it from the handler).
+//                                 An older magpie has none, so test
+//                                 for it first
 //   await magpie.image.copy(png)  puts a PNG (a Blob, as a canvas's
 //                                 toBlob makes it) on the clipboard
 //   await magpie.image.save(png, name)
@@ -45,6 +60,11 @@
 //                                 10 minutes is let go, and loads again
 //                                 when next opened, unless package.json
 //                                 says magpie.page.keepAlive
+//   magpie.busy(on)              says the page is at work (the chat page
+//                                 while it answers): while it is, the
+//                                 window keeps its frame, and on its other
+//                                 pages shows a pill in the header that
+//                                 takes the reader back to it
 //
 // A panel (magpie.panels) is as tall as what it draws: the window is told
 // its height as it changes.
@@ -52,7 +72,16 @@
 // What the page leaves unstyled takes magpie's look: the bridge adds a
 // stylesheet of no weight (:where()) for the font, colours, headings,
 // buttons, fields and tables, and the theme's colours are the page's
-// --magpie-<token> variables.
+// --magpie-<token> variables. One rule has weight: while the window draws
+// a picture behind its pages (theme.wall), the page's html and body are
+// clear, so the picture shows under the page as under a built-in one,
+// whatever ground the page gave itself (Antony Starr on Discord). What
+// the page draws on that ground (a card, a menu) is its own. Two tokens
+// are surfaces: --magpie-pane is one in the page's flow (a toolbar's
+// buttons, a card, a field), see-through over the picture as a built-in
+// page's cards are and the card's colour without one; --magpie-card stays
+// opaque, for what floats over the page (a menu, a dialog, a stuck head).
+// The bridge's own buttons, fields and pre take the pane.
 //
 // The page can't reach the network or magpie's API itself: everything goes
 // through the window, which answers only what the package declared. An
@@ -110,6 +139,7 @@
     // dark leaves it as the window is left (xjp on X)
     root.style.colorScheme = theme.dark ? "dark" : "light only";
     root.lang = theme.lang || "en";
+    root.toggleAttribute("data-magpie-wall", !!theme.wall);
     for (const [k, v] of Object.entries(theme.tokens || {})) root.style.setProperty("--magpie-" + k, v);
   }
   addEventListener("message", (e) => {
@@ -134,7 +164,7 @@
     const w = waiting.get(m.id);
     if (!w) return;
     waiting.delete(m.id);
-    if (m.error) w.reject(new Error(m.error)); else w.resolve(m.result);
+    if (m.error) w.reject(Object.assign(new Error(m.error), typeof m.code === "string" ? { code: m.code } : {})); else w.resolve(m.result);
   });
   // What the page's own code did wrong is what breaks it. Two things that
   // reach its error handlers are not that: a script the browser put in
@@ -199,6 +229,10 @@
     },
     read: (name, params) => call("read", { name, params }),
     openPlugin: (name) => call("plugin.open", { name }),
+    copy: (text) => call("text.copy", { text }),
+    // nothing answers: an older magpie, which has no pill, says it has no
+    // such call to an id no one waits on
+    busy: (on) => parent.postMessage({ magpie: 1, method: "busy", params: { busy: !!on } }, "*"),
     image: {
       copy: (png) => call("image.copy", { png }),
       save: (png, name) => call("image.save", { png, name }),
@@ -246,19 +280,20 @@
 :where(a) { color: var(--magpie-accent, LinkText); text-decoration: none; }
 :where(a:hover) { text-decoration: underline; }
 :where(button, input, textarea, select) { font: inherit; color: inherit; }
-:where(button) { background: var(--magpie-card, ButtonFace); border: 1px solid var(--magpie-line, ButtonBorder); border-radius: 6px; padding: 3px 10px; }
+:where(button) { background: var(--magpie-pane, var(--magpie-card, ButtonFace)); border: 1px solid var(--magpie-line, ButtonBorder); border-radius: 6px; padding: 3px 10px; }
 :where(button:hover:not(:disabled)) { border-color: var(--magpie-muted, ButtonBorder); }
 :where(button[aria-pressed="true"], button[aria-selected="true"]) { background: var(--magpie-accent-soft, Highlight); border-color: transparent; color: var(--magpie-accent, HighlightText); }
 :where(button:disabled) { opacity: .5; }
-:where(input, textarea, select) { background: var(--magpie-card, Field); border: 1px solid var(--magpie-line, ButtonBorder); border-radius: 6px; padding: 4px 8px; }
+:where(input, textarea, select) { background: var(--magpie-pane, var(--magpie-card, Field)); border: 1px solid var(--magpie-line, ButtonBorder); border-radius: 6px; padding: 4px 8px; }
 :where(:focus-visible) { outline: 2px solid var(--magpie-accent, Highlight); outline-offset: 1px; }
 :where(table) { border-collapse: collapse; width: 100%; }
 :where(th) { text-align: left; font-weight: 500; font-size: 12px; color: var(--magpie-muted, GrayText); }
 :where(th, td) { padding: 6px 8px; border-bottom: 1px solid var(--magpie-line, ButtonBorder); }
 :where(code, kbd, pre) { font-family: var(--magpie-code, ui-monospace, Menlo, monospace); font-size: 12px; }
-:where(pre) { background: var(--magpie-card, Canvas); border: 1px solid var(--magpie-line, ButtonBorder); border-radius: 8px; padding: 8px 10px; overflow: auto; }
+:where(pre) { background: var(--magpie-pane, var(--magpie-card, Canvas)); border: 1px solid var(--magpie-line, ButtonBorder); border-radius: 8px; padding: 8px 10px; overflow: auto; }
 :where(hr) { border: 0; border-top: 1px solid var(--magpie-line, ButtonBorder); margin: 12px 0; }
 :where(::selection) { background: var(--magpie-accent-soft, Highlight); }
+html[data-magpie-wall], html[data-magpie-wall] > body { background: transparent; }
 `;
   (document.head || document.documentElement).prepend(base);
   window.magpie = api;

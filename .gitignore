@@ -8,10 +8,15 @@
 /magpie-dev.new
 /internal/update/launcher-*.com
 /internal/gui/assets.zip
+/internal/*/*.json.gz
+/internal/gateway/chatpage/chat-demo.packed.zip
 /.overlay/
+/.leandeps/
 /internal/conptypair/amd64/
 /internal/conptypair/arm64/
 /.amp/portals/*
 /release/
 /scripts/
 /plugins-local/
+/.worktrees/
+/build/family/rc[0-9]*/

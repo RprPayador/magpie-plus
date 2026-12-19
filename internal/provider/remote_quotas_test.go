@@ -32,6 +32,12 @@ type fakePeer struct {
 	// accounts (#1981): it answers everything but the key's own limit
 	// with 403 gateway_key_held.
 	held bool
+	// version, when set, is told at GET / to any key, as every magpie
+	// answers there; an old magpie's (0.1.600) has neither the limit nor
+	// the cards to tell
+	version string
+	// hist is its quota history, when set
+	hist []QuotaHistory
 }
 
 // peerCards are the cards the remote has, without its keys' own.
@@ -48,6 +54,10 @@ func peerCards(cs []SubscriptionQuota) []SubscriptionQuota {
 func (f *fakePeer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.Lock()
 	defer f.Unlock()
+	if r.Method+" "+r.URL.Path == "GET /" && f.version != "" {
+		json.NewEncoder(w).Encode(map[string]any{"name": "magpie", "version": f.version})
+		return
+	}
 	if r.URL.Path == RemoteKeyLimitPath && f.status == 0 {
 		f.limitAsks++
 		if f.limits == nil {
@@ -88,7 +98,11 @@ func (f *fakePeer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "POST " + RemoteRefreshPath:
 		f.refreshes = append(f.refreshes, r.URL.Query().Get("provider")+"|"+r.URL.Query().Get("user"))
 	case "GET /v1/magpie/quotas/history":
-		json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": []QuotaHistory{{Provider: "codex", User: "a@x.com", Lines: []QuotaLine{{Name: "5h"}}}}})
+		hist := f.hist
+		if hist == nil {
+			hist = []QuotaHistory{{Provider: "codex", User: "a@x.com", Lines: []QuotaLine{{Name: "5h"}}}}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": hist})
 		return
 	default:
 		w.WriteHeader(http.StatusNotFound)
@@ -232,7 +246,7 @@ func TestRemoteMagpieUnreachable(t *testing.T) {
 	}
 	ForgetRemoteCardsForTest()
 	peer.Lock()
-	peer.status = http.StatusNotFound
+	peer.status, peer.version = http.StatusNotFound, "0.1.600"
 	peer.Unlock()
 	if cs := peerCards(RemoteCards(ctx)); len(cs) != 1 || cs[0].Error != errRemoteNoShare {
 		t.Errorf("an old magpie: %+v", cs)
@@ -297,8 +311,8 @@ func TestKeptQuotaReportAsksNobody(t *testing.T) {
 	})
 	qs := KeptQuotaReport(time.Now())
 	// a ChatGPT card's image row (#6160, WithImageLane) is made from what
-	// the gateway remembers, not read
-	if len(qs) != 1 || qs[0].Provider != "codex" || qs[0].Kind != "subscription" || len(qs[0].Windows) != 2 || qs[0].Windows[0].Used != 62 || qs[0].Windows[0].ResetsAt == nil || qs[0].Windows[1].Lane != "images" {
+	// the gateway remembers, not read: here nothing, so there is none
+	if len(qs) != 1 || qs[0].Provider != "codex" || qs[0].Kind != "subscription" || len(qs[0].Windows) != 1 || qs[0].Windows[0].Used != 62 || qs[0].Windows[0].ResetsAt == nil {
 		t.Fatalf("report: %+v", qs)
 	}
 	if SubscriptionUsageReading() {
@@ -411,7 +425,7 @@ func TestRemoteMagpieKeyLimits(t *testing.T) {
 	// a magpie too old to tell a key its limit
 	ForgetRemoteCardsForTest()
 	peer.Lock()
-	peer.status, peer.limits = 0, nil
+	peer.status, peer.limits, peer.version = 0, nil, "0.1.600"
 	peer.Unlock()
 	ks = keyCards(RemoteCards(ctx))
 	if len(ks) != 2 {

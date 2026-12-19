@@ -13,13 +13,15 @@
 // a page broken, in a built-in one's place, opened by an action, shared.
 (() => {
   if (mode !== "window") return;
+  // the sidebar's headings made to fold their groups (pluginfold.js)
+  import("./pluginfold.js").catch(() => {});
   // how long a page has to say hello before it is taken as broken
   const HELLO_MS = 10e3;
   // how long a page the reader left keeps its frame: one left longer is
   // let go, and loads again the next time it is opened, unless its
   // package keeps it (magpie.page.keepAlive)
   const IDLE_MS = 10 * 60e3;
-  const pages = new Map(); // key → { entry, frame, hello, timer, shown, idle }
+  const pages = new Map(); // key → { entry, frame, hello, timer, shown, idle, busy }
   const panels = new Map(); // frame → { entry, frame, context, hello, timer, body }
   let panelList = []; // /api/plugin-panels: every panel of a plugin on
   let ctx = null;
@@ -33,9 +35,19 @@
     const css = getComputedStyle(document.documentElement);
     const tokens = {};
     for (const k of TOKENS) tokens[k] = css.getPropertyValue("--" + k).trim();
+    // a surface in the page's flow, as a page's own cards are: see-through
+    // over a picture (wallCSS's .view), else the card (Antony Starr on
+    // Discord: day-card's toolbar was opaque over the picture). card stays
+    // opaque, for what floats over the page
+    const view = document.querySelector(".view");
+    tokens.pane = (view && getComputedStyle(view).getPropertyValue("--card").trim()) || tokens.card;
     const dark = document.documentElement.dataset.theme === "dark"
       || (document.documentElement.dataset.theme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
-    return { dark, lang: locale, tokens };
+    // a picture behind the window's pages (appearance.go wallCSS): the
+    // page's own ground is left clear over it, as a built-in page's is
+    // (Antony Starr on Discord: a page plugin was a black sheet on it)
+    const wall = getComputedStyle(document.body).getPropertyValue("--wall-veil").trim() !== "";
+    return { dark, lang: locale, tokens, wall };
   }
 
   function post(win, msg) { win?.postMessage({ magpie: 1, ...msg }, "*"); }
@@ -46,6 +58,11 @@
     for (const p of [...pages.values(), ...panels.values()]) if (p.hello) post(p.frame?.contentWindow, { event: "theme", data });
   }
   new MutationObserver(pushTheme).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "lang", "class", "style"] });
+  // the look's stylesheet taken again (appearance.js lookPaint): a picture
+  // set or removed, an accent picked
+  const looked = (n) => n?.id === "lookCSS";
+  new MutationObserver((rs) => { if (rs.some((r) => looked(r.target) || [...r.addedNodes, ...r.removedNodes].some(looked))) pushTheme(); })
+    .observe(document.head, { childList: true, subtree: true });
   matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", pushTheme);
 
   function broke(key, why) { ctx?.broke(key, new Error(why)); }
@@ -64,6 +81,15 @@
     if (p.shown === visible) return;
     p.shown = visible;
     if (p.hello) post(p.frame?.contentWindow, { event: "visibility", data: { visible } });
+    renderBusy();
+  }
+
+  // A page at work that the reader left (magpie.busy: the chat page while
+  // it answers) shows as a pill in the header that takes them back to it
+  // (chen on Discord: a chat left mid-answer was easy to forget).
+  // pagebusy.js draws it, imported once a page says it is busy.
+  function renderBusy() {
+    if ([...pages.values()].some((p) => p.busy) || !$("#pageBusy").hidden) import("./pagebusy.js").then(() => pageBusy(pages, titled));
   }
 
   // the page's frame, made the first time the page is opened (and again
@@ -87,6 +113,7 @@
     p.frame = f;
     p.hello = false;
     p.shown = true;
+    p.busy = false;
     p.ready = new Promise((resolve, reject) => {
       p.said = resolve;
       clearTimeout(p.timer);
@@ -98,7 +125,8 @@
 
   // the reader went to another page: this one is told, and its frame is
   // let go after IDLE_MS there, with what it holds (its scripts, timers,
-  // connections); one that is back by then, or keeps itself, stays
+  // connections); one that is back by then, or keeps itself, stays, and
+  // one at work (magpie.busy) is let go IDLE_MS after it is done
   function leave(key) {
     const p = pages.get(key);
     if (!p?.frame) return;
@@ -106,7 +134,7 @@
     clearTimeout(p.idle);
     if (p.entry.keepAlive) return;
     p.idle = setTimeout(() => {
-      if (view === key || !p.frame) return;
+      if (view === key || !p.frame || p.busy) return;
       clearTimeout(p.timer);
       p.frame.remove();
       p.frame = null;
@@ -121,6 +149,8 @@
         p.hello = true;
         clearTimeout(p.timer);
         p.said?.();
+        // pageframed.js: a service that keeps this window out of its frame
+        if (!p.context && !e.service) import("./pageframed.js").then(() => framedCheck(p, titled, broke), () => {});
         // a panel is told where it is: the provider whose editor it is in;
         // a page served to a browser, where its local service is through
         // this server (pageservice.go), relative to the page
@@ -141,14 +171,16 @@
         if (!e.reads.includes(name)) throw new Error(t("{name} doesn't ask to read {what}", { name: titled(e), what: name }));
         return api("plugin-pages/read", { spec: e.spec, read: name, params: m.params?.params || {} });
       }
-      case "asset":
-        return import("./pageshare.js").then(() => pageAsset(e.url, m.params?.url));
       // pluginlink.js says when a page may
       case "plugin.open":
         return import("./pluginlink.js").then((x) => x.fromPage(p, m));
+      // what the frame can't reach itself (a file, the clipboard): the
+      // window does it, in pageshare.js, loaded the first time
+      case "asset":
+      case "text.copy":
       case "image.copy":
       case "image.save":
-        return import("./pageshare.js").then(() => pageShare(e.spec, m.method === "image.save", m.params));
+        return import("./pageshare.js").then(() => pageCall(p, m));
     }
     throw new Error(t("No such call: {what}", { what: String(m.method) }));
   }
@@ -172,6 +204,12 @@
       if (p.context) panelBroke(p, why); else broke(key, why);
       return;
     }
+    // a page says it is at work, or done (renderBusy): done while away, it
+    // is let go IDLE_MS after; a panel has no pill
+    if (m.method === "busy") {
+      if (key) { p.busy = m.params?.busy === true; if (!p.busy && view !== key) leave(key); renderBusy(); }
+      return;
+    }
     // a panel is as tall as what it draws; a page fills its view
     if (m.method === "size") {
       const h = Number(m.params?.height);
@@ -182,7 +220,8 @@
     try {
       post(src, { id: m.id, result: await answer(p, m) });
     } catch (err) {
-      post(src, { id: m.id, error: String(err?.message || err) });
+      // with its code, when it has one a page can act on (options_too_large)
+      post(src, { id: m.id, error: String(err?.message || err), ...(typeof err?.code === "string" && { code: err.code }) });
     }
   });
 
@@ -262,6 +301,7 @@
       head.setAttribute("data-t", "");
       nav.append(head);
     }
+    if (own.length) import("./pluginfold.js").then(() => window.pluginFold(head), () => {});
     let at = head;
     for (const e of list) {
       let p = pages.get(e.key);
@@ -285,6 +325,7 @@
       // (and the reader on it is taken to the plugin's); else in the
       // Plugins group
       const built = e.replaces && nav.querySelector(`button[data-view="${e.replaces}"]:not([data-plugin-page])`);
+      b.toggleAttribute("data-grouped", !built);
       if (built) {
         built.dataset.replaced = e.key;
         built.after(b);
@@ -294,6 +335,8 @@
       at.after(b);
       at = b;
     }
+    // a page gone, or loaded again, has no work to show
+    renderBusy();
     // a tab made here comes after start.js's navHides: the pages the
     // reader left out of the sidebar (navpages.js) stay out, a plugin's
     // too (dolacmeo on X: hidden at once, back after a reload; #7335), and

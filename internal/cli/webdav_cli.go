@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,7 +17,7 @@ import (
 	"github.com/yetone/magpie/internal/settings"
 )
 
-// WebDAV, S3 and GitHub sync from the terminal: what Settings › Sync does, through
+// WebDAV, S3, GitHub, Azure Blob and Google Drive sync from the terminal: what Settings › Sync does, through
 // the same davsync.Configure, Now, Off and Dismiss. One backend is on at a time.
 
 const webdavUsage = `usage:
@@ -41,6 +42,9 @@ const webdavUsage = `usage:
   magpie webdav upload                    put this computer's setup over a server file that isn't a backup
                                           (empty, cut short, another app's); the server's is kept first
   magpie webdav dismiss                   clear what the last sync said it replaced
+  magpie webdav take <computer>           take the sign-ins another computer keeps on the server (sign-ins-park);
+                                          that computer lets go of them at its next sync, so take them only from
+                                          one that is gone or no longer used
   magpie webdav off                       turn it off; the file on the server stays
 
   passphrase  the same on every computer: the file is sealed with it on this one, and the server only
@@ -67,6 +71,11 @@ const webdavUsage = `usage:
               the subscriptions whose sign-ins stay on this computer, by id (claude,codex): theirs
               here never go up, the server's never come in, and nothing here is taken away;
               none: every one syncs
+  sign-ins-park
+              yes: the sign-ins that can't be copied (a plugin whose token changes each time it is
+              renewed) are kept on the server for this computer alone. Another computer is offered
+              them and takes them only when asked (take); this computer lets go of them at its next
+              sync. Off unless set, and set on each computer
   agent-settings
               yes: the agents' own settings go too: Claude Code's settings.json, Codex's config.toml
               and Pi's settings.json, key by key. Never a key, token or account, magpie's own entries,
@@ -83,7 +92,7 @@ const webdavUsage = `usage:
               and secret are kept, and magpie s3 on alone moves back to them
 
   Piped in, the password (when asked) is the first line of stdin and the passphrase the next.
-  An S3-compatible bucket instead: magpie s3 help.
+  An S3-compatible bucket instead: magpie s3 help. An Azure Blob container: magpie azure help.
 
   e.g. magpie webdav on https://dav.jianguoyun.com/dav/ user=me@example.com
        magpie webdav set agents=no library=no
@@ -113,6 +122,9 @@ const s3Usage = `usage:
   magpie s3 upload                        put this computer's setup over a bucket file that isn't a backup
                                           (empty, cut short, another app's); the bucket's is kept first
   magpie s3 dismiss                       clear what the last sync said it replaced
+  magpie s3 take <computer>               take the sign-ins another computer keeps on the server (sign-ins-park);
+                                          that computer lets go of them at its next sync, so take them only from
+                                          one that is gone or no longer used
   magpie s3 off                           turn it off; the file in the bucket stays
 
   endpoint    the server, https://…; none is AWS. R2: https://<account>.r2.cloudflarestorage.com
@@ -140,6 +152,11 @@ const s3Usage = `usage:
               the subscriptions whose sign-ins stay on this computer, by id (claude,codex): theirs
               here never go up, the server's never come in, and nothing here is taken away;
               none: every one syncs
+  sign-ins-park
+              yes: the sign-ins that can't be copied (a plugin whose token changes each time it is
+              renewed) are kept on the server for this computer alone. Another computer is offered
+              them and takes them only when asked (take); this computer lets go of them at its next
+              sync. Off unless set, and set on each computer
   agent-settings
               yes: the agents' own settings go too: Claude Code's settings.json, Codex's config.toml
               and Pi's settings.json, key by key. Never a key, token or account, magpie's own entries,
@@ -160,6 +177,100 @@ const s3Usage = `usage:
        magpie s3 on s3://backups endpoint=http://nas.local:9000 path-style=yes access-key-id=…
 `
 
+const azureUsage = `usage:
+  magpie azure                            whether sync is on, where to, and how the last sync went
+  magpie azure on https://<account>.blob.core.windows.net/<container>[/<prefix>] [keys=no] [agents=no] [library=no]
+                                          keep providers, settings, profiles, agents' models and the library
+                                          the same on every computer through an Azure Blob Storage container,
+                                          in <prefix>/magpie/, and sync at once; asks for a SAS token (or the
+                                          account key) and the passphrase
+  magpie azure set k=v…                   change it: address, prefix, endpoint, providers, settings, profiles, keys,
+                                          agents, library, skills, mcp, memory, usage, sign-ins, agent-settings,
+                                          provider-settings-here (yes|no); secret= and passphrase= ask for a new one
+  magpie azure now                        sync now (the gateway also syncs by itself while it runs: see auto)
+  magpie azure preview                    what syncing now would change, here and on the server; nothing is changed
+  magpie azure undo-sync [anyway]         put back what the last sync brought in, on this computer only
+  magpie azure auto off|3|15|30|60        how often the gateway syncs by itself, in minutes; off: only when asked
+  magpie azure follow on|off              on: this computer takes the server's setup on every sync and sends
+                                          none of its own. off: both ways, as before
+  magpie azure restore                    make this computer's setup the server's; what is here is kept first
+  magpie azure undo                       put back what the last restore replaced
+  magpie azure upload                     put this computer's setup over a blob that isn't a backup (empty,
+                                          cut short, another app's); the container's is kept first
+  magpie azure dismiss                    clear what the last sync said it replaced
+  magpie azure take <computer>            take the sign-ins another computer keeps on the server (sign-ins-park);
+                                          that computer lets go of them at its next sync, so take them only from
+                                          one that is gone or no longer used
+  magpie azure off                        turn it off; the file in the container stays
+
+  address     the container's URL, as the Azure portal gives it (Storage account › Containers › the
+              container › Properties), without the SAS token; azure://<account>/<container>[/<prefix>]
+              is the same
+  endpoint    the storage account's Blob service, when it isn't https://<account>.blob.core.windows.net:
+              another Azure cloud's, or the emulator's (http://127.0.0.1:10000/devstoreaccount1)
+  secret      asked for, unechoed, never given on the command line: a SAS token for the container
+              with Read, Add, Create, Write, Delete and List (the whole SAS URL is taken too), or the
+              storage account's key. The one saved is only used with the storage account it was given
+              for. A SAS token stops working when it expires: make a new one and secret= alone
+  passphrase  the same on every computer: the file is sealed with it on this one, and Azure only ever
+              sees it sealed. Keep it: without it the file can't be opened. Never the secret
+  keys, providers, settings, profiles, agents, library, memory, skills, mcp, usage, sign-ins,
+  sign-ins-except, sign-ins-park, agent-settings, provider-settings-here
+              as for magpie s3 (magpie s3 help)
+  moving      magpie azure on with another kind of sync on moves sync to the container; the other's
+              settings are kept, and its own on alone moves back to them
+
+  Piped in, the secret (when asked) is the first line of stdin and the passphrase the next.
+
+  e.g. magpie azure on https://myaccount.blob.core.windows.net/magpie-sync
+`
+
+const driveUsage = `usage:
+  magpie drive                            whether sync is on, where to, and how the last sync went
+  magpie drive on [folder=…] [keys=no] [agents=no] [library=no]
+                                          keep providers, settings, profiles, agents' models and the library
+                                          the same on every computer through Google Drive, in My Drive/
+                                          <folder>/magpie/, and sync at once; signs in with Google in the
+                                          browser, and asks for the passphrase
+  magpie drive set k=v…                   change it: folder, providers, settings, profiles, keys, agents,
+                                          library, skills, mcp, memory, usage, sign-ins, agent-settings,
+                                          provider-settings-here (yes|no); sign-in= signs in again
+  magpie drive now                        sync now (the gateway also syncs by itself while it runs: see auto)
+  magpie drive preview                    what syncing now would change, here and on the server; nothing is changed
+  magpie drive undo-sync [anyway]         put back what the last sync brought in, on this computer only
+  magpie drive auto off|3|15|30|60        how often the gateway syncs by itself, in minutes; off: only when asked
+  magpie drive follow on|off              on: this computer takes the server's setup on every sync and sends
+                                          none of its own. off: both ways, as before
+  magpie drive restore                    make this computer's setup the server's; what is here is kept first
+  magpie drive undo                       put back what the last restore replaced
+  magpie drive upload                     put this computer's setup over a file that isn't a backup (empty,
+                                          cut short, another app's); Drive's is kept first
+  magpie drive dismiss                    clear what the last sync said it replaced
+  magpie drive take <computer>            take the sign-ins another computer keeps on the server (sign-ins-park);
+                                          that computer lets go of them at its next sync, so take them only from
+                                          one that is gone or no longer used
+  magpie drive off                        turn it off; the file in Google Drive stays
+
+  folder      a folder in My Drive, made when it isn't there (a/b for one in another); none: My Drive
+              itself. gdrive://<email>/<folder> is the same, for the account signed in with
+  sign-in     Google's page in the browser, on this computer: magpie may see and change only the files
+              it makes, never the rest of the Drive. The one saved is only used with the Google account
+              it was made with. Google ends it when its password changes or access is removed (Google
+              Account › Security › Third-party connections): sign-in= alone signs in again
+  passphrase  the same on every computer: the file is sealed with it on this one, and Google only ever
+              sees it sealed. Keep it: without it the file can't be opened
+  keys, providers, settings, profiles, agents, library, memory, skills, mcp, usage, sign-ins,
+  sign-ins-except, sign-ins-park, agent-settings, provider-settings-here
+              as for magpie s3 (magpie s3 help)
+  moving      magpie drive on with another kind of sync on moves sync to Google Drive; the other's
+              settings are kept, and its own on alone moves back to them
+
+  Each computer signs in with Google itself: a setup text carries no sign-in.
+  Piped in, the passphrase (when asked) is the first line of stdin.
+
+  e.g. magpie drive on folder=Backups
+`
+
 const githubUsage = `usage:
   magpie github                           whether sync is on, where to, and how the last sync went
   magpie github on github://owner/repo[/folder] [branch=…] [keys=no] [agents=no] [library=no]
@@ -175,6 +286,9 @@ const githubUsage = `usage:
   magpie github undo                       put back what the last restore replaced
   magpie github upload                     put this computer's setup over a repository file that isn't a backup; the old file is kept first
   magpie github dismiss                   clear what the last sync said it replaced
+  magpie github take <computer>           take the sign-ins another computer keeps on the server (sign-ins-park);
+                                          that computer lets go of them at its next sync, so take them only from
+                                          one that is gone or no longer used
   magpie github off                       turn it off; the encrypted file and its commit history stay
 
   token      asked for, unechoed, and saved only for this repository. It needs
@@ -190,6 +304,9 @@ const githubUsage = `usage:
              passphrase. Off unless set
   sign-ins-except
              the subscriptions whose sign-ins stay on this computer, by id (claude,codex)
+  sign-ins-park
+             yes: the sign-ins that can't be copied are kept on the server for this computer
+             alone, for another to take when asked (take). Off unless set
   agent-settings
              yes: the agents' own settings go too (Claude Code, Codex, Pi), without keys, models or
              magpie's own entries. Off unless set
@@ -202,7 +319,8 @@ const githubUsage = `usage:
              server's go on as they were for the others
 `
 
-// syncKind is magpie webdav's, magpie s3's or magpie github's server.
+// syncKind is magpie webdav's, magpie s3's, magpie github's, magpie
+// azure's or magpie drive's server.
 type syncKind struct {
 	name, cmd, usage string
 }
@@ -211,6 +329,8 @@ var (
 	webdavKind = syncKind{"WebDAV", "webdav", webdavUsage}
 	s3Kind     = syncKind{"S3", "s3", s3Usage}
 	githubKind = syncKind{"GitHub", "github", githubUsage}
+	azureKind  = syncKind{"Azure", "azure", azureUsage}
+	driveKind  = syncKind{"Drive", "drive", driveUsage}
 )
 
 func (k syncKind) turnOn() string {
@@ -219,6 +339,12 @@ func (k syncKind) turnOn() string {
 	}
 	if k.cmd == "github" {
 		return "magpie github on github://<owner>/<repo>[/<folder>] turns it on"
+	}
+	if k.cmd == "azure" {
+		return "magpie azure on https://<account>.blob.core.windows.net/<container> turns it on"
+	}
+	if k.cmd == "drive" {
+		return "magpie drive on [folder=…] turns it on"
 	}
 	return "magpie webdav on <address> [user=…] turns it on"
 }
@@ -231,6 +357,27 @@ func s3Cmd(args []string) error { return syncCmd(s3Kind, args) }
 
 // githubCmd is magpie github ….
 func githubCmd(args []string) error { return syncCmd(githubKind, args) }
+
+// azureCmd is magpie azure ….
+func azureCmd(args []string) error { return syncCmd(azureKind, args) }
+
+// driveCmd is magpie drive ….
+func driveCmd(args []string) error {
+	// a build without magpie's Google client has no Google Drive to turn
+	// on; one turned on by another build can still be shown and turned off
+	if !davsync.GDriveAvailable() {
+		c, ok := davsync.Load()
+		on := ok && c.GDrive()
+		if len(args) == 0 || args[0] == "show" || args[0] == "off" {
+			if !on {
+				return errors.New("this build of magpie can't sign in to Google Drive: it has no Google client")
+			}
+		} else if args[0] != "help" && args[0] != "-h" && args[0] != "--help" {
+			return errors.New("this build of magpie can't sign in to Google Drive: it has no Google client")
+		}
+	}
+	return syncCmd(driveKind, args)
+}
 
 func syncCmd(k syncKind, args []string) error {
 	if len(args) == 0 || args[0] == "show" {
@@ -332,6 +479,38 @@ func syncCmd(k syncKind, args []string) error {
 			return err
 		}
 		return syncShow(k)
+	case "take": // the sign-ins another computer keeps on the server (plugins#2476)
+		if len(args) != 2 {
+			return fmt.Errorf("magpie %s take <computer>: the computer's id, or its name, as magpie %s shows", k.cmd, k.cmd)
+		}
+		if _, ok := davsync.Load(); !ok {
+			return fmt.Errorf("%s sync is off: %s", k.name, k.turnOn())
+		}
+		id := args[1]
+		var named []string
+		for _, p := range davsync.Status().Parked {
+			if p.Computer == id {
+				named = []string{id}
+				break
+			}
+			if strings.EqualFold(p.Name, id) {
+				named = append(named, p.Computer)
+			}
+		}
+		switch len(named) {
+		case 0:
+			return fmt.Errorf("no sign-ins are kept on the server for %q: magpie %s shows the ones that are", id, k.cmd)
+		case 1:
+			id = named[0]
+		default:
+			return fmt.Errorf("more than one computer is named %q: give its id (%s)", id, strings.Join(named, ", "))
+		}
+		res, err := davsync.TakeParked(context.Background(), id)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("signed in here: %d added, %d renewed, %d kept as they were\n", res.Added, res.Updated, res.Kept)
+		return syncShow(k)
 	case "off":
 		// the other's is turned off by its own command, not by a slip
 		if c, ok := davsync.Load(); ok && c.Kind() != k.name {
@@ -344,6 +523,10 @@ func syncCmd(k syncKind, args []string) error {
 			fmt.Println("S3 sync is off; the file in the bucket stays")
 		} else if k.cmd == "github" {
 			fmt.Println("GitHub sync is off; the encrypted file and its commit history stay")
+		} else if k.cmd == "azure" {
+			fmt.Println("Azure Blob sync is off; the file in the container stays")
+		} else if k.cmd == "drive" {
+			fmt.Println("Google Drive sync is off; the file in Google Drive stays")
 		} else {
 			fmt.Println("WebDAV sync is off; the file on the server stays")
 		}
@@ -365,7 +548,7 @@ func syncSet(k syncKind, args []string, on bool) error {
 		if !on {
 			return fmt.Errorf("%s sync is on, not %s: magpie %s set changes it; %s", c.Kind(), k.name, strings.ToLower(c.Kind()), k.turnOn())
 		}
-		next := davsync.Config{Passphrase: c.Passphrase, Keys: c.Keys, Agents: c.Agents, Library: c.Library, Memory: c.Memory, Usage: c.Usage, SignIns: c.SignIns, SignInsExcept: c.SignInsExcept, AgentFiles: c.AgentFiles, ProviderSettingsHere: c.ProviderSettingsHere,
+		next := davsync.Config{Passphrase: c.Passphrase, Keys: c.Keys, Agents: c.Agents, Library: c.Library, Memory: c.Memory, Usage: c.Usage, SignIns: c.SignIns, SignInsExcept: c.SignInsExcept, SignInsPark: c.SignInsPark, AgentFiles: c.AgentFiles, ProviderSettingsHere: c.ProviderSettingsHere,
 			Providers: c.Providers, Settings: c.Settings, Profiles: c.Profiles}
 		if o, ok := c.Kept(k.name); ok { // its server, as it was kept when sync moved from it
 			next.URL, next.User, next.Endpoint, next.Region, next.PathStyle, next.Branch = o.URL, o.User, o.Endpoint, o.Region, o.PathStyle, o.Branch
@@ -382,12 +565,14 @@ func syncSet(k syncKind, args []string, on bool) error {
 	askPass, askPhrase := false, c.Passphrase == ""
 	address := false
 	secretName := "password"
-	if k.cmd == "s3" {
+	if k.cmd == "s3" || k.cmd == "azure" {
 		secretName = "secret"
 	} else if k.cmd == "github" {
 		secretName = "token"
+	} else if k.cmd == "drive" {
+		secretName = "sign-in"
 	}
-	var bucket, prefix *string
+	var bucket, prefix, endpoint, gfolder *string
 	for _, a := range args {
 		key, v, ok := strings.Cut(a, "=")
 		if !ok || strings.Contains(key, "://") { // the address, bare, = in it or not
@@ -409,12 +594,14 @@ func syncSet(k syncKind, args []string, on bool) error {
 			}
 		case key == "bucket" && k.cmd == "s3":
 			bucket = &v
-		case key == "prefix" && k.cmd == "s3":
+		case key == "prefix" && (k.cmd == "s3" || k.cmd == "azure"):
 			prefix = &v
-		case key == "endpoint" && k.cmd == "s3":
-			c.Endpoint = v
+		case key == "endpoint" && (k.cmd == "s3" || k.cmd == "azure"):
+			endpoint = &v
 		case key == "region" && k.cmd == "s3":
 			c.Region = v
+		case key == "folder" && k.cmd == "drive":
+			gfolder = &v
 		case key == secretName, key == "passphrase": // not in the shell's history, nor in ps
 			if v != "" {
 				return fmt.Errorf("the %s is asked for, not given: %s= alone", key, key)
@@ -434,7 +621,7 @@ func syncSet(k syncKind, args []string, on bool) error {
 					c.SignInsExcept = append(c.SignInsExcept, id)
 				}
 			}
-		case key == "keys", key == "agents", key == "library", key == "usage", key == "sign-ins", key == "path-style" && k.cmd == "s3",
+		case key == "keys", key == "agents", key == "library", key == "usage", key == "sign-ins", key == "sign-ins-park", key == "path-style" && k.cmd == "s3",
 			key == "providers", key == "settings", key == "profiles", key == "memory", key == "provider-settings-here", key == "agent-settings",
 			key == "skills", key == "mcp":
 			if v != "yes" && v != "no" {
@@ -452,6 +639,8 @@ func syncSet(k syncKind, args []string, on bool) error {
 				c.Usage = yes
 			case "sign-ins":
 				c.SignIns = yes
+			case "sign-ins-park":
+				c.SignInsPark = yes
 			case "agent-settings":
 				c.AgentFiles = yes
 			case "provider-settings-here":
@@ -472,14 +661,33 @@ func syncSet(k syncKind, args []string, on bool) error {
 				c.Library = &yes
 			}
 		case k.cmd == "s3":
-			return fmt.Errorf("unknown field %q (address, bucket, prefix, endpoint, region, access-key-id, secret, passphrase, path-style, providers, settings, profiles, keys, agents, library, skills, mcp, memory, usage, sign-ins, sign-ins-except, agent-settings, provider-settings-here)", key)
+			return fmt.Errorf("unknown field %q (address, bucket, prefix, endpoint, region, access-key-id, secret, passphrase, path-style, providers, settings, profiles, keys, agents, library, skills, mcp, memory, usage, sign-ins, sign-ins-except, sign-ins-park, agent-settings, provider-settings-here)", key)
+		case k.cmd == "azure":
+			return fmt.Errorf("unknown field %q (address, prefix, endpoint, secret, passphrase, providers, settings, profiles, keys, agents, library, skills, mcp, memory, usage, sign-ins, sign-ins-except, sign-ins-park, agent-settings, provider-settings-here)", key)
+		case k.cmd == "drive":
+			return fmt.Errorf("unknown field %q (folder, sign-in, passphrase, providers, settings, profiles, keys, agents, library, skills, mcp, memory, usage, sign-ins, sign-ins-except, sign-ins-park, agent-settings, provider-settings-here)", key)
 		case k.cmd == "github":
-			return fmt.Errorf("unknown field %q (address, branch, commit-as, token, passphrase, providers, settings, profiles, keys, agents, library, skills, mcp, memory, usage, sign-ins, sign-ins-except, agent-settings, provider-settings-here)", key)
+			return fmt.Errorf("unknown field %q (address, branch, commit-as, token, passphrase, providers, settings, profiles, keys, agents, library, skills, mcp, memory, usage, sign-ins, sign-ins-except, sign-ins-park, agent-settings, provider-settings-here)", key)
 		default:
-			return fmt.Errorf("unknown field %q (address, user, password, passphrase, providers, settings, profiles, keys, agents, library, skills, mcp, memory, usage, sign-ins, sign-ins-except, agent-settings, provider-settings-here)", key)
+			return fmt.Errorf("unknown field %q (address, user, password, passphrase, providers, settings, profiles, keys, agents, library, skills, mcp, memory, usage, sign-ins, sign-ins-except, sign-ins-park, agent-settings, provider-settings-here)", key)
 		}
 	}
-	if bucket != nil || prefix != nil {
+	if k.cmd == "drive" { // the account signed in with, and the folder
+		if c.URL == "" || c.GDrive() {
+			f := c.GDriveFolder()
+			if gfolder != nil {
+				f = *gfolder
+			}
+			c.URL = davsync.GDriveAddress(davsync.GDriveAccount(c.URL), f)
+		}
+	} else if k.cmd == "azure" {
+		if err := azureAddress(&c, prefix, endpoint); err != nil {
+			return err
+		}
+	} else if endpoint != nil {
+		c.Endpoint = *endpoint
+	}
+	if k.cmd != "azure" && (bucket != nil || prefix != nil) {
 		b, p := s3Parts(c.URL)
 		if bucket != nil {
 			b = strings.TrimSpace(*bucket)
@@ -503,12 +711,27 @@ func syncSet(k syncKind, args []string, on bool) error {
 		if k.cmd == "github" {
 			return fmt.Errorf("%q is not a GitHub address (github://owner/repo or github://owner/repo/folder)", c.URL)
 		}
+		if k.cmd == "azure" {
+			return fmt.Errorf("%q is not an Azure Blob container's address (https://<account>.blob.core.windows.net/<container>)", c.URL)
+		}
+		if k.cmd == "drive" {
+			return fmt.Errorf("%q is not a Google Drive address (gdrive://<email>[/<folder>]): magpie drive on folder=… signs in with Google", c.URL)
+		}
+		if c.GDrive() {
+			return fmt.Errorf("%q is not a WebDAV address (https://...): magpie drive on signs in to Google Drive", c.URL)
+		}
+		if c.Azure() {
+			return fmt.Errorf("%q is not a WebDAV address (https://...): magpie azure on %s for an Azure Blob container", c.URL, c.URL)
+		}
 		if c.GitHub() {
 			return fmt.Errorf("%q is not a WebDAV address (https://...): magpie github on %s for a GitHub repository", c.URL, c.URL)
 		}
 		return fmt.Errorf("%q is not a WebDAV address (https://…): magpie s3 on %s for an S3 bucket", c.URL, c.URL)
 	}
-	if err := davsync.Check(c); err != nil {
+	// Google Drive's account is the sign-in's: none yet, it is made below
+	if signedOut := k.cmd == "drive" && c.URL == davsync.GDriveAddress("", c.GDriveFolder()); signedOut {
+		askPass = true
+	} else if err := davsync.Check(c); err != nil {
 		return err
 	}
 	if k.cmd == "s3" && strings.TrimSpace(c.User) == "" {
@@ -521,12 +744,18 @@ func syncSet(k syncKind, args []string, on bool) error {
 		askPass = true
 	}
 	var err error
-	if askPass {
+	if askPass && k.cmd == "drive" {
+		if c.GoogleSignIn, err = googleSignIn(); err != nil {
+			return err
+		}
+	} else if askPass {
 		prompt := "Password for " + host(c.URL) + ": "
 		if k.cmd == "s3" {
 			prompt = "Secret for the access key " + c.User + ": "
 		} else if k.cmd == "github" {
 			prompt = "GitHub token for " + c.URL + ": "
+		} else if k.cmd == "azure" {
+			prompt = "SAS token or account key for " + c.AzureContainerURL() + ": "
 		}
 		if c.Password, err = secret(secretName, prompt, false); err != nil {
 			return err
@@ -548,6 +777,32 @@ func syncSet(k syncKind, args []string, on bool) error {
 	return nil
 }
 
+// googleSignIn signs in with Google in the browser for magpie drive: the
+// sign-in's id, for Configure to take its account and token from. Ctrl-C
+// ends it.
+func googleSignIn() (string, error) {
+	st, err := davsync.StartGDriveSignIn()
+	if err != nil {
+		return "", err
+	}
+	fmt.Fprintln(os.Stderr, "Sign in with Google in the browser; if it didn't open, open this link on this computer:")
+	fmt.Fprintln(os.Stderr, "  "+st.URL)
+	openURLInBrowser(st.URL)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	end, err := davsync.WaitGDriveSignIn(ctx, st.ID)
+	if err != nil {
+		davsync.CancelGDriveSignIn(st.ID)
+		return "", errors.New("the Google sign-in was cancelled")
+	}
+	if end.Error != "" {
+		davsync.CancelGDriveSignIn(st.ID)
+		return "", errors.New(end.Error)
+	}
+	fmt.Fprintln(os.Stderr, muted.Render("Signed in to Google Drive as "+end.Email))
+	return st.ID, nil
+}
+
 // commitAs is commit-as's "name <email>": the two parts, or none for
 // default (davsync checks what they are).
 func commitAs(v string) (name, email string, ok bool) {
@@ -562,6 +817,36 @@ func commitAs(v string) (name, email string, ok bool) {
 	}
 	name, email = strings.TrimSpace(name), strings.TrimSpace(email)
 	return name, email, name != "" && email != ""
+}
+
+// azureAddress reads magpie azure's address into c: the container's
+// https:// URL into azure://<account>/<container>[/<prefix>] and the
+// endpoint, then prefix= and endpoint= over it. A SAS token in it is
+// refused: it would stay in the shell's history.
+func azureAddress(c *davsync.Config, prefix, endpoint *string) error {
+	if u := strings.TrimSpace(c.URL); strings.HasPrefix(strings.ToLower(u), "http://") || strings.HasPrefix(strings.ToLower(u), "https://") {
+		address, ep, sas, err := davsync.ParseAzureContainer(u)
+		if err != nil {
+			return err
+		}
+		if sas != "" || strings.Contains(u, "sig=") {
+			return errors.New("the SAS token is asked for, not given: the container's address alone, without ?…, and paste the token (or the whole SAS URL) when asked")
+		}
+		c.URL, c.Endpoint = address, ep
+	}
+	if endpoint != nil {
+		c.Endpoint = strings.TrimSpace(*endpoint)
+	}
+	if prefix != nil && c.Azure() {
+		rest := strings.TrimSpace(c.URL)[len("azure://"):]
+		account, rest, _ := strings.Cut(rest, "/")
+		container, _, _ := strings.Cut(rest, "/")
+		c.URL = "azure://" + account + "/" + container
+		if p := strings.Trim(strings.TrimSpace(*prefix), "/"); p != "" {
+			c.URL += "/" + p
+		}
+	}
+	return nil
 }
 
 // s3Parts are an s3:// address's bucket and prefix.
@@ -596,7 +881,11 @@ func syncShow(k syncKind) error {
 	v := davsync.Status()
 	if !v.On {
 		fmt.Println(k.name + " sync is off")
-		if k.cmd == "s3" {
+		if k.cmd == "drive" {
+			fmt.Println(muted.Render("magpie drive on keeps providers, settings, profiles, agents' models and the library the same on every computer through Google Drive (magpie drive help)"))
+		} else if k.cmd == "azure" {
+			fmt.Println(muted.Render("magpie azure on https://<account>.blob.core.windows.net/<container> keeps providers, settings, profiles, agents' models and the library the same on every computer (magpie azure help)"))
+		} else if k.cmd == "s3" {
 			fmt.Println(muted.Render("magpie s3 on s3://<bucket> keeps providers, settings, profiles, agents' models and the library the same on every computer (magpie s3 help)"))
 		} else if k.cmd == "github" {
 			fmt.Println(muted.Render("magpie github on github://<owner>/<repo>[/<folder>] keeps providers, settings, profiles, agents' models and the library in an encrypted GitHub file (magpie github help)"))
@@ -640,6 +929,20 @@ func syncShow(k syncKind) error {
 			who = append(who, "token saved")
 		}
 		fmt.Println(bold.Render("GitHub sync"), v.URL, muted.Render(strings.Join(who, " · ")))
+	} else if v.Kind == "azure" {
+		if v.PasswordSet && v.AccountKey {
+			who = append(who, "account key saved")
+		} else if v.PasswordSet {
+			who = append(who, "SAS token saved")
+		}
+		fmt.Println(bold.Render("Azure Blob sync"), v.Container, muted.Render(strings.Join(who, " · ")))
+	} else if v.Kind == "drive" {
+		where := "My Drive/magpie"
+		if f := (davsync.Config{URL: v.URL}).GDriveFolder(); f != "" {
+			where = "My Drive/" + f + "/magpie"
+		}
+		who = append(who, "signed in as "+davsync.GDriveAccount(v.URL))
+		fmt.Println(bold.Render("Google Drive sync"), where, muted.Render(strings.Join(who, " · ")))
 	} else {
 		if v.User != "" {
 			who = append(who, v.User)
@@ -688,6 +991,9 @@ func syncShow(k syncKind) error {
 		if len(v.SignInsExcept) > 0 {
 			what[len(what)-1] += " (not " + strings.Join(v.SignInsExcept, ", ") + ")"
 		}
+		if v.SignInsPark {
+			what[len(what)-1] += ", and the ones that can't be copied kept on the server for this computer"
+		}
 	}
 	if v.AgentFiles {
 		what = append(what, "agent settings")
@@ -704,6 +1010,10 @@ func syncShow(k syncKind) error {
 			fmt.Println(muted.Render("  S3 " + o.URL + " is kept, not synced to: magpie s3 on moves back to it"))
 		} else if o.Kind == "github" {
 			fmt.Println(muted.Render("  GitHub " + o.URL + " is kept, not synced to: magpie github on moves back to it"))
+		} else if o.Kind == "azure" {
+			fmt.Println(muted.Render("  Azure Blob " + o.Container + " is kept, not synced to: magpie azure on moves back to it"))
+		} else if o.Kind == "drive" {
+			fmt.Println(muted.Render("  Google Drive " + o.URL + " is kept, not synced to: magpie drive on moves back to it"))
 		} else {
 			fmt.Println(muted.Render("  WebDAV " + o.URL + " is kept, not synced to: magpie webdav on moves back to it"))
 		}
@@ -722,6 +1032,12 @@ func syncShow(k syncKind) error {
 	}
 	if len(v.SignIn) > 0 {
 		fmt.Println("  synced settings use these, not signed in on this computer (sync carries settings, not sign-ins, unless sign-ins=yes; to use one here: magpie accounts add <id>):", strings.Join(v.SignIn, ", "))
+	}
+	if len(v.SignInsStay) > 0 {
+		fmt.Println("  sign-ins stay on the computer they came from and aren't signed in here:", strings.Join(v.SignInsStay, ", "))
+	}
+	for _, p := range v.Parked {
+		fmt.Printf("  sign-ins kept on the server for %s, changed %s: %s (magpie %s take %s)\n", p.Name, p.At.Local().Format("2006-01-02 15:04"), strings.Join(p.Subs, ", "), k.cmd, p.Computer)
 	}
 	if n := v.Notice; n != nil && n.Restored {
 		fmt.Println("  Restored from the server:", partNames(n.Here))
@@ -807,6 +1123,9 @@ func printPlan(p davsync.Plan, k syncKind) {
 	if p.SignIns > 0 {
 		fmt.Printf("  sign-ins: %d change here\n", p.SignIns)
 		changes++
+	}
+	if len(p.SignInsStay) > 0 {
+		fmt.Println("  sign-ins stay on the computer they came from and aren't signed in here:", strings.Join(p.SignInsStay, ", "))
 	}
 	if len(p.PluginsGone) > 0 {
 		fmt.Println("  plugins removed here, as another computer removed them:", strings.Join(p.PluginsGone, ", "))

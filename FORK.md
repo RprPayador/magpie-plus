@@ -1,8 +1,8 @@
 # Magpie Plus
 
-Magpie Plus is maintained at [`RprPayador/magpie-plus`](https://github.com/RprPayador/magpie-plus). It is based on [`yetone/magpie`](https://github.com/yetone/magpie), with shared history beginning at Plus's original base commit `d47046bc`.
+> Source baseline: [`yetone/magpie` v0.1.6651](https://github.com/yetone/magpie/tree/2cf5f35ef09add4d86eb5d5bdf613897b12688be). The original fork point was `d47046bc` (v0.1.5457).
 
-`magpie-plus` adds enhanced model grouping, composable routing rule stacks, unified credit and allowance analytics, multi-machine synchronization, desktop and WSL workflow upgrades, and family usage reporting.
+[`RprPayador/magpie-plus`](https://github.com/RprPayador/magpie-plus) maintains model grouping, composable routing rules, credit and allowance analytics, multi-machine synchronization, family usage reporting and desktop/WSL workflows on top of Magpie.
 
 ## Key Enhancements
 
@@ -16,14 +16,17 @@ Magpie Plus is maintained at [`RprPayador/magpie-plus`](https://github.com/RprPa
 - Whole-prompt cache accounting invariant (`CacheWrite + CacheRead <= PromptTokens`) and unified pricing with smooth `CacheUnknown` estimation.
 - Account-scoped `CreditExchange` calibration with receipt coverage & `SampledAt` freshness gating.
 - Post-filter forwarded-row deduplication preserving full gateway metadata alongside upstream `shared_settle`.
+- GPT overview bars use the sum of all accounts' full weekly capacities. Each account contributes at most its remaining weekly capacity to the five-hour segment. An unread reset does not supply a fresh balance.
 
 ### 3. Composable Routing Rule Stacks & Anti-Waste Safeguards
 - Composable multi-tier routing rule stacks (`internal/routes/stack.go`) combining upstream atomic strategies with per-tier tie tolerance and terminal `rotate` validation.
 - Strict separation between truly zero-cost models (`ModelFree`) and credit-backed free/trial plans (`FreePlan`).
-- Durable-only 12h cooldown on persistent `402`/`403` exhaustion with check-in balance auto-lift, WorkBuddy active-credit gating, and uniform `>=2` multi-account folding.
+- Durable-only 12h cooldown on persistent `402`/`403` exhaustion with check-in balance auto-lift, WorkBuddy active-credit gating, and multi-account folding from two accounts by default. The upstream fold threshold remains configurable.
+- The upstream routing preview uses the same ordering rules as live requests, including Plus rule stacks, without consuming the next turn.
 
 ### 4. Multi-Machine Local ↔ Remote Magpie Sync
 - Per-device `X-Magpie-Computer` WebDAV usage shards scoped to the writing gateway.
+- The other-computers view uses stable device IDs when recorded, with the original gateway and address fallback for older calls. Orca calls with client evidence retain their underlying agent.
 - Remote `/v1/magpie/usage` aggregation with `StateLocal` recursion guard, timezone parity, and upstream `CreditSuppliers` merge.
 - Held-key vs owner-key quota/check-in/exchange boundaries, remote CLIProxyAPI Antigravity proxy toggle, and 2-minute encrypted `.magpie-routing` WebDAV sync.
 
@@ -31,7 +34,7 @@ Magpie Plus is maintained at [`RprPayador/magpie-plus`](https://github.com/RprPa
 - Top toolbar `Credits | Tokens | USD` unit switcher synced across all cards and the normalized comparison table.
 - One compact total bar per provider card:
   - Credit wallets: 6-tier expiry-colored segmented bar (`24h` / `7d` / `30d` / `1y` / `Permanent` / `Expiry unknown`), exact stepped expiry decay curve with a dashed line for unknown-expiry balances.
-  - Subscriptions: proportional `5h` + `7d` color-matched bar with binding-window spendable valuation (`$0` when 5h is exhausted).
+  - Subscriptions: the five-hour and weekly segments share the full seven-day capacity across accounts as their denominator. Each account's five-hour contribution is capped by its remaining weekly balance.
 - Expanding account details switches the expiry curve into **multi-account stacked area curves** (color-matched to each account dot) and shows one expiry-segmented bar per account.
 - Multi-account check-in progress counts (`done/total`, remaining count on button), per-account check-in actions, and collapsible check-in diagnostics.
 
@@ -40,25 +43,32 @@ Magpie Plus is maintained at [`RprPayador/magpie-plus`](https://github.com/RprPa
 - Local non-gateway & Antigravity prompt context reconstruction wired into cross-machine routing sync.
 - Source-qualified Windows vs WSL session grouping, multi-origin disclosure, preferred workspaces setting, CLI `queued` provider test status, and `cmd/direct-install`.
 
-### 7. Family Usage
+### 7. Family usage and build updates
+- Members use the [AGY plugin](community-plugins/agy-usage/INSTALL.md) or the [original Magpie plugin](community-plugins/family-usage/INSTALL.md). Both share the [signed updater](community-plugins/family-update/) and send usage summaries to the [family service](cmd/family-usage/). See [permissions and reporting](docs/subsystems/family-usage.md).
+- The Plus entry point defaults to `main.pinned=true`. A release-style version still supports process handover. The updater skips the upstream feed, staged installs and requests to update other computers. A Plus update requires a separately built Plus binary. This does not change binaries already installed.
 
-- Administrators manage families, customer orders, usage and member plugin updates from Magpie Plus. Members can use the [Magpie plugin](community-plugins/family-usage/INSTALL.md) or the [Antigravity plugin](community-plugins/agy-usage/INSTALL.md) with the same family service. See the [reporting and authorization guide](docs/subsystems/family-usage.md).
-- Plus builds default to their own distribution channel. They can be updated with a separately built Plus binary.
+Run these checks from the repository root on Windows. Each plugin has its own Go module.
+
+```powershell
+go test ./internal/family/...
+go test ./internal/gui -run '^TestFamily'
+go -C community-plugins/agy-usage test ./...
+go -C community-plugins/family-usage test ./...
+go -C community-plugins/family-update test ./...
+```
+
+For browser coverage, set `MAGPIE_FAMILY_TEST_NODE` to the Node.js executable with Playwright available and run the GUI tests with `-count=1`. Run `node --test internal/gui/tests/usage-allowances.test.cjs` to check the allowance bars.
 
 ## Syncing with Upstream
 
-```bash
-git fetch upstream
-```
+Use `origin` for Magpie Plus and an optional `upstream` remote for reviewing changes from `yetone/magpie`. Fetch upstream with `git fetch --no-tags upstream` to keep release tags separate. Check the provider, request cache, routing, update and plugin contracts in an isolated copy before replacing any installed build.
 
-Use the `upstream` remote to review and integrate changes from the original Magpie source.
+The v0.1.6651 integration changes the packed request format to retain device identity, forwarding IDs and credit details. On first use after the upgrade, Magpie rereads the call shards and rebuilds its request cache. The original usage logs remain intact.
 
 ## Local Workspace & Archives
 
-- Main checkout: `magpie-plus`
-- Windows/Linux build and deployment: `magpie-plus\scripts\deploy-magpie.ps1`
-- Community plugins: `magpie-plus\plugins-local`
-- Build products: `magpie-plus\release` (not committed)
+- The Go entry point and `go.mod` are at the repository root.
+- Tracked plugins live under `community-plugins/`. Local plugins, deployment scripts and build outputs stay in the ignored `plugins-local/`, `scripts/` and `release/` directories.
 - The former linked worktrees are retained as `archive/sessionfix-v2`,
   `archive/agy-domestic-models`, and `archive/magpie-model-groups`.
 - Their uncommitted working trees were archived separately in the matching

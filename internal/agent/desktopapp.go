@@ -149,6 +149,15 @@ var desktopApps = map[string]desktopApp{
 	// above. Its deb installs /opt/Kun, with the kun:// scheme.
 	"kun": {id: "com.xingyuzhong.deepseekgui", names: []string{"Kun.app"}, win: filepath.Join("Kun", "Kun.exe"), guid: "af3c880c-15f8-5a1f-a7e8-6e299ab90803",
 		onLinux: &linuxApp{dirs: []string{"/opt/Kun"}, exe: "kun-gui", name: "Kun", scheme: "kun"}},
+	// cc-haha's desktop app, Claude Code Haha (NanmiCoder/cc-haha's
+	// desktop/package.json): electron-builder, appId
+	// com.claude-code-haha.desktop. Its Windows installer is an assisted
+	// per-user NSIS one, so it goes to %LOCALAPPDATA%\Programs\Claude Code
+	// Haha unless the user picks another folder; guid is the UUID v5 of the
+	// appId, as dsh's above. Its deb installs /opt/Claude Code Haha, whose
+	// executable is the package's name.
+	"cc-haha": {id: "com.claude-code-haha.desktop", names: []string{"Claude Code Haha.app"}, win: filepath.Join("Claude Code Haha", "Claude Code Haha.exe"), guid: "f01cf2f0-8fe7-55b9-af4b-027bcf9c2cfe",
+		onLinux: &linuxApp{dirs: []string{"/opt/Claude Code Haha"}, exe: "claude-code-desktop", name: "Claude Code Haha"}},
 	"penguin": {id: "com.prismshadow.penguinharness", names: []string{"PenguinHarness.app"}, win: filepath.Join("PenguinHarness", "PenguinHarness.exe"), guid: "8bb9acb7-2bdc-596b-9669-7b014ab1c47f"},
 	// The CodeBuddy IDE (Tencent's VS Code fork, 4.12.2: CodeBuddy.app,
 	// com.tencent.codebuddy, from codebuddy.ai; CodeBuddy CN.app,
@@ -211,6 +220,18 @@ var desktopApps = map[string]desktopApp{
 	// GNOME's screen reader has that name.
 	"orca": {id: "com.stablyai.orca", names: []string{"Orca.app"}, win: filepath.Join("orca", "Orca.exe"), guid: "2b325ec9-0ed1-575f-ad70-e08307aee879",
 		onLinux: &linuxApp{dirs: []string{"/opt/Orca"}, exe: "orca-ide", name: "Orca", scheme: "orca"}},
+	// OpenCode Desktop and OpenCode (Rune), each with opencode's CLI
+	// inside (opencode_desktop.go)
+	"opencode": openCodeDesktop,
+	// ZCode (Zhipu's, zcode.go): 4.2.0's ZCode.app (dev.zcode.app) on a
+	// Mac, and its Windows installer, electron-builder's NSIS
+	// (ZhipuAI.ZCode in winget, ProductCode the UUID v5 of that appId),
+	// puts ZCode.exe in %LOCALAPPDATA%\Programs\ZCode for the user, or a
+	// folder of theirs. Its Linux build is an AppImage, installed nowhere.
+	// Before it was Electron it was Tauri's Z Code.app (ai.z.zcode, 0.9.1),
+	// which keeps ~/.zcode too.
+	"zcode": {id: "dev.zcode.app", names: []string{"ZCode.app"}, win: filepath.Join("ZCode", "ZCode.exe"), guid: "268ce9e6-a30b-5890-ad18-d4b3ebba5377",
+		more: []desktopApp{{id: "ai.z.zcode", names: []string{"Z Code.app"}}}},
 }
 
 // removedOS is the system macAppRemoved judges for; a var so a test on
@@ -529,9 +550,10 @@ const spotlightFresh = 5 * time.Minute
 // developer's own apps (#1823) from every package that asks for one.
 const spotlightSandbox = "MAGPIE_TEST_SANDBOX"
 
-// spotlightIDs are the bundle ids of every desktop app magpie knows.
+// spotlightIDs are the bundle ids of every desktop app magpie knows,
+// Claude Desktop's among them (desktopMacApp).
 func spotlightIDs() []string {
-	var ids []string
+	ids := []string{claudeDesktopApp.id}
 	for _, app := range desktopApps {
 		for _, b := range app.builds() {
 			if b.id != "" && !slices.Contains(ids, b.id) {
@@ -776,6 +798,16 @@ func storeAppPackage(packages []string, name, publisher string) (matched, found 
 		}
 	}
 	return matched, found
+}
+
+// toldOnWindows reports whether Windows can tell app isn't installed:
+// each of its builds is registered wherever the user installed it, under
+// its guid (registered) or as a Store package. A build known only by its
+// folder under %LOCALAPPDATA%\Programs may be anywhere else (cliHeld).
+func (app desktopApp) toldOnWindows() bool {
+	return !slices.ContainsFunc(app.builds(), func(b desktopApp) bool {
+		return b.store == "" && (b.guid == "" || b.win == "")
+	})
 }
 
 // HasApp reports whether the agent's desktop app is installed here: its

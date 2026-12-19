@@ -283,10 +283,11 @@ func orNone(xs []string) []string {
 	return xs
 }
 
-// readSkills is each skill folder's files, without installed dependencies,
-// bytecode, links, .git or non-plain files
-// Lock files stay so another computer can rebuild the dependencies
-// What goes is chosen smallest first across every skill
+// readSkills is each skill folder's files, without what isn't part of the
+// skill (SkipInSkill) or what installing its dependencies wrote
+// (fromInstall); lock files stay so another computer can rebuild them.
+// What goes is chosen smallest first across every skill, so the text of
+// them all comes before any big file.
 func readSkills(dirs []string) []*CarriedSkill { return readSkillsMax(dirs, maxCarried, maxCarriedAll) }
 
 // readSkillsMax is readSkills with a file's and the whole's budget given.
@@ -305,6 +306,12 @@ func readSkillsMax(dirs []string, perFile, all int64) []*CarriedSkill {
 			if err != nil {
 				return nil
 			}
+			if p != dir && SkipInSkill(d.Name()) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			if p != dir && fromInstall(d.Name(), d.IsDir(), false) {
 				if d.IsDir() {
 					return filepath.SkipDir
@@ -312,9 +319,6 @@ func readSkillsMax(dirs []string, perFile, all int64) []*CarriedSkill {
 				return nil
 			}
 			if d.IsDir() {
-				if p != dir && (d.Name() == ".git" || d.Name() == marker) {
-					return filepath.SkipDir
-				}
 				return nil
 			}
 			if !d.Type().IsRegular() || d.Name() == marker {
@@ -1057,7 +1061,10 @@ func isDir(p string) bool {
 
 // Changed is when the library was last changed: library.json, or a file
 // of its own (links not followed), or billion-context.json or Claude
-// Code's plugin records, which a sync carries with it.
+// Code's plugin records, which a sync carries with it. A download being
+// probed and an install being put together (.downloads, .installing) are
+// magpie's work, not a change: a probe's download stays a quarter of an
+// hour, and would be walked and taken for one at every check.
 func Changed() time.Time {
 	var t time.Time
 	if fi, err := os.Stat(path()); err == nil {
@@ -1072,6 +1079,9 @@ func Changed() time.Time {
 	filepath.WalkDir(Dir(), func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
+		}
+		if d.IsDir() && (p == downloadsDir() || p == staging()) {
+			return filepath.SkipDir
 		}
 		if fi, err := d.Info(); err == nil && fi.ModTime().After(t) {
 			t = fi.ModTime()

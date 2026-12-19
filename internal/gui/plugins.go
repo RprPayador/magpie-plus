@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -21,6 +22,8 @@ import (
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/skillscan"
+	"github.com/yetone/magpie/internal/usage"
 )
 
 // OpenCode's provider plugins (internal/plugin): the providers they sign
@@ -37,8 +40,11 @@ type pluginSubJSON struct {
 	Methods  []plugin.Method `json:"methods"`
 	SignedIn bool            `json:"signedIn"`
 	Single   bool            `json:"single,omitempty"`
-	// Keys says every saved account is an API key (#7819), so the editor
-	// names them Keys; OAuth, mixed and no accounts keep Accounts.
+	// Keys says the plugin takes API keys and every saved account is an
+	// API key (#7819), so the editor names them Keys; OAuth-only and
+	// keyless-only plugins (whose callbacks may still save an OpenCode
+	// "api" record holding a handle), OAuth, mixed and empty lists keep
+	// Accounts.
 	Keys   bool `json:"keys,omitempty"`
 	Models int  `json:"models"`
 	// Importable says its accounts can be brought in from a file
@@ -49,6 +55,13 @@ type pluginSubJSON struct {
 	// Options are the switches the plugin declares (auth.options, #2038),
 	// each with where it stands now
 	Options []pluginOptionJSON `json:"options,omitempty"`
+	// Risk is its package.json declaring that its vendor may ban an
+	// account used through magpie (magpie.providers.<id>.risk, #9171),
+	// and RiskNote the plugin's own words on it, plain text ("" for
+	// magpie's): the Ban risk mark and the first sign-in's warning
+	// (riskmark.js), beside those magpie gives its own subscriptions
+	Risk     bool   `json:"risk,omitempty"`
+	RiskNote string `json:"riskNote,omitempty"`
 }
 
 // pluginOptionJSON is a plugin's option with the user's value, else its
@@ -59,7 +72,7 @@ type pluginOptionJSON struct {
 }
 
 // pluginOptionKey is the key an option may have, as the host checks it.
-var pluginOptionKey = lazyre.New(`^[a-z0-9_-]{1,40}$`)
+var pluginOptionKey = lazyre.New(`^[A-Za-z0-9_-]{1,40}$`)
 
 // pluginIcon is the vendor's icon: the one the plugin gives its provider,
 // else the one the plugin market gives the plugin or its provider, else
@@ -93,10 +106,12 @@ func pluginSubs() []pluginSubJSON {
 		for _, o := range pp.Options {
 			opts = append(opts, pluginOptionJSON{o, plugin.OptionOn(chosen, pp.ID, o)})
 		}
+		risk, note := plugin.ProviderRisk(pp.Spec, pp.ID)
 		out = append(out, pluginSubJSON{
 			ID: provider.PluginID(pp.ID), PID: pp.ID, Name: pp.Name, Icon: pluginIcon(pp), Spec: pp.Spec,
-			Methods: pp.Methods, SignedIn: pp.SignedIn, Single: pp.Single, Keys: len(pp.Accounts) > 0 && !slices.ContainsFunc(pp.Accounts, func(a plugin.Account) bool { return a.Type != "api" }), Models: len(pp.Models), Options: opts,
+			Methods: pp.Methods, SignedIn: pp.SignedIn, Single: pp.Single, Keys: pp.TakesAPIKey() && len(pp.Accounts) > 0 && !slices.ContainsFunc(pp.Accounts, func(a plugin.Account) bool { return a.Type != "api" }), Models: len(pp.Models), Options: opts,
 			Importable: pp.Importable, ImportFrom: pp.ImportFrom, ImportFroms: pp.ImportFroms,
+			Risk: risk, RiskNote: note,
 		})
 	}
 	return out
@@ -122,9 +137,12 @@ type pluginEntryJSON struct {
 	// Commit is the commit of its repository a git one was installed at,
 	// and Head the commit the repository was at when last asked (asking
 	// it again is /api/plugins/git's): an update is out only when they
-	// differ, whatever the version in its package.json says
+	// differ, whatever the version in its package.json says. Pin is the
+	// commit its spec fixes; Head is empty for one, as a pin is not the
+	// repository's newest commit.
 	Commit string `json:"commit,omitempty"`
 	Head   string `json:"head,omitempty"`
+	Pin    string `json:"pin,omitempty"`
 	// Moved are the built-in subscriptions moved onto it, which stop
 	// with it when it is removed or turned off (no built-in to go back to)
 	Moved []string `json:"moved"`
@@ -169,6 +187,13 @@ type pluginEntryJSON struct {
 	Agent        *pluginAgentJSON `json:"agent,omitempty"`
 	IsAgent      bool             `json:"isAgent,omitempty"`
 	InMagpieOnly bool             `json:"inMagpieOnly,omitempty"`
+	// IsPage is whether it is a page plugin as Discover reads one
+	// (plugin.SaysPage): a page whose module of its own, if any, is its
+	// page's service, so its row is a page's and not a provider's
+	IsPage bool `json:"isPage,omitempty"`
+	// IsPrivacy is whether its package declares a local masking model
+	// launcher (magpie.privacyModels), said of one switched off too (#10170)
+	IsPrivacy bool `json:"isPrivacy,omitempty"`
 	// Page is the page it adds to the window (magpie.page), said of one
 	// switched off too: what the row shows before it is turned on, with
 	// what the page may read of magpie's
@@ -193,6 +218,17 @@ type pluginEntryJSON struct {
 	// ToolsServer is the Library's server of those tools, whose agents
 	// the row turns them off and on for (chengming0v0 on Discord)
 	ToolsServer *library.PluginServer `json:"toolsServer,omitempty"`
+	// Idle is set on a provider-only plugin that has neither been signed in
+	// nor received gateway calls for at least 30 days (gandli on X).
+	Idle *pluginIdleJSON `json:"idle,omitempty"`
+}
+
+// pluginIdleJSON marks a provider-only plugin eligible for bulk disable/remove
+// on the Plugins › Installed tab (30+ days unsigned or unused).
+type pluginIdleJSON struct {
+	Reason   string    `json:"reason"` // "unsigned" | "unused"
+	Days     int       `json:"days"`
+	LastUsed time.Time `json:"lastUsed,omitzero"`
 }
 
 // pluginToolJSON is one tool a plugin gives, as its row lists it.
@@ -328,6 +364,15 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 	// whether that is the plugins' own answer or what was kept from before
 	// they were last asked: an empty list means "none" only in the first case
 	answered := plugin.Answered()
+	// providers of all installed plugins (including disabled ones) and last
+	// gateway call times, for 30-day idle detection (gandli on X)
+	allProvs := plugin.CachedBySpec()
+	var lastUsed map[string]time.Time
+	logOK := false
+	if len(l.Plugins) > 0 && len(allProvs) > 0 {
+		lastUsed, logOK = usage.ProviderLastUsed()
+	}
+	now := pluginsNow()
 	// npm's newest, as it said last: asking it again is /api/plugins/npm's
 	known := plugin.InfoCached(npmNames(l.Plugins))
 	mws := middleware.States()
@@ -339,7 +384,14 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 			break
 		}
 	}
-	looks := plugin.PendingUpdates().Looked
+	pu := plugin.PendingUpdates()
+	looks := pu.Looked
+	// the last look reaches the Installed list too, so its update controls do
+	// not wait for the slower /api/plugins/git ask or disappear after a restart
+	pending := map[string]plugin.Waiting{}
+	for _, wt := range pu.Waiting {
+		pending[wt.Spec] = wt
+	}
 	for _, e := range l.Plugins {
 		j := pluginEntryJSON{Entry: e, Error: errs[e.Spec], Providers: names[e.Spec], Version: plugin.Installed(e.Spec), Named: answered, OwnName: plugin.InstalledName(e.Spec), Auto: plugin.AutoUpdates(e), Pinned: plugin.Pinned(e.Spec)}
 		if plugin.Gateway(plugin.Target(e.Spec)) != "" {
@@ -361,7 +413,14 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 		}
 		if plugin.IsGit(e.Spec) {
 			j.Package = plugin.Name(e.Spec)
-			j.Commit, j.Head = plugin.ShortCommit(plugin.GitCommit(e.Spec)), plugin.ShortCommit(plugin.GitHeadCached(e.Spec))
+			j.Commit = plugin.ShortCommit(plugin.GitCommit(e.Spec))
+			if j.Pin = plugin.GitPin(e.Spec); j.Pin == "" {
+				head := plugin.GitHeadCached(e.Spec)
+				if wt, ok := pending[e.Spec]; head == "" && ok && wt.Git {
+					head = wt.Latest
+				}
+				j.Head = plugin.ShortCommit(head)
+			}
 		}
 		if u, ok := plugin.LastUpdated(plugin.Name(e.Spec), time.Now().Add(-autoUpdatedFor)); ok && !plugin.IsPath(e.Spec) {
 			j.AutoUpdated = &u
@@ -381,6 +440,7 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 		// background and the button would come and go with them
 		j.OptionsExample = plugin.OptionsExample(plugin.Target(e.Spec))
 		if p, _ := plugin.PrivacyModels(plugin.Target(e.Spec)); p != nil {
+			j.IsPrivacy = true
 			j.InMagpieOnly = plugin.InMagpieOnly(plugin.Target(e.Spec))
 			if j.InMagpieOnly {
 				j.Named = false
@@ -414,6 +474,7 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 				j.Actions = append(j.Actions, pluginActionInfoJSON{Menu: a.Menu, Title: a.Title})
 			}
 			j.InMagpieOnly = plugin.InMagpieOnly(plugin.Target(e.Spec))
+			j.IsPage = w.Page != nil && plugin.SaysPage(plugin.Target(e.Spec))
 		}
 		for _, c := range clashes[e.Spec] {
 			n := idName[c.ID]
@@ -438,6 +499,13 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 			j.Moved = []string{}
 		}
 		j.Serves = servesBeside(j.Moved, provs[e.Spec])
+		// a plugin of the user's own whose files can't be read now (macOS
+		// holding a folder it hasn't let magpie into): its row says why
+		// and what to do, whichever part of magpie would run it
+		if why := plugin.Held(plugin.Target(e.Spec)); why != "" && !e.Off && j.Error == "" {
+			j.Error = why
+		}
+		j.Idle = pluginIdleOf(j, allProvs[e.Spec], lastUsed, logOK, now)
 		s.Plugins = append(s.Plugins, j)
 	}
 	// each plugin's own picture, kept and checked as a listed one's; at
@@ -494,8 +562,14 @@ func npmNames(es []plugin.Entry) []string {
 // pluginListings are the plugins magpie suggests, each with what npm said
 // of it last (asking npm again is /api/plugins/npm's), so Discover is drawn
 // without waiting on npm.
-func pluginListings(ctx context.Context) []pluginListingJSON {
+func pluginListings(ctx context.Context, wait bool) []pluginListingJSON {
 	ls := plugin.Market(ctx)
+	if wait {
+		ls = plugin.MarketWait(ctx)
+	}
+	// a package magpie offers nobody new (agy-cli, not on npm) is left
+	// out unless it is installed here (iGuangAI on X)
+	ls = plugin.Offered(ls)
 	names := make([]string, 0, len(ls))
 	for _, l := range ls {
 		names = append(names, l.Package)
@@ -594,7 +668,7 @@ func pluginMarketState(ctx context.Context, w Windows) pluginMarketJSON {
 	var st pluginsJSON
 	done := make(chan struct{})
 	go func() { st = pluginsState(ctx, w); close(done) }()
-	ls = plugin.Market(ctx)
+	ls = plugin.Offered(plugin.Market(ctx))
 	names := []string{}
 	for _, l := range ls {
 		names = append(names, l.Package)
@@ -625,15 +699,104 @@ func pluginMarketState(ctx context.Context, w Windows) pluginMarketJSON {
 	return m
 }
 
-// addPlugin, removePlugin, updatePlugins and upgradePlugin are what
-// /api/plugins/{op} runs, for tests to stand in for.
+const pluginIdleAfter = 30 * 24 * time.Hour
+
+// addPlugin, removePlugin, setPluginOff, updatePlugins and upgradePlugin are
+// what /api/plugins/{op} and pluginsState run, for tests to stand in for.
 var (
 	addPlugin     = provider.AddPlugin
 	removePlugin  = provider.RemovePlugin
+	setPluginOff  = provider.SetPluginOff
 	updatePlugins = plugin.Update
 	upgradePlugin = plugin.Upgrade
 	dropLeftover  = plugin.RemoveLeftover
+	// how far Update all has gone, which GET /api/plugins/progress gives
+	updateProgress = plugin.UpdateProgress
+	pluginsNow     = time.Now
 )
+
+// pluginIdleOf reports whether a provider-only plugin has gone at least 30 days
+// without sign-in or gateway calls. Non-provider plugins (middleware, gateway,
+// agent, page, panel, action, privacy, MCP tools) and freshly installed or
+// errored plugins are never flagged, and neither is any when the usage log
+// couldn't be read (logOK false): an unread log is unknown, not unused.
+func pluginIdleOf(j pluginEntryJSON, ps []plugin.Provider, lastUsed map[string]time.Time, logOK bool, now time.Time) *pluginIdleJSON {
+	if !logOK || j.Error != "" || len(ps) == 0 {
+		return nil
+	}
+	if j.IsMiddleware || j.IsGateway || j.IsAgent || j.IsPage || j.IsPrivacy || j.InMagpieOnly ||
+		j.Middleware != nil || j.Gateway != nil || j.Agent != nil || j.Page != nil ||
+		len(j.Panels) > 0 || len(j.Actions) > 0 || len(j.Tools) > 0 {
+		return nil
+	}
+	signedIn := false
+	var last time.Time
+	check := func(id string) {
+		if id == "" {
+			return
+		}
+		if t := lastUsed[id]; t.After(last) {
+			last = t
+		}
+	}
+	for _, pp := range ps {
+		if pp.SignedIn {
+			signedIn = true
+		}
+		check(pp.ID)
+		check(provider.PluginID(pp.ID))
+		if !strings.HasSuffix(pp.ID, "-plugin") {
+			check(pp.ID + "-plugin")
+		}
+	}
+	for _, id := range j.Moved {
+		check(id)
+	}
+	if !last.IsZero() {
+		age := now.Sub(last)
+		if age < pluginIdleAfter {
+			return nil
+		}
+		return &pluginIdleJSON{Reason: "unused", Days: int(age / (24 * time.Hour)), LastUsed: last}
+	}
+	since := j.AddedAt
+	if since.IsZero() {
+		since = plugin.InstalledAt(j.Spec)
+	}
+	if since.IsZero() {
+		return nil
+	}
+	age := now.Sub(since)
+	if age < pluginIdleAfter {
+		return nil
+	}
+	reason := "unused"
+	if !signedIn {
+		reason = "unsigned"
+	}
+	return &pluginIdleJSON{Reason: reason, Days: int(age / (24 * time.Hour))}
+}
+
+func batchPluginOp(specs []string, fn func(string) error) error {
+	seen := map[string]bool{}
+	var errs []error
+	n := 0
+	for _, s := range specs {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		n++
+		if err := fn(s); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if n == 0 {
+		return errors.New("no plugins selected")
+	}
+	return errors.Join(errs...)
+}
 
 func pluginRoutes(mux *http.ServeMux, w Windows) {
 	pluginCountRoutes(mux)
@@ -641,10 +804,27 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 	mux.HandleFunc("GET /api/plugins/updates", func(rw http.ResponseWriter, r *http.Request) {
 		writeJSON(rw, plugin.PendingUpdates())
 	})
+	// how far Update all has gone, in plugins: the page asks while its
+	// POST /api/plugins/update runs and fills the banner's bottom edge
+	// with done of total (0 of 0 when none runs)
+	mux.HandleFunc("GET /api/plugins/progress", func(rw http.ResponseWriter, r *http.Request) {
+		done, total := updateProgress()
+		writeJSON(rw, map[string]int{"done": done, "total": total})
+	})
 	// the market in parts, as the page draws it (#488): the plugins
 	// suggested, at once, then what npm says of the packages named
+	// A list older than its ten minutes is given at once while a newer one
+	// is read: stale says so, and the page asks again with wait, and
+	// redraws with what the read brought (a plugin just added to the
+	// community's registry.json)
 	mux.HandleFunc("GET /api/plugins/listings", func(rw http.ResponseWriter, r *http.Request) {
-		writeJSON(rw, map[string]any{"listings": pluginListings(r.Context())})
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		out := map[string]any{"listings": pluginListings(ctx, r.URL.Query().Get("wait") != "")}
+		if plugin.MarketReading() {
+			out["stale"] = true
+		}
+		writeJSON(rw, out)
 	})
 	// the agents a suggested plugin adds that aren't installed here: the
 	// Agents page's Install another agent says Plugins has them
@@ -725,7 +905,10 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 				names = append(names, n)
 			}
 		}
-		info := plugin.Info(r.Context(), names)
+		// what npm said last of a package asked again now is given at
+		// once, marked stale: the page asks again with wait for npm's
+		// newer answer (a version published since)
+		info, asking := plugin.InfoPage(r.Context(), names, r.URL.Query().Get("wait") != "")
 		keys := make([]string, 0, len(info))
 		ns := make([]*plugin.NPM, 0, len(info))
 		for k, n := range info {
@@ -735,7 +918,11 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 		for i, k := range keys {
 			info[k] = *ns[i]
 		}
-		writeJSON(rw, map[string]any{"npm": info})
+		out := map[string]any{"npm": info}
+		if asking {
+			out["stale"] = true
+		}
+		writeJSON(rw, out)
 	})
 	// what each version of the named packages changed, from the plugins
 	// repo's changes.json (plugins#1736); one it doesn't name, or every
@@ -838,19 +1025,51 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 		}
 		writeJSON(rw, map[string]any{"registry": registryJSON()})
 	})
+	// the plugin check (library.ScanPackage, gandli on X): each installed
+	// plugin's summary by its spec, the ones with nothing found left out,
+	// or one's findings. Its package as installed on this computer, not
+	// what it fetched into node_modules; nothing is fetched or sent.
+	mux.HandleFunc("GET /api/plugins/scan", func(rw http.ResponseWriter, r *http.Request) {
+		if spec := r.URL.Query().Get("spec"); spec != "" {
+			rep, err := library.ScanPackage(plugin.Target(spec))
+			if err != nil {
+				fail(rw, err)
+				return
+			}
+			writeJSON(rw, rep)
+			return
+		}
+		out := map[string]library.ScanSummary{}
+		for _, e := range plugin.Load().Plugins {
+			if rep, err := library.ScanPackage(plugin.Target(e.Spec)); err == nil && len(rep.Findings) > 0 {
+				out[e.Spec] = library.SummaryOf(rep)
+			}
+		}
+		writeJSON(rw, out)
+	})
 	// add, remove, update, turn on or off, update by itself or not: each
-	// answers with the list
+	// answers with the list; an add the plugin check held answers
+	// {held: {spec, report}} instead
 	mux.HandleFunc("POST /api/plugins/{op}", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Spec    string
+			Specs   []string
 			Off     bool
 			Options map[string]any
 			// prefer's: the provider id the plugin is to serve
 			Provider string
 			// autoupdate's: "on", "off", or "" for magpie's default
 			Value string
+			// add's: the warnings of the plugin check the user saw and
+			// installed past (pluginHold)
+			Seen int
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&in); err != nil && err != io.EOF {
+		// options' Options weigh up to plugin.MaxOptions, as a page's do
+		// (#5688): a 64 KiB cut gave the editor "unexpected EOF"
+		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, optionsBody)).Decode(&in); err != nil && err != io.EOF {
+			if r.PathValue("op") == "options" {
+				err = optionsRead(err)
+			}
 			fail(rw, err)
 			return
 		}
@@ -863,7 +1082,12 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 		var err error
 		switch r.PathValue("op") {
 		case "add":
-			_, err = addPlugin(ctx, in.Spec)
+			var held *skillscan.Report
+			_, err = addPlugin(pluginHold(ctx, in.Seen, &held), in.Spec)
+			if h := (*plugin.CheckHeld)(nil); errors.As(err, &h) && held != nil {
+				writeJSON(rw, map[string]any{"held": map[string]any{"spec": in.Spec, "report": held}})
+				return
+			}
 		case "remove":
 			err = removePlugin(ctx, in.Spec)
 		case "update":
@@ -871,7 +1095,11 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 		case "upgrade":
 			err = upgradePlugin(ctx, plugin.Name(in.Spec))
 		case "off":
-			err = provider.SetPluginOff(ctx, in.Spec, in.Off)
+			err = setPluginOff(ctx, in.Spec, in.Off)
+		case "batch-off":
+			err = batchPluginOp(in.Specs, func(spec string) error { return setPluginOff(ctx, spec, true) })
+		case "batch-remove":
+			err = batchPluginOp(in.Specs, func(spec string) error { return removePlugin(ctx, spec) })
 		case "options":
 			err = plugin.SetOptions(in.Spec, in.Options)
 		case "prefer":
@@ -1058,4 +1286,22 @@ func taggedWhyKind(err error) string {
 		return "slow"
 	}
 	return ""
+}
+
+// pluginHold has a new plugin's add read the plugin check over the
+// package bun just fetched, with its install scripts off and before
+// anything loads it, and hold it back (taken out again) when the check
+// warns of more than the seen the user installed past: the page shows
+// the findings, and Install again sends their count. Its report goes in
+// *held.
+func pluginHold(ctx context.Context, seen int, held **skillscan.Report) context.Context {
+	return plugin.WithHold(ctx, func(target string) error {
+		rep, err := library.ScanPackage(target)
+		if err != nil || rep.Warns() <= seen {
+			// a package that can't be read is the add's to refuse
+			return nil
+		}
+		*held = rep
+		return fmt.Errorf("the plugin check found %d warnings", rep.Warns())
+	})
 }

@@ -169,6 +169,35 @@ func (r Record) usageComputer() string {
 	return r.deviceComputer
 }
 
+func (r *Record) clientComputer(self string) string {
+	if r.deviceComputer != "" {
+		return r.deviceComputer
+	}
+	owner := self
+	if r.Via != "" {
+		if !ValidComputer(r.ViaComputer) {
+			return ""
+		}
+		owner = r.ViaComputer
+	}
+	if label := DeviceLabel(r.Device); label != "" {
+		return deviceComputerID(owner, label)
+	}
+	if owner != self {
+		return owner
+	}
+	return ""
+}
+
+func (r *Row) OriginComputer() string {
+	if r.forwarded != nil {
+		if id := r.forwarded.usageComputer(); id != "" {
+			return id
+		}
+	}
+	return r.usageComputer()
+}
+
 // DeviceShared is one client device's calls, partitioned by local day.
 type DeviceShared struct {
 	Computer string
@@ -184,10 +213,25 @@ func OwnDevices() map[string]string {
 	}
 	owner, _ := Computer()
 	out := map[string]string{}
-	for _, label := range snapshot.devices {
+	for key, label := range snapshot.devices {
+		if strings.HasPrefix(key, viaDevicePrefix) {
+			continue
+		}
 		out[deviceComputerID(owner, label)] = label
 	}
 	return out
+}
+
+const viaDevicePrefix = "\x00via:"
+
+func computerNames() map[string]string {
+	names := sharedNames()
+	for key, label := range readLogSnapshot().devices {
+		if id, ok := strings.CutPrefix(key, viaDevicePrefix); ok && names[id] == "" {
+			names[id] = label
+		}
+	}
+	return names
 }
 
 // OwnDeviceDays returns the direct calls attributed to client devices.

@@ -27,7 +27,6 @@ import (
 	"strconv"
 	"strings"
 
-	toml "github.com/pelletier/go-toml/v2"
 	"github.com/tidwall/gjson"
 
 	"github.com/yetone/magpie/internal/catalog"
@@ -44,12 +43,19 @@ var grokEfforts = []string{"none", "minimal", "low", "medium", "high", "xhigh", 
 var grokModelTable = `model."` + magpieID + "/"
 
 // grokModelTables are magpie's model tables for agent (Grok Build, or Kigi,
-// which reads the same tables), for one that reaches the
-// gateway's /v1 at v1, with the context_window and the
-// auto_compact_threshold_percent magpie gives each model (by its catalog
-// id), which the caller stashes. A value the user set in a table themselves
-// (grokOwnWindow, grokOwnPercent: had is what the tables hold now, wrote and
-// wrotePct what magpie last gave them) stays as they set it.
+// which reads the same tables), for one that reaches the gateway's /v1 at
+// v1, with the context_window and the auto_compact_threshold_percent magpie
+// gives each model (by its catalog id), which the caller stashes. A value
+// the user set in a table themselves (grokOwnWindow, grokOwnPercent: had is
+// what the tables hold now, wrote and wrotePct what magpie last gave them)
+// stays as they set it.
+//
+// Each table's key names agent (agentKeyAt). Grok Build 2.0's unified
+// channel runs its turns in an agent host of Cursor's local loop
+// (xai-grok-agent-host.cjs --local-loop), which reaches the gateway with a
+// User-Agent beginning "Cursor" and Cursor's tool names; on magpie's plain
+// key the gateway took those turns for Cursor Private Inference's (#8838,
+// xxm459259 on X). The key is read before the User-Agent (agentOf).
 func grokModelTables(agent, v1, prefix string, had grokHad, wrote, wrotePct map[string]int) ([]edit.Table, map[string]int, map[string]int) {
 	var out []edit.Table
 	st, gave, gavePct := settings.Load().ForAgent(agent), map[string]int{}, map[string]int{}
@@ -58,7 +64,7 @@ func grokModelTables(agent, v1, prefix string, had grokHad, wrote, wrotePct map[
 			{Path: "model", Value: m.ID},
 			{Path: "name", Value: m.Name},
 			{Path: "base_url", Value: prefix + v1},
-			{Path: "api_key", Value: keyAt(v1)},
+			{Path: "api_key", Value: agentKeyAt(agent, v1)},
 			{Path: "api_backend", Value: grokBackend(m)},
 		}
 		window := 0
@@ -192,11 +198,17 @@ func grokHadIn(path string) (grokHad, error) {
 	if err != nil {
 		return had, err
 	}
+	return grokHadOf(b)
+}
+
+// grokHadOf is grokHad of a config's bytes.
+func grokHadOf(b []byte) (grokHad, error) {
+	var had grokHad
 	var doc struct {
 		Model   map[string]map[string]any `toml:"model"`
 		Session map[string]any            `toml:"session"`
 	}
-	if err := toml.Unmarshal(b, &doc); err != nil {
+	if err := edit.UnmarshalTOML(b, &doc); err != nil {
 		return had, err
 	}
 	_, had.sessionPercent = doc.Session["auto_compact_threshold_percent"]
@@ -262,7 +274,9 @@ type grokKind struct {
 }
 
 var grokBuild = grokKind{
-	id: "grok", name: "Grok Build", icon: "xai",
+	// Grok Build CLI, not Grok Build: the row configures ~/.grok/config.toml
+	// for xAI's grok CLI, not the official Grok Build desktop app (#10255)
+	id: "grok", name: "Grok Build CLI", icon: "xai",
 	aliases: []string{"grok-build", "grok-cli"},
 	ua:      []string{"grok-shell", "grok-pager", "xai-grok-build"}, // grok-pager: its terminal front end
 	env:     "GROK_HOME", dir: ".grok",
@@ -341,6 +355,58 @@ func grokLikeIn(k grokKind, at place) *Agent {
 		forget(keyWindows, keyPercents)
 		return nil
 	}
+	// keyTitles is the [models] session_summary magpie last wrote, so one
+	// the user set themselves is told from it and kept
+	keyTitles := k.id + ":" + path + ":titles"
+	// titlesFollow has Grok title its sessions with model, the default the
+	// user picked, while that is one of magpie's. Grok asks its
+	// session_summary model, grok-4.6 unless set, for every session's title
+	// at the endpoint of the model it runs, so on magpie's gateway, with
+	// magpie's key: a pick of one model showed grok-4.6's provider on the
+	// Routing page beside it (ShuShu on Discord). Any other default takes
+	// back the line magpie wrote, and a session_summary of the user's own
+	// is never written over.
+	titlesFollow := func(model string) error {
+		cur, err := get("session_summary")
+		if err != nil {
+			return err
+		}
+		wrote := stashShared()[keyTitles]
+		if cur != "" && cur != wrote {
+			if wrote != "" {
+				forget(keyTitles)
+			}
+			return nil
+		}
+		// one of magpie's that has its table: Grok asks no model it has no
+		// table for at magpie's gateway
+		var table map[string]string
+		if strings.HasPrefix(model, magpieID+"/") {
+			if table, err = edit.GetTOMLTable(path, "model."+strconv.Quote(model)); err != nil {
+				return err
+			}
+		}
+		if table == nil {
+			if cur != "" {
+				if err := edit.DelTOMLKey(path, "models", "session_summary"); err != nil {
+					return err
+				}
+			}
+			if wrote != "" {
+				forget(keyTitles)
+			}
+			return nil
+		}
+		if cur != model {
+			if err := edit.SetTOMLKey(path, "models", "session_summary", model); err != nil {
+				return err
+			}
+		}
+		if wrote != model {
+			stash(map[string]string{keyTitles: model})
+		}
+		return nil
+	}
 	// the default model is the user's, not a campaign's
 	ownDefault := func(features map[string]string) error {
 		if features["campaigns"] == "false" {
@@ -378,7 +444,10 @@ func grokLikeIn(k grokKind, at place) *Agent {
 					return err
 				}
 			}
-			return writeMagpie()
+			if err := writeMagpie(); err != nil {
+				return err
+			}
+			return titlesFollow(model)
 		},
 		Notice: func() string {
 			if Running(k.proc) {
@@ -401,8 +470,14 @@ func grokLikeIn(k grokKind, at place) *Agent {
 			if t == nil {
 				return k.name + "'s [model." + strconv.Quote(v) + "] (config.toml) is gone, so it no longer reaches magpie"
 			}
+			// the plain key an older magpie wrote still reaches it; the
+			// next sync (magpie's start) writes the one naming the agent
+			key := agentKeyAt(k.id, at.gw())
+			if t["api_key"] == at.gwKey() {
+				key = at.gwKey()
+			}
 			return wiringOff(k.name, path, func(k string) (string, bool) { v, ok := t[k]; return v, ok },
-				"base_url", at.v1(), "api_key", at.gwKey())
+				"base_url", at.v1(), "api_key", key)
 		},
 		Fields: []Field{
 			{
@@ -422,6 +497,9 @@ func grokLikeIn(k grokKind, at place) *Agent {
 							return err
 						}
 						if err := edit.DelTOMLKey(path, "features", "campaigns"); err != nil {
+							return err
+						}
+						if err := titlesFollow(""); err != nil {
 							return err
 						}
 						return dropMagpie()
@@ -451,7 +529,10 @@ func grokLikeIn(k grokKind, at place) *Agent {
 					if err := ownDefault(features); err != nil {
 						return err
 					}
-					return edit.SetTOMLKey(path, "models", "default", v)
+					if err := edit.SetTOMLKey(path, "models", "default", v); err != nil {
+						return err
+					}
+					return titlesFollow(v)
 				},
 				Options: func(cur map[string]string) []Option {
 					return k.options(dir, path, cur["model"])
@@ -521,14 +602,26 @@ func GrokURL(a *Agent) string {
 	if a == nil {
 		return ""
 	}
-	had, err := grokHadIn(a.Path)
+	// read again only when the config changes: billion-context's keeper
+	// asks every 30 s, and a parse of the whole config is ~0.8 MB
+	u, err := filememo.Read("grok url", a.Path, grokURLOf)
 	if err != nil {
 		return ""
 	}
-	for _, id := range slices.Sorted(maps.Keys(had.urls)) {
-		return had.urls[id]
+	return u
+}
+
+// grokURLOf is the base_url of magpie's first model table, by catalog id,
+// in a config's bytes.
+func grokURLOf(b []byte) (string, error) {
+	had, err := grokHadOf(b)
+	if err != nil {
+		return "", err
 	}
-	return ""
+	for _, id := range slices.Sorted(maps.Keys(had.urls)) {
+		return had.urls[id], nil
+	}
+	return "", nil
 }
 
 // grokPrefix keeps a loopback proxy prefix across model picks and syncs,
@@ -630,7 +723,7 @@ func grokOwnOptions(dir, path, cur string) []Option {
 	if cur != "" && !seen[cur] && !strings.HasPrefix(cur, magpieID+"/") {
 		out = append([]Option{{Value: cur, Icon: modelIcon("", cur), Direct: "xAI"}}, out...)
 	}
-	return group("Grok Build", out)
+	return group("Grok Build CLI", out)
 }
 
 // what grok says after a change (notice.go)

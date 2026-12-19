@@ -13,8 +13,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/pelletier/go-toml/v2"
+	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/skillscan"
 )
 
 // Slash commands the user already made in their agents, taken into the
@@ -75,6 +76,9 @@ type CommandCandidate struct {
 	State string `json:"state,omitempty"`
 	// Clash: another one found by this name says something else
 	Clash bool `json:"clash,omitempty"`
+	// Scan is the skill check of its prompt, when it found something
+	// (prompt_scan.go)
+	Scan  *skillscan.Report `json:"scan,omitempty"`
 	files map[string]*TakenFile
 }
 
@@ -197,7 +201,7 @@ func readCommandAt(id, f, ext string) (*Command, string, []byte) {
 			Description string `toml:"description"`
 			Prompt      string `toml:"prompt"`
 		}
-		if err := toml.Unmarshal(b, &t); err != nil {
+		if err := edit.UnmarshalTOML(b, &t); err != nil {
 			return nil, "it isn't TOML magpie can read", nil
 		}
 		desc, prompt = t.Description, t.Prompt
@@ -329,7 +333,9 @@ func ProbeCommands() (*CommandProbe, error) {
 	if err != nil {
 		return nil, err
 	}
-	return l.findCommands(Targets()), nil
+	p := l.findCommands(Targets())
+	scanCommandCandidates(p)
+	return p, nil
 }
 
 // ImportCommands takes the commands found at those paths (each one's

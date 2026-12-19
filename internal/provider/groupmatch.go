@@ -72,6 +72,74 @@ func (b backtracking) MatchString(s string) bool {
 	return err == nil && ok
 }
 
+// asciiStarMatcher matches an ASCII glob pattern ("*" only, never crossing
+// '\n') case-insensitively without compiling a regexp. Any non-ASCII target
+// falls back to RE2 so Unicode simple case folding (e.g. 'k' <-> U+212A,
+// 's' <-> U+017F) stays identical to regexp "(?i)^...$".
+type asciiStarMatcher string
+
+func (m asciiStarMatcher) MatchString(s string) bool {
+	if isASCIIString(s) {
+		return asciiStarMatchFold(string(m), s)
+	}
+	return compileGlobRegexp(string(m)).MatchString(s)
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiFoldEq(a, b byte) bool {
+	if a == b {
+		return true
+	}
+	if a >= 'A' && a <= 'Z' {
+		a += 'a' - 'A'
+	}
+	if b >= 'A' && b <= 'Z' {
+		b += 'a' - 'A'
+	}
+	return a == b
+}
+
+func asciiStarMatchFold(pat, s string) bool {
+	pi, si := 0, 0
+	star, match := -1, 0
+	for si < len(s) {
+		if pi < len(pat) && pat[pi] == '*' {
+			star = pi
+			match = si
+			pi++
+		} else if pi < len(pat) && asciiFoldEq(pat[pi], s[si]) {
+			pi++
+			si++
+		} else if star >= 0 && s[match] != '\n' {
+			match++
+			si = match
+			pi = star + 1
+		} else {
+			return false
+		}
+	}
+	for pi < len(pat) && pat[pi] == '*' {
+		pi++
+	}
+	return pi == len(pat)
+}
+
+func compileGlobRegexp(p string) *regexp.Regexp {
+	parts := strings.Split(p, "*")
+	for i, s := range parts {
+		parts[i] = regexp.QuoteMeta(s)
+	}
+	return regexp.MustCompile("(?i)^" + strings.Join(parts, ".*") + "$")
+}
+
 // compilePattern is a pattern as the regexp it means. A glob's "*" is any
 // run of characters, "/" too, and the rest is the id as spelt, in any case
 // ("openrouter/*:free", "*-free"); a regexp must match the whole id, in any
@@ -96,11 +164,10 @@ func compilePattern(p string) (matcher, error) {
 		y.MatchTimeout = patternTimeout
 		return backtracking{y}, nil
 	}
-	parts := strings.Split(p, "*")
-	for i, s := range parts {
-		parts[i] = regexp.QuoteMeta(s)
+	if isASCIIString(p) {
+		return asciiStarMatcher(p), nil
 	}
-	return regexp.MustCompile("(?i)^" + strings.Join(parts, ".*") + "$"), nil
+	return compileGlobRegexp(p), nil
 }
 
 // rule is a group's pattern compiled: the ids it matches, and with free
@@ -140,30 +207,153 @@ func compileRule(p string) (rule, error) {
 func CleanPatterns(in []string) ([]string, error) {
 	var out []string
 	for _, p := range in {
-		p = strings.TrimPrefix(strings.TrimSpace(p), "magpie/")
-		if scope, ok := strings.CutPrefix(p, FreePrefix); ok {
-			p = FreePrefix + strings.TrimPrefix(strings.TrimSpace(scope), "magpie/")
+		p, err := CleanPattern(p)
+		if err != nil {
+			return nil, err
 		}
 		if p == "" || slices.Contains(out, p) {
 			continue
-		}
-		if !IsPattern(p) {
-			return nil, fmt.Errorf("%q is a model's id, not a pattern: a pattern has a * in it, or starts with %s or %s", p, RegexpPrefix, FreePrefix)
-		}
-		if _, err := compileRule(p); err != nil {
-			return nil, err
 		}
 		out = append(out, p)
 	}
 	return out, nil
 }
 
+// NotPatternError is CleanPattern's error for a model's id typed where a
+// pattern goes.
+type NotPatternError struct{ ID string }
+
+func (e NotPatternError) Error() string {
+	return fmt.Sprintf("%q is a model's id, not a pattern: a pattern has a * in it, or starts with %s or %s", e.ID, RegexpPrefix, FreePrefix)
+}
+
+// CleanPattern is one pattern as a group keeps it: trimmed, a "magpie/"
+// before the id taken off, as an agent lists magpie's models; "" for
+// none. Its error is a NotPatternError for a model's id, else why
+// magpie can't read it. The group editor asks it of what is typed
+// (groups/patterns), so it reads a pattern as the gateway will.
+func CleanPattern(p string) (string, error) {
+	p = strings.TrimPrefix(strings.TrimSpace(p), "magpie/")
+	if scope, ok := strings.CutPrefix(p, FreePrefix); ok {
+		p = FreePrefix + strings.TrimPrefix(strings.TrimSpace(scope), "magpie/")
+	}
+	if p == "" {
+		return "", nil
+	}
+	if !IsPattern(p) {
+		return "", NotPatternError{p}
+	}
+	if _, err := compileRule(p); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+// PatternModels are the models served now one clean pattern matches, in
+// the catalog's order, as a group's patterns find them (matchesIn).
+func PatternModels(p string) []string {
+	return matchesIn(providerEntries(), Group{Match: []string{p}})
+}
+
+// PatternMeant is, for a clean pattern that matches no model served now,
+// the one its writer most likely meant, with the models that one
+// matches: a pattern matches the whole provider/model id, so one written
+// over a model's name ("glm*", "re:^glm"), a regular expression written
+// as grep reads one, anywhere in the id ("re:glm", "re:claude-.*"), or
+// one typed without its "re:" ("glm.*") matches nothing (justforlxz on
+// X). "" when p matches a model, or none of those does. It is offered
+// where a pattern is typed (groups/patterns, magpie group add) and
+// beside one that matches nothing; a group's saved pattern is never
+// read as it: what it matches stays what was written.
+func PatternMeant(p string) (string, []string) {
+	return patternMeantIn(providerEntries(), p)
+}
+
+func patternMeantIn(entries []Entry, p string) (string, []string) {
+	if len(matchesIn(entries, Group{Match: []string{p}})) > 0 {
+		return "", nil
+	}
+	free, scope := "", p
+	if s, ok := strings.CutPrefix(p, FreePrefix); ok {
+		free, scope = FreePrefix, strings.TrimSpace(s)
+	}
+	for _, alt := range meantForms(scope) {
+		alt = free + alt
+		if alt == p {
+			continue
+		}
+		if _, err := compileRule(alt); err != nil {
+			continue
+		}
+		if m := matchesIn(entries, Group{Match: []string{alt}}); len(m) > 0 {
+			return alt, m
+		}
+	}
+	return "", nil
+}
+
+// meantForms are the readings PatternMeant tries of a pattern's scope,
+// the nearest first: a glob over a model's name, then a regular
+// expression matched anywhere in the id but where it says ^ or $ (a ^
+// before a name with no "/" in it is its start).
+func meantForms(scope string) []string {
+	var out []string
+	re, isRe := strings.CutPrefix(scope, RegexpPrefix)
+	if !isRe {
+		if !strings.Contains(scope, "/") {
+			out = append(out, "*/"+scope)
+		}
+		if !strings.ContainsAny(scope, `.^$\()[]|+?{}`) {
+			return out
+		}
+		re = scope // a regular expression typed without its re:
+	}
+	re = strings.TrimSpace(re)
+	start := strings.HasPrefix(re, "^")
+	re = strings.TrimPrefix(re, "^")
+	end := strings.HasSuffix(re, "$") && !strings.HasSuffix(re, `\$`)
+	if end {
+		re = strings.TrimSuffix(re, "$")
+	}
+	if re == "" {
+		return out
+	}
+	if strings.Contains(re, "|") {
+		re = "(?:" + re + ")"
+	}
+	tail := ".*"
+	if end || strings.HasSuffix(re, ".*") {
+		tail = ""
+	}
+	if start && !strings.Contains(re, "/") {
+		out = append(out, RegexpPrefix+".*/"+re+tail)
+	}
+	lead := ".*"
+	if start || strings.HasPrefix(re, ".*") {
+		lead = ""
+	}
+	if !isRe || lead+tail != "" {
+		out = append(out, RegexpPrefix+lead+re+tail)
+	}
+	return out
+}
+
 // PatternMatches reports whether a pattern matches a "provider/model" id.
 // A free rule's scope is matched (FreePrefix): the flag is the model's,
 // not its id's, and a caller asks this of a model the rule took.
 func PatternMatches(pattern, id string) bool {
-	r, err := compileRule(pattern)
-	return err == nil && r.ids.MatchString(id)
+	if scope, free := strings.CutPrefix(pattern, FreePrefix); free {
+		scope = strings.TrimSpace(scope)
+		if scope == "" || strings.HasPrefix(scope, FreePrefix) {
+			return false
+		}
+		pattern = scope
+	}
+	if !strings.HasPrefix(pattern, RegexpPrefix) && isASCIIString(pattern) && isASCIIString(id) {
+		return asciiStarMatchFold(pattern, id)
+	}
+	r, err := compilePattern(pattern)
+	return err == nil && r.MatchString(id)
 }
 
 // matchesIn are the models g's patterns match among entries — the models
@@ -207,6 +397,16 @@ func withMatches(entries []Entry, g Group) Group {
 	g.Matched = matchesIn(entries, g)
 	g.Members = placedIn(append(slices.Clone(g.Members), g.Matched...), g.Placed)
 	return g
+}
+
+// AsRead is g as CheckGroup keeps it, read as the gateway reads its
+// groups (groupsIn): the models its patterns match now among its
+// members, after those it names or where the user placed them. A preview
+// of where a draft's requests would go (groups/plan, groups/replay) is
+// of this, or a pattern's models are left out of it while the gateway
+// routes to them (Jiabubu on Discord).
+func AsRead(g Group) Group {
+	return withMatches(providerEntries(), g.own())
 }
 
 // placedIn are members in the order placed has them: those it names
@@ -318,6 +518,9 @@ func (g Group) stored() Group {
 type PatternHit struct {
 	Pattern string `json:"pattern"`
 	Models  int    `json:"models"`
+	// Meant is, for one that matches nothing, the pattern its writer most
+	// likely meant (PatternMeant), when that one matches a model
+	Meant string `json:"meant,omitempty"`
 }
 
 // PatternHits are the group's patterns, each with the number of models it
@@ -336,6 +539,9 @@ func PatternHits(g Group) []PatternHit {
 				if r.takes(e) {
 					h.Models++
 				}
+			}
+			if h.Models == 0 {
+				h.Meant, _ = patternMeantIn(entries, p)
 			}
 		}
 		out = append(out, h)

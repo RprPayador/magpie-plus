@@ -60,7 +60,8 @@ function serve(lang, provider, posts) {
 // frame later and would shut the menu the click opened, as a reader's own
 // scroll does
 async function openPick(page, b) {
-  await b.scrollIntoViewIfNeeded();
+  // A button at the edge can still sit under the editor bar or window grip.
+  await require("./reader.cjs").inEditor(page, b);
   await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
   await b.click();
 }
@@ -162,7 +163,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           }
 
           // Check balance: the groups as the form has them, each read on its card
-          await editor.getByRole("button", { name: w["Check balance"], exact: true }).click();
+          await openPick(page, editor.getByRole("button", { name: w["Check balance"], exact: true }));
           await two.locator(".qg-res.ok").waitFor();
           const asked = posts.find(([k]) => k === "balance")[1];
           if (saved) assert.equal(asked.quotaGroups, undefined, "unchanged: the saved groups are asked");
@@ -198,7 +199,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
   }
 }
 
-// The card: the balance and each group's used / limit and share, on the
+// The card: each group's used / limit and share, on the
 // Usage page, as /api/usage/quotas gives a custom provider with groups.
 const card = {
   provider: "relay", name: "Relay", icon: "generic", balance: "$87.50", readAt: new Date().toISOString(),
@@ -243,7 +244,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const sub = page.locator(".subscription-card", { hasText: "Relay" }).first();
         await sub.waitFor();
         const text = (await sub.textContent()).replace(/\s+/g, " ");
-        for (const s of ["Month", "Overseas", "45 / 50", "12.5 / 100", "$87.50"]) assert.ok(text.includes(s), `the card has ${s}: ${text}`);
+        for (const s of ["Month", "Overseas", "45 / 50", "12.5 / 100"]) assert.ok(text.includes(s), `the card has ${s}: ${text}`);
+        // $87.50 is Month's left (100 − 12.5), told by its group, not again
+        // as the provider's balance (FrankYa25198244; balance-repeated)
+        assert.equal(await sub.locator(":scope > .quota-balance:not(.quota-spend), .balance-curve").count(), 0, `no balance row: ${text}`);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
         if (process.env.ARTIFACT_DIR) {
           await fs.mkdir(process.env.ARTIFACT_DIR, { recursive: true });

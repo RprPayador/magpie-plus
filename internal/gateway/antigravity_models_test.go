@@ -1,8 +1,11 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strconv"
@@ -335,5 +338,191 @@ func TestAntigravityStartModelKeepsItsLevels(t *testing.T) {
 				t.Errorf("AntigravityMenuModels() = %d with %d models listed", n, len(bases))
 			}
 		})
+	}
+}
+
+// CyberCaius on Discord: in the app's WSL mode most models had no level
+// to pick. Its language server there reads the distro's config.json, so
+// the model it starts on is read there too (AntigravityStartWSL): for a
+// catalog asked from WSL first, and for one asked from this computer (a
+// mirrored distro's) when no file of this computer's is wired. Read from
+// Windows' files alone, it got its levels only when it came early.
+func TestAntigravityStartInWSLKeepsItsLevels(t *testing.T) {
+	t.Cleanup(provider.AntigravityBuiltinForTest())
+	setup(t, provider.Anthropic, &fake{})
+	t.Setenv("MAGPIE_ADDR", "")
+	fakeWSLNet(t, "172.17.32.1/20")
+	var ids []string
+	var models []catalog.Model
+	for i := range 40 {
+		id, efforts := fmt.Sprintf("m%02d", i), []string{"low", "medium", "high"}
+		if i == 36 {
+			id = "gemini-4-neon"
+		}
+		ids = append(ids, id)
+		models = append(models, catalog.Model{ID: id, Efforts: efforts})
+	}
+	if err := provider.Save(provider.Provider{ID: "cpa", Name: "cpa", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: ids}); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.SaveLive("cpa", "http://127.0.0.1:1/v1", models); err != nil {
+		t.Fatal(err)
+	}
+	const ref = "cpa/gemini-4-neon"
+	wasHere, wasWSL := AntigravityStart, AntigravityStartWSL
+	t.Cleanup(func() { AntigravityStart, AntigravityStartWSL = wasHere, wasWSL })
+	listed := func(here, wsl string, fromWSL bool) []string {
+		t.Helper()
+		AntigravityStart = func() string { return here }
+		AntigravityStartWSL = func() string { return wsl }
+		req := httptest.NewRequest("GET", "/v1/models?format="+AntigravityFormat, nil)
+		req.Header.Set("Authorization", "Bearer "+TokenFor("antigravity"))
+		if fromWSL {
+			req = httptest.NewRequest("GET", "http://172.17.32.1:3425/v1/models?format="+AntigravityFormat, nil)
+			req.RemoteAddr = "172.17.40.2:50000"
+			req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP("172.17.32.1"), Port: 3425}))
+			req.Header.Set("Authorization", "Bearer "+WSLKey()+"-antigravity")
+		}
+		rec := httptest.NewRecorder()
+		New().Handler().ServeHTTP(rec, req)
+		var got struct {
+			List []struct{ ModelID string } `json:"list"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || len(got.List) == 0 {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+		var ids []string
+		for _, m := range got.List {
+			ids = append(ids, m.ModelID)
+		}
+		return ids
+	}
+	for _, c := range []struct {
+		name, here, wsl string
+		fromWSL         bool
+		want            string
+	}{
+		{"asked from WSL", "cpa/m00", ref, true, ref},
+		{"asked from WSL, no distro wired", "cpa/m00", "", true, "cpa/m00"},
+		{"asked here, nothing here wired", "", ref, false, ref},
+		{"asked here", "cpa/m00", ref, false, "cpa/m00"},
+	} {
+		got := listed(c.here, c.wsl, c.fromWSL)
+		for _, l := range []string{"low", "medium", "high"} {
+			if !slices.Contains(got, c.want+":"+l) {
+				t.Errorf("%s: %s:%s not listed: %v", c.name, c.want, l, got)
+			}
+		}
+	}
+}
+
+// Neo on Discord: in Antigravity's picker some models had an effort menu
+// and later ones, with the same efforts on in magpie, had none. Each
+// effort is an entry of the app's 32, so with 23 models, 20 of them at
+// three levels, the first four get theirs and the other sixteen are
+// listed once. AntigravityUnleveled names exactly the models the catalog
+// lists once though they have levels, by the names the app shows; one
+// dragged to the front gets its levels, and with models taken out every
+// one has its levels and none is named.
+func TestAntigravityUnleveledAreTheModelsListedOnce(t *testing.T) {
+	t.Cleanup(provider.AntigravityBuiltinForTest()) // the retired built-in route
+	setup(t, provider.Anthropic, &fake{})
+	t.Cleanup(func() { AntigravityStart = nil })
+	AntigravityStart = func() string { return "" }
+	three := []string{"low", "medium", "high"}
+	var ids []string
+	var models []catalog.Model
+	for i := range 20 {
+		id := fmt.Sprintf("gemini-4-m%02d", i)
+		ids = append(ids, id)
+		models = append(models, catalog.Model{ID: id, Name: fmt.Sprintf("Gemini 4 M%02d", i), Efforts: three})
+	}
+	// one with a single effort, and one with none: no levels to give
+	ids = append(ids, "one", "none")
+	models = append(models, catalog.Model{ID: "one", Efforts: []string{"high"}}, catalog.Model{ID: "none"})
+	if err := provider.Save(provider.Provider{ID: "casa", Name: "casa", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: ids}); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.SaveLive("casa", "http://127.0.0.1:1/v1", models); err != nil {
+		t.Fatal(err)
+	}
+	// the models the catalog lists once though they have levels, by name
+	once := func() []string {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/v1/models?format="+AntigravityFormat, nil)
+		req.Header.Set("Authorization", "Bearer "+TokenFor("antigravity"))
+		rec := httptest.NewRecorder()
+		New().Handler().ServeHTTP(rec, req)
+		var got struct {
+			List []struct{ ModelID, DisplayName string } `json:"list"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+		if len(got.List) > AntigravityMenuMax {
+			t.Fatalf("%d entries; the app takes %d", len(got.List), AntigravityMenuMax)
+		}
+		var out []string
+		for _, m := range got.List {
+			if !strings.Contains(m.ModelID, ":") && strings.HasPrefix(m.ModelID, "casa/gemini-4-") {
+				out = append(out, m.DisplayName)
+			}
+		}
+		return out
+	}
+	names := func(from, to int) (out []string) {
+		for i := from; i <= to; i++ {
+			out = append(out, fmt.Sprintf("Gemini 4 M%02d", i))
+		}
+		return out
+	}
+	// by the names the app shows, the provider after them or not
+	plain := func(ns []string) (out []string) {
+		for _, n := range ns {
+			n, _, _ = strings.Cut(n, " · ")
+			out = append(out, n)
+		}
+		return out
+	}
+	check := func(when string, want []string) {
+		t.Helper()
+		if got, u := plain(once()), plain(AntigravityUnleveled()); !slices.Equal(got, want) || !slices.Equal(u, want) {
+			t.Errorf("%s: listed once %v\nAntigravityUnleveled() %v\nwant %v", when, got, u, want)
+		}
+	}
+	// the setup's own model is listed too: n models, and the room left
+	// over after one entry each goes two entries a model, in list order
+	shown, _ := provider.CatalogFor("antigravity")
+	n := len(shown)
+	if n < 22 || n > 24 {
+		t.Fatalf("%d models listed", n)
+	}
+	k := (AntigravityMenuMax - n) / 2
+	check(fmt.Sprintf("%d models", n), names(k, 19))
+
+	// dragged to the front, M19 takes the levels of the last one before
+	if err := provider.SetModelOrder("antigravity", []string{"casa/gemini-4-m19"}); err != nil {
+		t.Fatal(err)
+	}
+	check("M19 dragged first", names(k-1, 18))
+	if err := provider.SetModelOrder("antigravity", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// with models taken out, the room left over grows: with nine out, the
+	// last of the eleven left are listed once; with twelve out, every one
+	// has its levels
+	for _, c := range []struct {
+		out  int
+		want []string
+	}{{9, names((AntigravityMenuMax-n+9)/2, 10)}, {12, nil}} {
+		var hide []string
+		for i := range c.out {
+			hide = append(hide, fmt.Sprintf("casa/gemini-4-m%02d", 19-i))
+		}
+		if err := provider.SetHiddenModels("antigravity", hide); err != nil {
+			t.Fatal(err)
+		}
+		check(fmt.Sprintf("%d taken out", c.out), c.want)
 	}
 }

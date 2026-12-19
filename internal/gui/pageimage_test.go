@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // dayPlugin is pagePlugins' page asking for usage:day too.
@@ -181,6 +183,63 @@ func TestPluginPageSharesAPicture(t *testing.T) {
 	}
 }
 
+// The window shares a picture of its own (Routing groups' savings card,
+// sharecard.js) through POST /api/image: no plugin page's spec, the same
+// checks, and its own half second.
+func TestWindowSharesAPicture(t *testing.T) {
+	dir := t.TempDir()
+	var copied [][]byte
+	heldCopy, heldDir := copyImage, pageImageDir
+	copyImage = func(_ context.Context, b []byte) error { copied = append(copied, b); return nil }
+	pageImageDir = func() string { return dir }
+	t.Cleanup(func() { copyImage, pageImageDir = heldCopy, heldDir })
+	next := func() {
+		pageImages.Lock()
+		clear(pageImages.at)
+		pageImages.Unlock()
+	}
+	next()
+	h := pageMux()
+	pic := testPNG(t, 6, 4)
+
+	if w := pagePost(h, "/api/image", map[string]any{"action": "copy", "png": pic}); w.Code != 200 || len(copied) != 1 || !bytes.Equal(copied[0], pic) {
+		t.Fatalf("copy: %d %s", w.Code, w.Body)
+	}
+	next()
+	var saved struct{ Path string }
+	w := pagePost(h, "/api/image", map[string]any{"action": "save", "name": "magpie saved 30d", "png": pic})
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &saved) != nil || filepath.Base(saved.Path) != "magpie saved 30d.png" {
+		t.Fatalf("save: %d %s", w.Code, w.Body)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "magpie saved 30d.png")); err != nil || !bytes.Equal(b, pic) {
+		t.Errorf("saved: %v", err)
+	}
+	pageImages.Lock()
+	pageImages.at[windowImages] = time.Now()
+	pageImages.Unlock()
+	if w := pagePost(h, "/api/image", map[string]any{"action": "copy", "png": pic}); w.Code != http.StatusTooManyRequests {
+		t.Errorf("within half a second: %d", w.Code)
+	}
+	// the window's half second is its own: a plugin page isn't held by it
+	if pageImages.at[windowImages].IsZero() || !pageImageAllowed("/some/page", time.Now()) {
+		t.Error("a page held by the window's picture")
+	}
+	for name, body := range map[string]map[string]any{
+		"no action":       {"action": "open", "png": pic},
+		"not a PNG":       {"action": "copy", "png": []byte("<svg/>")},
+		"nothing":         {"action": "copy"},
+		"too wide a side": {"action": "copy", "png": testPNG(t, maxPageImageSide+1, 1)},
+	} {
+		next()
+		if w := pagePost(h, "/api/image", body); w.Code == 200 {
+			t.Errorf("%s: %d", name, w.Code)
+		}
+	}
+	if len(copied) != 1 {
+		t.Errorf("copied %d times", len(copied))
+	}
+}
+
 func TestPageImageName(t *testing.T) {
 	for in, want := range map[string]string{
 		"":                       "magpie",
@@ -237,5 +296,53 @@ func TestClipImageCommand(t *testing.T) {
 	name, args, _, err = clipImageCommand("linux", getenv, look, file)
 	if err != nil || name != "sh" || args[2] != "/usr/bin/wl-copy" || args[3] != file || strings.Contains(args[1], file) {
 		t.Errorf("wayland: %s %q %v", name, args, err)
+	}
+}
+
+// providers:list carries each provider's logo as the Providers page draws
+// it, as a data: picture a page can show (chen on Discord: page-chat's
+// model menu drew letters, its service unable to read magpie's built-in
+// logos), and none for a provider with no logo; never a key.
+func TestPluginPageReadsProviderLogos(t *testing.T) {
+	on, _ := pagePlugins(t)
+	pkg := `{"name":"magpie-usage-glance","version":"0.1.0","magpie":{"page":{"title":"Usage glance","file":"page/index.html","icon":"page/icon.svg"},"permissions":["providers:list"]}}`
+	if err := os.WriteFile(filepath.Join(on, "package.json"), []byte(pkg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []provider.Provider{
+		{ID: "deepseek", Name: "DeepSeek", Preset: "deepseek", Key: "sk-SECRET-1", Chat: "https://api.deepseek.com/v1", Models: []string{"deepseek-chat"}},
+		{ID: "relay", Name: "Relay", Icon: "openai", Key: "sk-SECRET-2", Chat: "https://relay.example/v1", Models: []string{"m"}},
+		{ID: "bare", Name: "Bare", Key: "sk-SECRET-3", Chat: "https://bare.example/v1", Models: []string{"m"}},
+	} {
+		if err := provider.Save(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := pagePost(pageMux(), "/api/plugin-pages/read", map[string]any{"spec": on, "read": "providers:list"})
+	var list []struct {
+		ID   string    `json:"id"`
+		Name string    `json:"name"`
+		Icon *pageIcon `json:"icon"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &list) != nil {
+		t.Fatalf("providers:list: %d %s", w.Code, w.Body)
+	}
+	if strings.Contains(w.Body.String(), "SECRET") || strings.Contains(w.Body.String(), ".example") {
+		t.Fatalf("providers:list gave a key or an address: %s", w.Body)
+	}
+	got := map[string]*pageIcon{}
+	for _, p := range list {
+		got[p.ID] = p.Icon
+	}
+	if ic := got["deepseek"]; ic == nil || ic.Mono || !strings.HasPrefix(ic.Src, "data:image/svg+xml;base64,") {
+		t.Errorf("deepseek's logo, its preset's colour one: %+v", ic)
+	}
+	if ic := got["relay"]; ic == nil || !ic.Mono || !strings.HasPrefix(ic.Src, "data:image/svg+xml;base64,") {
+		t.Errorf("relay's logo, a plain one in the text's colour: %+v", ic)
+	}
+	if _, ok := got["bare"]; !ok {
+		t.Errorf("bare isn't listed: %s", w.Body)
+	} else if ic := got["bare"]; ic != nil {
+		t.Errorf("bare has no logo of its own, and got %+v", ic)
 	}
 }

@@ -20,6 +20,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { settled, reach } = require("./reader.cjs");
 
 const assets = path.resolve(process.env.MAGPIE_ASSETS || path.join(__dirname, "../assets"));
 const now = Date.now();
@@ -67,13 +68,14 @@ function serve(lang) {
 }
 
 // the fold's figure: the 7 days window, the mean of 10, 30 and 20, and
-// when the first of them starts again (3d 1h)
+// when the first of them starts again (3d 1h), the window by its short
+// name as every row says it (Yi_timeL on X), its whole name on hover
 const words = {
-  en: ["7 days 20% used", "The mean of 3 accounts on one plan", /^renews in \S/],
-  zh: ["7 天 已用 20%", "同一套餐 3 个账号的平均值", /\S后重置$/],
-  "zh-TW": ["7 天 已用 20%", "同一方案 3 個帳號的平均值", /\S後重置$/],
-  ja: ["7 日 使用済み 20%", "同じプランの 3 アカウントの平均", /\S 後に更新$/],
-  de: ["7 Tage 20% verbraucht", "Mittelwert von 3 Konten mit demselben Tarif", /^erneuert sich in \S/],
+  en: ["7d 20% used", "The mean of 3 accounts on one plan", /^renews in \S/],
+  zh: ["7d 已用 20%", "同一套餐 3 个账号的平均值", /\S后重置$/],
+  "zh-TW": ["7d 已用 20%", "同一方案 3 個帳號的平均值", /\S後重置$/],
+  ja: ["7d 使用済み 20%", "同じプランの 3 アカウントの平均", /\S 後に更新$/],
+  de: ["7d 20% verbraucht", "Mittelwert von 3 Konten mit demselben Tarif", /^Reset in \S/],
 };
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
@@ -109,6 +111,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             assert.ok(!s.bar, "an open fold has no bar of its own");
             assert.ok(!s.text.includes(words[lang][0]), `open: ${s.text}`);
             // folded: the figure first, and the bar at it
+            await settled(page);
+            await reach(page, same);
             await same.click();
             await page.waitForFunction(([w]) => [...document.querySelectorAll(".rt-accts > li.rt-fold:not(.open) em")].some((e) => e.textContent.startsWith(w)), [words[lang][0]]);
             s = await look(same);
@@ -120,7 +124,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             assert.ok(s.tip.split("\n").length >= 3, "each window and how it was put together, on hover: " + s.tip);
             // no account is named in it
             assert.ok(!/@example\.com/.test(s.text.split(" · ")[0]), s.text);
-            // Different plans start folded too.
+            // different plans: folded, as it was
             await page.locator(".rt-accts > li.rt-fold:not(.open)").nth(1).waitFor();
             const m = await look(mixed);
             assert.ok(!m.open && !m.bar, JSON.stringify(m));

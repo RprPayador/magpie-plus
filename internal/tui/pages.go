@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,7 @@ var pageNames = []string{"agents", "providers", "routing", "usage", "sessions", 
 type ask struct {
 	crumbs  []string
 	hint    string
+	problem string
 	input   textinput.Model
 	empty   bool // enter with nothing typed is an answer too
 	onEnter func(string) tea.Cmd
@@ -206,6 +208,13 @@ func (m model) updateProviders(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			onEnter: func(v string) tea.Cmd {
 				return saveProvider(p.ID, func(p *provider.Provider) { p.Family = v }, trf("%s family %s", p.Name, dash(v)))
 			}})
+	case "g":
+		if p.Account != nil {
+			m.flash, m.flashOK = trf("%s is a signed-in account: quota groups are for a provider with an API key", p.Name), false
+			return m, nil
+		}
+		m.openAsk(quotaGroupAsk(quotaGroupEditor{providerID: p.ID, step: quotaGroupNameStep}))
+		return m, nil
 	case "u":
 		on := !p.Unlisted
 		what := tr("its models are listed")
@@ -239,6 +248,246 @@ func (m model) updateProviders(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, reseatCmd(func() error { return provider.Delete(id) }, trf("removed %s", p.Name))
 	}
 	return m, nil
+}
+
+type quotaGroupStep int
+
+const (
+	quotaGroupNameStep quotaGroupStep = iota
+	quotaGroupUsedStep
+	quotaGroupLimitStep
+	quotaGroupAdvancedStep
+	quotaGroupURLStep
+	quotaGroupMethodStep
+	quotaGroupResetStep
+	quotaGroupPeriodStep
+	quotaGroupModelsStep
+	quotaGroupStatsStep
+	quotaGroupAlertStep
+	quotaGroupDoneStep
+)
+
+type quotaGroupEditor struct {
+	providerID string
+	original   string
+	group      provider.QuotaGroup
+	step       quotaGroupStep
+}
+
+func quotaGroupAsk(e quotaGroupEditor) ask {
+	in := newInput("")
+	a := ask{input: in, empty: true}
+	a.crumbs = []string{tr("providers"), tr("quota group")}
+	switch e.step {
+	case quotaGroupNameStep:
+		a.crumbs = []string{tr("providers"), tr("quota group")}
+		in.Placeholder = tr("a quota group's name")
+		a.hint = tr("enter one you already have to change it, or a new name")
+		a.empty = false
+	case quotaGroupUsedStep:
+		a.crumbs = append(a.crumbs, e.group.Name, tr("used"))
+		in.Placeholder = tr("$data.month.used")
+		in.SetValue(e.group.Used)
+		a.hint = tr("a balance field or a share ending in %")
+		a.empty = false
+	case quotaGroupLimitStep:
+		a.crumbs = append(a.crumbs, e.group.Name, tr("limit"))
+		in.Placeholder = "100"
+		in.SetValue(e.group.Limit)
+		a.hint = tr("a field or a number; empty keeps no limit")
+	case quotaGroupAdvancedStep:
+		a.crumbs = append(a.crumbs, e.group.Name, tr("advanced"))
+		in.Placeholder = tr("advanced fields? yes")
+		a.hint = tr("its URL, method, reset, period, models, statistics-only flag and alert stay folded until yes is typed")
+	case quotaGroupURLStep:
+		a.crumbs = append(a.crumbs, e.group.Name, tr("URL"))
+		in.Placeholder = tr("https://relay.example.com/month")
+		in.SetValue(e.group.URL)
+		a.hint = tr("empty reads the provider's Balance URL")
+	case quotaGroupMethodStep:
+		a.crumbs = append(a.crumbs, e.group.Name, tr("method"))
+		in.Placeholder = tr("POST or GET")
+		in.SetValue(e.group.Method)
+		a.hint = tr("GET is the default")
+	case quotaGroupResetStep:
+		a.crumbs = append(a.crumbs, e.group.Name, tr("resets at"))
+		in.Placeholder = tr("data.month.resets_at@")
+		in.SetValue(e.group.Reset)
+		a.hint = tr("a path in the reply; empty uses the period")
+	case quotaGroupPeriodStep:
+		a.crumbs = append(a.crumbs, e.group.Name, tr("renewal"))
+		in.Placeholder = tr("day, week, month, or none")
+		in.SetValue(e.group.Period)
+		a.hint = tr("the period renews on this computer's clock")
+	case quotaGroupModelsStep:
+		a.crumbs = append(a.crumbs, e.group.Name, tr("models"))
+		in.Placeholder = tr("claude-opus-5-5,gpt-5.5")
+		in.SetValue(strings.Join(e.group.Models, ","))
+		a.hint = tr("comma-separated model ids; empty counts every model")
+	case quotaGroupStatsStep:
+		a.crumbs = append(a.crumbs, e.group.Name, tr("statistics only"))
+		in.Placeholder = tr("statistics only? no")
+		if e.group.StatsOnly {
+			in.Placeholder = tr("statistics only? yes")
+		}
+		a.hint = tr("yes shows and keeps the group without stopping the key")
+	case quotaGroupAlertStep:
+		a.crumbs = append(a.crumbs, e.group.Name, tr("alert"))
+		in.Placeholder = "80"
+		if e.group.Alert > 0 {
+			in.SetValue(strconv.Itoa(e.group.Alert))
+		}
+		a.hint = tr("a percentage from 0 to 100; empty follows Settings")
+	}
+	a.input = in
+	a.onEnter = func(v string) tea.Cmd {
+		next, err := quotaGroupAtStep(e, v)
+		if err != nil {
+			return func() tea.Msg {
+				retry := quotaGroupAsk(e)
+				retry.input.SetValue(v)
+				retry.problem = err.Error()
+				return askMsg{retry}
+			}
+		}
+		if next.step == quotaGroupDoneStep {
+			return quotaGroupSave(next)
+		}
+		return func() tea.Msg { return askMsg{quotaGroupAsk(next)} }
+	}
+	return a
+}
+
+func quotaGroupAtStep(e quotaGroupEditor, value string) (quotaGroupEditor, error) {
+	switch e.step {
+	case quotaGroupNameStep:
+		p, err := provider.Find(e.providerID)
+		if err != nil {
+			return e, err
+		}
+		if i := slices.IndexFunc(p.QuotaGroups, func(g provider.QuotaGroup) bool {
+			return strings.EqualFold(g.Name, value)
+		}); i >= 0 {
+			e.group = p.QuotaGroups[i]
+			e.group.Models = slices.Clone(e.group.Models)
+			e.original = p.QuotaGroups[i].Name
+		} else if len(provider.NormalQuotaGroups(p.QuotaGroups)) >= provider.QuotaGroupsMax {
+			return e, fmt.Errorf("%s", trf("a provider keeps at most %d quota groups", provider.QuotaGroupsMax))
+		} else {
+			e.group = provider.QuotaGroup{Name: value}
+		}
+		e.step = quotaGroupUsedStep
+	case quotaGroupUsedStep:
+		if strings.TrimSpace(value) == "" {
+			return e, fmt.Errorf("%s", tr("Used needs a balance field or a share ending in %"))
+		}
+		e.group.Used = value
+		e.step = quotaGroupLimitStep
+	case quotaGroupLimitStep:
+		e.group.Limit = value
+		e.step = quotaGroupAdvancedStep
+	case quotaGroupAdvancedStep:
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "", "no", "false", "off":
+			e.step = quotaGroupDoneStep
+		case "yes", "true", "on":
+			e.step = quotaGroupURLStep
+		default:
+			return e, fmt.Errorf("%s", tr("type yes to open the folded fields, or enter to save"))
+		}
+	case quotaGroupURLStep:
+		e.group.URL = strings.TrimSpace(value)
+		e.step = quotaGroupMethodStep
+	case quotaGroupMethodStep:
+		switch strings.ToUpper(strings.TrimSpace(value)) {
+		case "", "GET":
+			e.group.Method = ""
+		case "POST":
+			e.group.Method = "POST"
+		default:
+			return e, fmt.Errorf("%s", tr("the method is GET or POST"))
+		}
+		e.step = quotaGroupResetStep
+	case quotaGroupResetStep:
+		e.group.Reset = strings.TrimSpace(value)
+		e.step = quotaGroupPeriodStep
+	case quotaGroupPeriodStep:
+		switch period := strings.ToLower(strings.TrimSpace(value)); period {
+		case "", "none":
+			e.group.Period = ""
+		case "day", "week", "month":
+			e.group.Period = period
+		default:
+			return e, fmt.Errorf("%s", tr("the period is day, week, month, or none"))
+		}
+		e.step = quotaGroupModelsStep
+	case quotaGroupModelsStep:
+		e.group.Models = nil
+		for id := range strings.SplitSeq(value, ",") {
+			if id = strings.TrimSpace(id); id != "" && !slices.Contains(e.group.Models, id) {
+				e.group.Models = append(e.group.Models, id)
+			}
+		}
+		e.step = quotaGroupStatsStep
+	case quotaGroupStatsStep:
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "":
+		case "no", "false", "off":
+			e.group.StatsOnly = false
+		case "yes", "true", "on":
+			e.group.StatsOnly = true
+		default:
+			return e, fmt.Errorf("%s", tr("statistics only is yes or no"))
+		}
+		e.step = quotaGroupAlertStep
+	case quotaGroupAlertStep:
+		value = strings.TrimSpace(value)
+		if value == "" {
+			e.group.Alert = 0
+		} else {
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 0 || n > 100 {
+				return e, fmt.Errorf("%s", tr("the alert is a whole percentage from 0 to 100"))
+			}
+			e.group.Alert = n
+		}
+		e.step = quotaGroupDoneStep
+	}
+	return e, nil
+}
+
+func quotaGroupSave(e quotaGroupEditor) tea.Cmd {
+	return func() tea.Msg {
+		p, err := provider.Find(e.providerID)
+		if err != nil {
+			return flashMsg{text: err.Error()}
+		}
+		groups := provider.NormalQuotaGroups(p.QuotaGroups)
+		if e.original == "" {
+			if slices.ContainsFunc(groups, func(g provider.QuotaGroup) bool {
+				return strings.EqualFold(g.Name, e.group.Name)
+			}) {
+				return flashMsg{text: trf("%s already exists · choose another quota group name", e.group.Name)}
+			}
+			if len(groups) >= provider.QuotaGroupsMax {
+				return flashMsg{text: trf("a provider keeps at most %d quota groups; this one was not saved", provider.QuotaGroupsMax)}
+			}
+			groups = append(groups, e.group)
+		} else {
+			i := slices.IndexFunc(groups, func(g provider.QuotaGroup) bool {
+				return strings.EqualFold(g.Name, e.original)
+			})
+			if i < 0 {
+				return flashMsg{text: trf("%s changed while you were editing it; start again", e.original)}
+			}
+			groups[i] = e.group
+		}
+		p.QuotaGroups = groups
+		if err := provider.Save(*p); err != nil {
+			return flashMsg{text: err.Error()}
+		}
+		return flashMsg{text: trf("A quota group %s saved", e.group.Name), ok: true}
+	}
 }
 
 // reseatCmd makes a change that may take models away from the agents on
@@ -290,11 +539,22 @@ func refetchCmd(id string) tea.Cmd {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
+		before, had := p.ListedIDs()
 		ms, dropped, err := p.Refetch(ctx)
+		if h := provider.RemoteReachHint(*p, err); h != "" {
+			// a Remote magpie not connected to: what to check there
+			return flashMsg{text: p.Name + ": " + trf("no model list · %s · m asks again", h)}
+		}
 		if err != nil {
 			return flashMsg{text: p.Name + ": " + fetchNote(err)}
 		}
 		text := p.Name + ": " + modelsNote(id, len(ms))
+		// and how the list differs from the one before (chen on Discord)
+		if q, err := provider.Find(id); err == nil {
+			if c := listChangeNote(q.ListChangeSince(before, had)); c != "" {
+				text += " · " + c
+			}
+		}
 		if len(dropped) > 0 {
 			text += " · " + trf("gone from its list, so no longer picked: %s", strings.Join(dropped, ", "))
 		}
@@ -310,6 +570,32 @@ func modelsNote(id string, fetched int) string {
 		text += " · " + trf("%d for agents (↵ picks)", len(p.Exposed()))
 	}
 	return text
+}
+
+// listChangeNote is how a fetched list differs from the one before it
+// (provider.ListChange), as the app's Fetch models says it; nothing on a
+// first fetch.
+func listChangeNote(c *provider.ListChange) string {
+	if c == nil {
+		return ""
+	}
+	var parts []string
+	switch n := len(c.Added); {
+	case n == 1:
+		parts = append(parts, tr("1 new model"))
+	case n > 1:
+		parts = append(parts, trf("%d new models", n))
+	}
+	switch n := len(c.Removed); {
+	case n == 1:
+		parts = append(parts, tr("1 fewer model"))
+	case n > 1:
+		parts = append(parts, trf("%d fewer models", n))
+	}
+	if len(parts) == 0 {
+		return tr("same as last time")
+	}
+	return strings.Join(parts, " · ")
 }
 
 // fetchNote is why a model list wasn't had, short enough for the status
@@ -408,7 +694,7 @@ func (m *model) openProviderModels(id string) {
 				return nil, err.Error(), false
 			}
 			ids := p.Picks()
-			if len(ids) == 0 {
+			if !p.Picking() {
 				for _, x := range p.Exposed() {
 					ids = append(ids, x.ID)
 				}
@@ -424,7 +710,9 @@ func (m *model) openProviderModels(id string) {
 				ids = append(slices.Clone(ids), model)
 			}
 			p.Models = ids
-			if err := provider.Save(*p); err != nil {
+			// a toggle is a pick made now: the last model listed since
+			// turned off stays off (provider.SavePicks)
+			if err := provider.SavePicks(*p); err != nil {
 				return nil, err.Error(), false
 			}
 			items := modelOptions(id)
@@ -691,6 +979,11 @@ func addCmd(p provider.Provider) tea.Cmd {
 			// a System One API: its list isn't what it is for
 			return flashMsg{text: text, ok: true}
 		}
+		if h := provider.RemoteReachHint(*saved, err); h != "" {
+			// a Remote magpie not connected to: what to check on its
+			// computer, not Go's words cut short (remote_reach.go)
+			return flashMsg{text: text + " · " + h}
+		}
 		if err != nil {
 			return flashMsg{text: text + " · " + fetchNote(err)}
 		}
@@ -793,7 +1086,7 @@ func (m model) viewProviders() string {
 				r.key += " " + trf("as %s", p.Vertex.Impersonate)
 			}
 		case p.Key != "":
-			r.key = "● " + provider.Mask(p.Key)
+			r.key = "● " + provider.KeyShown(p.KeyName, p.Key)
 		case p.Ready():
 			r.key = "● " + tr("no key needed")
 		default:
@@ -912,6 +1205,7 @@ func (m *model) loadQuotas(asked bool) tea.Cmd {
 	if asked {
 		m.qaskedAt = time.Now()
 	}
+	m.qsentAt = time.Now()
 	m.qasked = true
 	m.qgen++
 	m.qtries = 0
@@ -931,6 +1225,50 @@ func (m *model) gotQuotas(msg quotaMsg) tea.Cmd {
 	m.qtries++
 	gen := m.qgen
 	return tea.Tick(quotasAgain, func(time.Time) tea.Msg { return quotasCmd(false, gen)() })
+}
+
+// While the Usage page is up its cards are read again, unasked, once
+// quotasEvery has passed since the last read went out, as the app's
+// Routing and Providers read theirs while in sight (quotasInSight in
+// app.js; JNDliuliuM on X): the page kept what it read when opened until
+// r was pressed. An unasked read asks each vendor at most once a minute
+// (the caches in internal/provider), and none with allowances read only
+// when asked (#1518). Run looks whether one is due every quotasLook
+// (lookForQuotas).
+var (
+	quotasEvery = time.Minute
+	quotasLook  = 15 * time.Second
+)
+
+// quotaTickMsg is lookForQuotas' look.
+type quotaTickMsg struct{}
+
+// lookForQuotas sends the program a quotaTickMsg every quotasLook until
+// the func it gives back is called (once).
+func lookForQuotas(p *tea.Program) func() {
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTicker(quotasLook)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				p.Send(quotaTickMsg{})
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
+// quotasDue reads the cards again when the Usage page is up and the last
+// read went out quotasEvery ago; nil otherwise.
+func (m *model) quotasDue() tea.Cmd {
+	if m.page != pageUsage || !m.qasked || time.Since(m.qsentAt) < quotasEvery {
+		return nil
+	}
+	return m.loadQuotas(false)
 }
 
 // checkinMsg is what came of c, WorkBuddy's daily check-in pressed now.
@@ -965,7 +1303,8 @@ var (
 // already today, or why not. A shared magpie's accounts are checked in
 // on that magpie, from its own app, TUI or CLI.
 func checkinCmd() tea.Msg {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	// Check in all's: what the user left out of it stays out (#9907)
+	ctx, cancel := context.WithTimeout(provider.ForCheckinAll(context.Background()), 2*time.Minute)
 	defer cancel()
 	var parts []string
 	failed := 0
@@ -1017,7 +1356,7 @@ func checkinCmd() tea.Msg {
 
 // checkinWords is how an account's check-in stands, in a few words.
 func checkinWords(r provider.WorkBuddyCheckin) string {
-	who := r.User
+	who := cmp.Or(r.Name, r.User) // by the name the user gave it
 	switch {
 	case r.By == "trae" && who == "":
 		who = "Trae CN"
@@ -1061,9 +1400,17 @@ func checkinWords(r provider.WorkBuddyCheckin) string {
 	case provider.CheckinInactive:
 		return who + ": " + tr("no check-in event now") + checkinWhy(r)
 	case provider.CheckinCaptcha:
-		return trf("%s asks for a captcha: check in in its own app", who)
+		// a plugin's message says where to answer it, in place of
+		// magpie's "in its own app" (plugins#2220); a relay's follows it
+		if pluginSaysWhere(r) {
+			return trf("%s asks for a captcha", who) + checkinWhy(r)
+		}
+		return trf("%s asks for a captcha: check in in its own app", who) + checkinWhy(r)
 	case provider.CheckinOwnApp:
 		return who + ": " + ownAppWords(r)
+	case provider.CheckinActionRequired:
+		// to finish on the vendor's page, in the plugin's words (#9960)
+		return trf("%s needs your action", who) + checkinWhy(r)
 	}
 	msg := r.Msg
 	if msg == "" {
@@ -1074,10 +1421,12 @@ func checkinWords(r provider.WorkBuddyCheckin) string {
 
 // checkinWhy is why an inactive or ineligible check-in had nothing to
 // claim, in the vendor's or plugin's own words, set after its label: a
-// bare "no check-in event now" left the user guessing (plugins#304).
+// bare "no check-in event now" left the user guessing (plugins#304). A
+// captcha's says where to answer it (plugins#2220), an action_required's
+// what the user is to do on the vendor's page (#9960).
 func checkinWhy(r provider.WorkBuddyCheckin) string {
 	switch r.Outcome {
-	case provider.CheckinInactive, provider.CheckinIneligible:
+	case provider.CheckinInactive, provider.CheckinIneligible, provider.CheckinCaptcha, provider.CheckinActionRequired:
 		if m := strings.TrimSpace(r.Msg); m != "" {
 			return " · " + m
 		}
@@ -1121,6 +1470,13 @@ func ownAppWords(r provider.WorkBuddyCheckin) string {
 	return trf("%[1]s only gives check-in credits to its own app; check in in the %[1]s app", name)
 }
 
+// pluginSaysWhere is a captcha whose plugin said where to answer it:
+// raccoon's daily claim names its client, its web page and the day's
+// deadline (plugins#2220). A relay's words are the site's refusal.
+func pluginSaysWhere(r provider.WorkBuddyCheckin) bool {
+	return r.Outcome == provider.CheckinCaptcha && strings.HasPrefix(r.By, "plugin:") && strings.TrimSpace(r.Msg) != ""
+}
+
 // whyHint points an inactive or ineligible check-in's line to c when its
 // answer says why: c asks again and says the reason.
 func whyHint(r provider.WorkBuddyCheckin) string {
@@ -1133,6 +1489,23 @@ func whyHint(r provider.WorkBuddyCheckin) string {
 // checkinCell is a WorkBuddy (China) or Trae CN account's check-in on its
 // line: today's
 // done, with the credits, or not yet; empty for an account without one.
+// signInEndCell is a Claude account's "sign-in ends in N days", or "sign-in
+// ran out", as its card in the app says it: within a week of the end
+// (SignInEnds); "" otherwise, and on a card that tells an error already.
+func signInEndCell(q provider.SubscriptionQuota, now time.Time) string {
+	if q.SignInEnds == nil || q.Error != "" {
+		return ""
+	}
+	switch n := provider.SignInEndDays(*q.SignInEnds, now); n {
+	case 0:
+		return sBad.Render(tr("sign-in ran out"))
+	case 1:
+		return sBad.Render(tr("sign-in ends in 1 day"))
+	default:
+		return sBad.Render(trf("sign-in ends in %d days", n))
+	}
+}
+
 func checkinCell(q provider.SubscriptionQuota, now time.Time) string {
 	if !q.Checkins {
 		return ""
@@ -1162,7 +1535,14 @@ func checkinCell(q provider.SubscriptionQuota, now time.Time) string {
 	case provider.CheckinInactive:
 		return sMuted.Render(tr("签到 no event now") + whyHint(*r))
 	case provider.CheckinCaptcha:
+		if pluginSaysWhere(*r) {
+			// where, in the plugin's words, is long: c says it
+			return sMuted.Render(tr("签到 needs a captcha") + whyHint(*r))
+		}
 		return sMuted.Render(tr("签到 needs a captcha · check in in its app"))
+	case provider.CheckinActionRequired:
+		// what to do is long: c says it, and asks again once done
+		return sMuted.Render(tr("签到 needs your action") + whyHint(*r))
 	case provider.CheckinOwnApp:
 		if r.By == "trae" {
 			return sMuted.Render(tr("签到 refused by Trae CN (9074) · check in in its app"))
@@ -1296,6 +1676,54 @@ func credits(t usage.Totals) string {
 	return ""
 }
 
+// speedText is how fast a sum's replies wrote, as the app's Usage page
+// says it (ledGroupSpeed): "125 tok/s · 1 timed reply", a floor of those
+// read from session files "≥100 tok/s · 30 replies", both with the larger
+// count first (usage.Totals.SpeedParts); "" when it tells no speed.
+func speedText(t usage.Totals) string {
+	var says []string
+	for _, p := range t.SpeedParts() {
+		s := trf("%s tok/s", p.Rounded())
+		if p.Floor {
+			s = "≥" + s
+		}
+		k := usage.Grouped(int64(p.N))
+		switch {
+		case p.N == 0:
+		case p.Floor && p.N == 1:
+			s += " · " + trf("%s reply", k)
+		case p.Floor:
+			s += " · " + trf("%s replies", k)
+		case p.N == 1:
+			s += " · " + trf("%s timed reply", k)
+		default:
+			s += " · " + trf("%s timed replies", k)
+		}
+		says = append(says, s)
+	}
+	if len(says) == 2 {
+		return trf("%s; %s", says[0], says[1])
+	}
+	return strings.Join(says, "")
+}
+
+// fitSpeed is line with a speed after it, cut to what is left of width
+// so it never wraps (the cut words are the last: the other speed, then the
+// count); line alone when there is no speed or no room for one.
+func fitSpeed(line, speed string, width int) string {
+	if speed == "" {
+		return line
+	}
+	left := width - lipgloss.Width(line) - 2
+	if width <= 0 {
+		left = lipgloss.Width(speed)
+	}
+	if left < 8 {
+		return strings.TrimRight(line, " ") // and the gap padded for it
+	}
+	return line + "  " + sFaint.Render(trunc(speed, left))
+}
+
 var bars = []rune(" ▁▂▃▄▅▆▇█")
 
 func (m model) viewUsage() string {
@@ -1361,7 +1789,10 @@ func (m model) usageBlock(b *strings.Builder, s usage.Summary, room int, names m
 		line += sMuted.Render(" · " + trf("%d answered on a retry", s.Retried))
 	}
 	b.WriteString(pad + "  " + line + "\n")
-	b.WriteString(pad + "  " + sMuted.Render(trf("in %s  out %s  cache read %s  cache write %s  reasoning %s", fmtTokens(s.Input), fmtTokens(s.Output), fmtTokens(s.CacheRead), fmtTokens(s.CacheWrite), fmtTokens(s.Reasoning))) + "\n\n")
+	tokens := pad + "  " + sMuted.Render(trf("in %s  out %s  cache read %s  cache write %s  reasoning %s", fmtTokens(s.Input), fmtTokens(s.Output), fmtTokens(s.CacheRead), fmtTokens(s.CacheWrite), fmtTokens(s.Reasoning)))
+	// how fast the replies wrote, as the app's Usage page says it (an X
+	// user asked for it here)
+	b.WriteString(fitSpeed(tokens, speedText(s.Totals), m.w) + "\n\n")
 
 	// the timeline, one bar a bucket
 	top := 0
@@ -1383,9 +1814,12 @@ func (m model) usageBlock(b *strings.Builder, s usage.Summary, room int, names m
 
 	table := func(head string, gs []usage.Group, name func(usage.Group) string) {
 		b.WriteString(pad + "  " + sFaint.Render(head) + "\n")
-		w := 0
-		for _, g := range gs {
+		w, cw := 0, 0
+		for i, g := range gs {
 			w = max(w, lipgloss.Width(name(g)))
+			if i < room { // the cost column, so the speeds after it line up
+				cw = max(cw, lipgloss.Width(fmtCostOf(g.Totals, g.Provider)+credits(g.Totals)))
+			}
 		}
 		for i, g := range gs {
 			if i == room {
@@ -1393,7 +1827,13 @@ func (m model) usageBlock(b *strings.Builder, s usage.Summary, room int, names m
 				break
 			}
 			share := fmt.Sprintf("%3.0f%%", 100*float64(g.Tokens())/float64(max(1, s.Tokens())))
-			b.WriteString(pad + "  " + sText.Render(padRight(name(g), w)) + "  " + sMuted.Render(share) + "  " + sText.Render(padRight(fmtTokens(g.Tokens()), 7)) + "  " + sFaint.Render(padRight(trf("%d call%s", g.Calls, plural(g.Calls)), 10)) + "  " + sOK.Render(fmtCostOf(g.Totals, g.Provider)) + sMuted.Render(credits(g.Totals)) + "\n")
+			cost, cr := fmtCostOf(g.Totals, g.Provider), credits(g.Totals)
+			row := pad + "  " + sText.Render(padRight(name(g), w)) + "  " + sMuted.Render(share) + "  " + sText.Render(padRight(fmtTokens(g.Tokens()), 7)) + "  " + sFaint.Render(padRight(trf("%d call%s", g.Calls, plural(g.Calls)), 10)) + "  " + sOK.Render(cost) + sMuted.Render(cr)
+			sp := speedText(g.Totals)
+			if sp != "" {
+				row += strings.Repeat(" ", max(0, cw-lipgloss.Width(cost+cr)))
+			}
+			b.WriteString(fitSpeed(row, sp, m.w) + "\n")
 		}
 		b.WriteString("\n")
 	}
@@ -1405,7 +1845,7 @@ func (m model) usageBlock(b *strings.Builder, s usage.Summary, room int, names m
 	})
 	table(tr("models"), s.Models, func(g usage.Group) string {
 		if g.Provider == usage.UnknownProvider {
-			return g.Model // a session file's call whose provider isn't known
+			return g.PickedName() // a session file's call whose provider isn't known
 		}
 		return g.ID
 	})
@@ -1436,7 +1876,7 @@ func quotaLines(qs []provider.SubscriptionQuota, asked, left bool, width int, no
 			styled += sFaint.Render(" · " + t)
 		}
 		// as the app's card names it: the user's own name, the plugin's, else the account (#4416)
-		if who := cmp.Or(q.Alias, q.User); who != "" {
+		if who := q.Shown(); who != "" {
 			plain += " · " + who
 			styled += sFaint.Render(" · " + who)
 		}
@@ -1463,6 +1903,10 @@ func quotaLines(qs []provider.SubscriptionQuota, asked, left bool, width int, no
 		ci := checkinCell(q, now)
 		if ci != "" {
 			ci = "   " + ci
+		}
+		// a Claude account's sign-in that ends within a week (DIYgod on X)
+		if s := signInEndCell(q, now); s != "" {
+			ci = "   " + s + ci
 		}
 		// and the buttons a plugin's card names, a lists them
 		if len(q.Actions) > 0 {
@@ -1495,7 +1939,8 @@ func quotaLines(qs []provider.SubscriptionQuota, asked, left bool, width int, no
 		for _, w := range provider.PooledWindows(q.Windows) {
 			cells = append(cells, quotaCell(w, left, now))
 		}
-		if q.Balance != "" {
+		// one a window already tells (a quota group's left) only once
+		if q.Balance != "" && !provider.BalanceRepeated(q) {
 			c := sText.Render(q.Balance) + sMuted.Render(" "+tr("left"))
 			if q.Provider == "codex" && q.User != "" && !provider.CodexCredits(q.User) {
 				c += sFaint.Render(" · " + tr("not spent")) // held once a window is used up
@@ -1538,6 +1983,11 @@ func quotaCell(w provider.QuotaWindow, left bool, now time.Time) string {
 	if w.Unlimited {
 		return sMuted.Render(w.Name) + " " + sText.Render(tr("Unlimited"))
 	}
+	if w.NotReadSince != nil {
+		// started again since the reading kept for it: what it holds is
+		// unknown, so no meter and no share (plugins#1923)
+		return sMuted.Render(w.Name) + " " + sFaint.Render(trf("reset %s, not read since", provider.ResetClock(*w.NotReadSince, now)))
+	}
 	used := int(math.Round(math.Max(0, math.Min(100, w.Used))))
 	n, word := used, tr("used")
 	if left {
@@ -1557,7 +2007,11 @@ func quotaCell(w provider.QuotaWindow, left bool, now time.Time) string {
 		pct = c + " · " + pct
 	}
 	c := sMuted.Render(w.Name) + " " + fill.Render(strings.Repeat("█", on)) + sFaint.Render(strings.Repeat("░", cells-on)) + " " + sText.Render(pct)
-	if w.Text {
+	if w.Balance != nil {
+		// a wallet tells what is left, never a share (#3950): its used 0
+		// read "0% used" (#9605)
+		c = sMuted.Render(w.Name) + " " + sText.Render(provider.WalletText(*w.Balance, w.Unit, w.BalanceText))
+	} else if w.Text {
 		// a row of text alone: no meter, no share to tell
 		c = sMuted.Render(w.Name) + " " + sText.Render(w.Display)
 	}
@@ -1607,6 +2061,7 @@ func (m model) updateAsk(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = m.back
 		return m, m.ask.onEnter(v)
 	}
+	m.ask.problem = ""
 	var cmd tea.Cmd
 	m.ask.input, cmd = m.ask.input.Update(msg)
 	return m, cmd
@@ -1617,6 +2072,9 @@ func (m model) viewAsk() string {
 	b.WriteString(m.header(m.ask.crumbs...))
 	b.WriteString("\n\n")
 	b.WriteString(pad + sCursor.Render("❯ ") + m.ask.input.View())
+	if m.ask.problem != "" {
+		b.WriteString("\n\n" + pad + "  " + sBad.Render("! "+m.ask.problem))
+	}
 	if m.ask.hint != "" {
 		b.WriteString("\n")
 		for _, line := range strings.Split(m.ask.hint, "\n") {

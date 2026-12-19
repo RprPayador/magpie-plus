@@ -61,8 +61,15 @@ test("Sessions source and workspace labels are translated in every supported loc
   let strings;
   const script = await fs.readFile(path.join(assets, "plugins/sessions/i18n.js"), "utf8");
   require("node:vm").runInNewContext(script, { magpie: { strings: (value) => { strings = value; } } });
+  const shared = await fs.readFile(path.join(assets, "i18n.js"), "utf8");
+  const common = require("node:vm").runInNewContext(shared + "\nI18N");
   const keys = ["Windows", "Workspaces", "Preferred workspaces", "Workspace paths in preference order, one per line. Use the first path recorded by the session; otherwise keep its original folder."];
-  for (const lang of ["zh", "zh-TW", "ja", "de"]) for (const key of keys) assert.ok(strings[lang][key], `${lang}: ${key}`);
+  for (const lang of ["zh", "zh-TW", "ja", "de"]) {
+    for (const key of keys) {
+      assert.ok(common[lang][key] || strings[lang][key], `${lang}: ${key}`);
+      assert.ok(!(key in common[lang] && key in strings[lang]), `duplicate ${lang}: ${key}`);
+    }
+  }
 });
 
 for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"]) {

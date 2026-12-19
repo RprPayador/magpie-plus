@@ -3,7 +3,8 @@
 // Switch automatically under it (#1908), and Restart the Codex app.
 // renderAccounts imports this when one of them applies, so it weighs
 // nothing on the core for everyone else; so does agy's switch with Only
-// switch off (switchEntry), for switchTurningOn.
+// switch off (switchEntry), for switchTurningOn, and any pick of another
+// account in the switch menu, for switchAccountTo.
 
 // switchTicks(a, p, several): the rows to put under a's account list.
 window.switchTicks = function (a, p, several) {
@@ -13,7 +14,7 @@ window.switchTicks = function (a, p, several) {
   // magpie, or a keyring magpie couldn't read, is said under them (#1762)
   if (agy && p.switchOnly && (a.agyPicked || a.agyUnread)) {
     const on = el("div", "agy-on", a.agyUnread ? t("magpie couldn't read which account agy is signed in to")
-      : t("agy and the Antigravity app are signed in to {user}, not {picked}: signed in outside magpie", { user: a.agyOn, picked: a.agyPicked }));
+      : t("agy and the Antigravity app are signed in to {user}, not {picked}: signed in outside magpie", { user: shownText(p, a.agyOn), picked: shownText(p, a.agyPicked) }));
     if (a.agyUnread) on.title = a.agyUnread;
     rows.push(on);
   }
@@ -56,7 +57,7 @@ function agyAutoSwitch(p) {
   if (w?.picked) box.append(el("div", "as-wait", agyPickSaid(w)));
   else if (w) box.append(el("div", "as-wait", t(w.app || w.pids?.length
     ? "{from} has used its allowance. magpie signs agy in to {to} once agy and the Antigravity app have quit"
-    : "{from} has used its allowance. magpie signs agy in to {to} when the Antigravity CLI plugin's agy has ended, within ten minutes", w)));
+    : "{from} has used its allowance. magpie signs agy in to {to} when the Antigravity CLI plugin's agy has ended, within ten minutes", { ...w, from: shownText(p, w.from), to: shownText(p, w.to) })));
   sw.onclick = () => { sw.disabled = true; accountAction("provider/autoswitch", { id: p.id, autoSwitch: !on }, t("Saved")); };
   return box;
 }
@@ -66,7 +67,7 @@ function agyAutoSwitch(p) {
 // quit and opened again, or what it waits for (provider.AgyPick, and
 // provider.AgyWait's picked one)
 window.agyPickSaid = function (k) {
-  const v = { user: k.to, pids: (k.pids || []).join(", "), plugin: (k.plugin || []).join(", ") };
+  const v = { user: agentShown("agy-cli", k.to), pids: (k.pids || []).join(", "), plugin: (k.plugin || []).join(", ") };
   if (k.restarted) return t(k.reopened
     ? "agy is now signed in as {user}. The Antigravity app was idle, so magpie quit it and opened it again on this account"
     : "agy is now signed in as {user}. magpie quit the Antigravity app, which was idle, but it didn't open again: open it yourself", v);
@@ -85,4 +86,14 @@ window.switchTurningOn = async function (a, p, user, ag) {
   if (!await accountAction("provider/switchonly", { id: p.id, switchOnly: true }, "")) return;
   const on = switchable(a);
   if (on?.switchOnly) switchAccountTo(a, on, user);
+};
+
+// switchAccountTo signs a in to user, p's account: a pick in the switch
+// menu (app.js's switchEntry) or agy's once Only switch is on
+window.switchAccountTo = async function (a, p, user) {
+  const said = t("{agent} is now signed in as {user}. New {agent} sessions use this account; one already open keeps its account until it is started again.", { agent: a.name, user: shownText(p, user) });
+  // kept signed in to one of the user's choosing (#524): that choice moves
+  if (!await (keptLogin(p) ? accountAction("provider/keeplogin", { id: p.id, keepLogin: true, keepLoginAs: user }, said) : accountAction("login/switch", { agent: switchesVia(a), user }, said))) return;
+  accountSwitched = { agent: a.id, user, at: performance.now() };
+  renderAgents();
 };

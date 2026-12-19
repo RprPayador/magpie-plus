@@ -111,6 +111,10 @@ type shim struct {
 	tap *tap
 	env []string
 
+	// statusLine reads the usage Claude Code's status line tells (status.go),
+	// nil with none
+	statusLine *status
+
 	// listed is the file magpie's tool server writes once Claude Code has
 	// listed its tools (mcpListed), "" for a run without it
 	listed string
@@ -171,7 +175,7 @@ func Run(args []string) error {
 	if wsl != nil && wsl.Projects != "" {
 		s.projects = wsl.Projects
 	} else if wsl != nil {
-		dir, err := os.MkdirTemp("", "magpie-claude-wsl-")
+		dir, err := os.MkdirTemp("", "claude-wsl-")
 		if err != nil {
 			return fail(err.Error())
 		}
@@ -194,6 +198,14 @@ func Run(args []string) error {
 		s.tap.out, s.tap.sid = s, s.sid
 	}
 	defer s.tap.drop()
+	// a Claude Code in WSL runs its status line there, where the helper's
+	// file and magpie aren't what it names
+	if s.tap != nil && wsl == nil {
+		if exe, err := os.Executable(); err == nil {
+			s.statusLine, args = newStatus(s.tap.dir, exe, args)
+		}
+	}
+	defer s.statusLine.drop()
 	if err := s.Start(path, append(slices.Clone(wslArgs(wsl)), args...), childEnv(s.env...)); err != nil {
 		s.tap.drop()
 		return fail(fmt.Sprintf("Claude Code's interactive mode could not start (%v)", err))
@@ -288,7 +300,8 @@ func childEnv(extra ...string) []string {
 		case k == "CLAUDECODE", k == "CLAUDE_CODE_ENTRYPOINT", k == "CLAUDE_CODE_CHILD_SESSION",
 			k == "CLAUDE_CODE_SESSION_ID", k == "CLAUDE_CODE_SESSION_ATTENDED", k == "CLAUDE_CODE_EXECPATH",
 			k == "CLAUDE_PID", k == "CLAUDE_EFFORT", k == "TERM", k == "COLUMNS", k == "LINES",
-			strings.HasPrefix(k, "CLAUDE_CODE_MESSAGING_"), k == WSLEnv, k == GuardEnv:
+			strings.HasPrefix(k, "CLAUDE_CODE_MESSAGING_"),
+			strings.HasPrefix(strings.ToUpper(k), "MAGPIE_"):
 			continue
 		case slices.ContainsFunc(extra, func(x string) bool { return strings.HasPrefix(x, k+"=") }):
 			continue
@@ -409,14 +422,27 @@ func resumeDialog(words string) bool {
 func headingDialog(words, ask string) bool { return dialog.Heading(words, ask) }
 
 // late is why the run ends at its caller's deadline (DeadlineEnv), d
-// after it started: what Claude Code hadn't done by then, and what it
-// last drew.
+// after it started: what Claude Code hadn't done by then, and the rows
+// under its prompt (status), as messageUntaken says them, or that nothing
+// was drawn. Never the screen's words (LastScreen): at a deadline the
+// prompt and the transcript hold the message pasted and the answer under
+// way, and this line, unlike the screen| rows say writes after it, is in
+// the stderr tail the gateway puts into the 502 (#9355, after e07ea01f37).
 func (s *shim) late(d time.Duration) string {
 	doing, _ := s.doing.Load().(string)
 	if doing == "" {
 		doing = "showed no prompt"
 	}
-	return fmt.Sprintf("Claude Code %s in the %s its caller waits for it: %s", doing, d.Round(100*time.Millisecond), s.LastScreen())
+	why := fmt.Sprintf("Claude Code %s in the %s its caller waits for it", doing, d.Round(100*time.Millisecond))
+	if s.Term == nil || strings.TrimSpace(s.Plain()+s.Now()) == "" {
+		// nothing drawn: LastScreen says so, with the bytes read and
+		// why (Undrawn), and holds no one's words
+		return why + ": " + s.LastScreen()
+	}
+	if st := s.status(); st != "" {
+		why += "; under the prompt: " + st
+	}
+	return why
 }
 
 var errUntrusted = errors.New(Untrusted + ", which only its user answers")
@@ -776,10 +802,12 @@ func (s *shim) take(in *inLines) error {
 			s.dropImages()
 			var unpasted *imageUnpasted
 			var cut *messageCut
-			if errors.As(err, &unpasted) || errors.As(err, &cut) {
-				// the prompt holds the path as words: the turn is told
-				// it failed, for the bridge to ask it as claude -p, and
-				// this Claude Code ends with it
+			var untaken *messageUntaken
+			if errors.As(err, &unpasted) || errors.As(err, &cut) || errors.As(err, &untaken) {
+				// the prompt holds the path as words, the message didn't
+				// arrive whole, or it wasn't sent: the turn is told it
+				// failed, for the bridge to ask it as claude -p, and this
+				// Claude Code ends with it
 				s.tell(map[string]any{"type": "result", "subtype": "error_during_execution", "is_error": true, "session_id": s.sid,
 					"result": Unpastable + err.Error()})
 			}
@@ -1179,8 +1207,12 @@ func (s *shim) dropImages() {
 }
 
 // imagesPrefix names the folders images are written to, the helper's pid
-// after it.
-const imagesPrefix = "magpie-claude-images-"
+// after it. legacyImagesPrefix is the name older releases wrote, still
+// swept by dropLeft.
+const (
+	imagesPrefix       = "claude-images-"
+	legacyImagesPrefix = "magpie-claude-images-"
+)
 
 // imagesLeft is how long an image or tap folder is left before another
 // helper removes it: one killed, as Windows ends a run, can't remove its
@@ -1191,9 +1223,12 @@ const imagesLeft = time.Hour
 // dropLeft removes the image and tap folders helpers left, made over
 // imagesLeft ago.
 func dropLeft() {
-	m, _ := filepath.Glob(filepath.Join(os.TempDir(), imagesPrefix+"*"))
-	t, _ := filepath.Glob(filepath.Join(os.TempDir(), tapPrefix+"*"))
-	for _, d := range append(m, t...) {
+	var dirs []string
+	for _, prefix := range []string{imagesPrefix, legacyImagesPrefix, tapPrefix, legacyTapPrefix} {
+		m, _ := filepath.Glob(filepath.Join(os.TempDir(), prefix+"*"))
+		dirs = append(dirs, m...)
+	}
+	for _, d := range dirs {
 		if fi, err := os.Stat(d); err == nil && fi.IsDir() && time.Since(fi.ModTime()) > imagesLeft {
 			_ = os.RemoveAll(d)
 		}
@@ -1203,21 +1238,17 @@ func dropLeft() {
 // pasteable is text as a paste can carry it: no escape that would end the
 // paste early, nor other control characters, its lines ended by \n; and
 // not opening with what Claude Code's prompt takes as a command (/) or a
-// shell line (!), a memory (#) or a background task (&). busy is for a
-// message sent while a turn is going, which Claude Code queues.
-func pasteable(text string, busy bool) string {
+// shell line (!), a memory (#) or a background task (&).
+func pasteable(text string) string {
 	text = pasteClean(text)
-	// After a line break the prompt takes it as words: a space before it
-	// is trimmed, and a zero-width one taken out of the paste. Claude Code
-	// trims a queued message, though, and runs one opening with / as a
-	// command even so, or drops it: that one is marked as the user's
-	// words, as the bridge marks them after a tool's result.
+	// A line break before it is no hold: Claude Code trims the message it
+	// is given, queued or not, and runs one opening with / as a command
+	// even so (2.1.346: "\n/bug" opened its feedback dialog, and the run
+	// went to -p after 45s). So it is marked as the user's words, as the
+	// bridge marks them after a tool's result, whether or not a turn is
+	// going.
 	if t := strings.TrimLeft(text, " \t\n"); t != "" && strings.ContainsRune("/!#&", rune(t[0])) {
-		if busy {
-			text = userMark + t
-		} else {
-			text = "\n" + t
-		}
+		text = userMark + t
 	}
 	return text
 }
@@ -1474,7 +1505,7 @@ func typedWait(n int) time.Duration {
 // the prompt after it (2.1.318).
 func (s *shim) send(pieces []piece) error {
 	s.rowsMu.Lock()
-	before, busy := s.rows, s.busy
+	before := s.rows
 	s.said = []heardRow{} // kept from now on (heard), till send returns
 	s.rowsMu.Unlock()
 	defer s.heardAll()
@@ -1500,7 +1531,7 @@ func (s *shim) send(pieces []piece) error {
 			p.text = strings.Map(noFormat, p.text)
 		}
 		if i == 0 {
-			p.text = pasteable(p.text, busy)
+			p.text = pasteable(p.text)
 		} else {
 			p.text = pasteClean(p.text)
 		}
@@ -1514,7 +1545,8 @@ func (s *shim) send(pieces []piece) error {
 		}
 	}
 	time.Sleep(150 * time.Millisecond)
-	for try := 0; try < 4; try++ {
+	tries, start := sentTries(pasted.Len()), time.Now()
+	for try := 0; try < tries; try++ {
 		if _, err := io.WriteString(s.Term, "\r"); err != nil {
 			return err
 		}
@@ -1531,12 +1563,72 @@ func (s *shim) send(pieces []piece) error {
 				continue
 			case <-by:
 			case <-s.Exited():
-				return fmt.Errorf("Claude Code ended (%v): %s", s.Exit(), s.LastScreen())
+				return &messageUntaken{size: pasted.Len(), enters: try + 1, waited: time.Since(start), ended: true, exit: s.Exit()}
 			}
 			break
 		}
 	}
-	return fmt.Errorf("Claude Code did not take the message: %s", s.LastScreen())
+	return &messageUntaken{size: pasted.Len(), enters: tries, waited: time.Since(start), status: s.status()}
+}
+
+// sentTries is how many Enters send presses, sentWait apart, before a
+// message of n bytes is taken as not sent: 15 (45s) and one more for
+// every 24KB, a second for every 8KB. An Enter that lands while Claude
+// Code still takes a paste in is part of it, and a long one is taken in
+// slowly: four Enters, 12s whatever the size, ran out on a 256KB
+// whole-conversation paste Claude Code took in 26-30s on Windows, and on
+// a 7-line one on a slow ARM64 box (#6126). The reporter measured this
+// window let 256KB and 1MB pastes reach the transcript (7-104s); a short
+// turn still ends on its first row.
+func sentTries(n int) int {
+	return 15 + n/(24<<10)
+}
+
+// messageUntaken is a message Claude Code's prompt didn't send: no row of
+// it reached the transcript in the enters send pressed over waited, or
+// Claude Code ended (exit) while it was pasted or sent. The turn is asked
+// again as claude -p (Unpastable), which is sent it whole. It says what
+// happened, never what the screen shows: the prompt there holds the
+// message's own words, which reached the Routing page's error as the
+// end of a 502 (alien_jambob on X, a diff's lines).
+type messageUntaken struct {
+	size   int // the bytes pasted
+	image  bool
+	enters int
+	waited time.Duration
+	ended  bool
+	exit   error
+	status string // the screen's rows under the prompt (status)
+}
+
+func (e *messageUntaken) Error() string {
+	size := fmt.Sprintf("%d KB", (e.size+1023)/1024)
+	if e.ended {
+		what := "a " + size + " message"
+		if e.image {
+			what = "an image"
+		}
+		return fmt.Sprintf("Claude Code ended (%v) while %s was pasted into its prompt", e.exit, what)
+	}
+	why := fmt.Sprintf("Claude Code did not take the message: %s pasted, Enter pressed %d times over %s, and no row of it reached the transcript",
+		size, e.enters, e.waited.Round(time.Second))
+	if e.status != "" {
+		why += "; under the prompt: " + e.status
+	}
+	return why
+}
+
+// status is the rows the screen shows under the prompt's box (prompt),
+// their words one space apart: Claude Code's mode, effort and hints,
+// never the prompt's own words. "" with no box drawn.
+func (s *shim) status() string {
+	rows := strings.Split(s.Now(), "\n")
+	for i := len(rows) - 1; i >= 0; i-- {
+		if promptRule.MatchString(rows[i]) {
+			return strings.Join(strings.Fields(strings.Join(rows[i+1:], " ")), " ")
+		}
+	}
+	return ""
 }
 
 var imageShown = lazyre.New(`\[Image #(\d+)\]`)
@@ -1614,7 +1706,7 @@ func (s *shim) pasteImage(path string, after int) (int, error) {
 		case <-by:
 			return 0, &imageUnpasted{s.LastScreen()}
 		case <-s.Exited():
-			return 0, fmt.Errorf("Claude Code ended (%v): %s", s.Exit(), s.LastScreen())
+			return 0, &messageUntaken{image: true, ended: true, exit: s.Exit()}
 		}
 	}
 }
@@ -1714,7 +1806,7 @@ func (s *shim) shown(text string, after int, wait time.Duration) (int, error) {
 		case <-shownBy:
 			return after, nil
 		case <-s.Exited():
-			return 0, fmt.Errorf("Claude Code ended (%v): %s", s.Exit(), s.LastScreen())
+			return 0, &messageUntaken{size: len(text), ended: true, exit: s.Exit()}
 		}
 	}
 }
@@ -1817,6 +1909,10 @@ func (s *shim) tail(from int64) {
 		}
 		t.quiet()
 		s.tap.read()
+		if s.tap == nil || !s.tap.on {
+			// a tapped reply's stream tells its usage
+			s.statusLine.read(s)
+		}
 		wait := 50 * time.Millisecond
 		if s.tap != nil && s.tap.going(false) {
 			wait = tapPoll
@@ -1849,7 +1945,7 @@ func (s *shim) turnOver() {
 // one, where -p skipped them all.
 func interactiveArgs(pargs []string) []string {
 	var out []string
-	allowed := []string{"mcp__magpie"}
+	allowed := []string{"mcp__" + MCPServer}
 	for i := 0; i < len(pargs); i++ {
 		a := pargs[i]
 		switch a {

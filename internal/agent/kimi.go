@@ -21,8 +21,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/pelletier/go-toml/v2"
-
 	"github.com/yetone/magpie/internal/edit"
 )
 
@@ -330,7 +328,9 @@ func kimiIn(at place) *Agent {
 		t, err := edit.GetTOMLTable(path, providerTable)
 		return err == nil && t != nil
 	}
-	return atomic(&Agent{
+	// the footer's quota (kimi_statusline.go), taken out with magpie
+	statusField := kimiStatusField(at, dir, legacy)
+	a := &Agent{
 		Telemetry: kimiTelemetry(at, path),
 		ID:        "kimi", Name: "Kimi Code", Icon: "kimi", Aliases: []string{"kimi-code", "kimi-cli"}, Spelled: prefixed,
 		// kimi-cli (Python) says KimiCLI/…; Kimi Code 2.x, kimi-code-cli/…
@@ -421,7 +421,19 @@ func kimiIn(at place) *Agent {
 				return withVia(kimiOwnOptions(path, cur["model"]), "kimi", magpieID+"/")
 			},
 		}, kimiThinkingField(path, legacy, at.cold)}, kimiSubagents(path, legacy, at.cold, joined, writeMagpie)...),
-	}, path)
+	}
+	if legacy {
+		return atomic(a, path)
+	}
+	a.Fields = append(a.Fields, statusField)
+	unwire := a.Unwire
+	a.Unwire = func() error {
+		if err := unwire(); err != nil {
+			return err
+		}
+		return statusField.Set("")
+	}
+	return atomic(a, path, filepath.Join(dir, "tui.toml"))
 }
 
 // kimiThinkingField is the thinking level Kimi Code starts its sessions
@@ -512,7 +524,7 @@ func kimiThinkingOptions(path, model string) []Option {
 		} `toml:"models"`
 	}
 	b, err := edit.Read(path)
-	if err != nil || toml.Unmarshal(edit.TrimBOM(b), &doc) != nil {
+	if err != nil || edit.UnmarshalTOML(b, &doc) != nil {
 		return static(kimiCommonLevels...)
 	}
 	m, ok := doc.Models[model]

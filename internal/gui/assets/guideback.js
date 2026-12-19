@@ -26,3 +26,63 @@ window.guideBack = function () {
   };
   row.append(b);
 };
+
+// Get started's step 3: a template to start a routing group from, the
+// most harmless first: each behind the other changes no model the agent
+// asked for until one fails. app.js imports this once the groups and
+// templates are read, before it draws the card with them.
+const TEMPLATES = ["steady", "thrifty", "smart"];
+const NAMES = { smart: "Hard to strong, easy to cheap", thrifty: "Cheap first", steady: "Never stuck" };
+const SAYS = {
+  smart: "A hard task goes to the strongest model, an easy one and compaction to a cheap one",
+  thrifty: "A cheap model first; the strongest for high reasoning, or when the cheap ones fail",
+  steady: "The strongest model of each provider, each behind the other: one down doesn't stop the agent",
+};
+window.guideOffer = function (acts, body) {
+  const tp = TEMPLATES.map((k) => guideGroups?.templates?.find((x) => x.kind === k && !x.need && x.group?.members?.length)).find(Boolean);
+  if (!tp) return;
+  const name = t(NAMES[tp.kind] || tp.group.name);
+  const add = el("button", "text primary guide-go guide-tpl", t("Add “{name}”", { name }));
+  add.type = "button";
+  add.dataset.kind = tp.kind;
+  add.title = t(SAYS[tp.kind] || "") + "\n" + tp.group.members.join(" → ");
+  add.disabled = !!guideBusy;
+  add.onclick = (e) => { e.stopPropagation(); window.guideTemplate(tp, name); };
+  acts.prepend(add);
+  body.append(el("span", "guide-say guide-tpl-say", t(SAYS[tp.kind] || "")));
+};
+
+window.guideTemplate = async function (tp, name) {
+  if (guideBusy) return;
+  guideBusy = "template";
+  guideRedraw();
+  try {
+    guideGroups = await api("groups/template", { kind: tp.kind, name });
+    guideBusy = "";
+    status(t("Added {name}", { name }), "ok");
+    // the agents' pickers list the new group
+    state = await api("state");
+    renderAgents();
+  } catch (err) {
+    guideBusy = "";
+    guideRedraw();
+    status(t(err.message), "err");
+  }
+};
+
+window.hideGuide = async function () {
+  if (guideBusy) return;
+  guideBusy = "hide";
+  guideRedraw();
+  try {
+    prefs = await writingPrefs(api("settings/guide", { hidden: true }));
+    state.settings = prefs;
+    guideBusy = "";
+    renderAgents();
+    status(t("Get started hidden; Settings › General brings it back"), "ok");
+  } catch (err) {
+    guideBusy = "";
+    guideRedraw();
+    status(t(err.message), "err");
+  }
+};

@@ -30,6 +30,25 @@ func ClockCodexWarmOf(user string) string {
 	return "codexWarmAtOf/" + strings.ToLower(strings.TrimSpace(user))
 }
 
+// ClockClaudeWarmOf is the ClockZones key of a Claude account's own time
+// of day (ClaudeWarmAtOf).
+func ClockClaudeWarmOf(user string) string {
+	return "claudeWarmAtOf/" + strings.ToLower(strings.TrimSpace(user))
+}
+
+// CheckinKey is the key of the check-in by (WorkBuddyCheckin.By: ""
+// WorkBuddy's, "trae", "plugin:<id>", "relay:<id>") in CheckinAtOf.
+func CheckinKey(by string) string {
+	if by = strings.TrimSpace(by); by == "" {
+		return "workbuddy"
+	}
+	return by
+}
+
+// ClockCheckinOf is the ClockZones key of one check-in's own time of day
+// (CheckinAtOf), by its CheckinKey.
+func ClockCheckinOf(key string) string { return "checkinAtOf/" + key }
+
 // ClockIn is the zone the times of day key names are read in: the one
 // they were set in, else own, the clock's own (time.Local, this
 // computer's, as before zones were kept).
@@ -114,8 +133,18 @@ func normalClockZones(s Settings) map[string]string {
 		case ClockClaudeWarm:
 			return len(s.ClaudeWarmAts) > 0
 		}
+		for key, at := range s.CheckinAtOf {
+			if k == ClockCheckinOf(key) {
+				return at != ""
+			}
+		}
 		for user, at := range s.CodexWarmAtOf {
 			if k == ClockCodexWarmOf(user) {
+				return at != "" && at != "off"
+			}
+		}
+		for user, at := range s.ClaudeWarmAtOf {
+			if k == ClockClaudeWarmOf(user) {
 				return at != "" && at != "off"
 			}
 		}

@@ -246,20 +246,39 @@ func agyTranscripts(dir string) []file {
 
 // agyFiles are agy's conversations on this computer, each with its row of
 // conversation_summaries.db: rev is that row, so a title agy writes after
-// the transcript reads the conversation again, and only that one. Orca's
-// per-session agy-sessions slots are included read-only: plain `agy
-// --conversation` would not pass Orca's --app-data-dir, and magpie must not
-// delete files inside Orca's managed slots.
+// the transcript reads the conversation again, and only that one. Cindy's
+// isolated accounts and Orca's chats' folders (agySources) are listed read
+// only: agy's usual --conversation would open its own folder, not the one
+// the app kept.
 func agyFiles() []file {
-	out := agyFilesIn(AgyDir(), runtime.GOOS)
-	for _, d := range orcaAgyDirs() {
-		fs := agyFilesIn(d, runtime.GOOS)
-		for i := range fs {
-			fs[i].readOnly = true
+	var out []file
+	// Parent ids are only meaningful inside one agy data folder. Cindy may
+	// have the same conversation id in several isolated accounts, and one
+	// account's child may name a parent id that exists only in another.
+	for _, src := range agySources() {
+		fs := agyFold(agyFilesIn(src.dir, runtime.GOOS))
+		for j := range fs {
+			fs[j].readOnly = fs[j].readOnly || src.readOnly
+			if src.prefix != "" {
+				scopeCindyAgyFile(&fs[j], src.prefix)
+			}
 		}
 		out = append(out, fs...)
 	}
-	return agyFold(dedupeAgyFiles(out))
+	return out
+}
+
+// scopeCindyAgyFile gives one isolated account's conversation and its
+// parent a prefix, while the id in agy's summaries stays bare.
+func scopeCindyAgyFile(f *file, prefix string) {
+	f.key = "agy:" + prefix + strings.TrimPrefix(f.key, "agy:")
+	m := f.w()
+	if m.sid != "" {
+		m.sid = prefix + m.sid
+	}
+	if m.parent != "" {
+		m.parent = prefix + m.parent
+	}
 }
 
 // agyFold files each subagent's conversation under the conversation at

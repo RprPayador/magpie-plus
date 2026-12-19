@@ -65,7 +65,7 @@ func TestCreditCheapRespectsUserModelPrice(t *testing.T) {
 			t.Fatal(err)
 		}
 		cs := []candidate{{p: *p, model: model, rest: "wallet"}, {p: key, model: model, rest: "api"}}
-		got, wg := weighRouted(pool, cs, model, provider.Chat)
+		got, wg := weighRouted(pool, cs, model, provider.Chat, false)
 		if got[0].p.ID != want || wg.decidingRule != provider.StackCreditCheap {
 			t.Errorf("first provider = %s via %q, want %s via %s", got[0].p.ID, wg.decidingRule, want, provider.StackCreditCheap)
 		}

@@ -11,7 +11,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/pelletier/go-toml/v2"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/jsonc"
 	"github.com/yetone/magpie/internal/agent"
@@ -29,6 +28,8 @@ import (
 //	             "set" is the variables forced into the environment of every command it runs)
 //	Pi           <agent dir>/extensions/magpie-env.ts  an extension magpie writes that sets them in
 //	             process.env as Pi starts: Pi has no setting for them (env_pi.go)
+//	Alma         its Secrets, through its API: each one with env on is in the environment of every
+//	             shell its agent starts; Alma gives back no value, only when each changed (env_alma.go)
 //
 // What magpie wrote is recorded name and value (Applied.Env). A variable
 // the file already has is the user's: another value is never written over
@@ -47,10 +48,13 @@ type EnvVar struct {
 type EnvEntry struct {
 	Name  string `json:"name"`
 	Value string `json:"value"`
+	// At is when Alma, which never gives a value back, says the secret
+	// magpie set last changed (env_alma.go)
+	At string `json:"at,omitempty"`
 }
 
 // envAgents are the agents magpie can give variables to.
-var envAgents = []string{"claude", "codex", "pi"}
+var envAgents = []string{"claude", "codex", "pi", "alma"}
 
 const (
 	maxEnvName  = 128
@@ -68,7 +72,7 @@ func (e *EnvVar) check() error {
 	}
 	for _, a := range e.Agents {
 		if !slices.Contains(envAgents, a) {
-			return fmt.Errorf("magpie gives variables to Claude Code, Codex and Pi, not %s", a)
+			return fmt.Errorf("magpie gives variables to Claude Code, Codex, Pi and Alma, not %s", a)
 		}
 	}
 	return nil
@@ -98,6 +102,8 @@ func envFile(t *Target) (string, string) {
 			return "", fmt.Sprintf("magpie doesn't know where %s keeps its settings", t.Agent.Name)
 		}
 		return piEnvPath(t.Agent.Dir), ""
+	case t.Agent.ID == "alma":
+		return almaEnvAt, ""
 	}
 	return filepath.Join(codexDir(), "config.toml"), ""
 }
@@ -142,7 +148,9 @@ func readEnv(id, path string) (map[string]string, error) {
 		return nil, err
 	}
 	var doc map[string]any
-	if err := toml.Unmarshal(edit.TrimBOM(raw), &doc); err != nil {
+	// only shell_environment_policy is read: Codex's [projects] tables
+	// (~11k on a long history) are left out of the decode
+	if err := edit.UnmarshalTOML(edit.TOMLWithout(raw, "projects"), &doc); err != nil {
 		return nil, fmt.Errorf("%s isn't TOML magpie can read: it is left as it is", path)
 	}
 	pol, ok := doc[codexEnvTable]
@@ -177,7 +185,7 @@ func codexHasSet(path string) bool {
 	var doc struct {
 		Policy map[string]any `toml:"shell_environment_policy"`
 	}
-	if toml.Unmarshal(edit.TrimBOM(raw), &doc) != nil {
+	if edit.UnmarshalTOML(edit.TOMLWithout(raw, "projects"), &doc) != nil {
 		return false
 	}
 	_, ok := doc.Policy["set"]
@@ -286,6 +294,10 @@ func (l *Library) syncEnv(t *Target, b *backups, res *Result) {
 		for _, n := range slices.Sorted(maps.Keys(want)) {
 			res.fail(id, "env:"+n, errors.New(why))
 		}
+		return
+	}
+	if id == "alma" {
+		l.syncAlmaEnv(t, a, want, res)
 		return
 	}
 	failAll := func(err error) {

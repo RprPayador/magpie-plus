@@ -65,10 +65,16 @@ func tool(body string) string {
 	return m.Params.Name
 }
 
-// gitRepo makes a checkout at dir whose origin is remote.
+// gitRepo makes a checkout at dir whose origin is remote, with what git
+// looks for in its .git (provider.GitAt) as git init lays it out.
 func gitRepo(t *testing.T, dir, remote string) string {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+	for _, d := range []string{"objects", "refs/heads"} {
+		if err := os.MkdirAll(filepath.Join(dir, ".git", d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cfg := "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = " + remote + "\n"
@@ -330,6 +336,105 @@ func TestMemoryMCPToAKeyGivenIt(t *testing.T) {
 		if strings.Contains(m.Text, "Refused") {
 			t.Fatalf("a refused caller saved %q", m.Text)
 		}
+	}
+}
+
+// A remote memory bridge knows the project on the agent's computer even
+// though that folder is absent here. Once a user-enabled Memory key has
+// passed the LAN guard, the gateway accepts that project identity and keeps
+// project and agent memories under it.
+func TestMemoryMCPRemoteProjectHeaders(t *testing.T) {
+	fresh(t)
+	t.Setenv("MAGPIE_ADDR", "")
+	t.Setenv("MAGPIE_PUBLIC_URL", "")
+	h := lanGuard(New().Handler())
+	keys, secrets := newCaller(t, "Remote memory")
+	if _, err := access.Update("memory-key", access.Change{Key: keys[0].ID, Memory: true}); err != nil {
+		t.Fatal(err)
+	}
+	key := []string{"Authorization", "Bearer " + secrets[0]}
+	headers := append([]string{
+		MemoryClientHeader, "codex-mcp-client",
+		MemoryProjectKeyHeader, "github.com/acme/remote-app",
+		MemoryProjectNameHeader, "remote-app",
+		MemoryProjectRootHeader, `C:\agent\remote-app`,
+	}, key...)
+	const there = "192.0.2.7:4000"
+	save := func(text, scope string) string {
+		return `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_save","arguments":{"text":"` + text + `","kind":"fact","scope":"` + scope + `"}}}`
+	}
+	for _, body := range []string{save("remote project fact", "project"), save("remote agent fact", "agent")} {
+		m := readMCP(t, mcpPostTo(h, MemoryMCPPath, there, body, headers...))
+		if m.Error != nil || m.Result.IsError {
+			t.Fatalf("remote save: %+v", m)
+		}
+	}
+	all, _, err := memory.All()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("kept %+v", all)
+	}
+	var project, agent bool
+	for _, m := range all {
+		switch m.Scope {
+		case "project:github.com/acme/remote-app":
+			project = m.Sources[0].Dir == `C:\agent\remote-app`
+		case "agent:codex":
+			agent = true
+		}
+	}
+	if !project || !agent {
+		t.Fatalf("remote scopes %+v", all)
+	}
+
+	// A path-only project is namespaced by the gateway key and cannot collide
+	// with a local project that happens to have the same path.
+	headers = append([]string{
+		MemoryClientHeader, "codex-mcp-client",
+		MemoryProjectKeyHeader, "dir:C:/shared/project",
+		MemoryProjectNameHeader, "project",
+		MemoryProjectRootHeader, `C:\shared\project`,
+	}, key...)
+	m := readMCP(t, mcpPostTo(h, MemoryMCPPath, there, save("remote path fact", "project"), headers...))
+	if m.Error != nil || m.Result.IsError {
+		t.Fatalf("remote path save: %+v", m)
+	}
+	all, _, _ = memory.All()
+	if len(all) != 3 || !strings.Contains(all[0].Scope+all[1].Scope+all[2].Scope, "dir:remote:"+keys[0].ID) {
+		t.Fatalf("remote path scope %+v", all)
+	}
+
+	// with no root named, the project keeps no empty folder
+	headers = append([]string{MemoryProjectKeyHeader, "github.com/acme/no-root"}, key...)
+	if m := readMCP(t, mcpPostTo(h, MemoryMCPPath, there, save("rootless fact", "project"), headers...)); m.Error != nil || m.Result.IsError {
+		t.Fatalf("rootless save: %+v", m)
+	}
+	_, known, _ := memory.All()
+	if p := known["github.com/acme/no-root"]; p == nil || len(p.Roots) != 0 {
+		t.Fatalf("rootless project %+v", p)
+	}
+
+	// the remote root is a folder on the agent's computer: a project
+	// relative to it isn't looked for here, though this computer has a
+	// folder at the same path
+	local := t.TempDir()
+	sub := filepath.Join(local, "sub")
+	gitRepo(t, sub, "https://github.com/here/sub.git")
+	headers = append([]string{MemoryProjectKeyHeader, "github.com/acme/remote-app", MemoryProjectRootHeader, local}, key...)
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_save","arguments":{"text":"sub fact","kind":"fact","scope":"project","project":"sub"}}}`
+	if m := readMCP(t, mcpPostTo(h, MemoryMCPPath, there, body, headers...)); m.Error == nil && !m.Result.IsError {
+		t.Fatalf("a remote caller's relative project was found on this computer: %+v", m)
+	}
+	if _, known, _ = memory.All(); known["github.com/here/sub"] != nil {
+		t.Fatal("saved in this computer's folder")
+	}
+
+	// from this computer the headers are not read: its folder is
+	said, _ := memPost(t, h, memoryContextTool, `{}`, MemoryCwdHeader, local, MemoryProjectKeyHeader, "github.com/acme/spoof")
+	if strings.Contains(said, "spoof") || !strings.Contains(said, "Project: dir:"+filepath.ToSlash(local)) {
+		t.Fatalf("local context: %s", said)
 	}
 }
 

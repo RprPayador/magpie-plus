@@ -48,7 +48,7 @@ func noAgents(t *testing.T) {
 	look, ses, run := sendLook, sendSessions, sendRun
 	sendLook = func(string) string { return "" }
 	sendSessions = func() []sessions.Session { return nil }
-	sendRun = func(context.Context, string, string, string, ...string) ([]byte, []byte, error) {
+	sendRun = func(context.Context, string, string, []string, string, ...string) ([]byte, []byte, error) {
 		t.Error("an agent was started")
 		return nil, nil, nil
 	}
@@ -89,7 +89,7 @@ func TestArtifactShell(t *testing.T) {
 	if hd.Get("Access-Control-Allow-Origin") != "" || hd.Get("Cache-Control") != "no-store" || !strings.Contains(strings.Join(hd.Values("Vary"), ","), "Sec-Fetch-Dest") {
 		t.Fatalf("the shell's headers: %v", hd)
 	}
-	if !strings.Contains(body, `<iframe id="page"`) || strings.Contains(body, "<h1") || !strings.Contains(body, `"src":"`+page+`?tab=2"`) || !strings.Contains(body, `"origin":"http://127.0.0.1:3425"`) {
+	if !strings.Contains(body, `<iframe id="page"`) || strings.Contains(body, "<h1") || !strings.Contains(body, `"src":"`+page+`?tab=2"`) || !strings.Contains(body, `"base":"`+ArtifactPagePath+`"`) || !strings.Contains(body, `"origin":"http://127.0.0.1:3425"`) {
 		t.Fatalf("the shell frames the page: %.2000s", body)
 	}
 	m := shellTokenRe.FindStringSubmatch(body)
@@ -206,6 +206,61 @@ func TestArtifactShellEmbed(t *testing.T) {
 		if rec.Code == 200 {
 			t.Fatalf("%+v got embed shell", tc)
 		}
+	}
+}
+
+// op=list returns versions newest-first for the shell's version switcher,
+// without leaking local paths (cwd, filesDir) or file lists.
+func TestArtifactShellVersions(t *testing.T) {
+	noAgents(t)
+	h := artifacts(t)
+	a1, err := artifact.PublishPage(artifact.Publish{
+		Page:         []byte("<!doctype html><html><head><title>V</title></head><body>v1"),
+		Label:        "draft",
+		Agent:        "claude",
+		Cwd:          "/secret/worktree",
+		Capabilities: artifact.Capabilities{"comments": json.RawMessage("{}")},
+	})
+	if err != nil {
+		t.Fatalf("publish v1: %v", err)
+	}
+	if _, err := artifact.PublishPage(artifact.Publish{
+		ID:    a1.ID,
+		Page:  []byte("<!doctype html><html><head><title>V</title></head><body>v2"),
+		Label: "final",
+		Agent: artifact.PageAgent,
+	}); err != nil {
+		t.Fatalf("publish v2: %v", err)
+	}
+	shell := shellTokenRe.FindStringSubmatch(pageGet(h, ArtifactPagePath+a1.ID+"/", "Sec-Fetch-Dest", "document").Body.String())[1]
+	code, out := commentCall(h, a1.ID, map[string]any{"t": shell, "op": "list"})
+	if code != 200 {
+		t.Fatalf("list: %d %v", code, out)
+	}
+	if int(out["version"].(float64)) != 2 {
+		t.Fatalf("version: %v", out["version"])
+	}
+	vs, _ := out["versions"].([]any)
+	if len(vs) != 2 {
+		t.Fatalf("versions: %v", out["versions"])
+	}
+	v2, v1 := vs[0].(map[string]any), vs[1].(map[string]any)
+	if int(v2["n"].(float64)) != 2 || v2["label"] != "final" || v2["agent"] != artifact.PageAgent || v2["agentName"] != nil {
+		t.Fatalf("v2: %v", v2)
+	}
+	if int(v1["n"].(float64)) != 1 || v1["label"] != "draft" || v1["agent"] != "claude" || v1["agentName"] != "Claude Code" {
+		t.Fatalf("v1: %v", v1)
+	}
+	raw, _ := json.Marshal(vs)
+	for _, secret := range []string{"/secret/worktree", `"cwd"`, `"filesDir"`, `"files"`} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("versions leaked %s: %s", secret, raw)
+		}
+	}
+	// page token still cannot list versions
+	ptok := tokenRe.FindStringSubmatch(pageGet(h, ArtifactPagePath+a1.ID+"@1/", "Sec-Fetch-Dest", "iframe").Body.String())[1]
+	if code, _ := commentCall(h, a1.ID+"@1", map[string]any{"t": ptok, "op": "list"}); code != 403 {
+		t.Fatalf("page token listed versions: %d", code)
 	}
 }
 
@@ -333,7 +388,7 @@ func TestArtifactCommentSend(t *testing.T) {
 	var got []string
 	var gotDir, gotPrompt string
 	hold := make(chan struct{})
-	sendRun = func(ctx context.Context, d, stdin, name string, args ...string) ([]byte, []byte, error) {
+	sendRun = func(ctx context.Context, d, stdin string, _ []string, name string, args ...string) ([]byte, []byte, error) {
 		mu.Lock()
 		got, gotDir, gotPrompt = append([]string{name}, args...), d, stdin
 		mu.Unlock()

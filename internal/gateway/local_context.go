@@ -172,10 +172,10 @@ func addPromptItem(b *promptBuilder, kind, name, tag string, count, tokens int) 
 	}
 	m := b.parts[kind]
 	if m == nil {
-		m = map[string]*PromptItem{}
+		m = map[itemKeyPair]*PromptItem{}
 		b.parts[kind] = m
 	}
-	k := itemKey(tag, name)
+	k := itemKeyPair{tag: tag, name: name}
 	it := m[k]
 	if it == nil {
 		it = &PromptItem{Name: name, Tag: tag}

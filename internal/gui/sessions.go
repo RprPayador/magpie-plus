@@ -110,7 +110,7 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 		agents := map[string]agent.Look{}
 		// what a row is named and drawn as, beside the list, for listTag
 		var drawn strings.Builder
-		for _, a := range agent.Looks() {
+		for _, a := range looksAll() {
 			agents[a.ID] = a
 			drawn.WriteString(a.ID + "\x00" + a.Shared + "\x00" + a.Icon + "\x00")
 		}
@@ -182,6 +182,8 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 			// drawn as the agent it ran in: Claude Desktop's Code tab's
 			// sessions are in Claude Code's folder (Session.App)
 			j.Name, j.Icon, j.Via = s.Agent, "generic", viaOf(vias, s)
+			// plain claude's or claude-magpie's, by where its last turn went
+			sessions.ClaudeSide(&j.Session, usage.LastVia(j.Via))
 			if a, ok := agents[cmp.Or(s.App, s.Agent)]; ok {
 				j.Name, j.Icon = a.Shared, a.Icon
 			}
@@ -211,7 +213,7 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 		n, _ := strconv.Atoi(r.URL.Query().Get("days"))
 		st, gen := statsForGen(n)
 		names := map[string]string{}
-		for _, a := range agent.Looks() {
+		for _, a := range looksAll() {
 			names[a.ID] = a.Shared
 		}
 		agents := map[string]string{}
@@ -281,7 +283,7 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 			addCodexModelEffort(&s, usage.CodexModelEffort(usage.All))
 		}
 		j := sessionJSON{Session: s, Name: s.Agent, Icon: "generic"}
-		for _, a := range agent.Looks() {
+		for _, a := range looksAll() {
 			if a.ID == cmp.Or(s.App, s.Agent) {
 				j.Name, j.Icon = a.Shared, a.Icon
 			}
@@ -292,6 +294,7 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 			since = s.Last
 		}
 		j.Via = viaOf(usage.Vias(since.Add(-time.Minute)), s)
+		sessions.ClaudeSide(&j.Session, usage.LastVia(j.Via))
 		j.Path = tilde(j.Path)
 		writeJSON(rw, j)
 	})
@@ -303,10 +306,23 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 		s, ok := sessions.Find(q.Get("agent"), q.Get("id"))
 		if !ok {
 			if _, found := usage.GatewaySessionByID(q.Get("agent"), q.Get("id"), nil); found {
-				t, err := sessions.GatewayTranscript(q.Get("agent"), q.Get("id"))
+				a, id := q.Get("agent"), q.Get("id")
+				after, _ := strconv.Atoi(q.Get("after"))
+				var (
+					t   sessions.Transcript
+					err error
+				)
+				if find := sessions.NeedleOf(q.Get("find")); find != "" && after <= 0 {
+					t, err = sessions.GatewayTranscriptAt(a, id, find)
+				} else {
+					t, err = sessions.GatewayTranscriptAfter(a, id, after)
+				}
 				if err != nil {
 					fail(rw, err)
 					return
+				}
+				if after <= 0 {
+					t, _ = sessions.GatewayCounted(a, id, t)
 				}
 				writeJSON(rw, t)
 				return
@@ -392,6 +408,10 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 			return
 		}
 		s, ok := sessions.Find(in.Agent, in.ID)
+		// the side the page listed it on: plain claude's or claude-magpie's
+		one := []sessions.Session{s}
+		usage.ClaudeSides(one)
+		s = one[0]
 		run := s.Resume
 		if ok && in.In == "" {
 			run = sessions.ResumeNow(s)
@@ -520,6 +540,19 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 			return
 		}
 		c, err := sessions.CarryOver(s, in.To)
+		if errors.Is(err, sessions.ErrCarryFolder) && !isWeb(w) {
+			// Only the native picker supplies a replacement folder. Keep
+			// Crew's own project unchanged and check consent again.
+			var folder string
+			folder, err = w.ChooseFolder("Choose a project")
+			if err == nil && folder == "" {
+				writeJSON(rw, map[string]bool{"canceled": true})
+				return
+			}
+			if err == nil {
+				c, err = sessions.CarryOverInFolder(s, in.To, folder)
+			}
+		}
 		if err != nil {
 			fail(rw, err)
 			return
@@ -554,19 +587,15 @@ func keptOf(only string) sessions.Kept {
 
 func sessionMarkdown(agentID, id string, keep sessions.Kept) (stem string, md []byte, err error) {
 	s, ok := sessions.Find(agentID, id)
-	var t sessions.Transcript
 	if !ok {
 		g, found := usage.GatewaySessionByID(agentID, id, nil)
 		if !found {
 			return "", nil, errors.New("no such session")
 		}
-		if t, err = sessions.GatewayTranscript(agentID, id); err != nil {
-			return "", nil, err
-		}
 		s = gatewaySession(g)
 	}
 	name := s.Agent
-	for _, a := range agent.Looks() {
+	for _, a := range looksAll() {
 		if a.ID == s.Agent {
 			name = a.Shared
 		}
@@ -575,7 +604,7 @@ func sessionMarkdown(agentID, id string, keep sessions.Kept) (stem string, md []
 	if ok {
 		err = sessions.WriteMarkdownKept(&b, s, wslName(name, s), keep)
 	} else {
-		err = sessions.WriteGatewayMarkdownKept(&b, s, name, t, keep)
+		err = sessions.WriteGatewaySessionMarkdownKept(&b, s, name, keep)
 	}
 	if err != nil {
 		return "", nil, err
@@ -749,6 +778,8 @@ func writeOverview(rw http.ResponseWriter, days int, agentID, model, cwd string)
 	overviews.Unlock()
 	if k == nil {
 		overviewsMade.Add(1)
+		// Keep both token rankings in one response: the cache switch
+		// changes the top eight without requesting another overview.
 		k = &overviewKept{out: st.Overview(agentID, model, cwd, 8)}
 		for _, top := range k.out.Top {
 			for i := range top {
@@ -931,9 +962,11 @@ func warmStats(days ...int) {
 // statsIdle is how long the Sessions page's stats are kept after the last
 // ask. The page polls every 15 s while it is open; once it has been shut
 // for this long, every range's Stats (a Summary for each session ever:
-// ~15 MB of a 14k-session history), the overviews and the answers' tags
-// go. The parsed session files stay, so the next ask sums them up again
-// (~0.1 s a range) without reading a file.
+// ~15 MB of a 14k-session history), the overviews, the answers' tags and
+// the gateway sessions' projection (usage.ForgetGatewaySessions) go. The
+// parsed session files stay, so the next ask sums them up again (~0.1 s a
+// range) without reading a file; the projection is counted from the log
+// again.
 const statsIdle = 2 * time.Minute
 
 var statsIdleTimer struct {
@@ -990,6 +1023,8 @@ func letGoStats() bool {
 	statsTags.m = nil
 	statsTags.Unlock()
 	sessions.ForgetKeptRanges()
+	// what every range's gateway sessions are read out of, built for them
+	usage.ForgetGatewaySessions()
 	return true
 }
 
@@ -1418,6 +1453,10 @@ func agentLine(a *agent.Agent, launch, goos string) string {
 	if launch != "" {
 		return launch
 	}
+	if dir, bin := a.ClaudeFolder(); dir != "" {
+		home, _ := os.UserHomeDir()
+		return claudeFolderLine(dir, bin, home, goos)
+	}
 	if bin := a.BinPath(); bin != "" {
 		if goos == "windows" {
 			return "& '" + strings.ReplaceAll(bin, "'", "''") + "'"
@@ -1425,6 +1464,14 @@ func agentLine(a *agent.Agent, launch, goos string) string {
 		return shellQuote(bin)
 	}
 	return ""
+}
+
+// claudeFolderLine starts claude, bin, on the Claude Code config folder
+// dir, as the user would type it in goos's terminal
+// (sessions.ClaudeFolderLine, which resuming a session of such a folder
+// shares).
+func claudeFolderLine(dir, bin, home, goos string) string {
+	return sessions.ClaudeFolderLine(dir, bin, home, goos)
 }
 
 // plainBin is a program name a distro's shell takes as it is.
@@ -1499,12 +1546,7 @@ func openMacTerminal(command, label, choice string) error {
 // viaOf is what the gateway sent a session's calls to, under any key its
 // gateway record can carry (sessions.GatewayKeys: Raft's Pi says it is Pi).
 func viaOf(x usage.ViaIndex, s sessions.Session) []usage.Via {
-	for _, k := range sessions.GatewayKeys(s) {
-		if v := x.Of(k); v != nil {
-			return v
-		}
-	}
-	return nil
+	return x.OfSession(s)
 }
 
 // statsAnswer writes the stats answer to w as an Encoder of

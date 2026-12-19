@@ -149,6 +149,19 @@ func TestApplyGroupPairs(t *testing.T) {
 	if err := applyGroupPairs(&g, []string{"compact=lots"}, resolve, false); err == nil {
 		t.Error("compact=lots was accepted")
 	}
+	// output=: the reply limit agents are told for the group (辰林鸭 on
+	// Discord); empty is its members' again
+	for _, c := range []struct {
+		v    string
+		want int
+	}{{"64k", 64000}, {"128000", 128000}, {"members", 0}, {"", 0}} {
+		if err := applyGroupPairs(&g, []string{"output=" + c.v}, resolve, false); err != nil || g.Output != c.want {
+			t.Errorf("output=%s: %d %v", c.v, g.Output, err)
+		}
+	}
+	if err := applyGroupPairs(&g, []string{"output=lots"}, resolve, false); err == nil {
+		t.Error("output=lots was accepted")
+	}
 	// listed=no: its models offered through the group alone (#1783)
 	if err := applyGroupPairs(&g, []string{"listed=no"}, resolve, false); err != nil || !g.Unlists {
 		t.Fatalf("listed=no: %v %v", g.Unlists, err)
@@ -261,6 +274,16 @@ func TestGroupAddSetRemove(t *testing.T) {
 	if g, err := restoreGroup("auto-m"); err != nil || g.Hidden {
 		t.Fatalf("restore: %+v %v", g, err)
 	}
+	// changed, restore gives it back to magpie (chen on Discord)
+	if _, err := setGroup("auto-m", []string{"routing=rotate"}); err != nil {
+		t.Fatal(err)
+	}
+	if g, err := restoreGroup("auto-m"); err != nil || !g.Auto || g.Routing == "rotate" {
+		t.Fatalf("restore of a changed found group: %+v %v", g, err)
+	}
+	if _, err := restoreGroup("auto-m"); err == nil {
+		t.Fatal("restored a group that is magpie's already")
+	}
 
 	if _, err := addGroup("Second", []string{"models=a/only-a"}); err != nil {
 		t.Fatal(err)
@@ -317,6 +340,31 @@ func TestGroupSetID(t *testing.T) {
 	}
 	if _, err := setGroup("m", []string{"id=other"}); err == nil {
 		t.Fatal("renamed onto another group")
+	}
+}
+
+// `magpie group help` and `magpie group --help` describe the migration an
+// id change performs, and keep the configurations it leaves alone (#5284,
+// coygeek).
+func TestGroupHelpSaysManagedSelectionsFollowAnIDChange(t *testing.T) {
+	groupsHome(t)
+	for _, help := range []string{"help", "--help"} {
+		out, err := runOut(t, "group", help)
+		if err != nil {
+			t.Fatalf("magpie group %s: %v", help, err)
+		}
+		for _, want := range []string{
+			"agents magpie set on it move to the new id",
+			"hand-written or model-list selections may need setting again",
+			"a running client may need a restart",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("magpie group %s did not say %q:\n%s", help, want, out)
+			}
+		}
+		if strings.Contains(out, "an agent set to the old id needs setting again") {
+			t.Errorf("magpie group %s still requires every agent to be set again:\n%s", help, out)
+		}
 	}
 }
 
@@ -404,6 +452,40 @@ func TestGroupsMemberInAnotherCaseIsServed(t *testing.T) {
 	}
 	if !strings.Contains(out, "only-a") || strings.Contains(out, "not served") {
 		t.Errorf("magpie group ds:\n%s", out)
+	}
+}
+
+// A group whose only served member is switched off in it has no member the
+// gateway asks, and `magpie groups` says so, as the Routing card does
+// (#8881); a manual group's pick is asked switched off or not.
+func TestGroupsMemberSwitchedOffInTheGroupIsNotReady(t *testing.T) {
+	groupsHome(t)
+	// GokoShiki's group: the other member's provider is switched off
+	if err := provider.Save(provider.Provider{ID: "c", Name: "C", Key: "kc", Models: []string{"x"}, Chat: "http://127.0.0.1:1/v1", Off: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range []provider.Group{
+		{ID: "offed", Name: "Offed", Members: []string{"c/x", "a/only-a"}, Off: []string{"a/only-a"}},
+		{ID: "picked", Name: "Picked", Members: []string{"a/only-a", "c/x"}, Off: []string{"a/only-a"}, Routing: provider.Manual, Pick: "a/only-a"},
+	} {
+		if err := provider.SaveGroup(g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := stdoutOf(t, groups)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		switch {
+		case strings.Contains(line, "Offed") && !strings.Contains(line, "no member ready"):
+			t.Errorf("the group with its member switched off reads ready:\n%s", out)
+		case strings.Contains(line, "Picked") && strings.Contains(line, "no member ready"):
+			t.Errorf("the manual group reads not ready:\n%s", out)
+		}
+	}
+	if !strings.Contains(out, "Offed") || !strings.Contains(out, "Picked") {
+		t.Fatalf("magpie groups:\n%s", out)
 	}
 }
 

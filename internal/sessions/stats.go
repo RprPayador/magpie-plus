@@ -285,6 +285,7 @@ func statsKept(ranges []int, now time.Time, wantNative bool, alias func(string) 
 		return out, keptStats.native
 	}
 	price, titles = keptPrice(price), keptTitle(titles)
+	files = antigravityUsage(files)
 	identities := codexIdentitySnapshot(files)
 	taskTitles := codexSubagentTaskTitles(files)
 	// each session as listed, by key: what native is made of, and what a
@@ -336,12 +337,18 @@ func statsKept(ranges []int, now time.Time, wantNative bool, alias func(string) 
 // appsOf is the agent each session ran in, by key, where it isn't the one
 // whose files hold it (Session.App): a Claude Code session Claude Desktop's
 // Code tab ran is Desktop's, as its calls are (claudeCallLine), though its
-// transcript is in Claude Code's own folder.
+// transcript is in Claude Code's own folder; and one Cindy ran in Codex or
+// agy is Cindy's (cindyRan).
 func appsOf(files []file) map[string]string {
 	out := map[string]string{}
+	cindy := cindyRoots()
 	for _, f := range files {
 		if st := cache[f.path]; f.main && f.agent == "claude" && st != nil && desktopEntrypoint(st.Entry) {
 			out[f.key] = "claude-desktop"
+		}
+		// and a Codex rollout or agy conversation Cindy ran is Cindy's
+		if f.main && cindyRan(cindy, f.agent, f.path) {
+			out[f.key] = "cindy"
 		}
 	}
 	return out
@@ -397,10 +404,10 @@ func statsOfRange(days int, today time.Time, files []file, copies map[string]str
 	shares := map[string]*share{}
 	apps := appsOf(files)
 	for _, f := range files {
-		if f.mod.Before(modOf(since)) || (copies[f.key] != "" && copied[f.path] == nil) {
+		if copies[f.key] != "" && copied[f.path] == nil {
 			continue
 		}
-		st := cache[f.path]
+		st := cmp.Or(f.m().antigravityUsage, cache[f.path])
 		if keeper := copies[f.key]; keeper != "" {
 			st, f.key = copied[f.path], keeper
 		} else if own := copied[f.path]; own != nil {
@@ -408,6 +415,9 @@ func statsOfRange(days int, today time.Time, files []file, copies map[string]str
 			st = own
 		}
 		if st == nil {
+			continue
+		}
+		if !since.IsZero() && !st.Last.IsZero() && st.Last.Before(since) {
 			continue
 		}
 		cwd := folder[f.key]
@@ -673,8 +683,8 @@ type Overview struct {
 	Median int   `json:"median"` // tokens (in and out) of the middle session
 	P90    int   `json:"p90"`    // … of the one nine in ten spent no more than
 	Days   []int `json:"days"`   // sessions at work each day, from Stats.From to To
-	// Top are the sessions that spent the most, by tokens, cost and
-	// active time, n of each
+	// Top are the sessions that spent the most, by tokens (with and
+	// without cache), cost and active time, n of each
 	Top map[string][]Summary `json:"top"`
 	// Messages and Output are the messages and output tokens each day,
 	// as Days
@@ -795,9 +805,10 @@ func (st Stats) Overview(agent, model, cwd string, n int) Overview {
 	}
 	top := make([]*Summary, len(in))
 	for by, v := range map[string]func(*Summary) float64{
-		"tokens": func(s *Summary) float64 { return float64(s.Input + s.Output) },
-		"cost":   func(s *Summary) float64 { return s.Cost },
-		"active": func(s *Summary) float64 { return float64(s.Active) },
+		"tokens":            func(s *Summary) float64 { return float64(s.Input + s.Output) },
+		"tokens_with_cache": func(s *Summary) float64 { return float64(s.Tokens.sum()) },
+		"cost":              func(s *Summary) float64 { return s.Cost },
+		"active":            func(s *Summary) float64 { return float64(s.Active) },
 	} {
 		copy(top, in)
 		sort.SliceStable(top, func(i, j int) bool { return v(top[i]) > v(top[j]) })

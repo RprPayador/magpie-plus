@@ -251,6 +251,11 @@ func Upload(ctx context.Context) error {
 		st.Local, st.Remote, st.Sum, st.Server = hashesOwn(local, own), hashesOwn(b, own), sum(sealed), v
 		st.Blind = nil   // it replaced what wasn't a backup: nothing to merge again
 		st.ended(ctx, d) // and no write of this computer's is under way
+		// the file names only this computer's kept sign-ins now (#9861)
+		st.SignInsStay, st.SignInsKept = nil, nil
+		if c.SignIns {
+			st.SignInsKept = local.SignIns.Kept()
+		}
 		remember(sealed)
 		st.Last, st.Error, st.File = time.Now(), "", nil
 		saveState(st)
@@ -289,7 +294,7 @@ func Undo() ([]string, error) {
 				continue
 			}
 			// what was here before the Restore, picks and all
-			if err := bring(kept, p, nil); err != nil {
+			if err := bringBack(kept, p, nil); err != nil {
 				return fmt.Errorf("bringing back the %s: %w", p, err)
 			}
 			back = append(back, p)

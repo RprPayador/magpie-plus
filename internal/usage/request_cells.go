@@ -178,8 +178,11 @@ func newCellPass(p Period, f Filter, now time.Time, names bool) *cellPass {
 		c.withoutDay[i] = c.without[i]
 		c.withoutDay[i].Day = ""
 	}
-	_, bucket, _ := timeline(p, now, time.Time{})
+	chartSince, bucket, _ := timeline(p, now, time.Time{})
 	c.hours = bucket == "hour"
+	if c.hours {
+		c.since = chartSince
+	}
 	return c
 }
 
@@ -205,7 +208,7 @@ func (pass *cellPass) part(ps *pairedRows, rows *chunkRows, c *rowChunk, r *Row)
 		if uncounted {
 			k.bits |= cellUncounted
 		} else {
-			k.model, k.callerID, k.callerName, k.account, k.computer = r.Model, r.CallerKeyID, r.CallerKeyName, r.Account(), r.usageComputer()
+			k.model, k.callerID, k.callerName, k.account, k.computer = r.Model, r.CallerKeyID, r.CallerKeyName, r.Account(), r.OriginComputer()
 			switch r.Source {
 			case "log":
 				k.source = cellDirect

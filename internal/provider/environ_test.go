@@ -1,38 +1,42 @@
 package provider
 
 import (
-	"hash/maphash"
 	"runtime"
 	"testing"
 )
 
-func TestEnvironWindowsHashDoesNotAllocate(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("the Windows environment block API")
+// environSum, taken by every StampNow, changes with the environment and
+// back, and on Windows hashes the system's block in place: os.Environ
+// made a string of each variable there, some 60 allocations a stamp, and
+// a Grok model list looked at again went over its budget on Windows
+// alone. Elsewhere os.Environ's one copy of the list stays.
+func TestEnvironSumAllocatesNothing(t *testing.T) {
+	t.Setenv("MAGPIE_ENVIRON_SUM_TEST", "a")
+	a := environSum()
+	if environSum() != a {
+		t.Fatal("the same environment summed two ways")
 	}
-	if allocs := testing.AllocsPerRun(20, func() { _ = environSum() }); allocs != 0 {
-		t.Fatalf("environSum allocated %.1f times per read", allocs)
+	t.Setenv("MAGPIE_ENVIRON_SUM_TEST", "b")
+	if environSum() == a {
+		t.Fatal("a changed variable left the sum as it was")
+	}
+	t.Setenv("MAGPIE_ENVIRON_SUM_TEST", "a")
+	if environSum() != a {
+		t.Fatal("the variable put back gave another sum")
+	}
+	want := 1.0
+	if runtime.GOOS == "windows" {
+		want = 0
+	}
+	if n := testing.AllocsPerRun(50, func() { environSum() }); n > want {
+		t.Fatalf("a sum allocates %v times, want at most %v", n, want)
 	}
 }
 
-func TestEnvironSumFollowsTheEnvironment(t *testing.T) {
-	before := environmentDigest()
-	if got := environmentDigest(); got != before {
-		t.Fatal("the environment digest changed without an environment change")
+// BenchmarkEnvironSum is the environment's part of StampNow.
+func BenchmarkEnvironSum(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		environSum()
 	}
-	t.Setenv("MAGPIE_ENVIRON_TEST", "changed")
-	after := environmentDigest()
-	if after == before {
-		t.Fatal("an environment change left the digest unchanged")
-	}
-	if got := environmentDigest(); got != after {
-		t.Fatal("the environment digest changed without an environment change")
-	}
-}
-
-func environmentDigest() uint64 {
-	var got maphash.Hash
-	got.SetSeed(environSeed)
-	writeEnvironSum(&got)
-	return got.Sum64()
 }

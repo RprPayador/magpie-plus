@@ -239,7 +239,104 @@ func (l *Library) elsewhereViews(listed []AgentView) []AgentView {
 		}
 		out = append(out, av)
 	}
+	awayTwins(out)
+	twinsHere(listed, out)
 	return out
+}
+
+// twinsHere makes twins of an agent on another computer and one listed
+// here when, on that computer, the two read one skills folder or MCP file
+// (ggbr on Discord: Antigravity on Windows, the Mac syncing the library
+// with Antigravity and agy). The Mac's Antigravity is listed as this
+// computer's, its ticks the same ticks, so the Mac's agy was a chip of
+// its own, the second Antigravity icon on every Skills row, and the two
+// were one choice all the same: the Mac gives agy what Antigravity has,
+// and Antigravity what agy has (twinsWhole). listed is changed in place.
+func twinsHere(listed, away []AgentView) {
+	at := map[string]int{}
+	for i, v := range listed {
+		if !v.Gone && !v.Remote && v.Elsewhere == nil && v.Asleep == "" {
+			at[v.ID] = i
+		}
+	}
+	isAway := map[string]int{}
+	for i, v := range away {
+		isAway[v.ID] = i
+	}
+	link := func(a, b *[]string, aID, bID string) {
+		if !slices.Contains(*a, bID) {
+			*a = append(*a, bID)
+		}
+		if !slices.Contains(*b, aID) {
+			*b = append(*b, aID)
+		}
+	}
+	for _, c := range elsewhere() {
+		for _, x := range c.Agents {
+			i, ok := isAway[x.ID]
+			if !ok || x.Shape == nil {
+				continue
+			}
+			for _, y := range c.Agents {
+				j, ok := at[y.ID]
+				if !ok || y.Shape == nil {
+					continue
+				}
+				a, h := &away[i], &listed[j]
+				if a.Skills != "" && h.Skills != "" && x.Shape.Skills != "" && x.Shape.Skills == y.Shape.Skills && !strings.HasSuffix(filepath.ToSlash(x.Shape.Skills), "/.agents/skills") {
+					link(&a.SameSkills, &h.SameSkills, a.ID, h.ID)
+				}
+				if a.MCP != "" && h.MCP != "" && x.Shape.MCP != "" && x.Shape.MCP == y.Shape.MCP {
+					link(&a.SameMCP, &h.SameMCP, a.ID, h.ID)
+				}
+			}
+		}
+	}
+}
+
+// awayHere is, for each agent on another computer not listed here, the
+// agents listed here (here) that it shares its instructions file with on
+// that computer: its row there is theirs here (instructionsView).
+func awayHere(here func(string) bool) map[string][]string {
+	out := map[string][]string{}
+	for _, c := range elsewhere() {
+		for _, x := range c.Agents {
+			if x.Shape == nil || x.Shape.Instructions == "" || here(x.ID) {
+				continue
+			}
+			for _, y := range c.Agents {
+				if y.Shape != nil && here(y.ID) && y.Shape.Instructions == x.Shape.Instructions && !slices.Contains(out[x.ID], y.ID) {
+					out[x.ID] = append(out[x.ID], y.ID)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// awayTwins fills SameSkills and SameMCP among the other computers'
+// agents, as sameWith does for this computer's: two there that read one
+// skills folder or MCP file (Antigravity's app and agy, ggbr on
+// Discord) are one chip here too, given and taken together. The shared
+// ~/.agents/skills is no twin's folder, as it isn't here.
+func awayTwins(vs []AgentView) {
+	shared := func(p string) bool {
+		return strings.HasSuffix(filepath.ToSlash(p), "/.agents/skills")
+	}
+	for i := range vs {
+		for j := range vs {
+			a, b := &vs[i], vs[j]
+			if i == j || a.ID == b.ID || !slices.Equal(a.Elsewhere, b.Elsewhere) {
+				continue
+			}
+			if a.Skills != "" && a.Skills == b.Skills && !shared(a.Skills) {
+				a.SameSkills = append(a.SameSkills, b.ID)
+			}
+			if a.MCP != "" && a.MCP == b.MCP {
+				a.SameMCP = append(a.SameMCP, b.ID)
+			}
+		}
+	}
 }
 
 // elsewhereInstructions are the other computers' agents as the

@@ -48,16 +48,33 @@ func ReportedAs(ua string) string {
 	return a
 }
 
+// ReportingAs is ReportedAs for a page that names agents outside a pass
+// over the ledger, which is when the user's counting is read again
+// (readLogSnapshot): it is read here first, so the Routing page draws a
+// client counted a moment ago under its agent at once, as the Usage page
+// does (Norethcy on X). For what is drawn only, as ReportedAs.
+func ReportingAs() func(ua string) string {
+	readClientAgents()
+	return ReportedAs
+}
+
 // reportedAs is ReportedAs, and the client's own name when the user's
 // counting changed it ("" when it didn't).
 func reportedAs(ua string) (agent, client string) {
 	a := AgentOf(ua)
-	c := clientAs.Load()
-	if c == nil || len(c.m) == 0 {
-		return a, ""
+	product, _, _ := strings.Cut(strings.TrimSpace(ua), "/")
+	desktop := strings.EqualFold(product, "orca_desktop")
+	if desktop {
+		a = "orca"
 	}
-	if to := c.m[strings.ToLower(a)]; to != "" && to != a {
-		return to, a
+	c := clientAs.Load()
+	if c != nil && len(c.m) != 0 {
+		if to := c.m[strings.ToLower(a)]; to != "" && to != a {
+			return to, a
+		}
+	}
+	if desktop {
+		return "codex", "orca"
 	}
 	return a, ""
 }

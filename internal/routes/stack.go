@@ -29,6 +29,20 @@ func UsesRotation(routing string) bool {
 	return builtin || stack
 }
 
+func BuiltinStack(routing string) (Strategy, bool) {
+	rules, valid := provider.RoutingRules(routing)
+	if !valid {
+		return Strategy{}, false
+	}
+	reg.RLock()
+	enabled := reg.stacks > 0
+	reg.RUnlock()
+	if !enabled {
+		return Strategy{}, false
+	}
+	return stackStrategy(rules), true
+}
+
 func stackStrategy(rules []string) Strategy {
 	var s Strategy
 	for _, rule := range rules {

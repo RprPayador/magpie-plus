@@ -68,7 +68,10 @@ async function fakePictures(ctx) {
   await ctx.route(/^https:\/\/pbs\.twimg\.com\//, (r) => r.fulfill({ status: 404, body: "" }));
 }
 
-const CJK = list.find((c) => c.name === "小八");
+// a card found by a name in Chinese: the first whose name the finder
+// (main.js lookup) takes to it, not a name fixed here, as people's names
+// change (小八 became isdoge on 12-10)
+const CJK = list.find((c, i) => /[\u4e00-\u9fff]/.test(c.name) && list.findIndex((o) => [o.name, o.id, o.github || o.x || ""].some((s) => s.toLowerCase().startsWith(c.name.toLowerCase()))) === i);
 const LATE = list[Math.floor(list.length * 0.8)];
 assert.ok(CJK && LATE, "the cards this test reads aren't in the data");
 const words = { en: ["Leaf", "File", "Spread", "Sky"], zh: ["翻阅", "卡夹", "铺开", "星河"], ja: ["めくる", "ファイル", "広げる", "星空"] };
@@ -117,8 +120,14 @@ async function tone(page) {
     for (let i = 0; i < p.length; i += 4) t += (p[i] + p[i + 1] + p[i + 2]) / 3;
     const mean = t / (p.length / 4);
     p = box(0.56, 0.44), t = 0;
-    for (let i = 0; i < p.length; i += 4) if ((p[i] + p[i + 1] + p[i + 2]) / 3 > 100) t++;
-    return { mean, glare: t / (p.length / 4) };
+    const lum = new Float32Array(p.length / 4);
+    for (let i = 0; i < p.length; i += 4) { lum[i / 4] = (p[i] + p[i + 1] + p[i + 2]) / 3; if (lum[i / 4] > 100) t++; }
+    // busy: the share of the middle off the middle's median by more than
+    // 12 levels; the bare backdrop, a smooth dark, is near none of it
+    const med = Float32Array.from(lum).sort()[lum.length >> 1];
+    let busy = 0;
+    for (const v of lum) if (Math.abs(v - med) > 12) busy++;
+    return { mean, glare: t / (p.length / 4), busy: busy / lum.length };
   }, b64);
 }
 // Which two cards pass through each other, now: for each pair of cards in
@@ -133,7 +142,7 @@ const CHECK = () => {
   const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
   const vis = [];
   // the lifted card is drawn in a pass of its own over the deck: it never
-  // shows through one
+  // shows through one (put back, it is in the deck again once clear)
   const up = d.lifted ? d.lifted() : -1;
   for (let i = 0; i < N; i++) if (S[i] > 0.05 && i !== up) vis.push(i);
   const C = {};
@@ -173,6 +182,11 @@ const CHECK = () => {
 };
 // the deck is still: wait on its own measure, not a duration
 const settle = (page, most = 0.01) => page.waitForFunction((m) => window.__deck.state.motion < m, most, { timeout: 30000, polling: 100 });
+// a frame drawn since: the deck's measures are taken once a frame, so read
+// just after a key they are still the frame's before it (a card taken
+// already drawn wide was waited for no frame, and measured still on its way
+// up into the hand)
+const aFrame = (page) => page.evaluate(() => new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok))));
 const readOut = (page) => page.$eval(".dk-read", (r) => [r.querySelector(".dk-no").textContent, r.querySelector(".dk-name").textContent]);
 const no = (c) => "No. " + String(c.no).padStart(4, "0");
 
@@ -235,6 +249,7 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
           await page.waitForFunction(() => document.documentElement.classList.contains("dk-held"));
           assert.equal(await page.getAttribute(".dk-acts a", "href"), `/c/${encodeURIComponent(CJK.id)}`);
           await page.waitForFunction((i) => { const d = window.__deck; return d.big.has(i) && d.big.get(i).w >= 640; }, list.indexOf(CJK), { timeout: 5000 });
+          await aFrame(page);
           await settle(page);
           const held = await lit(page, `${name}-held`);
           seen.push(held);
@@ -262,6 +277,50 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
         await ctx.close();
       }
     }
+  }
+  // The card being read is drawn at least as wide as it shows, in every
+  // layout with one, on a 2560x1440 screen at 150% (cxzlw's) and a phone.
+  // 卡夹's stood behind the cards fallen forward, which took every
+  // full-size place, so it was drawn from its atlas cell, a few dozen
+  // pixels wide; 翻阅's and 铺开's were 512 wide over ~1100 pixels.
+  for (const [width, height, dpr] of [[1707, 960, 1.5], [390, 844, 2]]) {
+    const name = `${ename}-${width}@${dpr}-read-card-sharp`;
+    runs++;
+    const ctx = await browser.newContext({ viewport: { width, height }, locale: "en", deviceScaleFactor: dpr, hasTouch: width < 600, isMobile: width < 600 && ename === "chromium" });
+    await fakePictures(ctx);
+    const page = await ctx.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(String(e)));
+    try {
+      await page.goto(`${base}/cards?lang=en`, { waitUntil: "load" });
+      await page.waitForFunction(() => window.__deck && window.__deck.big.size > 0, null, { timeout: 15000 });
+      const got = [];
+      for (const m of ["book", "wheel", "spread"]) {
+        await page.evaluate((m) => { window.__deck.setMode(m); window.__deck.state.ft = 5; }, m);
+        await settle(page);
+        // how wide the card read shows, in the screen's pixels, and how
+        // wide the drawing it is shown from is (0: none of its own)
+        const read = () => {
+          const d = window.__deck, i = Math.round(d.state.f), b = d.big.get(i);
+          const shown = d.pool.some((p) => p.visible && p.userData.i === i);
+          const W = innerWidth * Math.min(devicePixelRatio, 2), H = innerHeight * Math.min(devicePixelRatio, 2);
+          const V = d.camera.position.constructor;
+          const c = [[-1, 1], [1, 1], [-1, -1], [1, -1]].map(([x, y]) => { const v = new V((x * d.CW * d.S[i]) / 2, (y * d.CH * d.S[i]) / 2, 0).applyQuaternion(d.Q[i]).add(d.P[i]).project(d.camera); return [((v.x + 1) / 2) * W, ((1 - v.y) / 2) * H]; });
+          const e = (a, b) => Math.hypot(c[a][0] - c[b][0], c[a][1] - c[b][1]);
+          return { w: Math.round(Math.max(e(0, 1), e(2, 3), (Math.max(e(0, 2), e(1, 3)) * d.CW) / d.CH)), tex: shown && b ? b.w : 0 };
+        };
+        const r = await page.waitForFunction((src) => { const r = eval("(" + src + ")")(); return r.tex >= Math.min(r.w, 2048) && r; }, read.toString(), { timeout: 30000, polling: 200 }).then((h) => h.jsonValue(), async () => ({ ...(await page.evaluate((src) => eval("(" + src + ")")(), read.toString())), late: true }));
+        got.push(`${m} ${r.tex}/${r.w}`);
+        assert.ok(!r.late, `${m}: the card read shows ${r.w}px wide, drawn ${r.tex ? r.tex + "px wide" : "from the atlas"}`);
+      }
+      assert.deepEqual(errors, []);
+      console.log(`ok ${name} (drawn/shown ${got.join(", ")})`);
+    } catch (e) {
+      fails++;
+      console.log(`FAIL ${name}: ${e.message}${errors.length ? "\n  errors: " + errors.join("\n  ") : ""}`);
+      if (shots) await page.screenshot({ path: `${shots}/${name}-FAIL.png` }).catch(() => {});
+    }
+    await ctx.close();
   }
   // No two cards ever cross, in any move of the deck, and every move comes
   // to rest: each frame of each move is checked, and each move waits on the
@@ -294,7 +353,7 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
         for (let k = 1; k <= 6; k++) { await page.mouse.move(box[0] + (dx * k) / 6, box[1] + (dy * k) / 6); await page.waitForTimeout(16); }
         await page.mouse.up();
       };
-      const unsettled = [];
+      const unsettled = [], back = [];
       const move = async (m, most, fn) => {
         await page.evaluate((m) => { window.__cross.move = m; }, m);
         await fn();
@@ -311,7 +370,20 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
         await move(`${m}-back`, most, () => flick(wh ? 0 : 300, wh ? -300 : 0));
         await page.mouse.move(box[0], box[1]);
         await move(`${m}-take`, 0.01, () => page.keyboard.press("Enter"));
+        await page.evaluate(() => {
+          const d = window.__deck, i = d.state.held, b = window.__back = { i, p0: d.P[i].toArray(), at: null };
+          const f = () => { if (b.at) return; if (d.lifted() < 0) b.at = d.P[i].toArray(); else requestAnimationFrame(f); };
+          requestAnimationFrame(f);
+        });
         await move(`${m}-drop`, most, () => page.keyboard.press("Escape"));
+        // put back, it goes in among the other cards (behind those in front
+        // of its place) from early on its way, not over them all until it
+        // lies in its place
+        const left = await page.evaluate(() => {
+          const d = window.__deck, b = window.__back, p = d.P[b.i].toArray(), far = (a) => Math.hypot(a[0] - p[0], a[1] - p[1], a[2] - p[2]);
+          return b.at ? far(b.at) / Math.max(1e-6, far(b.p0)) : -1;
+        });
+        if (left < 0.5) back.push(`${m}: ${left < 0 ? "never" : (left * 100).toFixed(0) + "% of the way left"}`);
       }
       for (const [m, most] of [["book", 0.01], ["sky", 0.25], ["spread", 0.01], ["wheel", 0.01], ["book", 0.01]]) {
         await move(`then-${m}`, most, () => page.click(`.dk-modes button[data-m=${m}]`));
@@ -320,6 +392,7 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
       const bad = Object.entries(hits).map(([m, h]) => `${m}: ${h.length} frames, e.g. cards ${h[0][0]} and ${h[0][1]} (${h[0][2]} long, ${h[0][3]}°)`);
       assert.deepEqual(bad, [], `cards cross: ${bad.join("; ")}`);
       assert.deepEqual(unsettled, [], `the deck never comes to rest after: ${unsettled.join(", ")}`);
+      assert.deepEqual(back, [], `a card put back is drawn over the deck until it is nearly in its place: ${back.join("; ")}`);
       assert.deepEqual(errors, []);
       console.log(`ok ${name}`);
     } catch (e) {
@@ -347,6 +420,7 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
       await settle(page, most);
       await page.keyboard.press("Enter");
       await page.waitForFunction(() => { const d = window.__deck; return d.big.has(d.state.held) && d.big.get(d.state.held).w >= 640; }, null, { timeout: 8000 });
+      await aFrame(page);
       // the card itself still too (its turn as it came up), each time the
       // same pose
       const still = () => page.waitForFunction(() => window.__deck.state.hand < 2e-4, null, { timeout: 30000, polling: 100 });
@@ -585,6 +659,7 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
       await settle(page);
       await page.keyboard.press("Enter");
       await page.waitForFunction(() => { const d = window.__deck; return d.big.has(d.state.held) && d.big.get(d.state.held).w >= 640; }, null, { timeout: 8000 });
+      await aFrame(page);
       const still = () => page.waitForFunction(() => window.__deck.state.hand < 2e-4, null, { timeout: 30000, polling: 100 });
       await settle(page);
       await still();
@@ -596,8 +671,8 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
           const v = d.P[i].clone().set((x * d.CW) / 2, (y * d.CH) / 2, 0).multiplyScalar(d.S[i]).applyQuaternion(d.Q[i]).add(d.P[i]).project(c);
           x0 = Math.min(x0, v.x); x1 = Math.max(x1, v.x); y0 = Math.min(y0, v.y); y1 = Math.max(y1, v.y);
         }
-        const n = d.P[i].clone().set(0, 0, 1).applyQuaternion(d.Q[i]), to = c.position.clone().sub(d.P[i]).normalize();
-        return { w: (x1 - x0) / 2, h: (y1 - y0) / 2, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, face: n.dot(to), fov: c.fov, cam: c.position.toArray() };
+        const n = d.P[i].clone().set(0, 0, 1).applyQuaternion(d.Q[i]), to = c.position.clone().sub(d.P[i]).normalize(), m = d.P[i].clone().project(c);
+        return { w: (x1 - x0) / 2, h: (y1 - y0) / 2, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, mx: m.x, my: m.y, face: n.dot(to), fov: c.fov, cam: c.position.toArray() };
       });
       const before = await view(), heldAt0 = await page.evaluate(() => window.__deck.P[window.__deck.state.held].toArray()), hand = await tone(page), handTone = hand.mean;
       const cx = width / 2, cy = H / 2;
@@ -663,8 +738,21 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
         };
         const soft = await reach(-24), hard = await reach(-70);
         assert.ok(hard.speed > soft.speed * 1.5 && hard.reach > soft.reach * 1.3, `a harder flick didn't throw it further: ${JSON.stringify([soft, hard])}`);
+        // a hard one goes a long way, many times its own length off
+        assert.ok(hard.reach > 45, `a hard flick doesn't go far: ${hard.reach.toFixed(2)}`);
         console.log(`  ${name}: soft ${soft.speed.toFixed(1)}/s reaches ${soft.reach.toFixed(2)}, hard ${hard.speed.toFixed(1)}/s reaches ${hard.reach.toFixed(2)}`);
       }
+      // the held card's turn, each frame of the deal's flight, for its spin
+      if (motion !== "reduce") await page.evaluate(() => {
+        const d = window.__deck, got = (window.__spin = []);
+        const tick = () => {
+          const g = d.state.deal;
+          if (g && g.land && d.state.t - g.t0 > g.land + 0.1) return;
+          if (g) got.push([d.state.t - g.t0, ...d.Q[d.state.held].toArray(), d.state.smear || 0]);
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      });
       // quick, short, up: a deal
       await fling(cx, cy + 80, 8, -45, 4, 0);
       if (motion === "reduce") {
@@ -685,7 +773,7 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
       const d0 = await dealt();
       assert.ok(d0.land >= 3.2, `the card isn't long in the air: ${d0.land}s`);
       assert.ok(d0.reach >= 3, `the card doesn't go far: ${d0.reach}`);
-      assert.ok(d0.turns / d0.land >= 1.5, `the card doesn't spin fast: ${d0.turns} turns in ${d0.land}s`);
+      assert.ok(d0.turns / d0.land >= 3, `the card doesn't spin fast: ${d0.turns} turns in ${d0.land}s`);
       const near = await page.evaluate((p) => window.__deck.camera.position.distanceTo(new window.__deck.P[0].constructor(...p)), heldAt0);
       for (const t of [0.25, 0.3 * d0.land, 0.5 * d0.land, 0.7 * d0.land]) {
         await at(t);
@@ -695,10 +783,21 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
           return [d.P[i].distanceTo(new V(...p)), d.camera.position.distanceTo(d.P[i]), d.camera.position.distanceTo(new V(...c))];
         }, [heldAt0, before.cam]);
         if (shots) await page.screenshot({ path: `${shots}/${name}-${t.toFixed(2)}.png` });
+        if (t === 0.25) {
+          // smeared, it is still there in the frame's middle: its rim and
+          // its face, not the bare backdrop, and not blown out to white
+          const k = await page.evaluate(() => window.__deck.state.smear), tn = await tone(page);
+          assert.ok(k >= 2, `the card spinning as it leaves isn't smeared: ${k}`);
+          assert.ok(tn.busy > 0.05, `the smeared card isn't drawn: ${tn.busy.toFixed(3)} of the middle off the backdrop`);
+          assert.ok(tn.glare < 0.2, `the smeared card is blown out: ${tn.glare.toFixed(3)} of the middle white`);
+          console.log(`  ${name}: smeared from ${k} turns at ${t}s, ${tn.busy.toFixed(3)} of the middle drawn, ${tn.glare.toFixed(3)} white`);
+        }
         assert.ok(gone > 0.3, `at ${t}s the card hasn't gone far: ${gone}`);
         assert.ok(went > gone * 0.4, `at ${t}s the camera hasn't gone with it: ${went} of ${gone}`);
         if (t === 0.25) continue;
-        assert.ok(Math.abs(fly.cx) < 0.35 && Math.abs(fly.cy) < 0.35, `at ${t}s the card isn't in the middle: ${JSON.stringify(fly)}`);
+        // its middle: spinning, it stands up near the camera now and then,
+        // and its near end, drawn big, would pull its corners' middle off
+        assert.ok(Math.abs(fly.mx) < 0.35 && Math.abs(fly.my) < 0.35, `at ${t}s the card isn't in the middle: ${JSON.stringify(fly)}`);
         assert.ok(far < near * 1.4, `at ${t}s the camera fell behind: ${far} from it, ${near} in the hand`);
         assert.ok(went > gone * 0.7, `at ${t}s the camera hasn't gone with it: ${went} of ${gone}`);
       }
@@ -714,6 +813,37 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
         return { xy: x.y, ny: n.y, p: d.P[i].toArray(), q: q.toArray(), y: d.P[i].y, camy: c.position.y, fov: c.fov, a: Math.atan2(to.z, to.x), far: to.length() };
       });
       await at(d.land + 0.05);
+      // it spins fast as it leaves the hand, ten turns a second or so, and
+      // keeps much of that half way, the air braking it to still as it
+      // stops. A turn
+      // from frames under 1/30s apart, where it can't alias
+      const spin = await page.evaluate(() => window.__spin);
+      const rate = (a, b) => {
+        const r = [];
+        for (let k = 1; k < spin.length; k++) {
+          const [t0, ...p] = spin[k - 1].slice(0, 5), [t1, ...q] = spin[k].slice(0, 5), dt = t1 - t0;
+          if (t0 < a * d.land || t1 > b * d.land || dt <= 0 || dt > 1 / 30) continue;
+          const dot = Math.min(1, Math.abs(p[0] * q[0] + p[1] * q[1] + p[2] * q[2] + p[3] * q[3]));
+          r.push((2 * Math.acos(dot)) / (2 * Math.PI) / dt);
+        }
+        r.sort((x, y) => x - y);
+        return r.length >= 3 ? r[r.length >> 1] : NaN;
+      };
+      const w = [rate(0, 0.03), rate(0.45, 0.55), rate(0.9, 1)], qs = [rate(0.22, 0.28)];
+      console.log(`  ${name}: spins ${w.map((x) => x.toFixed(2))} turns/s leaving, half way, stopping; ${qs[0].toFixed(2)} a quarter way`);
+      assert.ok(w[0] >= 12 && w[0] <= 17, `the card doesn't spin fast as it leaves the hand, or spins too fast: ${w[0]} turns/s`);
+      // the air brakes it hardest near the hand, where the card is fast:
+      // it loses more of its spin over the first quarter than the second
+      assert.ok(w[0] - qs[0] > qs[0] - w[1], `the spin isn't braked hardest near the hand: ${w[0]}, ${qs[0]}, ${w[1]} turns/s leaving, a quarter and half way`);
+      // that fast, each frame is drawn smeared over its turn, from many
+      // turns while it spins fastest, and sharp again as it slows to a stop
+      const sub = (a, b) => spin.filter((r) => r[0] >= a * d.land && r[0] <= b * d.land).map((r) => r[5]);
+      const fast = sub(0, 0.2), slow = sub(0.97, 1);
+      assert.ok(fast.length >= 3 && fast.filter((k) => k >= 6).length >= fast.length * 0.8, `the fast spin isn't smeared: ${fast.join(" ")}`);
+      assert.ok(slow.every((k) => k === 0), `the card is still smeared as it stops: ${slow.join(" ")}`);
+      assert.ok(w[1] > w[0] * 0.25, `the spin dies early: ${w[1]} turns/s half way, ${w[0]} leaving`);
+      assert.ok(w[1] < w[0] * 0.6, `the air doesn't brake the spin: ${w[1]} turns/s half way, ${w[0]} leaving`);
+      assert.ok(w[2] < 0.5, `the card still spins as it stops: ${w[2]} turns/s`);
       const kick = await rest(), glare = [(await tone(page)).glare];
       if (shots) await page.screenshot({ path: `${shots}/${name}-stop.png` });
       const go = [kick];
@@ -754,7 +884,9 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
       console.log(`  ${name}: face ${shotTone.toFixed(1)} in the shot, ${handTone.toFixed(1)} in the hand; glare ${glare.map((g) => g.toFixed(3))}, ${hand.glare.toFixed(3)} in the hand`);
       // close up, the key light's glare isn't a white blot on its face
       assert.ok(Math.max(...glare) < 0.05, `the key light's glare sits on the card's face: ${glare.map((g) => g.toFixed(3))} at the stop, a quarter round and in the shot`);
-      assert.ok(shotTone < handTone * 1.5 + 8, `the card's face is washed out in the shot: ${shotTone.toFixed(1)}, ${handTone.toFixed(1)} in the hand`);
+      // nor its lacquer's mirror of the room a milky veil over the black:
+      // close up, the black card is darker than in the hand
+      assert.ok(shotTone < handTone * 0.5, `the card's face is washed out in the shot: ${shotTone.toFixed(1)}, ${handTone.toFixed(1)} in the hand`);
       assert.equal(await page.$eval(".dk-bar", (b) => getComputedStyle(b).visibility), "hidden");
       assert.equal(await page.$eval(".dk-acts", (b) => getComputedStyle(b).visibility), "hidden", "the card's buttons are over the shot");
       // a touch: both come back, the card still in the hand, not turned over

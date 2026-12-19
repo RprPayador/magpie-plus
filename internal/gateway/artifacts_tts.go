@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/yetone/magpie/internal/artifact"
@@ -45,8 +44,8 @@ func (s *Server) artifactTTS(w http.ResponseWriter, r *http.Request) {
 		artifactAPIError(w, http.StatusBadRequest, "invalid_argument", "a line is a JSON object of at most 16 KiB")
 		return
 	}
-	if !local(r) || !loopbackHost(r.Host) {
-		artifactAPIError(w, http.StatusForbidden, "unavailable", "an artifact reads aloud in a browser on this computer, at "+URL())
+	if !artifactViewerOK(r) {
+		artifactAPIError(w, http.StatusForbidden, "unavailable", "an artifact reads aloud in "+artifactViewerWhere())
 		return
 	}
 	id, n, ok := ArtifactRef(r.PathValue("ref"))
@@ -86,12 +85,12 @@ func (s *Server) artifactTTS(w http.ResponseWriter, r *http.Request) {
 		artifactAPIError(w, http.StatusBadRequest, "invalid_argument", "voice is buttery, airy, glassy or rounded")
 		return
 	}
-	model := FirstServing(catalog.ServesSpeech)
+	model := AudioModel(catalog.ServesSpeech)
 	if model == "" {
-		artifactAPIError(w, http.StatusServiceUnavailable, "unavailable", "reading aloud needs a text-to-speech model (tts-1, gpt-4o-mini-tts…): add a provider that serves one in magpie")
+		artifactAPIError(w, http.StatusServiceUnavailable, "unavailable", audioUnset(catalog.ServesSpeech, "reading aloud needs a text-to-speech model (tts-1, gpt-4o-mini-tts…): add a provider that serves one in magpie"))
 		return
 	}
-	if !artifactTTSLines.allow(a.ID, time.Now()) {
+	if !artifactTTSLines.allow(a.ID) {
 		h.Set("Retry-After", "10")
 		artifactAPIError(w, http.StatusTooManyRequests, "rate_limited", fmt.Sprintf("a page reads at most %d lines a minute", artifactTTSMost))
 		return

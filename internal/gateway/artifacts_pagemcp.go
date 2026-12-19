@@ -150,8 +150,8 @@ func (s *Server) artifactMCP(w http.ResponseWriter, r *http.Request) {
 		artifactMCPError(w, http.StatusBadRequest, "bad_request", "", fmt.Sprintf("a call is a JSON object, its input at most %d MiB", artifactMCPInput>>20), nil)
 		return
 	}
-	if !local(r) || !loopbackHost(r.Host) {
-		artifactMCPError(w, http.StatusForbidden, "not_granted", "", "an artifact calls MCP tools in a browser on this computer, at "+URL(), nil)
+	if !artifactViewerOK(r) {
+		artifactMCPError(w, http.StatusForbidden, "not_granted", "", "an artifact calls MCP tools in "+artifactViewerWhere(), nil)
 		return
 	}
 	id, n, ok := ArtifactRef(r.PathValue("ref"))
@@ -270,7 +270,7 @@ func (s *Server) artifactMCP(w http.ResponseWriter, r *http.Request) {
 		artifactMCPError(w, http.StatusBadRequest, "bad_request", c.Server, "a tool's input is a JSON object", nil)
 		return
 	}
-	if !artifactMCPCalls.allow(a.ID, time.Now()) {
+	if !artifactMCPCalls.allow(a.ID) {
 		artifactMCPError(w, http.StatusTooManyRequests, "rate_limited", c.Server, fmt.Sprintf("a page makes at most %d MCP calls a minute", artifactMCPMost), map[string]any{"retryable": true, "retryAfterMs": 10000})
 		return
 	}

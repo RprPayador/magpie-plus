@@ -473,6 +473,8 @@ func ownBalanceCard(p Provider, key, user string) (SubscriptionQuota, bool) {
 		q.Error = "the dollar's rate in yuan isn't known yet, so what is left of the balance in yuan can't be counted"
 	} else {
 		q.Balance = ownBalanceText(*e.Left, e.Currency)
+		b, _ := p.KeyOwnBalance(keyID(key))
+		q.BalanceTrend = ownBalanceTrend(b, e, keyID(key), ownNow())
 		// of it, each grant of credit that expires, and when (a line
 		// each, the soonest to go first)
 		for _, x := range e.Expiring {
@@ -884,9 +886,7 @@ func ownBalanceKeys(p Provider) []ownKey {
 	if _, ok := p.KeyOwnBalance(keyID(p.Key)); ok {
 		user := ""
 		if others > 0 {
-			if user = p.KeyName; user == "" {
-				user = Mask(p.Key)
-			}
+			user = KeyShown(p.KeyName, p.Key)
 		}
 		out = append(out, ownKey{p, user})
 	}
@@ -899,11 +899,7 @@ func ownBalanceKeys(p Provider) []ownKey {
 		}
 		q := p
 		q.Key = k.Key
-		name := k.Name
-		if name == "" {
-			name = Mask(k.Key)
-		}
-		out = append(out, ownKey{q, name})
+		out = append(out, ownKey{q, KeyShown(k.Name, k.Key)})
 	}
 	return out
 }
