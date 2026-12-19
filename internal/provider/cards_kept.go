@@ -380,11 +380,44 @@ type keyReading struct {
 	seq     uint64 // quotaReading's, begun as it was asked
 }
 
+// DisplayCards are CachedCards with the accounts the user left off still
+// present and marked LeftOff. Another magpie asking for display
+// (/v1/magpie/quotas/cards?all=1) can show the same list as this page,
+// while routing leaves those accounts out (RemoteSeat).
+func DisplayCards(now time.Time) []SubscriptionQuota {
+	return peerProxyCards(CachedCards(now))
+}
+
 // PeerCards are the cards another magpie is told to weigh
 // (/v1/magpie/quotas/cards): CachedCards without the accounts here the
 // user left off (cardsToldPeers).
 func PeerCards(now time.Time) []SubscriptionQuota {
 	return cardsToldPeers(peerProxyCards(CachedCards(now)))
+}
+
+// cardsMarkedOff is cards with the local accounts the user left off marked
+// LeftOff. A card told by another magpie keeps the source's marker.
+func cardsMarkedOff(cards []SubscriptionQuota) []SubscriptionQuota {
+	ls := cardLogins()
+	if len(ls) == 0 {
+		return cards
+	}
+	on := make(map[string]bool, len(ls))
+	for _, l := range ls {
+		k := loginProvider(l) + "/" + strings.ToLower(l.User)
+		on[k] = on[k] || l.On
+	}
+	out := slices.Clone(cards)
+	for i := range out {
+		q := &out[i]
+		if q.From != "" || q.User == "" {
+			continue
+		}
+		if enabled, found := on[q.Provider+"/"+strings.ToLower(q.User)]; found && !enabled {
+			q.LeftOff = true
+		}
+	}
+	return out
 }
 
 // cardsToldPeers is cards without the accounts here the user left off. Routing
@@ -405,6 +438,9 @@ func cardsToldPeers(cards []SubscriptionQuota) []SubscriptionQuota {
 	}
 	out := make([]SubscriptionQuota, 0, len(cards))
 	for _, q := range cards {
+		if q.LeftOff {
+			continue
+		}
 		if q.From == "" && q.User != "" {
 			if enabled, found := on[q.Provider+"/"+strings.ToLower(q.User)]; found && !enabled {
 				continue

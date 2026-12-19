@@ -69,15 +69,40 @@ type membership struct {
 }
 
 type amount struct {
-	Input      float64 `json:"input"`
-	Output     float64 `json:"output"`
-	Cache      float64 `json:"cache"`
-	Unpriced   int     `json:"unpriced"`
-	Incomplete bool    `json:"incomplete"`
-	Overlap    bool    `json:"overlap,omitempty"`
+	Input      float64       `json:"input"`
+	Output     float64       `json:"output"`
+	Cache      float64       `json:"cache"`
+	Unpriced   int           `json:"unpriced"`
+	Incomplete bool          `json:"incomplete"`
+	Overlap    bool          `json:"overlap,omitempty"`
+	Models     []modelAmount `json:"models,omitempty"`
+}
+
+type modelAmount struct {
+	Model string `json:"model"`
+	amount
 }
 
 func (bill amount) total() float64 { return bill.Input + bill.Output + bill.Cache }
+
+func (bill *amount) addModel(model string, part amount) {
+	if model == "" || part.total() == 0 && part.Unpriced == 0 {
+		return
+	}
+	for index := range bill.Models {
+		if bill.Models[index].Model == model {
+			bill.Models[index].Input += part.Input
+			bill.Models[index].Output += part.Output
+			bill.Models[index].Cache += part.Cache
+			bill.Models[index].Unpriced += part.Unpriced
+			bill.Models[index].Incomplete = bill.Models[index].Incomplete || part.Incomplete
+			bill.Models[index].Overlap = bill.Models[index].Overlap || part.Overlap
+			return
+		}
+	}
+	part.Models = nil
+	bill.Models = append(bill.Models, modelAmount{Model: model, amount: part})
+}
 
 type closed struct {
 	Start int64 `json:"start"`

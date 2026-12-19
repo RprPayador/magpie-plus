@@ -53,7 +53,11 @@ var (
 )
 
 func familyID(model string) string {
-	return effort.ReplaceAllString(deployment.ReplaceAllString(normalize(model), "$1"), "")
+	id := effort.ReplaceAllString(deployment.ReplaceAllString(normalize(model), "$1"), "")
+	if id == "gemini-helium" {
+		return "gemini-4-helium"
+	}
+	return id
 }
 
 func logIDs(path, login string) ([]string, bool) {

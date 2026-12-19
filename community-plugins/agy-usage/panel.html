@@ -193,7 +193,7 @@ node("leaveNo").onclick = () => { node("leaveConfirm").hidden = true; };
 node("leaveYes").onclick = () => { node("leaveConfirm").hidden = true; act("leave",{consent:true}); };
 (async () => {
   try {
-    await request("ui/initialize",{appInfo:{name:"家庭组用量",version:"0.3.1"},appCapabilities:{},protocolVersion:"2026-01-26"});
+    await request("ui/initialize",{appInfo:{name:"家庭组用量",version:"0.3.2"},appCapabilities:{},protocolVersion:"2026-01-26"});
     send({method:"ui/notifications/initialized"});
     new ResizeObserver(() => send({method:"ui/notifications/size-changed",params:{height:document.documentElement.scrollHeight,width:document.documentElement.clientWidth}})).observe(document.body);
     await act("status");

@@ -1232,6 +1232,7 @@ body.panel .row.pref.flash { border-radius: 10px; }
    key plan it stands in for, muted, giving their room up first */
 .subscription-account .quota-alias { flex: 0 1 auto; color: var(--fg); font-weight: calc(500 + var(--ui-shift, 0)); }
 .quota-of, .quota-seat { min-width: 0; flex: 0 3 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; }
+.quota-left-off { flex: none; align-self: center; padding: 1px 6px; border-radius: 999px; background: var(--pill); color: var(--muted); font-size: 10px; line-height: 1.5; white-space: nowrap; }
 .subscription-head .quota-alias, .subscription-head .quota-seat { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--fg-2); }
 /* an account of several in brief (ARNO): its windows' names, figures and
    bars, closer to the next (its line where a full one's is, so a fold keeps it in place); its fold at the row's end */

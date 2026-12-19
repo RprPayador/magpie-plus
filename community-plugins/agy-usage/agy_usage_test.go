@@ -116,14 +116,16 @@ func writeStep(t *testing.T, appDir, conversation, responseID, model string, at 
 	exec("INSERT INTO steps(metadata) VALUES(?)", raw)
 }
 
-func writeLog(t *testing.T, appDir, login, responseID string) {
+func writeLog(t *testing.T, appDir, login string, responseIDs ...string) {
 	t.Helper()
 	folder := filepath.Join(appDir, "log")
 	if err := os.MkdirAll(folder, 0700); err != nil {
 		t.Fatal(err)
 	}
-	text := "I1218 09:05:20.275008       1 server_oauth.go:215] applyAuthResult: email=" + login + ", authMethod=consumer, quotaProject=\r\n" +
-		"I1218 09:05:22.330498    1855 http_helpers.go:92] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: trace-id ResponseID: " + responseID + "\r\n"
+	text := "I1218 09:05:20.275008       1 server_oauth.go:215] applyAuthResult: email=" + login + ", authMethod=consumer, quotaProject=\r\n"
+	for _, responseID := range responseIDs {
+		text += "I1218 09:05:22.330498    1855 http_helpers.go:92] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: trace-id ResponseID: " + responseID + "\r\n"
+	}
 	if err := os.WriteFile(filepath.Join(folder, "acp-server-20261218_090522-7340.log"), []byte(text), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -214,8 +216,10 @@ func TestCollectBuildsServerValidSnapshot(t *testing.T) {
 	grant := testPermit(now)
 	member := membership{Server: "https://example.invalid", Scope: scope{CLI: true}, redemption: redemption{Permit: grant, Upload: strings.Repeat("e", 64)}}
 	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
-	writeLog(t, cli, account, "response-00001")
+	writeLog(t, cli, account, "response-00001", "response-00002", "response-00003")
 	writeStep(t, cli, "conv-1", "response-00001", "gemini-4-neon-d", now.Add(-10*time.Minute), tokens{Input: 100000, Output: 30000, Read: 1000000})
+	writeStep(t, cli, "conv-1", "response-00002", "gemini-4-helium", now.Add(-9*time.Minute), tokens{Input: 100000, Output: 10000, Read: 1000000})
+	writeStep(t, cli, "conv-1", "response-00003", "gemini-helium", now.Add(-8*time.Minute), tokens{Input: 100000, Output: 10000, Read: 1000000})
 	writeStep(t, cli, "conv-1", "response-old-01", "gemini-4-neon-d", now.Add(-2*time.Hour), tokens{Input: 100000, Output: 10000})
 	book := &bookFile{Pools: map[string][]bookWindow{}}
 	readings := parseUsage(quotaDocument(now), account, grant, now.UnixMilli())
@@ -235,14 +239,18 @@ func TestCollectBuildsServerValidSnapshot(t *testing.T) {
 	if line.Pool != "Gemini" || line.Used != 50 || !line.Incomplete || line.Last == 0 {
 		t.Fatalf("unexpected window: %+v", line)
 	}
-	if line.Input <= 0 || line.Output <= 0 || line.Cache <= 0 || line.Unpriced != 0 {
-		t.Fatalf("pricing missing: %+v", line)
+	if math.Abs(line.Input-0.60) > 1e-9 || math.Abs(line.Output-0.60) > 1e-9 ||
+		math.Abs(line.Cache-0.30) > 1e-9 || line.Unpriced != 0 {
+		t.Fatalf("expected Neon and both Helium names to be priced in the weekly snapshot: %+v", line)
+	}
+	if len(line.Models) != 2 || line.Models[0].Model == "" || line.Models[1].Model == "" {
+		t.Fatalf("model breakdown missing from weekly snapshot: %+v", line.Models)
 	}
 	if !snapshotValid(report) || !grant.accepts(report) {
 		t.Fatalf("server rules reject our snapshot: %+v", report)
 	}
 	raw, _ := json.Marshal(report)
-	for _, forbidden := range []string{"@", "response-", "gemini-4", "token"} {
+	for _, forbidden := range []string{"@", "response-", "token"} {
 		if strings.Contains(string(raw), forbidden) {
 			t.Fatalf("payload leaks %q", forbidden)
 		}
@@ -346,11 +354,11 @@ func (grant permit) accepts(snap snapshot) bool {
 	}
 	for _, window := range snap.Windows {
 		if len(window.Codes) != 1 || window.Codes[0] != grant.Code || window.Read < grant.From ||
-			window.Last != 0 && window.Last < grant.From || (!grant.FullLedger || window.Reset-week < grant.From) && !window.Incomplete {
+			window.Last != 0 && window.Last < grant.From || window.Reset-week < grant.From && !window.Incomplete {
 			return false
 		}
 		for _, past := range window.Previous {
-			if past.Start < grant.From || !grant.FullLedger && !past.Incomplete {
+			if past.Start < grant.From {
 				return false
 			}
 		}

@@ -119,8 +119,11 @@ func TestVerifiedCLIAndOrca(test *testing.T) {
 		if math.Abs(line.total()-want) > 1e-8 || line.Used != 100 || !line.Incomplete || line.Unpriced != 0 || line.Read != card.At.UnixMilli() || line.Reset != card.Quota.Windows[0].ResetsAt.UnixMilli() || line.AtRead != line.total() {
 			test.Fatalf("wrong weekly totals: %+v", line)
 		}
+		if len(line.Models) != 1 || line.Models[0].Model != "gemini-4-neon" {
+			test.Fatalf("missing model breakdown: %+v", line.Models)
+		}
 		raw, _ := json.Marshal(report)
-		for _, forbidden := range []string{"@", "gemini-4", "response-", `"pid"`, "token", "private", "example.invalid", "server_oauth", "GOOGLE"} {
+		for _, forbidden := range []string{"@", "response-", `"pid"`, "token", "private", "example.invalid", "server_oauth", "GOOGLE"} {
 			if strings.Contains(string(raw), forbidden) {
 				test.Fatalf("payload contains %q", forbidden)
 			}
@@ -198,7 +201,7 @@ func TestAuthorizationAndPoolBoundaries(test *testing.T) {
 		test.Fatalf("expected exactly one verified pool, got %v", err)
 	}
 	line := report.Windows[0]
-	if line.Input != 3 || line.AtRead != 2 || line.Last != now.UnixMilli() || !line.Incomplete || line.Used != 100 {
+	if line.Input != 3 || line.AtRead != 2 || line.Last != now.UnixMilli() || line.Incomplete || line.Used != 100 {
 		test.Fatalf("incorrect cutoff or extrapolation risk: %+v", line)
 	}
 	member.Permit.From = start.UnixMilli() + 1

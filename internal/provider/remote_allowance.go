@@ -148,7 +148,7 @@ func RemoteSeat(p Provider, model string, ask bool) (a Allowance, inner string, 
 		inner = model[len(path)+1:]
 		best, bestUsed, bestFree := Allowance(nil), 0.0, false
 		for _, q := range r.cards {
-			if q.Provider != path || !q.routable || q.Error != "" || q.Held {
+			if q.Provider != path || !q.routable || q.Error != "" || q.Held || q.LeftOff {
 				continue
 			}
 			qa := allowanceOf(q.Windows, now)
@@ -190,7 +190,7 @@ func askRemoteForRouting(p Provider, id string) {
 			rr.Unlock()
 		}()
 		asked := time.Now()
-		cards, err := askRemote(context.Background(), p, http.MethodGet, RemoteCardsPath, remoteWait)
+		cards, err := askRemote(context.Background(), p, http.MethodGet, RemoteCardsPath+"?all=1", remoteWait)
 		keepRemoteCardsOf(id, gen, asked, cards, err)
 	})
 }

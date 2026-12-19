@@ -378,7 +378,8 @@ func TestFamilyArtifact(t *testing.T) {
 		cards = append(cards, cards[0])
 		snap := familylocal.Collect(permit, login, now, cards)
 		data, _ := json.Marshal(snap)
-		if bytes.Contains(data, []byte("private")) || bytes.Contains(data, []byte(model)) || len(snap.Windows) != 2 || len(snap.Windows[0].Codes) != 1 || snap.Windows[1].Unpriced != index {
+		if bytes.Contains(data, []byte("private")) || len(snap.Windows) != 2 || len(snap.Windows[0].Codes) != 1 || snap.Windows[1].Unpriced != index ||
+			len(snap.Windows[0].Models) == 0 || snap.Windows[0].Models[0].Model != model {
 			t.Fatalf("unexpected local snapshot: %d windows", len(snap.Windows))
 		}
 		if math.Abs(snap.Windows[0].USD()-3.42*float64(2-index)) > 1e-9 || len(snap.Windows[0].Previous) != 2 || math.Abs(snap.Windows[0].Previous[0].USD()-2.70) > 1e-9 {

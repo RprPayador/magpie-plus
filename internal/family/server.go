@@ -234,7 +234,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 			rw.WriteHeader(http.StatusForbidden)
 			return
 		}
-		if err := srv.save(access, snap); err != nil {
+		if err := srv.save(access, snap, permit.UsageFrom()); err != nil {
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
 		}
@@ -273,7 +273,7 @@ func (srv *Server) read(path string) (map[string]*ledger, error) {
 	return pools, nil
 }
 
-func (srv *Server) save(access grant, snap Snapshot) error {
+func (srv *Server) save(access grant, snap Snapshot, coverageFrom int64) error {
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
 	path := srv.path(access.group.Name)
@@ -282,6 +282,12 @@ func (srv *Server) save(access grant, snap Snapshot) error {
 		return err
 	}
 	for _, window := range snap.Windows {
+		window.CoverageFrom = coverageFrom
+		window.Incomplete = window.Reset-weekMS < coverageFrom || window.Overlap || window.Retained
+		for index := range window.Previous {
+			previous := &window.Previous[index]
+			previous.Incomplete = previous.Start < coverageFrom || previous.Overlap || previous.Retained
+		}
 		book := pools[window.Pool]
 		if book == nil {
 			if len(pools) >= 32 {
@@ -307,8 +313,12 @@ func (srv *Server) report(current *group, now time.Time) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
+	fresh := freshMS
+	if policy, err := srv.readPolicy(); err == nil {
+		fresh = freshWindow(policy.IntervalSeconds)
+	}
 	for _, name := range slices.Sorted(maps.Keys(pools)) {
-		report.Pools = append(report.Pools, pools[name].report(name, current, report.Now))
+		report.Pools = append(report.Pools, pools[name].reportWithFresh(name, current, report.Now, fresh))
 	}
 	return report, nil
 }

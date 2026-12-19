@@ -50,8 +50,26 @@ function fixture() {
   ];
 }
 
-function serve(theme, requests) {
-  const lang = "zh", cards = fixture();
+function liveCards() {
+  return [
+    { provider: "gpt-live", name: "ChatGPT Multi", user: "Live 1", plan: "Plus", windows: [
+      windowOf("5 hours", 5, 0, 12.91, { heldBy: "7 days" }), windowOf("7 days", 168, 100, 96.26),
+    ] },
+    { provider: "gpt-live", name: "ChatGPT Multi", user: "Live 2", plan: "Plus", windows: [
+      windowOf("5 hours", 5, 0, 8.37), windowOf("7 days", 168, 57, 86),
+    ] },
+    { provider: "gpt-live", name: "ChatGPT Multi", user: "Live 3", plan: "Plus", windows: [
+      windowOf("5 hours", 5, 0, 10.08),
+      { ...windowOf("7 days", 168, 81, 0), holds: null, holdsWhy: "credits" },
+    ] },
+    { provider: "gpt-live", name: "ChatGPT Multi", user: "Live 4", plan: "Plus", windows: [
+      windowOf("5 hours", 5, 100, 9.44), windowOf("7 days", 168, 83, 83.59),
+    ] },
+  ];
+}
+
+function serve(theme, requests, cards = fixture()) {
+  const lang = "zh";
   let settings = { lang, theme, currency: "usd", pluginCheckins: { qoder: true, "qoder-cn": true, "workbuddy-ai": true, "trae-cn": true } };
   return async (route) => {
     const req = route.request(), url = new URL(req.url());
@@ -181,7 +199,7 @@ for (const engine of [process.env.BROWSER || "chromium"]) {
         assert.equal(await card("workbuddy-ai").locator(".allowance-decay-area").count(), 0);
         assert.equal(await card("workbuddy-ai").locator(".allowance-summary > .allowance-track.allowance-segmented").count(), 1);
         assert.equal(await card("trae-cn").locator(".allowance-decay").count(), 0);
-        assert.equal(await card("codex").locator(".allowance-spendable .allowance-value").innerText(), "$0");
+        assert.equal(await card("codex").locator(".allowance-spendable .allowance-value").innerText(), "≈$80");
         assert.equal(await card("codex").locator(".allowance-summary .allowance-track").count(), 1);
         assert.deepEqual(await card("codex").locator(".allowance-track-short").evaluate((e) => e.style.width), "0%");
         assert.match(await card("codex").locator('[data-window="7 days"]').innerText(), /≈\$80/);
@@ -284,3 +302,31 @@ for (const engine of [process.env.BROWSER || "chromium"]) {
     }
   }
 }
+
+test("chromium zh: subscription card measures against whole 7-day capacity and estimates missing weekly valuations", async (t) => {
+  const browser = await chromium.launch({ channel: "chromium" });
+  t.after(() => browser.close());
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce", locale: "zh-CN" });
+  const page = await context.newPage(), requests = [], errors = [];
+  page.setDefaultTimeout(7000);
+  page.on("pageerror", (err) => errors.push(err.message));
+  await page.route("**/*", serve("light", requests, [...fixture(), ...liveCards()]));
+  await page.goto("http://magpie.test/?view=usage");
+  const live = page.locator('#subscriptionUsage > [data-provider="gpt-live"]');
+  await live.waitFor();
+  assert.equal(await live.locator(".allowance-spendable .allowance-value").innerText(), "≈$68.15");
+  const legend = await live.locator(".allowance-legend").innerText();
+  assert.match(legend, /5 小时 · 5\.2% · ≈\$18\.45/);
+  assert.match(legend, /7 天 · 19\.19% · ≈\$68\.15/);
+  const burst = parseFloat(await live.locator('.allowance-summary .allowance-track [data-part="burst"]').evaluate((e) => e.style.width));
+  const week = parseFloat(await live.locator('.allowance-summary .allowance-track [data-part="week"]').evaluate((e) => e.style.width));
+  assert.ok(Math.abs(burst - 5.2) < 0.05, "5-hour segment is relative to the sum of every account's full 7-day window");
+  assert.ok(Math.abs(week - 14) < 0.05, "7-day reserve is the remaining whole window beyond the 5-hour part");
+  await live.locator(".allowance-details").click();
+  assert.deepEqual(
+    await live.locator(".allowance-accounts .allowance-account-value").allInnerTexts(),
+    ["0% · $0", "43% · ≈$36.98", "19% · ≈$16.96", "17% · ≈$14.21"],
+    "each account shows remaining whole-window value, estimating a missing weekly valuation from its plan peers",
+  );
+  assert.deepEqual(errors, [], "no browser page errors");
+});

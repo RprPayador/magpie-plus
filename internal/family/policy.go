@@ -36,7 +36,7 @@ type clientHello struct {
 }
 
 func (hello clientHello) valid() bool {
-	if !validUpdateClient(hello.Client) || !validUpdateVersion(hello.Version) {
+	if hello.Client != "magpie-plus" && !validUpdateClient(hello.Client) || !validUpdateVersion(hello.Version) {
 		return false
 	}
 	switch hello.State {
@@ -245,14 +245,22 @@ func (srv *Server) recordHello(rw http.ResponseWriter, input []byte, records map
 		return
 	}
 	record := records[id]
-	record.Client, record.Version, record.State, record.LastSeen = hello.Client, hello.Version, hello.State, now.UnixMilli()
+	plus := hello.Client == "magpie-plus"
+	if plus {
+		record.PlusVersion, record.PlusState, record.PlusSeen = hello.Version, hello.State, now.UnixMilli()
+	} else {
+		record.Client, record.Version, record.State, record.LastSeen = hello.Client, hello.Version, hello.State, now.UnixMilli()
+	}
 	records[id] = record
 	policy, err := srv.readPolicy()
 	if err != nil || srv.storeAccess(records) != nil {
 		rw.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	result := clientPolicy{IntervalSeconds: policy.IntervalSeconds, UploadAllowed: !access.viewOnly, Update: policy.offer(id, record)}
+	result := clientPolicy{IntervalSeconds: policy.IntervalSeconds, UploadAllowed: !access.viewOnly}
+	if !plus {
+		result.Update = policy.offer(id, record)
+	}
 	rw.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(rw).Encode(result)
 }

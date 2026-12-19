@@ -71,6 +71,7 @@ func quotas(ctx context.Context) (subs, plans, balances []SubscriptionQuota) {
 			subs = append(subs, q)
 		}
 	}
+	subs, plans, balances = cardsMarkedOff(subs), cardsMarkedOff(plans), cardsMarkedOff(balances)
 	return subs, plans, balances
 }
 
@@ -80,13 +81,13 @@ func quotas(ctx context.Context) (subs, plans, balances []SubscriptionQuota) {
 // ids (provider/model) for a key's plan or balance, the agent for a
 // subscription.
 type Quota struct {
-	Provider       string          `json:"provider"`
-	Name           string          `json:"name"`
-	Kind           string          `json:"kind"` // subscription, plan (bought with a key) or balance (a key's money)
-	Plan           string          `json:"plan,omitempty"`
-	User           string          `json:"user,omitempty"`
-	Windows        []QuotaSpan     `json:"windows"`
-	Balance        string          `json:"balance,omitempty"`
+	Provider       string            `json:"provider"`
+	Name           string            `json:"name"`
+	Kind           string            `json:"kind"` // subscription, plan (bought with a key) or balance (a key's money)
+	Plan           string            `json:"plan,omitempty"`
+	User           string            `json:"user,omitempty"`
+	Windows        []QuotaSpan       `json:"windows"`
+	Balance        string            `json:"balance,omitempty"`
 	CreditValue    *CreditValue      `json:"creditValue,omitempty"`
 	CreditExchange *CreditExchange   `json:"creditExchange,omitempty"`
 	CreditModels   []CreditModelRate `json:"creditModels,omitempty"`
@@ -128,6 +129,9 @@ type Quota struct {
 	// From is the remote magpie whose account this is, by its name here
 	// (remote_quotas.go); "" for this computer's own.
 	From string `json:"from,omitempty"`
+	// LeftOff marks an account switched off at its own magpie; shown here
+	// for parity, never picked for routing.
+	LeftOff bool `json:"leftOff,omitempty"`
 	// Alias is the account's name of the user's own, else Seat: the name
 	// of the key plan whose card this account's stands in for (#1515).
 	Alias string `json:"alias,omitempty"`
@@ -229,7 +233,7 @@ func quotaReport(subs, plans, balances []SubscriptionQuota, now time.Time) []Quo
 	}{{"subscription", subs}, {"plan", plans}, {"balance", balances}} {
 		for _, q := range g.qs {
 			r := Quota{Provider: q.Provider, Name: q.Name, Kind: g.kind, Plan: q.Plan, User: q.User, AsOf: q.AsOf, ReadAt: q.ReadAt, ReadDeferred: q.ReadDeferred, ReadWhenAsked: q.ReadWhenAsked, ReadError: q.ReadError, CreditValue: q.CreditValue, CreditExchange: q.CreditExchange, CreditModels: q.CreditModels,
-				Windows: []QuotaSpan{}, Balance: q.Balance, BalanceSplit: q.BalanceSplit, SharedBalance: q.SharedBalance, Error: q.Error, Until: q.Until, Renew: q.Renew, Resets: q.Resets, ResetsUsed: q.ResetsUsed, Actions: q.Actions, From: q.From, Alias: q.Alias, Seat: q.Seat}
+				Windows: []QuotaSpan{}, Balance: q.Balance, BalanceSplit: q.BalanceSplit, SharedBalance: q.SharedBalance, Error: q.Error, Until: q.Until, Renew: q.Renew, Resets: q.Resets, ResetsUsed: q.ResetsUsed, Actions: q.Actions, From: q.From, LeftOff: q.LeftOff, Alias: q.Alias, Seat: q.Seat}
 			// a pool's own windows stand in for the models' drawing on it,
 			// as the usage page shows them
 			for _, w := range PooledWindows(q.Windows) {

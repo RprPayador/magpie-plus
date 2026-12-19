@@ -27,7 +27,9 @@ type catalog map[string]price
 // loadPrices prefers the Magpie models cache and falls back to the bundled
 // table so the plugin also works without Magpie installed.
 func loadPrices(cache string) catalog {
-	prices := catalog{}
+	prices := catalog{
+		"gemini-helium": {rate: rate{Input: 1.5, Output: 7.5, Read: 0.075}},
+	}
 	var flat map[string]price
 	if json.Unmarshal(bundledPrices, &flat) == nil {
 		for id, model := range flat {
@@ -58,6 +60,9 @@ func (prices catalog) forCall(row call) rate {
 	base, ok := prices[row.Model]
 	if !ok {
 		base, ok = prices[id]
+	}
+	if !ok && id == "gemini-4-helium" {
+		base, ok = prices["gemini-helium"]
 	}
 	if !ok {
 		return rate{}
@@ -99,13 +104,20 @@ func (prices catalog) forCall(row call) rate {
 
 func (bill *amount) add(row call, prices catalog) {
 	bill.Overlap = bill.Overlap || row.Overlap
+	bill.Incomplete = bill.Incomplete || row.Overlap
 	cost := prices.forCall(row)
 	if row.Input > 0 && cost.Input <= 0 || row.Output > 0 && cost.Output <= 0 || row.Read > 0 && cost.Read <= 0 ||
 		row.Write > row.Hour && cost.Write <= 0 || row.Hour > 0 && cost.Hour <= 0 {
 		bill.Unpriced++
 		return
 	}
-	bill.Input += float64(row.Input) * cost.Input / 1e6
-	bill.Output += float64(row.Output) * cost.Output / 1e6
-	bill.Cache += (float64(row.Read)*cost.Read + float64(row.Write-row.Hour)*cost.Write + float64(row.Hour)*cost.Hour) / 1e6
+	part := amount{
+		Input:  float64(row.Input) * cost.Input / 1e6,
+		Output: float64(row.Output) * cost.Output / 1e6,
+		Cache:  (float64(row.Read)*cost.Read + float64(row.Write-row.Hour)*cost.Write + float64(row.Hour)*cost.Hour) / 1e6,
+	}
+	bill.Input += part.Input
+	bill.Output += part.Output
+	bill.Cache += part.Cache
+	bill.addModel(familyID(row.Model), part)
 }

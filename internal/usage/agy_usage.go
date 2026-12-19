@@ -13,6 +13,7 @@ import (
 
 type AgyCost struct {
 	Time                 time.Time
+	Model                string
 	Input, Output, Cache float64
 	Unpriced             bool
 	Pool                 string
@@ -164,6 +165,7 @@ func OwnAgyUsage(start, now time.Time, cards []provider.SubscriptionQuota, login
 			price = &native
 		}
 		cost := agyCost(call, price)
+		cost.Model = strings.TrimSpace(call.Model)
 		cost.Overlap = overlap
 		cost.Uncertain = overlap
 		if _, found := pools[call.Model]; !found {

@@ -79,7 +79,7 @@ func TestFamilyPoolCoverage(t *testing.T) {
 		{Time: now, Pool: "Claude", Input: 7},
 	}
 	total, cut, _ := sum(costs, "Claude", start.UnixMilli(), now.UnixMilli(), now.UnixMilli())
-	if !total.Incomplete || total.Input != 3 || cut != 3 {
+	if total.Incomplete || total.Overlap || total.Input != 3 || cut != 3 {
 		t.Fatal("wrong pool or end boundary")
 	}
 	total, cut, _ = sum(costs, "Gemini", start.UnixMilli(), now.UnixMilli(), now.UnixMilli())
@@ -90,6 +90,18 @@ func TestFamilyPoolCoverage(t *testing.T) {
 	total, cut, _ = sum(costs, "Gemini", start.UnixMilli(), now.UnixMilli(), now.UnixMilli())
 	if !total.Overlap || !total.Incomplete || total.Input != 20 || cut != 20 {
 		t.Fatal("an otherwise complete period must disclose uncertain overlap")
+	}
+	costs[1].Overlap = false
+	costs[2].Uncertain = true
+	total, _, _ = sum(costs, "Claude", start.UnixMilli(), now.UnixMilli(), now.UnixMilli())
+	if !total.Overlap || !total.Incomplete || total.Input != 3 {
+		t.Fatal("uncertain attribution must disclose overlap")
+	}
+	costs[2].Uncertain = false
+	costs = append(costs, usage.AgyCost{Time: start.Add(2 * time.Second), Pool: "", Input: 5})
+	total, _, _ = sum(costs, "Claude", start.UnixMilli(), now.UnixMilli(), now.UnixMilli())
+	if !total.Overlap || !total.Incomplete || total.Input != 3 {
+		t.Fatal("unattributed native usage must disclose overlap")
 	}
 }
 

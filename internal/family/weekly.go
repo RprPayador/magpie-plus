@@ -2,11 +2,22 @@ package family
 
 import (
 	"cmp"
+	"math"
 	"slices"
 	"time"
 )
 
 const freshMS = int64(45 * time.Minute / time.Millisecond)
+
+func freshWindow(intervalSeconds int) int64 {
+	fresh := freshMS
+	if intervalSeconds > 0 {
+		if doubled := int64(2 * intervalSeconds * 1000); doubled > fresh {
+			fresh = doubled
+		}
+	}
+	return fresh
+}
 
 type sample struct {
 	At int64
@@ -40,7 +51,8 @@ func newPeriod(reset int64) period {
 }
 
 func (window *Window) retain(before Window) {
-	if window.USD()+1e-7 < before.USD() {
+	const tolerance = 1e-7
+	if window.USD()+tolerance < before.USD() {
 		overlap := window.Overlap
 		window.Amount = before.Amount
 		window.Overlap = window.Overlap || overlap
@@ -49,9 +61,31 @@ func (window *Window) retain(before Window) {
 			window.AtRead = window.USD()
 		}
 		window.Retained = true
+	} else if before.Retained {
+		matches := before.Last > 0 && window.Last == before.Last && window.CoverageFrom == before.CoverageFrom &&
+			slices.Equal(window.Codes, before.Codes) && math.Abs(window.Input-before.Input) <= tolerance &&
+			math.Abs(window.Output-before.Output) <= tolerance && math.Abs(window.Cache-before.Cache) <= tolerance &&
+			sameModels(window.Models, before.Models)
+		complete := !window.Incomplete && !window.Overlap && !window.Conflict && !window.Recovered && window.Unpriced == 0
+		window.Retained = window.Retained || !matches || !complete
 	}
-	window.Retained = window.Retained || before.Retained
 	window.Incomplete = window.Incomplete || window.Retained
+}
+
+func sameModels(left, right []ModelAmount) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index].Model != right[index].Model ||
+			math.Abs(left[index].Input-right[index].Input) > 1e-7 ||
+			math.Abs(left[index].Output-right[index].Output) > 1e-7 ||
+			math.Abs(left[index].Cache-right[index].Cache) > 1e-7 ||
+			left[index].Unpriced != right[index].Unpriced {
+			return false
+		}
+	}
+	return true
 }
 
 func (cycle *period) put(member string, at int64, window Window) {
@@ -179,6 +213,9 @@ func (book *ledger) accept(member string, at int64, window Window) {
 func (past archive) summary(group *group) Closed {
 	closed := Closed{Start: past.Start, End: past.End}
 	for _, member := range group.Members {
+		if member.ViewOnly {
+			continue
+		}
 		entry, found := past.Entries[digest(member.Name)]
 		if !found || past.Uncertain {
 			closed.Incomplete = true
@@ -190,12 +227,15 @@ func (past archive) summary(group *group) Closed {
 }
 
 func (book *ledger) report(name string, group *group, now int64) Pool {
+	return book.reportWithFresh(name, group, now, freshMS)
+}
+
+func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh int64) Pool {
 	cycle := book.Current
 	pool := Pool{Name: name, Start: cycle.Reset - weekMS, Reset: cycle.Reset, Read: cycle.Read, History: []Closed{}, Members: []Member{}}
 	if now >= cycle.Reset {
 		past := archive{Start: pool.Start, End: cycle.Reset, Entries: cycle.Entries, Uncertain: book.Pending != nil}
 		closed := past.summary(group)
-		closed.Incomplete = true
 		pool.History = append(pool.History, closed)
 		pool.Start, pool.Reset, pool.Read = 0, 0, 0
 		pool.Reason = "expired"
@@ -218,14 +258,20 @@ func (book *ledger) report(name string, group *group, now int64) Pool {
 	var entries []sample
 	for _, person := range group.Members {
 		entry, found := cycle.Entries[digest(person.Name)]
-		member := Member{Name: person.Name, At: entry.At, Codes: entry.Codes, Amount: entry.Amount}
-		if !found || entry.At > now || now-entry.At > freshMS {
-			member.Incomplete = true
+		member := Member{Name: person.Name}
+		if person.ViewOnly {
+			member.Coverage, member.Reasons = "exempt", []string{"exempt"}
+			pool.Members = append(pool.Members, member)
+			continue
 		}
+		member.At, member.Codes, member.Amount = entry.At, entry.Codes, entry.Amount
+		member.Coverage, member.Reasons = memberCoverage(entry, found, cycle, now, fresh)
+		member.Incomplete = member.Coverage != "complete" && member.Coverage != "exempt"
 		pool.Total.add(member.Amount)
 		pool.Members = append(pool.Members, member)
 		entries = append(entries, entry)
 	}
+	pool.Coverage, pool.Issues = poolCoverage(pool.Members)
 	slices.SortFunc(entries, func(left, right sample) int { return cmp.Compare(right.Read, left.Read) })
 	for _, entry := range entries {
 		if entry.Conflict {
@@ -235,7 +281,7 @@ func (book *ledger) report(name string, group *group, now int64) Pool {
 	switch {
 	case cycle.Conflict:
 		pool.Reason = "conflict"
-	case cycle.Read > now || now-cycle.Read > freshMS:
+	case cycle.Read > now || now-cycle.Read > fresh:
 		pool.Reason = "stale"
 	default:
 		pool.Used = &cycle.Used
@@ -249,15 +295,74 @@ func (book *ledger) report(name string, group *group, now int64) Pool {
 		case cycle.Used < 5 || pool.Total.USD() == 0:
 			pool.Reason = "low"
 		default:
-			pool.estimate(entries, now)
+			pool.estimate(entries, now, fresh)
 		}
 	}
 	return pool
 }
 
-func (pool *Pool) estimate(entries []sample, now int64) {
+func memberCoverage(entry sample, found bool, cycle period, now int64, fresh int64) (string, []string) {
+	if !found || entry.At > now {
+		return "waiting", []string{"waiting"}
+	}
+	if now-entry.At > fresh {
+		return "stale", []string{"stale"}
+	}
+	var reasons []string
+	if entry.Overlap {
+		reasons = append(reasons, "overlap")
+	}
+	if entry.Retained {
+		reasons = append(reasons, "retained")
+	}
+	if entry.CoverageFrom > 0 && cycle.Reset-weekMS < entry.CoverageFrom {
+		reasons = append(reasons, "coverage-start")
+	}
+	if entry.Unpriced > 0 {
+		reasons = append(reasons, "unpriced")
+	}
+	if entry.Incomplete && len(reasons) == 0 {
+		reasons = append(reasons, "coverage")
+	}
+	if len(reasons) > 0 {
+		return "partial", reasons
+	}
+	return "complete", nil
+}
+
+func poolCoverage(members []Member) (string, []string) {
+	tracked := 0
+	partial := false
+	var issues []string
+	seen := map[string]bool{}
+	for _, member := range members {
+		if member.Coverage == "exempt" {
+			continue
+		}
+		tracked++
+		if member.Coverage != "complete" {
+			partial = true
+		}
+		for _, reason := range member.Reasons {
+			if reason == "exempt" || seen[reason] {
+				continue
+			}
+			seen[reason] = true
+			issues = append(issues, reason)
+		}
+	}
+	if tracked == 0 {
+		return "exempt", []string{"exempt"}
+	}
+	if partial || len(issues) > 0 {
+		return "partial", issues
+	}
+	return "complete", nil
+}
+
+func (pool *Pool) estimate(entries []sample, now int64, fresh int64) {
 	for _, candidate := range entries {
-		if candidate.Read > now || now-candidate.Read > freshMS || *candidate.Used < 5 {
+		if candidate.Read > now || now-candidate.Read > fresh || *candidate.Used < 5 {
 			continue
 		}
 		var amount float64

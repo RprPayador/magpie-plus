@@ -20,19 +20,25 @@ import (
 type quotaSource func(string, time.Time) []provider.SubscriptionQuota
 
 type SyncStatus struct {
-	State string `json:"state"`
-	Sent  int64  `json:"sent,omitempty"`
+	State    string `json:"state"`
+	Sent     int64  `json:"sent,omitempty"`
+	Interval int    `json:"intervalSeconds,omitempty"`
 }
 
 var latest struct {
 	sync.Mutex
-	client family.Client
-	status SyncStatus
+	client   family.Client
+	status   SyncStatus
+	interval int
 }
 
 var syncing = make(chan struct{}, 1)
 var running atomic.Int32
 var enrollmentChanged = make(chan struct{}, 1)
+
+// Version is set by the app so the family service can show the built-in
+// Magpie Plus uploader's version. It never receives a member plugin update.
+var Version = "0.0.0"
 
 func Running() bool { return running.Load() > 0 }
 
@@ -56,11 +62,60 @@ func record(client family.Client, state string) {
 	latest.Lock()
 	defer latest.Unlock()
 	if latest.client != client {
-		latest.client, latest.status = client, SyncStatus{}
+		latest.client, latest.status, latest.interval = client, SyncStatus{}, 0
 	}
 	latest.status.State = state
 	if state == "sent" {
 		latest.status.Sent = time.Now().UnixMilli()
+	}
+}
+
+func recordInterval(client family.Client, seconds int) {
+	if seconds < 60 || seconds > 3600 {
+		return
+	}
+	latest.Lock()
+	defer latest.Unlock()
+	if latest.client != client {
+		latest.client, latest.status, latest.interval = client, SyncStatus{}, 0
+	}
+	latest.interval = seconds
+	latest.status.Interval = seconds
+}
+
+func currentInterval() time.Duration {
+	latest.Lock()
+	defer latest.Unlock()
+	if latest.interval >= 60 && latest.interval <= 3600 {
+		return time.Duration(latest.interval) * time.Second
+	}
+	return 0
+}
+
+func clientVersion() string {
+	var parts []string
+	for _, field := range strings.FieldsFunc(Version, func(r rune) bool { return r < '0' || r > '9' }) {
+		if field != "" && len(field) <= 6 {
+			parts = append(parts, field)
+		}
+		if len(parts) == 3 {
+			break
+		}
+	}
+	if len(parts) != 3 {
+		return "0.0.0"
+	}
+	return strings.Join(parts, ".")
+}
+
+func pollPolicy(ctx context.Context, client family.Client, state string) {
+	policy, err := client.Policy(ctx, "magpie-plus", clientVersion(), state)
+	if err != nil {
+		return
+	}
+	recordInterval(client, policy.IntervalSeconds)
+	if !policy.UploadAllowed {
+		record(client, "view-only")
 	}
 }
 
@@ -101,16 +156,17 @@ func syncUsage(ctx context.Context, identity func() string, cards quotaSource, r
 	if err == nil {
 		err = send(ctx, client, time.Now(), identity, cards)
 	}
+	state := "offline"
 	switch err {
 	case nil:
-		record(client, "sent")
+		state = "sent"
 	case family.ErrDenied:
-		record(client, "denied")
+		state = "identity"
 	case ErrNoQuota:
-		record(client, "quota")
-	default:
-		record(client, "unavailable")
+		state = "quota"
 	}
+	record(client, state)
+	pollPolicy(ctx, client, state)
 	return err
 }
 
@@ -127,11 +183,15 @@ func run(ctx context.Context, identity func() string, cards quotaSource) {
 		defer close(done)
 		watchDesktop(ctx, identity, wake)
 	}()
-	schedule(ctx, wake, func() error { return syncUsage(ctx, identity, cards, nil) })
+	scheduleWith(ctx, wake, func() error { return syncUsage(ctx, identity, cards, nil) }, currentInterval)
 	<-done
 }
 
 func schedule(ctx context.Context, wake <-chan struct{}, syncNow func() error) {
+	scheduleWith(ctx, wake, syncNow, nil)
+}
+
+func scheduleWith(ctx context.Context, wake <-chan struct{}, syncNow func() error, interval func() time.Duration) {
 	var retry time.Duration
 	var next <-chan time.Time
 	for {
@@ -148,7 +208,14 @@ func schedule(ctx context.Context, wake <-chan struct{}, syncNow func() error) {
 		switch syncNow() {
 		case ErrNoQuota:
 			retry, delay = 0, time.Minute
-		case nil, family.ErrDenied:
+		case nil:
+			retry = 0
+			if interval != nil {
+				if configured := interval(); configured >= time.Minute && configured <= time.Hour {
+					delay = configured
+				}
+			}
+		case family.ErrDenied:
 			retry = 0
 		default:
 			retry = min(5*time.Minute, max(15*time.Second, 2*retry))

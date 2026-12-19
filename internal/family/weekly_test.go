@@ -58,6 +58,41 @@ func TestFamilyRetainsConfirmedSnapshots(t *testing.T) {
 	}
 }
 
+func TestFamilyClearsRetentionAfterCompleteRescan(t *testing.T) {
+	now := time.Now().Truncate(time.Millisecond)
+	reset := now.Add(time.Hour)
+	people := group{Members: []memberSpec{{Name: "one"}}}
+	book := ledger{Current: newPeriod(reset.UnixMilli())}
+	writer := digest("one")
+	confirmed := weekly(now, reset, 40, 9)
+	confirmed.Windows[0].Amount = Amount{Input: 3, Output: 5, Cache: 1}
+	book.accept(writer, confirmed.At, confirmed.Windows[0])
+
+	lower := weekly(now.Add(time.Minute), reset, 41, 6)
+	book.accept(writer, lower.At, lower.Windows[0])
+	if pool := book.report("Gemini", &people, lower.At); !pool.Total.Retained {
+		t.Fatalf("lower snapshot replaced the confirmed usage: %+v", pool)
+	}
+
+	rescan := weekly(now.Add(2*time.Minute), reset, 41, 9)
+	rescan.Windows[0].Last = confirmed.Windows[0].Last
+	rescan.Windows[0].Amount = confirmed.Windows[0].Amount
+	rescan.Windows[0].Unpriced = 1
+	book.accept(writer, rescan.At, rescan.Windows[0])
+	if pool := book.report("Gemini", &people, rescan.At); !pool.Total.Retained {
+		t.Fatalf("unpriced snapshot cleared retained usage: %+v", pool)
+	}
+
+	rescan.At += time.Minute.Milliseconds()
+	rescan.Windows[0].Read = rescan.At
+	rescan.Windows[0].Unpriced = 0
+	book.accept(writer, rescan.At, rescan.Windows[0])
+	pool := book.report("Gemini", &people, rescan.At)
+	if pool.Coverage != "complete" || pool.Total.Retained || pool.Total.USD() != 9 || pool.Estimate <= 0 {
+		t.Fatalf("complete rescan failed to restore coverage and the estimate: %+v", pool)
+	}
+}
+
 func TestFamilyWeeklyTransitions(t *testing.T) {
 	dir := t.TempDir()
 	first, second, view := temporaryToken(), temporaryToken(), temporaryToken()
@@ -288,4 +323,22 @@ func TestFamilySameDeadline(t *testing.T) {
 	send(9, reset, 18, 135)
 	check(135, 18)
 	t.Log("80% -> 0% -> 20% = $100 ($60 + $40), partial recoveries $130, clock corrections $135, no rollover or estimate")
+}
+
+func TestFamilyFreshnessFollowsSyncInterval(t *testing.T) {
+	now := time.Now().Truncate(time.Millisecond)
+	reset := now.Add(time.Hour)
+	var people group
+	if err := decode([]byte(`{"members":[{"name":"one"}]}`), &people); err != nil {
+		t.Fatal(err)
+	}
+	book := ledger{Current: newPeriod(reset.UnixMilli())}
+	snap := weekly(now.Add(-55*time.Minute), reset, 60, 5)
+	book.accept(digest("one"), snap.At, snap.Windows[0])
+	if pool := book.reportWithFresh("Gemini", &people, now.UnixMilli(), freshWindow(60)); pool.Reason != "stale" || pool.Members[0].Coverage != "stale" {
+		t.Fatalf("short interval did not mark stale: %+v", pool)
+	}
+	if pool := book.reportWithFresh("Gemini", &people, now.UnixMilli(), freshWindow(3600)); pool.Reason == "stale" || pool.Members[0].Coverage == "stale" || pool.Estimate == 0 {
+		t.Fatalf("long interval marked stale: %+v", pool)
+	}
 }
