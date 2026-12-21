@@ -205,6 +205,25 @@ func (srv *Server) evaluateClientIntegrity(req *http.Request, hello *clientHello
 
 	// Explicitly reported client-side manifest tampering on /v1/policy.
 	if hello != nil && hello.ManifestOK != nil && !*hello.ManifestOK {
+		// Recovery bridge for the initial 0.4.6 auto-update build (which lacked
+		// plugin-updates/ fallback when upgraded from legacy 0.4.5): if a newer
+		// official release is available and the ONLY reported issue is missing
+		// manifest.json on that exact signed 0.4.6 binary hash, allow /v1/policy
+		// to deliver the upgrade (marked legacy until upgraded) while keeping
+		// /v1/usage rejected until the client finishes upgrading.
+		const initial046Hash = "87f9177a85939d61e1ff9c983c9a26362f07a290bb498fbe9aa5c2a9314215a2"
+		if hdrVer == "0.4.6" && hdrHash == initial046Hash &&
+			len(hello.ManifestIssues) == 1 && hello.ManifestIssues[0] == "manifest.json" &&
+			compareUpdateVersions(policy.latest("agy"), "0.4.6") > 0 {
+			return integrityVerdict{
+				Allowed:         true,
+				Status:          integrityStatusLegacy,
+				Reason:          "正在自动升级至新版官方签名客户端",
+				ObservedHash:    hdrHash,
+				ObservedVersion: hdrVer,
+				ShouldRecord:    true,
+			}
+		}
 		reason := "本地插件文件校验失败（疑似被修改）"
 		if len(hello.ManifestIssues) > 0 {
 			reason = "插件文件被修改：" + strings.Join(hello.ManifestIssues, ", ")
