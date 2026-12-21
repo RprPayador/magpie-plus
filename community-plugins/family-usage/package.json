@@ -1,6 +1,6 @@
 {
   "name": "magpie-family-usage",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "description": "家庭组成员 · 独立核对并同步已授权的 AGY 周用量",
   "private": true,
   "type": "module",

@@ -41,7 +41,7 @@ node .\install.mjs --invite "https://server/#<邀请码>"
 | --- | --- | --- |
 | `--invite "<完整邀请串>"` | `-Invite "<完整邀请串>"` | 安装完成后自动调用 `agy-usage.exe join` 加入家庭组 |
 | `--source auto\|vps\|github` | `-Source auto\|vps\|github` | 下载源策略，默认 `auto`（优先直连镜像，失败回退 GitHub Release） |
-| `--version 0.4.4` | `-Version 0.4.4` | 指定插件版本，默认 `0.4.4` |
+| `--version 0.4.5` | `-Version 0.4.5` | 指定插件版本，默认 `0.4.5` |
 | `--mirror <URL>` | `-Mirror <URL>` | 覆盖默认镜像基地址（也可设环境变量 `AGY_USAGE_MIRROR_URL`） |
 | `--dir <目标目录>` | `-Dir <目标目录>` | 插件解压目录，默认 `%LOCALAPPDATA%\agy-usage-plugin\agy-usage` |
 | `--scope cli,desktop` | `-Scope cli,desktop` | 上报范围，默认 `cli,desktop` |

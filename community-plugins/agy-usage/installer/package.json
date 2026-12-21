@@ -1,6 +1,6 @@
 {
   "name": "agy-usage-installer",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "One-command Windows installer for the agy-usage Antigravity family usage plugin with mirror fallback and SHA-256 verification.",
   "type": "module",
   "license": "MIT",

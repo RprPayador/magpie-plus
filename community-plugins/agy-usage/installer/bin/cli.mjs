@@ -18,8 +18,8 @@ import { createInterface } from 'node:readline/promises';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
-const INSTALLER_VERSION = '0.4.4';
-const DEFAULT_VERSION = '0.4.4';
+const INSTALLER_VERSION = '0.4.5';
+const DEFAULT_VERSION = '0.4.5';
 const DEFAULT_MIRROR_URL =
   process.env.AGY_USAGE_MIRROR_URL || 'https://mirror.example.invalid/agy-usage';
 const GITHUB_RELEASE_BASE =
@@ -27,6 +27,10 @@ const GITHUB_RELEASE_BASE =
 
 // Built-in pinned release digests for offline-safe SHA-256 verification.
 const KNOWN_RELEASES = Object.freeze({
+  '0.4.5': {
+    sha256: '6cba35f269ddfcc7ec134a5c9342db7ba1c5c85ebac88f858e6085ab3a932201',
+    size: 4833233,
+  },
   '0.4.4': {
     sha256: '50eae62c63a86dfaf8d0bfb7da84ef484bfa1b8b3330ddc72adbbcd5b9a8a7d3',
     size: 4831139,
@@ -149,7 +153,7 @@ function parseArgs(argv) {
     throw new Error(`无效的 --source 值: ${opts.source}（仅支持 auto | vps | github）`);
   }
   if (!/^\d+\.\d+\.\d+$/.test(opts.version)) {
-    throw new Error(`无效的版本号格式: ${opts.version}（应为如 0.4.4）`);
+    throw new Error(`无效的版本号格式: ${opts.version}（应为如 0.4.5）`);
   }
   opts.mirror = opts.mirror.replace(/\/+$/, '');
   return opts;

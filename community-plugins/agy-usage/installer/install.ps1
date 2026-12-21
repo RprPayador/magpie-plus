@@ -2,7 +2,7 @@
 param(
     [string]$Invite = $env:AGY_USAGE_INVITE,
     [string]$Source = $(if ($env:AGY_USAGE_SOURCE) { $env:AGY_USAGE_SOURCE } else { 'auto' }),
-    [string]$Version = $(if ($env:AGY_USAGE_VERSION) { $env:AGY_USAGE_VERSION } else { '0.4.4' }),
+    [string]$Version = $(if ($env:AGY_USAGE_VERSION) { $env:AGY_USAGE_VERSION } else { '0.4.5' }),
     [string]$Mirror = $(if ($env:AGY_USAGE_MIRROR_URL) { $env:AGY_USAGE_MIRROR_URL } else { 'https://mirror.example.invalid/agy-usage' }),
     [string]$Dir = $env:AGY_USAGE_DIR,
     [string]$Scope = 'cli,desktop',
@@ -18,9 +18,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$InstallerVersion = '0.4.4'
+$InstallerVersion = '0.4.5'
 $GitHubReleaseBase = 'https://github.com/RprPayador/magpie-plus/releases/download'
 $KnownReleases = @{
+    '0.4.5' = @{
+        Sha256 = '6cba35f269ddfcc7ec134a5c9342db7ba1c5c85ebac88f858e6085ab3a932201'
+        Size   = 4833233L
+    }
     '0.4.4' = @{
         Sha256 = '50eae62c63a86dfaf8d0bfb7da84ef484bfa1b8b3330ddc72adbbcd5b9a8a7d3'
         Size   = 4831139L
@@ -86,7 +90,7 @@ agy-usage Windows 一键安装脚本 v$InstallerVersion
   -Invite / --invite "<邀请串>"   安装后自动调用 agy-usage.exe join 加入家庭组
   -Source / --source <auto|vps|github>
                                   下载源策略，默认 auto（优先镜像直连，失败自动回退 GitHub）
-  -Version / --version <版本号>   插件版本，默认 0.4.4
+  -Version / --version <版本号>   插件版本，默认 0.4.5
   -Mirror / --mirror <URL>        自定义镜像基地址（或设置环境变量 AGY_USAGE_MIRROR_URL）
   -Dir / --dir <目标目录>         解压目录，默认 %LOCALAPPDATA%\agy-usage-plugin\agy-usage
   -Scope / --scope <范围>         上报范围，默认 cli,desktop
@@ -120,7 +124,7 @@ if ($Source -notin @('auto', 'vps', 'github')) {
     exit 2
 }
 if ($Version -notmatch '^\d+\.\d+\.\d+$') {
-    Write-Error "[参数错误] 无效的版本号格式: $Version（应为如 0.4.4）"
+    Write-Error "[参数错误] 无效的版本号格式: $Version（应为如 0.4.5）"
     exit 2
 }
 $Mirror = $Mirror.TrimEnd('/')
