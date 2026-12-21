@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/mail"
 	"os"
@@ -17,6 +18,51 @@ import (
 	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/steady"
 )
+
+const (
+	defaultInviteTTL    = 15 * time.Minute
+	minInviteTTL        = 5 * time.Minute
+	maxInviteTTL        = 72 * time.Hour
+	minInviteTTLMinutes = int(minInviteTTL / time.Minute)
+	maxInviteTTLMinutes = int(maxInviteTTL / time.Minute)
+)
+
+var errValidation = errors.New("validation error")
+
+func resolveInviteTTL(ttlStr string, ttlMinutes int) (time.Duration, bool, error) {
+	ttlStr = strings.TrimSpace(ttlStr)
+	if ttlMinutes < 0 {
+		return 0, false, fmt.Errorf("%w: ttlMinutes must be between %d and %d", errValidation, minInviteTTLMinutes, maxInviteTTLMinutes)
+	}
+	if ttlStr == "" && ttlMinutes == 0 {
+		return defaultInviteTTL, false, nil
+	}
+	var fromStr time.Duration
+	if ttlStr != "" {
+		parsed, err := time.ParseDuration(ttlStr)
+		if err != nil {
+			return 0, false, fmt.Errorf("%w: invalid ttl duration (use Go duration like 15m, 12h, 72h)", errValidation)
+		}
+		if parsed < minInviteTTL || parsed > maxInviteTTL {
+			return 0, false, fmt.Errorf("%w: ttl must be between 5m and 72h", errValidation)
+		}
+		fromStr = parsed
+	}
+	var fromMin time.Duration
+	if ttlMinutes > 0 {
+		if ttlMinutes < minInviteTTLMinutes || ttlMinutes > maxInviteTTLMinutes {
+			return 0, false, fmt.Errorf("%w: ttlMinutes must be between %d and %d", errValidation, minInviteTTLMinutes, maxInviteTTLMinutes)
+		}
+		fromMin = time.Duration(ttlMinutes) * time.Minute
+	}
+	if fromStr > 0 && fromMin > 0 && fromStr != fromMin {
+		return 0, false, fmt.Errorf("%w: ttl (%s) conflicts with ttlMinutes (%d)", errValidation, ttlStr, ttlMinutes)
+	}
+	if fromStr > 0 {
+		return fromStr, true, nil
+	}
+	return fromMin, true, nil
+}
 
 type Permit struct {
 	Salt        string `json:"salt"`
@@ -139,30 +185,42 @@ func (srv *Server) Invite(group, member, login string, fullLedger bool) (string,
 }
 
 func (srv *Server) issue(id, login string, fullLedger, history bool) (string, error) {
+	code, _, err := srv.issueWithTTL(id, login, fullLedger, history, defaultInviteTTL)
+	return code, err
+}
+
+func (srv *Server) issueWithTTL(id, login string, fullLedger, history bool, ttl time.Duration) (string, time.Time, error) {
+	if ttl == 0 {
+		ttl = defaultInviteTTL
+	}
+	if ttl < minInviteTTL || ttl > maxInviteTTL {
+		return "", time.Time{}, fmt.Errorf("%w: invite ttl must be between 5m and 72h", errValidation)
+	}
 	secret := randomKey()
 	proof := identityTag(secret, login)
 	if srv.people[id].group == nil || proof == "" {
-		return "", ErrDenied
+		return "", time.Time{}, ErrDenied
 	}
 	records, unlock, err := srv.lockAccess()
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	defer unlock()
 	now := srv.Now()
 	for other, record := range records {
 		if other != id && srv.people[other].group != nil && (record.Upload != "" || record.Expires > now.UnixMilli()) && record.Permit.Matches(login, now) {
-			return "", ErrDenied
+			return "", time.Time{}, ErrDenied
 		}
 	}
 	salt := digest(secret)
 	code := identityTag(salt, login)[:16]
-	records[id] = authorization{Exchange: digest(proof), Expires: now.Add(15 * time.Minute).UnixMilli(), History: history,
+	expiresAt := now.Add(ttl)
+	records[id] = authorization{Exchange: digest(proof), Expires: expiresAt.UnixMilli(), History: history,
 		Permit: Permit{Salt: salt, Code: code, From: now.UnixMilli(), Until: now.Add(30 * 24 * time.Hour).UnixMilli(), FullLedger: fullLedger}}
 	if err := srv.storeAccess(records); err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
-	return secret + code, nil
+	return secret + code, expiresAt, nil
 }
 
 func (srv *Server) Revoke(group, member string) error {

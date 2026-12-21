@@ -103,7 +103,7 @@
 | `POST /v1/agent/customers/{id}/limit` | 快捷设置或清除单客户个人软上限标记（纯提示，绝不拦截使用） | `quotaLimitX`、`quotaLimitPct`、`clear: true` |
 | `POST /v1/agent/customers/{id}/orders` | 新增/续费订单（严格校验周期不重叠与金额范围） | `start`、`end`、`fen`/`yuan`、`product`、`costFen`/`costYuan`、`currency`、`paidAt`、`status`、`note` |
 | `PATCH /v1/agent/orders/{orderId}` | 修正既有订单字段并重校验不重叠边界（`orderId` 形如 `ord_<12hex>_<start>`，也支持 `<id>:<start>`） | `product`、`fen`/`yuan`、`costFen`/`costYuan`、`currency`、`paidAt`、`start`、`end`、`status`、`note` |
-| `POST /v1/agent/invites` | 签发 15 分钟一次性邀请码或撤销授权（邀请码严禁写入服务端普通日志） | `action`（`issue` 默认 / `revoke`）、`customerId` 或 `email`、`backfill7d`（`bool`） |
+| `POST /v1/agent/invites` | 签发一次性邀请码（默认 `15m` 有效，支持自定义 `ttl`/`ttlMinutes`，范围 `5m`–`72h`）或撤销授权（邀请码严禁写入服务端普通日志） | `action`（`issue` 默认 / `revoke`）、`customerId` 或 `email`、`backfill7d`（`bool`）、`ttl`（可选 Go 时长字符串，如 `"12h"`、`"30m"`、`"72h"`，省略/空串默认 `15m`）、`ttlMinutes`（可选整数分钟，`5`–`4320`，省略/`0` 默认 `15`；同时传入 `ttl` 与 `ttlMinutes` 时必须一致，否则返回 `400 validation_error`） |
 | `POST /v1/agent/refresh` | 触发 VPS 美区出口官方 `agy usage` 刷新（严格遵守 3 分钟单号冷却与 8–12 秒串行错峰） | `family`（可选，省略则刷新全部已绑定主号的家庭组） |
 
 ---

@@ -76,6 +76,8 @@ type AdminRequest struct {
 	Alias           *string                        `json:"alias,omitempty"`
 	ViewOnly        *bool                          `json:"viewOnly,omitempty"`
 	History         bool                           `json:"history,omitempty"`
+	TTL             string                         `json:"ttl,omitempty"`
+	TTLMinutes      int                            `json:"ttlMinutes,omitempty"`
 	IntervalSeconds int                            `json:"intervalSeconds,omitempty"`
 	AutoUpgrade     *bool                          `json:"autoUpgrade,omitempty"`
 	Client          string                         `json:"client,omitempty"`
@@ -102,6 +104,8 @@ type directory struct {
 type AdminResult struct {
 	directory
 	Invite             string                         `json:"invite,omitempty"`
+	ExpiresAt          int64                          `json:"expiresAt,omitempty"`
+	TTLMinutes         int                            `json:"ttlMinutes,omitempty"`
 	Access             map[string]string              `json:"access"`
 	Until              map[string]int64               `json:"until"`
 	Policy             PolicyStatus                   `json:"policy"`
@@ -550,6 +554,17 @@ func (manager *Managed) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	result, err := manager.handle(input)
 	manager.mu.Unlock()
 	if err != nil {
+		if errors.Is(err, errValidation) {
+			rw.Header().Set("Content-Type", "application/json")
+			rw.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(rw).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "validation_error",
+					"message": strings.TrimPrefix(err.Error(), errValidation.Error()+": "),
+				},
+			})
+			return
+		}
 		rw.WriteHeader(409)
 		return
 	}
@@ -565,7 +580,7 @@ func (manager *Managed) legacyRequest(input *AdminRequest) bool {
 	if input.Salutation != nil || input.Contact != nil || input.OrderStart != "" || input.LedgerOnly {
 		return false
 	}
-	if input.Family != nil || input.Alias != nil || input.ViewOnly != nil || input.History || input.Term.Product != "" ||
+	if input.Family != nil || input.Alias != nil || input.ViewOnly != nil || input.History || input.TTL != "" || input.TTLMinutes != 0 || input.Term.Product != "" ||
 		input.IntervalSeconds != 0 || input.AutoUpgrade != nil || input.Client != "" || input.Version != "" || len(input.Selections) != 0 ||
 		input.OwnerEmail != nil || len(input.QuotaSnapshots) != 0 || len(input.RefreshStatuses) != 0 ||
 		input.QuotaLimitX != nil || input.QuotaLimitPct != nil {
@@ -1045,19 +1060,35 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			}
 		}
 	case "invite", "revoke":
-		if index < 0 || manager.service == nil || book.Customers[index].Family == "" {
-			return result, ErrDenied
-		}
-		customer := book.Customers[index]
-		id := customer.person().id(customer.Family)
-		var err error
 		if input.Action == "invite" {
-			result.Invite, err = manager.service.issue(id, email, false, input.History && !customer.ViewOnly)
+			ttl, customTTL, ttlErr := resolveInviteTTL(input.TTL, input.TTLMinutes)
+			if ttlErr != nil {
+				return result, ttlErr
+			}
+			if index < 0 || manager.service == nil || book.Customers[index].Family == "" {
+				return result, ErrDenied
+			}
+			customer := book.Customers[index]
+			id := customer.person().id(customer.Family)
+			var expiresAt time.Time
+			var err error
+			result.Invite, expiresAt, err = manager.service.issueWithTTL(id, email, false, input.History && !customer.ViewOnly, ttl)
+			if err != nil {
+				return result, err
+			}
+			if customTTL {
+				result.ExpiresAt = expiresAt.UnixMilli()
+				result.TTLMinutes = int(ttl / time.Minute)
+			}
 		} else {
-			err = manager.service.revoke(id)
-		}
-		if err != nil {
-			return result, err
+			if index < 0 || manager.service == nil || book.Customers[index].Family == "" {
+				return result, ErrDenied
+			}
+			customer := book.Customers[index]
+			id := customer.person().id(customer.Family)
+			if err := manager.service.revoke(id); err != nil {
+				return result, err
+			}
 		}
 	default:
 		return result, ErrDenied

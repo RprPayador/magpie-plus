@@ -3810,6 +3810,8 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		Email      string `json:"email,omitempty"`
 		Backfill7d bool   `json:"backfill7d,omitempty"`
 		History    bool   `json:"history,omitempty"`
+		TTL        string `json:"ttl,omitempty"`
+		TTLMinutes int    `json:"ttlMinutes,omitempty"`
 	}
 	if decode(raw, &input) != nil {
 		writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "invalid JSON payload or unknown field", nil)
@@ -3837,11 +3839,24 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "customerId or email is required", nil)
 		return
 	}
+	var ttl time.Duration
+	if action == "issue" {
+		var ttlErr error
+		ttl, _, ttlErr = resolveInviteTTL(input.TTL, input.TTLMinutes)
+		if ttlErr != nil {
+			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", strings.TrimPrefix(ttlErr.Error(), errValidation.Error()+": "), nil)
+			return
+		}
+	} else if strings.TrimSpace(input.TTL) != "" || input.TTLMinutes != 0 {
+		writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "ttl and ttlMinutes are only supported for action=issue", nil)
+		return
+	}
 	backfill := input.Backfill7d || input.History
 
 	actionKey := "POST /v1/agent/invites"
 	payloadHash := hashAgentPayload(map[string]any{
-		"action": action, "target": strings.ToLower(target), "backfill7d": backfill, "expectedRevision": expectedRev,
+		"action": action, "target": strings.ToLower(target), "backfill7d": backfill,
+		"ttlSeconds": int(ttl / time.Second), "expectedRevision": expectedRev,
 	})
 
 	manager.mu.Lock()
@@ -3895,16 +3910,46 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 				writeAgentError(rw, http.StatusNotFound, manager.book.Revision, "not_found", "customer has no active invite or upload authorization to revoke", nil)
 				return
 			}
+			writeAgentOK(rw, manager.book.Revision, now, map[string]any{
+				"dryRun":       true,
+				"wouldChange":  true,
+				"nextRevision": manager.book.Revision,
+				"diff": map[string]any{
+					"action":     action,
+					"customerId": strconv.Itoa(idx + 1),
+					"family":     customer.Family,
+					"backfill7d": effectiveBackfill,
+				},
+			})
+			return
 		}
+		expiresAt := now.Add(ttl)
+		ttlSeconds := int(ttl / time.Second)
+		ttlMinutes := int(ttl / time.Minute)
 		writeAgentOK(rw, manager.book.Revision, now, map[string]any{
 			"dryRun":       true,
 			"wouldChange":  true,
 			"nextRevision": manager.book.Revision,
 			"diff": map[string]any{
-				"action":     action,
-				"customerId": strconv.Itoa(idx + 1),
-				"family":     customer.Family,
-				"backfill7d": effectiveBackfill,
+				"action":       action,
+				"customerId":   strconv.Itoa(idx + 1),
+				"family":       customer.Family,
+				"backfill7d":   effectiveBackfill,
+				"expiresAt":    expiresAt.UnixMilli(),
+				"expiresAtISO": expiresAt.UTC().Format(time.RFC3339),
+				"ttlSeconds":   ttlSeconds,
+				"ttlMinutes":   ttlMinutes,
+			},
+			"preview": map[string]any{
+				"action":       "issue",
+				"customerId":   strconv.Itoa(idx + 1),
+				"stableId":     agentCustomerStableID(customer.Email),
+				"family":       customer.Family,
+				"backfill7d":   effectiveBackfill,
+				"expiresAt":    expiresAt.UnixMilli(),
+				"expiresAtISO": expiresAt.UTC().Format(time.RFC3339),
+				"ttlSeconds":   ttlSeconds,
+				"ttlMinutes":   ttlMinutes,
 			},
 		})
 		return
@@ -3930,8 +3975,12 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		return
 	}
 
-	code, err := manager.service.issue(pid, customer.Email, false, effectiveBackfill)
+	code, expiresAt, err := manager.service.issueWithTTL(pid, customer.Email, false, effectiveBackfill, ttl)
 	if err != nil {
+		if errors.Is(err, errValidation) {
+			writeAgentError(rw, http.StatusBadRequest, manager.book.Revision, "validation_error", strings.TrimPrefix(err.Error(), errValidation.Error()+": "), nil)
+			return
+		}
 		if errors.Is(err, ErrDenied) {
 			writeAgentError(rw, http.StatusBadRequest, manager.book.Revision, "validation_error", "cannot issue invite (duplicate active login in another slot or invalid member)", nil)
 			return
@@ -3939,7 +3988,6 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		writeAgentError(rw, http.StatusInternalServerError, manager.book.Revision, "internal_error", "failed to issue invite", nil)
 		return
 	}
-	expiresAt := now.Add(15 * time.Minute)
 	body := writeAgentOK(rw, manager.book.Revision, now, map[string]any{
 		"action":       "issue",
 		"customerId":   strconv.Itoa(idx + 1),
@@ -3949,7 +3997,8 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		"inviteCode":   code,
 		"expiresAt":    expiresAt.UnixMilli(),
 		"expiresAtISO": expiresAt.UTC().Format(time.RFC3339),
-		"ttlSeconds":   900,
+		"ttlSeconds":   int(ttl / time.Second),
+		"ttlMinutes":   int(ttl / time.Minute),
 	})
 	manager.recordIdempotencyLocked(actionKey, idempKey, payloadHash, http.StatusOK, body, now)
 }
@@ -4300,10 +4349,19 @@ func agentSchemaDocument() map[string]any {
 				"requestBody": map[string]string{"product": "string?", "fen": "int64? (or yuan)", "costFen": "int64? (or costYuan)", "currency": "string?", "paidAt": "YYYY-MM-DD?", "start": "YYYY-MM-DD?", "end": "YYYY-MM-DD?", "status": "string?", "note": "string?", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
 			},
 			{
-				"method":      "POST",
-				"path":        "/v1/agent/invites",
-				"summary":     "Issue a 15-minute one-time invite code (optional 7-day history backfill) or revoke a customer's authorization",
-				"requestBody": map[string]string{"action": "issue|revoke (default issue)", "customerId": "string? (or email)", "backfill7d": "bool?", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
+				"method":  "POST",
+				"path":    "/v1/agent/invites",
+				"summary": "Issue a one-time invite code (default 15m TTL, optional custom ttl/ttlMinutes from 5m to 72h, optional 7-day history backfill) or revoke a customer's authorization",
+				"requestBody": map[string]string{
+					"action":           "issue|revoke (default issue)",
+					"customerId":       "string? (or email)",
+					"backfill7d":       "bool?",
+					"ttl":              "string? (Go duration, e.g. 15m, 12h, 72h; default 15m; range 5m-72h)",
+					"ttlMinutes":       "int? (minutes, default 15; range 5-4320; must match ttl if both set)",
+					"expectedRevision": "int?",
+					"idempotencyKey":   "string?",
+					"dryRun":           "bool?",
+				},
 			},
 			{
 				"method":      "POST",
