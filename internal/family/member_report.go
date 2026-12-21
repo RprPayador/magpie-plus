@@ -146,7 +146,8 @@ func (srv *Server) memberReportWithOptions(access grant, now time.Time, includeA
 	if includeMetrics {
 		for index := range full.Pools {
 			pool := &full.Pools[index]
-			if pool.Reset <= full.Now || pool.Start == 0 {
+			untriggered := pool.Used != nil && pool.Reset == 0
+			if !untriggered && (pool.Reset <= full.Now || pool.Start == 0) {
 				continue
 			}
 			for mIdx := range pool.Members {
@@ -156,8 +157,10 @@ func (srv *Server) memberReportWithOptions(access grant, now time.Time, includeA
 				}
 			}
 			srv.enrichMemberMetrics(full.Group, pool)
-			if obs := quotaObservations(srv.quotaInput(full.Group, pool, srv.capacities[full.Group][pool.Name], interval)); len(obs) > 0 {
-				observations[pool.Name] = obs
+			if !untriggered {
+				if obs := quotaObservations(srv.quotaInput(full.Group, pool, srv.capacities[full.Group][pool.Name], interval)); len(obs) > 0 {
+					observations[pool.Name] = obs
+				}
 			}
 		}
 	}
@@ -177,7 +180,8 @@ func (srv *Server) memberReportWithOptions(access grant, now time.Time, includeA
 		report.Members = append(report.Members, row)
 	}
 	for _, pool := range full.Pools {
-		if pool.Reset <= full.Now || pool.Start == 0 {
+		untriggered := includeMetrics && pool.Used != nil && pool.Reset == 0
+		if !untriggered && (pool.Reset <= full.Now || pool.Start == 0) {
 			continue
 		}
 		capacity := srv.capacities[full.Group][pool.Name]
@@ -185,12 +189,18 @@ func (srv *Server) memberReportWithOptions(access grant, now time.Time, includeA
 		if includeAudit {
 			mp.Audit = audits[pool.Name]
 		}
+		est := pool.Estimate
 		if includeMetrics {
+			if est <= 0 && pool.AtRead > 0 {
+				if fw, _ := resolveFullWindowUSD(&pool); fw > 0 {
+					est = roundMoney2(fw)
+				}
+			}
 			mp.Start = pool.Start
 			mp.SessionUsed = cloneFloat(pool.SessionUsed)
 			mp.SessionReset = pool.SessionReset
 			mp.CapacityX = capacity
-			mp.Estimate = pool.Estimate
+			mp.Estimate = est
 			mp.AtRead = pool.AtRead
 			mp.QuotaSource = pool.QuotaSource
 			mp.QuotaReadAt = pool.QuotaReadAt
@@ -201,11 +211,11 @@ func (srv *Server) memberReportWithOptions(access grant, now time.Time, includeA
 			mp.UsageTimeline = pool.UsageTimeline
 		}
 		report.Pools = append(report.Pools, mp)
-		if capacity > 0 || pool.Estimate > 0 {
+		if capacity > 0 || est > 0 {
 			if report.Limits == nil {
 				report.Limits = make(map[string]memberLimit)
 			}
-			report.Limits[pool.Name] = memberLimit{Reset: pool.Reset, CapacityX: capacity, Estimate: pool.Estimate}
+			report.Limits[pool.Name] = memberLimit{Reset: pool.Reset, CapacityX: capacity, Estimate: est}
 		}
 		for _, person := range pool.Members {
 			index, found := members[person.Name]

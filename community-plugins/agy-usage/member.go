@@ -122,11 +122,12 @@ func (dirs paths) joinHistory(inviteText string, selected scope, history bool) (
 	// they already belong to the same signed-in account.
 	_ = os.Remove(filepath.Join(dirs.data, stateFile))
 	_ = os.Remove(filepath.Join(dirs.data, personalFile))
+	_ = os.Remove(filepath.Join(dirs.data, personalViewFile))
 	return dirs.currentStatus(), nil
 }
 
 func (dirs paths) stop(reason string) reportStatus {
-	for _, name := range []string{authorizationFile, stateFile, anchorFile, historyFile, quotaCacheFile, personalFile} {
+	for _, name := range []string{authorizationFile, stateFile, anchorFile, historyFile, quotaCacheFile, personalFile, personalViewFile} {
 		_ = os.Remove(filepath.Join(dirs.data, name))
 	}
 	return reportStatus{State: reason}
@@ -374,9 +375,28 @@ type quotaCache struct {
 	Binding string `json:"binding"`
 }
 
+var usageSource func(context.Context, paths) []byte
+
+func (dirs paths) fetchUsage(ctx context.Context) []byte {
+	if usageSource != nil {
+		return usageSource(ctx, dirs)
+	}
+	return dirs.runUsage(ctx)
+}
+
 // quota returns the weekly quota document from `agy usage`, cached for two
 // minutes so repeated hooks do not re-run the CLI.
 func (dirs paths) quota(ctx context.Context, member membership, login string) quotaCache {
+	return dirs.quotaWithTimeout(ctx, member, login, 25*time.Second)
+}
+
+// localQuota reads local `agy usage` with a bounded timeout suitable for live
+// panel display overlay (reusing the same 2-minute bound quota cache).
+func (dirs paths) localQuota(ctx context.Context, member membership, login string) quotaCache {
+	return dirs.quotaWithTimeout(ctx, member, login, 10*time.Second)
+}
+
+func (dirs paths) quotaWithTimeout(ctx context.Context, member membership, login string, timeout time.Duration) quotaCache {
 	binding := member.localBinding(login)
 	var cached quotaCache
 	if readJSON(filepath.Join(dirs.data, quotaCacheFile), 2<<20, &cached) && cached.Binding == binding && cached.Raw != "" {
@@ -384,7 +404,9 @@ func (dirs paths) quota(ctx context.Context, member membership, login string) qu
 			return cached
 		}
 	}
-	raw := dirs.runUsage(ctx)
+	run, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	raw := dirs.fetchUsage(run)
 	if raw == nil || dirs.guard(member, login, time.Now()) != nil {
 		return quotaCache{}
 	}
@@ -416,7 +438,7 @@ func (dirs paths) runUsage(ctx context.Context) []byte {
 			cmd.Env = append(cmd.Env, name+"="+value)
 		}
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
 	var output bytes.Buffer
 	cmd.Stdout = &limitedWriter{buffer: &output, limit: 1 << 20}
 	cmd.WaitDelay = time.Second

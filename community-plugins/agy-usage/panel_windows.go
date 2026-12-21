@@ -77,22 +77,33 @@ func (dirs paths) readReport(withPersonal bool) panelResult {
 		}
 		return result
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	httpCtx, httpCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer httpCancel()
 	var report familyReport
 	var limits map[string]memberLimit
 	var err error
 	if withPersonal {
-		report, err = member.panelReport(ctx)
+		report, err = member.panelReport(httpCtx)
 		limits = report.Limits
 	} else {
-		report, err = member.report(ctx)
+		report, err = member.report(httpCtx)
 		limits = report.Limits
 	}
-	if err == nil && withPersonal {
-		result.Personal = dirs.personal(member, login, &report, time.Now().UnixMilli(), result.Local.Interval)
-	}
 	if err == nil {
+		nowMS := time.Now().UnixMilli()
+		qCtx, qCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		qc := dirs.localQuota(qCtx, member, login)
+		qCancel()
+		localPools := parseLocalUsage([]byte(qc.Raw), login, member.Permit, qc.At)
+		overlayLocalQuota(&report, localPools, member, qc.At, nowMS)
+		if withPersonal {
+			result.Personal = dirs.personal(member, login, &report, nowMS, result.Local.Interval)
+			if len(result.Personal) == 0 {
+				scanCtx, scanCancel := context.WithTimeout(context.Background(), 8*time.Second)
+				result.Personal = dirs.scanPersonalReadOnly(scanCtx, member, login, &report, localPools, nowMS)
+				scanCancel()
+			}
+		}
 		err = dirs.guard(member, login, time.Now())
 	}
 	if err != nil {
@@ -103,6 +114,72 @@ func (dirs paths) readReport(withPersonal bool) panelResult {
 	result.Report = &report
 	result.Limits = limits
 	return result
+}
+
+func overlayLocalQuota(report *familyReport, localPools []localQuotaReading, member membership, readAt, now int64) {
+	if report == nil || len(localPools) == 0 || readAt <= 0 || now-readAt > (10*time.Minute).Milliseconds() || readAt > now+(2*time.Minute).Milliseconds() {
+		return
+	}
+	for _, lp := range localPools {
+		idx := -1
+		for i := range report.Pools {
+			if report.Pools[i].Name == lp.Pool {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			p := &report.Pools[idx]
+			// Guard against cross-cycle contamination when both sides carry a reset deadline.
+			if lp.Reset > 0 && p.Reset > 0 && lp.Reset != p.Reset {
+				continue
+			}
+			if p.Used == nil || (lp.Read > p.Read && (lp.Reset > 0 || p.Reset == 0)) {
+				u := lp.Used
+				p.Used = &u
+				p.Read = lp.Read
+				p.QuotaReadAt = lp.Read / 1000
+				p.QuotaSource = "agy-cli"
+				if lp.Reset > 0 && p.Reset == 0 {
+					p.Reset = lp.Reset
+					p.Start = lp.Reset - week
+				}
+				if p.LastUsageAt > 0 && p.QuotaReadAt >= p.LastUsageAt-60 {
+					p.QuotaBehindUsage = false
+					p.QuotaLagSeconds = 0
+				}
+			}
+			if lp.SessionUsed != nil && (p.SessionUsed == nil || lp.Read >= p.Read) {
+				su := *lp.SessionUsed
+				p.SessionUsed = &su
+				p.SessionReset = lp.SessionReset
+			}
+			continue
+		}
+		if len(report.Pools) >= 32 {
+			continue
+		}
+		if lp.Reset == 0 || member.Scope == (scope{}) {
+			u := lp.Used
+			mp := memberPool{
+				Name:        lp.Pool,
+				Used:        &u,
+				Read:        lp.Read,
+				Reset:       lp.Reset,
+				QuotaSource: "agy-cli",
+				QuotaReadAt: lp.Read / 1000,
+			}
+			if lp.Reset > 0 {
+				mp.Start = lp.Reset - week
+			}
+			if lp.SessionUsed != nil {
+				su := *lp.SessionUsed
+				mp.SessionUsed = &su
+				mp.SessionReset = lp.SessionReset
+			}
+			report.Pools = append(report.Pools, mp)
+		}
+	}
 }
 
 type panelAction struct {

@@ -2,16 +2,22 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
+	"errors"
 	"maps"
+	"os"
 	"slices"
+	"strings"
 	"time"
 )
 
 const (
 	personalFile       = "personal.dat"
+	personalViewFile   = "personal-view.dat"
 	personalBucketSpan = int64(5 * time.Minute / time.Millisecond)
 	maxPersonalBuckets = 16384
+	personalViewTTL    = int64(2 * time.Minute / time.Millisecond)
 )
 
 type personalBucket struct {
@@ -150,6 +156,177 @@ func (dirs paths) personal(member membership, login string, report *familyReport
 			series.Partial = series.Partial || matched.Retained || matched.Incomplete || max(now, report.Now)-saved.At > fresh
 			visible = append(visible, series)
 		}
+	}
+	return visible
+}
+
+func poolAcceptsModel(poolName string, explicit []string, allPools []localQuotaReading, model string) bool {
+	if len(explicit) > 0 {
+		if !slices.Contains(explicit, model) {
+			return false
+		}
+		for _, other := range allPools {
+			if other.Pool != poolName && slices.Contains(other.Models, model) {
+				return false
+			}
+		}
+		return true
+	}
+	switch poolName {
+	case "Gemini":
+		return strings.HasPrefix(model, "gemini-")
+	case "Claude & GPT":
+		return strings.HasPrefix(model, "claude-") || strings.HasPrefix(model, "gpt-")
+	case "Claude":
+		return strings.HasPrefix(model, "claude-")
+	case "GPT":
+		return strings.HasPrefix(model, "gpt-")
+	}
+	return false
+}
+
+// scanPersonalReadOnly builds a strictly local, read-only personal breakdown
+// for view-only or externally-uploaded members (e.g., uploading via Magpie Plus)
+// without ever uploading to /v1/usage. It enforces all membership, identity,
+// permit, and pool-reset boundaries.
+func (dirs paths) scanPersonalReadOnly(ctx context.Context, member membership, login string, report *familyReport, localPools []localQuotaReading, now int64) []personalWindow {
+	visible := []personalWindow{}
+	if report == nil || !member.Permit.matches(login, now) {
+		return visible
+	}
+	// Require a unique self row in the authorized family report.
+	var self *memberRow
+	for index := range report.Members {
+		if row := &report.Members[index]; row.You {
+			if self != nil {
+				return visible
+			}
+			self = row
+		}
+	}
+	if self == nil {
+		return visible
+	}
+	// Only run when in view-only mode (scope == {}) or when personal.dat is absent
+	// (never bypass a corrupted personal.dat or failed write in upload mode).
+	if member.Scope != (scope{}) {
+		var probe personalCache
+		if err := dirs.load(personalFile, &probe); !errors.Is(err, os.ErrNotExist) {
+			return visible
+		}
+	}
+	// Collect active reset windows from the family report.
+	type activePool struct {
+		name   string
+		start  int64
+		reset  int64
+		models []string
+	}
+	var active []activePool
+	var earliest int64
+	for _, pool := range report.Pools {
+		if pool.Reset <= max(now, report.Now) {
+			continue
+		}
+		start := pool.Start
+		if start == 0 {
+			start = pool.Reset - week
+		}
+		if start != pool.Reset-week || start > now {
+			continue
+		}
+		var models []string
+		for _, lp := range localPools {
+			if lp.Pool == pool.Name && len(lp.Models) > 0 {
+				models = lp.Models
+				break
+			}
+		}
+		active = append(active, activePool{name: pool.Name, start: start, reset: pool.Reset, models: models})
+		if earliest == 0 || start < earliest {
+			earliest = start
+		}
+	}
+	if len(active) == 0 {
+		return visible
+	}
+	binding := member.localBinding(login)
+	var cached personalCache
+	if dirs.load(personalViewFile, &cached) == nil && cached.Binding == binding &&
+		cached.At >= member.Permit.From && now-cached.At >= 0 && now-cached.At <= personalViewTTL {
+		matched := []personalWindow{}
+		for _, ap := range active {
+			for _, sample := range cached.Samples {
+				w := sample.personalWindow
+				if w.Pool == ap.name && w.Reset == ap.reset && w.Start == ap.start && len(w.Buckets) > 0 {
+					matched = append(matched, w)
+					break
+				}
+			}
+		}
+		if len(matched) > 0 {
+			return matched
+		}
+	}
+	since := earliest
+	scanCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	calls, skips := dirs.evidence(scanCtx, scope{CLI: true, Desktop: true}, login, dirs.loadAnchors(), time.UnixMilli(since), time.UnixMilli(now))
+	if scanCtx.Err() != nil || dirs.guard(member, login, time.Now()) != nil {
+		return visible
+	}
+	prices := loadPrices(dirs.cache)
+	remaining := maxPersonalBuckets
+	resultCache := personalCache{Binding: binding, At: now}
+	for _, ap := range active {
+		bins := personalBins{}
+		var unpriced int
+		for _, row := range calls {
+			model := familyID(row.Model)
+			if !poolAcceptsModel(ap.name, ap.models, localPools, model) {
+				continue
+			}
+			at := row.At.UnixMilli()
+			if at < ap.start || at > now || at >= ap.reset {
+				continue
+			}
+			var tmp amount
+			part, ok := tmp.addPart(row, prices)
+			usd := 0.0
+			if ok {
+				usd = part.total()
+			} else {
+				unpriced++
+			}
+			if len(bins) <= remaining {
+				bins.add(row, model, ap.start, usd)
+			}
+		}
+		if len(bins) > remaining {
+			bins = nil
+		}
+		remaining -= len(bins)
+		buckets := slices.SortedFunc(maps.Values(bins), func(left, right personalBucket) int {
+			if left.At != right.At {
+				return cmp.Compare(left.At, right.At)
+			}
+			return cmp.Compare(left.Model, right.Model)
+		})
+		if len(buckets) == 0 {
+			continue
+		}
+		win := personalWindow{
+			Pool:    ap.name,
+			Start:   ap.start,
+			Reset:   ap.reset,
+			Partial: len(skips) > 0 || unpriced > 0,
+			Buckets: buckets,
+		}
+		resultCache.Samples = append(resultCache.Samples, personalSample{personalWindow: win})
+		visible = append(visible, win)
+	}
+	if len(resultCache.Samples) > 0 {
+		_ = dirs.save(personalViewFile, resultCache)
 	}
 	return visible
 }

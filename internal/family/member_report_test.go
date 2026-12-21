@@ -362,20 +362,34 @@ func TestMemberReportMetricsHeaderAndPrivacy(t *testing.T) {
 	})
 
 	// Push a VPS snapshot whose Read is 1s newer than upload readMS (so it fuses as vps-gcp-agy)
-	// yet still ~10 minutes behind nowMS (so QuotaBehindUsage and QuotaLagSeconds are populated).
+	// yet still ~10 minutes behind nowMS (so QuotaBehindUsage and QuotaLagSeconds are populated),
+	// plus an untriggered Claude & GPT pool (used=0, reset=0) to verify untriggered pools surface under metrics.
 	snapRead := readMS + 1000
 	snapUsed := 45.0
+	zeroUsed := 0.0
 	admin(AdminRequest{
 		Action: "quota-snapshot",
-		QuotaSnapshots: []QuotaSnapshot{{
-			Family: ultra,
-			Pool:   "Gemini",
-			Used:   &snapUsed,
-			Reset:  resetMS,
-			Read:   snapRead,
-			Source: "vps-gcp-agy",
-		}},
+		QuotaSnapshots: []QuotaSnapshot{
+			{
+				Family: ultra,
+				Pool:   "Gemini",
+				Used:   &snapUsed,
+				Reset:  resetMS,
+				Read:   snapRead,
+				Source: "vps-gcp-agy",
+			},
+			{
+				Family:      ultra,
+				Pool:        "Claude & GPT",
+				Used:        &zeroUsed,
+				SessionUsed: &zeroUsed,
+				Reset:       0,
+				Read:        snapRead,
+				Source:      "vps-gcp-agy",
+			},
+		},
 	})
+	admin(AdminRequest{Action: "capacity", Name: ultra, Pool: "Claude & GPT", CapacityX: new(20.0)})
 
 	const reportType = "application/vnd.magpie.family-report+json"
 
@@ -460,18 +474,26 @@ func TestMemberReportMetricsHeaderAndPrivacy(t *testing.T) {
 		if err := decode(raw, &got); err != nil {
 			t.Fatalf("metrics decode failed: %v\nbody=%s", err, string(raw))
 		}
-		if got.Group != ultra || len(got.Pools) != 1 {
+		if got.Group != ultra || len(got.Pools) != 2 {
 			t.Fatalf("unexpected metrics header report: %+v", got)
 		}
 		pool := got.Pools[0]
-		if pool.CapacityX != 20 || pool.Audit != nil || len(pool.UsageTimeline) == 0 || pool.QuotaSource == "" {
+		if pool.Name != "Gemini" || pool.CapacityX != 20 || pool.Audit != nil || len(pool.UsageTimeline) == 0 || pool.QuotaSource == "" {
 			t.Fatalf("missing metrics fields or audit leaked: %+v", pool)
 		}
 		if !pool.QuotaBehindUsage || pool.QuotaLagSeconds <= 0 {
 			t.Fatalf("expected quotaBehindUsage lag metadata, got behind=%v lag=%d", pool.QuotaBehindUsage, pool.QuotaLagSeconds)
 		}
-		if got.Limits["Gemini"].CapacityX != 20 {
-			t.Fatalf("missing limits map in metrics response: %+v", got.Limits)
+		if pool.AtRead <= 0 || pool.Estimate <= 0 {
+			t.Fatalf("expected fallback estimate from atRead under metrics, got atRead=%v estimate=%v", pool.AtRead, pool.Estimate)
+		}
+		if got.Limits["Gemini"].CapacityX != 20 || got.Limits["Gemini"].Estimate != pool.Estimate {
+			t.Fatalf("missing limits map or estimate in metrics response: %+v", got.Limits)
+		}
+		untriggered := got.Pools[1]
+		if untriggered.Name != "Claude & GPT" || untriggered.Reset != 0 || untriggered.Used == nil || *untriggered.Used != 0 ||
+			untriggered.SessionUsed == nil || *untriggered.SessionUsed != 0 || untriggered.CapacityX != 20 {
+			t.Fatalf("expected untriggered Claude & GPT pool under metrics, got: %+v", untriggered)
 		}
 		if len(got.Members) != 2 || got.Members[0].Name != aliasA || !got.Members[0].You || got.Members[1].Name != aliasB {
 			t.Fatalf("unexpected member display names: %+v", got.Members)

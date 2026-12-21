@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 var usageVersion = lazyPattern(`\b1\.(\d+)\.(\d+)\b`)
@@ -31,7 +33,7 @@ func agyCommand(ctx context.Context, exe, work string, args ...string) []byte {
 			cmd.Env = append(cmd.Env, name+"="+value)
 		}
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
 	cmd.Stdout = &output
 	cmd.WaitDelay = time.Second
 	if cmd.Run() != nil {

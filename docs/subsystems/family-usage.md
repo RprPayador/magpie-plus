@@ -145,7 +145,7 @@
 
 ## 数据边界
 
-远程成员使用 HTTPS 的 `POST /v1/redeem`、`POST /v1/check`、`POST /v1/usage`、`POST /v1/policy` 和 `GET /v1/update`。版本心跳只传插件类型、版本和状态。保留 `Authorization`，禁用缓存和请求头、正文日志。`GET /v1/report` 和 `POST /v1/admin` 保持私有。数据目录不得对外提供静态访问。客户端拒绝跳转。
+远程成员使用 HTTPS 的 `POST /v1/redeem`、`POST /v1/check`、`POST /v1/usage`、`POST /v1/policy` 和 `GET /v1/update`。版本心跳只传插件类型、版本和状态。反向代理若启用 `proxy_pass_request_headers off`（白名单转发），必须在成员接口显式透传 `Authorization`、`Accept`、`X-Magpie-Family-History`、`X-Magpie-Family-Metrics` 和 `X-Magpie-Family-Limits`，否则新版客户端会被静默降级为旧版简化报表。禁用缓存和请求头、正文日志。`GET /v1/report` 和 `POST /v1/admin` 保持私有。数据目录不得对外提供静态访问。客户端拒绝跳转。
 
 [协议](../../internal/family/report.go) `agy-bound-week-usd-v3` 记录统计口径、采集时刻、池类别或代号、预绑定匿名指纹、读数和截止、已用比例、冲突与恢复和覆盖标记、最近用量时间、读数时金额、本期与匹配旧期的分项美元和未计价笔数。可选的 `models` 按已计价模型汇总输入、输出和缓存金额。未计价记录仅计笔数。缺少模型明细的历史金额显示为未分类。
 

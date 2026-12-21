@@ -127,6 +127,11 @@ button:disabled { opacity: .52; cursor: default }
 .pool-stat + .pool-stat { border-left: 1px solid var(--line-2); padding-left: 12px }
 .pool-big { font-size: 20px; font-weight: 600; letter-spacing: -.02em; line-height: 1.15 }
 .pool-big.left { color: var(--color) }
+.pool-session { display: grid; gap: 3px; padding-top: 5px; border-top: 1px solid var(--line-2) }
+.pool-session-head { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; flex-wrap: wrap; font-size: 11px; color: var(--muted) }
+.pool-session-head strong { color: var(--scolor, var(--fg)); font-weight: 600 }
+.pool-session .track { height: 4px }
+.pool-session .track i { background: var(--scolor, var(--good)) }
 
 .trend-card { background: var(--card-2); border: 1px solid var(--line); border-radius: 9px; padding: 10px 11px; display: grid; gap: 6px; min-width: 0 }
 .trend-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 11px; color: var(--muted) }
@@ -625,7 +630,16 @@ function renderFamilyReport(report) {
     const cap = numeric(pool.capacityX) && pool.capacityX > 0 ? pool.capacityX : (numeric(lim?.capacityX) ? lim.capacityX : 0);
     const groupUsd = members.reduce((s, m) => s + list(m.usage).filter(u => u.pool === pool.name).reduce((a, u) => a + useUsd(u), 0), 0);
     const groupTok = members.reduce((s, m) => s + list(m.usage).filter(u => u.pool === pool.name).reduce((a, u) => a + (u.totalTokens || (u.inputTokens || 0) + (u.outputTokens || 0) + (u.cacheTokens || 0)), 0), 0);
-    const estVal = numeric(pool.estimate) && pool.estimate > 0 ? pool.estimate : (numeric(lim?.estimate) && lim.estimate > 0 ? lim.estimate : (measured && pool.used > 0 && groupUsd > 0 ? groupUsd / (pool.used / 100) : 0));
+    const untriggered = !validTime(pool.reset) && measured && pool.used === 0;
+    const estVal = numeric(pool.estimate) && pool.estimate > 0
+      ? pool.estimate
+      : (numeric(lim?.estimate) && lim.estimate > 0
+        ? lim.estimate
+        : (measured && pool.used > 0
+          ? (pool.quotaBehindUsage && numeric(pool.atRead) && pool.atRead > 0
+            ? pool.atRead / (pool.used / 100)
+            : (groupUsd > 0 ? groupUsd / (pool.used / 100) : 0))
+          : 0));
 
     const top = mk("div", "", "row");
     const tL = mk("span", "", "row");
@@ -640,12 +654,29 @@ function renderFamilyReport(report) {
     const c1 = mk("div", "", "pool-stat");
     c1.append(mk("small", measured ? `已用 ${pct(pool.used)}` : "等待读数"), mk("strong", measured ? `剩余 ${pct(left)}` : "—", "pool-big left"), mk("small", formatCountdown(pool.reset, now)));
     const c2 = mk("div", "", "pool-stat");
-    c2.append(mk("small", "整窗估值"), mk("strong", estVal > 0 ? `≈ ${money(estVal)}` : "—", "pool-big"), mk("small", groupUsd > 0 ? `本期 ${money(groupUsd)}${groupTok > 0 ? " · " + compact(groupTok) + " tok" : ""}` : "等待成员上报"));
+    c2.append(
+      mk("small", "整窗估值"),
+      mk("strong", estVal > 0 ? `≈ ${money(estVal)}` : (untriggered ? "尚未触发" : "—"), "pool-big"),
+      mk("small", groupUsd > 0 ? `本期 ${money(groupUsd)}${groupTok > 0 ? " · " + compact(groupTok) + " tok" : ""}` : (untriggered ? "本期暂无消耗" : "等待成员上报"))
+    );
     hero.append(c1, c2);
     card.append(hero);
 
     if (measured) {
       const tr = mk("span", "", "track"), fi = mk("i"); fi.style.width = left.toFixed(2) + "%"; tr.append(fi); card.append(tr);
+    }
+    if (!stale && numeric(pool.sessionUsed) && pool.sessionUsed >= 0 && pool.sessionUsed <= 100) {
+      const sLeft = Math.max(0, Math.min(100, 100 - pool.sessionUsed));
+      const sTone = sLeft < 15 ? "var(--danger)" : sLeft < 35 ? "var(--warn)" : "var(--good)";
+      const sb = mk("div", "", "pool-session");
+      sb.style.setProperty("--scolor", sTone);
+      const sh = mk("div", "", "pool-session-head");
+      const sl = mk("span");
+      sl.append("5h 额度 ", mk("strong", `剩余 ${pct(sLeft)}`));
+      sh.append(sl, mk("span", validTime(pool.sessionReset) ? formatCountdown(pool.sessionReset, now) : "未触发重置"));
+      const st = mk("span", "", "track"), sf = mk("i"); sf.style.width = sLeft.toFixed(2) + "%"; st.append(sf);
+      sb.append(sh, st);
+      card.append(sb);
     }
     pHost.append(card);
   }

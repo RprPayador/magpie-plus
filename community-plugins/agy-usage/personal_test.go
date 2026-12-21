@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"math"
 	"net/http/httptest"
@@ -379,5 +380,138 @@ func TestPersonalBoundPreservesUpload(test *testing.T) {
 	}
 	if len(saved.Samples) != 1 || !saved.Samples[0].Partial || len(saved.Samples[0].Buckets) > 0 {
 		test.Fatal("an oversized local series must not return arbitrary partial totals")
+	}
+}
+
+func TestLocalQuotaOverlayAnd5hAndUntriggered(test *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	reset := now.Add(5 * 24 * time.Hour).UTC()
+	sessReset := now.Add(2 * time.Hour).UTC()
+	raw := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[` +
+		`{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Hydrogen","buckets":[` +
+		`{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.8967,"reset_time":"` + reset.Format(time.RFC3339) + `"},` +
+		`{"id":"gemini-5h","window":"5h","remaining_fraction":0.85,"reset_time":"` + sessReset.Format(time.RFC3339) + `"}]},` +
+		`{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5","buckets":[` +
+		`{"id":"3p-weekly","window":"weekly","remaining_fraction":1},` +
+		`{"id":"3p-5h","window":"5h","remaining_fraction":1}]}]}}}`)
+
+	grant := testPermit(now)
+	parsed := parseLocalUsage(raw, account, grant, now.UnixMilli())
+	if len(parsed) != 2 {
+		test.Fatalf("expected 2 local pools (Gemini + untriggered Claude & GPT), got %+v", parsed)
+	}
+	var gem, claude *localQuotaReading
+	for i := range parsed {
+		switch parsed[i].Pool {
+		case "Gemini":
+			gem = &parsed[i]
+		case "Claude & GPT":
+			claude = &parsed[i]
+		}
+	}
+	if gem == nil || math.Abs(gem.Used-10.33) > 0.01 || gem.Reset != reset.UnixMilli() ||
+		gem.SessionUsed == nil || math.Abs(*gem.SessionUsed-15) > 0.01 || gem.SessionReset != sessReset.UnixMilli() {
+		test.Fatalf("unexpected Gemini local reading: %+v", gem)
+	}
+	if claude == nil || claude.Used != 0 || claude.Reset != 0 || claude.SessionUsed == nil || *claude.SessionUsed != 0 {
+		test.Fatalf("unexpected Claude & GPT untriggered reading: %+v", claude)
+	}
+
+	serverUsed := 9.0
+	serverRead := now.Add(-3 * time.Hour).UnixMilli()
+	report := &familyReport{
+		Group: "Ultra-Test",
+		Now:   now.UnixMilli(),
+		Pools: []memberPool{{
+			Name:             "Gemini",
+			Start:            reset.UnixMilli() - week,
+			Reset:            reset.UnixMilli(),
+			Read:             serverRead,
+			Used:             &serverUsed,
+			CapacityX:        20,
+			Estimate:         1714.53,
+			AtRead:           154.31,
+			QuotaSource:      "orca",
+			QuotaReadAt:      serverRead / 1000,
+			LastUsageAt:      now.Add(-time.Minute).Unix(),
+			QuotaBehindUsage: true,
+			QuotaLagSeconds:  10740,
+			Observations:     []quotaObservation{{At: serverRead, Used: 9}},
+		}},
+	}
+	overlayLocalQuota(report, parsed, membership{Scope: scope{}}, now.UnixMilli(), now.UnixMilli())
+	if len(report.Pools) != 2 {
+		test.Fatalf("expected untriggered pool appended, got %d pools", len(report.Pools))
+	}
+	g := report.Pools[0]
+	if g.Used == nil || math.Abs(*g.Used-10.33) > 0.01 || g.QuotaSource != "agy-cli" || g.QuotaBehindUsage || g.QuotaLagSeconds != 0 {
+		test.Fatalf("overlay did not freshen Gemini quota: %+v", g)
+	}
+	if g.SessionUsed == nil || math.Abs(*g.SessionUsed-15) > 0.01 || g.SessionReset != sessReset.UnixMilli() {
+		test.Fatalf("overlay did not populate 5h session quota: %+v", g)
+	}
+	if g.CapacityX != 20 || g.Estimate != 1714.53 || g.AtRead != 154.31 || len(g.Observations) != 1 {
+		test.Fatalf("overlay clobbered server analytics: %+v", g)
+	}
+	// Cross-cycle mismatch guard: different reset must NOT overwrite server pool.
+	mismatch := &familyReport{
+		Group: "Ultra-Test",
+		Now:   now.UnixMilli(),
+		Pools: []memberPool{{Name: "Gemini", Reset: reset.Add(24 * time.Hour).UnixMilli(), Read: serverRead, Used: &serverUsed, QuotaSource: "orca"}},
+	}
+	overlayLocalQuota(mismatch, parsed, membership{Scope: scope{}}, now.UnixMilli(), now.UnixMilli())
+	if *mismatch.Pools[0].Used != 9.0 || mismatch.Pools[0].QuotaSource != "orca" {
+		test.Fatalf("cross-cycle local reading overwrote server pool: %+v", mismatch.Pools[0])
+	}
+}
+
+func TestViewOnlyReadOnlyPersonalScan(test *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	dirs := testPaths(test)
+	stubIdentity(test, account)
+	family := newFakeFamily(now)
+	server := httptest.NewServer(family)
+	test.Cleanup(server.Close)
+	if _, err := dirs.join(server.URL+"#"+family.secret+family.permit.Code, scope{}); err != nil {
+		test.Fatal(err)
+	}
+	reset := now.Add(3 * 24 * time.Hour).Truncate(time.Second)
+	rawUsage := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[` +
+		`{"name":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini Hydrogen","buckets":[` +
+		`{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9,"reset_time":"` + reset.UTC().Format(time.RFC3339) + `"},` +
+		`{"id":"gemini-5h","window":"5h","remaining_fraction":0.95,"reset_time":"` + now.Add(time.Hour).UTC().Format(time.RFC3339) + `"}]}]}}}`)
+	prevUsage := usageSource
+	usageSource = func(context.Context, paths) []byte { return rawUsage }
+	test.Cleanup(func() { usageSource = prevUsage })
+
+	base := now.Truncate(5 * time.Minute).Add(-10 * time.Minute)
+	cli := filepath.Join(dirs.home, ".gemini", "antigravity-cli")
+	writeLog(test, cli, account, "response-view-1")
+	writeStep(test, cli, "view-conv", "response-view-1", "gemini-4-neon-d", base, tokens{Input: 500, Output: 120, Read: 4000})
+
+	got := dirs.panelStatus()
+	if got.Local.State != "view-only" || got.Report == nil || len(family.uploads) != 0 {
+		test.Fatalf("unexpected view-only state or unexpected upload: %+v uploads=%d", got.Local, len(family.uploads))
+	}
+	if len(got.Report.Pools) != 1 || got.Report.Pools[0].Used == nil || math.Abs(*got.Report.Pools[0].Used-10) > 0.01 ||
+		got.Report.Pools[0].SessionUsed == nil || math.Abs(*got.Report.Pools[0].SessionUsed-5) > 0.01 {
+		test.Fatalf("view-only panel did not overlay live local 7d/5h quota: %+v", got.Report.Pools)
+	}
+	if len(got.Personal) != 1 || got.Personal[0].Pool != "Gemini" || len(got.Personal[0].Buckets) != 1 ||
+		got.Personal[0].Buckets[0].Input != 500 || got.Personal[0].Buckets[0].Requests != 1 {
+		test.Fatalf("view-only read-only scan missed local personal breakdown: %+v", got.Personal)
+	}
+	// Account switch MUST immediately hide personal data and report.
+	identitySource = func() string { return "other@example.invalid" }
+	switched := dirs.panelStatus()
+	if switched.ReportState != "identity" || switched.Report != nil || len(switched.Personal) != 0 {
+		test.Fatalf("account switch leaked view-only personal data: %+v", switched)
+	}
+	// Revoked membership MUST hide personal data and report.
+	identitySource = func() string { return account }
+	family.revoked = true
+	revoked := dirs.panelStatus()
+	if revoked.ReportState != "denied" || revoked.Report != nil || len(revoked.Personal) != 0 {
+		test.Fatalf("revoked view-only membership leaked personal data: %+v", revoked)
 	}
 }

@@ -151,6 +151,146 @@ func parseUsage(raw []byte, login string, grant permit, now int64) []reading {
 	return result
 }
 
+type localQuotaReading struct {
+	Pool         string
+	Read         int64
+	Reset        int64
+	Used         float64
+	SessionUsed  *float64
+	SessionReset int64
+	Models       []string
+}
+
+// parseLocalUsage parses `agy usage --output-format json` for live local panel
+// display, capturing both 7d weekly and 5h session quotas as well as
+// untriggered (reset == 0) pools. Upload snapshots continue to use parseUsage.
+func parseLocalUsage(raw []byte, login string, grant permit, now int64) []localQuotaReading {
+	if len(raw) == 0 || now < grant.From {
+		return nil
+	}
+	var report struct {
+		Status, Email string
+		Command       struct {
+			Name string
+			Data struct {
+				Email  string
+				Groups []struct {
+					DisplayName, Name, Description string
+					LegacyName                     string `json:"display_name"`
+					Buckets                        []bucket
+				}
+			}
+		}
+	}
+	if json.Unmarshal(raw, &report) != nil || report.Status != "SUCCESS" || report.Command.Name != "usage" {
+		return nil
+	}
+	for _, email := range []string{report.Email, report.Command.Data.Email} {
+		if email != "" && normalize(email) != login {
+			return nil
+		}
+	}
+	byPool := map[string]*localQuotaReading{}
+	for _, group := range report.Command.Data.Groups {
+		name := group.DisplayName
+		if name == "" {
+			name = group.LegacyName
+		}
+		if name == "" {
+			name = group.Name
+		}
+		pool := poolID(strings.ReplaceAll(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(name), " models"), " Models"), " and ", " & "))
+		if pool == "" {
+			continue
+		}
+		models := modelName.FindAllString(group.Description, -1)
+		if len(models) == 0 {
+			models = modelName.FindAllString(name, -1)
+		}
+		for index, model := range models {
+			models[index] = strings.ReplaceAll(normalize(model), " ", "-")
+			if short, found := strings.CutPrefix(models[index], "gemini-"); found &&
+				slices.Contains([]string{"neon", "argon", "carbon", "helium", "hydrogen"}, short) {
+				models[index] = "gemini-4-" + short
+			}
+			if strings.HasPrefix(models[index], "claude-") {
+				models[index] = strings.ReplaceAll(models[index], ".", "-")
+			}
+		}
+		var hasWeekly bool
+		var weeklyUsed float64
+		var weeklyReset int64
+		var sessUsed *float64
+		var sessReset int64
+		for _, item := range group.Buckets {
+			id := normalize(item.BucketID + item.LegacyID + item.ID)
+			if id == "" || item.Disabled {
+				continue
+			}
+			left, ok := item.left()
+			if !ok {
+				continue
+			}
+			used := math.Round((1-left)*1e8) / 1e6
+			win := normalize(item.Window)
+			switch win {
+			case "weekly", "week", "7d", "seven_days", "seven days":
+				hasWeekly = true
+				weeklyUsed = used
+				weeklyReset = item.deadline()
+			case "5h", "five_hours", "five hours", "session":
+				v := used
+				sessUsed = &v
+				sessReset = item.deadline()
+			case "":
+				if strings.HasSuffix(id, "weekly") || strings.HasSuffix(id, "7d") {
+					hasWeekly = true
+					weeklyUsed = used
+					weeklyReset = item.deadline()
+				} else if strings.HasSuffix(id, "5h") || strings.HasSuffix(id, "session") {
+					v := used
+					sessUsed = &v
+					sessReset = item.deadline()
+				}
+			}
+		}
+		if !hasWeekly {
+			continue
+		}
+		if weeklyReset != 0 && (weeklyReset <= now || weeklyReset-week > now) {
+			continue
+		}
+		entry := byPool[pool]
+		if entry == nil {
+			entry = &localQuotaReading{
+				Pool:         pool,
+				Read:         now,
+				Reset:        weeklyReset,
+				Used:         weeklyUsed,
+				SessionUsed:  sessUsed,
+				SessionReset: sessReset,
+				Models:       models,
+			}
+			byPool[pool] = entry
+		} else {
+			if sessUsed != nil && entry.SessionUsed == nil {
+				entry.SessionUsed = sessUsed
+				entry.SessionReset = sessReset
+			}
+			for _, m := range models {
+				if !slices.Contains(entry.Models, m) {
+					entry.Models = append(entry.Models, m)
+				}
+			}
+		}
+	}
+	var result []localQuotaReading
+	for _, key := range slices.Sorted(maps.Keys(byPool)) {
+		result = append(result, *byPool[key])
+	}
+	return result
+}
+
 func poolID(pool string) string {
 	switch pool {
 	case "Gemini", "Claude & GPT", "Claude", "GPT":

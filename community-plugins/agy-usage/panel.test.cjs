@@ -391,4 +391,76 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     await capture("v6-sidebar-380-dark", 380, "dark");
     await capture("v6-wide-light", 1040, "light");
   });
+
+  test(`${engine} renders 5h session quota, untriggered pools, and view-only server personal fallback`, async context => {
+    const t0 = start;
+    const tl = [
+      { at: t0, usd: 0, deltaUsd: 0, inputTokens: 0, outputTokens: 0, cacheTokens: 0, totalTokens: 0 },
+      { at: t0 + 30 * minute, usd: 12.5, deltaUsd: 12.5, inputTokens: 1_000_000, outputTokens: 200_000, cacheTokens: 20_000_000, totalTokens: 21_200_000 },
+      { at: t0 + 60 * minute, usd: 25.0, deltaUsd: 12.5, inputTokens: 2_000_000, outputTokens: 400_000, cacheTokens: 40_000_000, totalTokens: 42_400_000 }
+    ];
+    const viewOnlyReport = {
+      group: "Ultra-Test",
+      now,
+      uploadAllowed: true,
+      pools: [
+        {
+          name: "Gemini",
+          start: t0,
+          reset,
+          read: now - 2 * minute,
+          used: 10.33,
+          sessionUsed: 14.92,
+          sessionReset: now + 11 * minute,
+          capacityX: 20,
+          estimate: 1714.53,
+          quotaSource: "agy-cli",
+          observations: [{ at: t0, used: 0, usd: 0 }, { at: now - 2 * minute, used: 10.33, usd: 25.0 }]
+        },
+        {
+          name: "Claude & GPT",
+          used: 0,
+          sessionUsed: 0,
+          read: now - 2 * minute,
+          reset: 0,
+          capacityX: 20,
+          quotaSource: "agy-cli"
+        }
+      ],
+      members: [
+        {
+          name: "095", you: true,
+          usage: [{
+            pool: "Gemini", at: now - 2 * minute, input: 10, output: 8, cache: 7,
+            inputTokens: 2_000_000, outputTokens: 400_000, cacheTokens: 40_000_000, totalTokens: 42_400_000,
+            windowPct: 1.46, sharePct: 100, timelineSource: "buckets", timeline: tl,
+            unpriced: 0, incomplete: false,
+            models: [
+              { model: "gemini-4-neon", input: 9.5, output: 7.5, cache: 6.8, inputTokens: 1_900_000, outputTokens: 380_000, cacheTokens: 39_000_000, unpriced: 0, incomplete: false },
+              { model: "gemini-4-hydrogen", input: 0.5, output: 0.5, cache: 0.2, inputTokens: 100_000, outputTokens: 20_000, cacheTokens: 1_000_000, unpriced: 0, incomplete: false }
+            ]
+          }]
+        }
+      ],
+      limits: { Gemini: { reset, capacityX: 20, estimate: 1714.53 } }
+    };
+    const {find} = await openPanel(context, engine, {
+      local: { ...local, state: "view-only", scope: { cli: false, desktop: false, gateway: false }, version: "0.4.4" },
+      report: viewOnlyReport,
+      personal: []
+    });
+    const poolsText = await find("#pools").innerText();
+    assert.match(poolsText, /89\.67%/);
+    assert.match(poolsText, /5h 额度.*85\.08%/);
+    assert.match(poolsText, /AGY 读数/);
+    assert.match(poolsText, /Claude & GPT/);
+    assert.match(poolsText, /尚未触发/);
+    const personalText = await find("#personal").innerText();
+    assert.match(personalText, /来自家庭报表/);
+    assert.match(personalText, /42\.4M/);
+    assert.match(personalText, /gemini-4-neon/);
+    assert.match(personalText, /\$25\.00/);
+    assert.doesNotMatch(personalText, /暂无可核验/);
+    assert.equal(await find("#bars > *").count(), 2);
+  });
 }

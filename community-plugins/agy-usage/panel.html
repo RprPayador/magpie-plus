@@ -275,6 +275,24 @@ label { display: block; margin-top: 14px; font-weight: 500 }
 .pool-big.left { color: var(--color) }
 .pool-big.muted-val { font-size: 14px; font-weight: 500; color: var(--mute) }
 .pool-sub { font-size: 11px; color: var(--mute); line-height: 1.35 }
+.pool-session {
+  display: grid;
+  gap: 3px;
+  padding-top: 5px;
+  border-top: 1px solid var(--line-2);
+}
+.pool-session-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--mute);
+}
+.pool-session-head strong { color: var(--scolor, var(--text)); font-weight: 600 }
+.pool-session .track { height: 4px; margin: 0 }
+.pool-session .track i { background: var(--scolor, var(--good)) }
 .pool-meta-bar {
   display: flex;
   flex-wrap: wrap;
@@ -793,6 +811,7 @@ footer button { border-color: transparent; color: var(--mute); background: trans
     <div class="row">
       <div class="row">
         <h2>我的用量</h2>
+        <span class="tag" id="fromReport" hidden>来自家庭报表</span>
         <span class="tag warning" id="partial" hidden>部分覆盖</span>
         <button class="tag" id="filtered" aria-label="清除模型筛选" hidden></button>
       </div>
@@ -1167,18 +1186,19 @@ function drawPool(pool, now, limit, family, personal) {
   hero.append(s1);
 
   // Col 2: Prominent Whole-Window Valuation (omitted when expired or limit reset mismatches)
+  const untriggered = !validTime(pool.reset) && measured && pool.used === 0;
   const officialVal = !stale && !invalidLimit
     ? (numeric(pool.estimate) && pool.estimate > 0 ? pool.estimate : (numeric(activeLimit?.estimate) && activeLimit.estimate > 0 ? activeLimit.estimate : 0))
     : 0;
   const estimate = (!stale && !invalidLimit)
-    ? (officialVal > 0 ? { value: officialVal, partial: false, official: true } : fallbackEstimate(pool, family, personal, measured))
+    ? (officialVal > 0 ? { value: officialVal, partial: false, official: true, alignedAtRead: !!pool.quotaBehindUsage && numeric(pool.atRead) && pool.atRead > 0 } : fallbackEstimate(pool, family, personal, measured))
     : null;
   if (measured && !invalidLimit) {
     const s2 = make("div", "", "pool-stat");
     const l2 = make("div", "", "pool-stat-label");
     l2.append(make("span", "整窗估值"));
     if (estimate) {
-      const tagLabel = estimate.official ? "官方对齐" : (estimate.alignedAtRead ? "读数点对齐" : (estimate.partial ? "本地估算 · 部分证据" : "本地估算"));
+      const tagLabel = estimate.alignedAtRead ? "读数点对齐" : (estimate.official ? "官方对齐" : (estimate.partial ? "本地估算 · 部分证据" : "本地估算"));
       l2.append(make("span", tagLabel));
     }
     s2.append(l2);
@@ -1187,6 +1207,9 @@ function drawPool(pool, now, limit, family, personal) {
       s2.append(make("strong", valStr, "pool-big"));
       const remStr = `约余 ${estimate.partial ? "至少 " : ""}${money(estimate.value * left / 100)}`;
       s2.append(make("span", remStr, "pool-sub"));
+    } else if (untriggered) {
+      s2.append(make("strong", "尚未触发", "pool-big muted-val"));
+      s2.append(make("span", "本周期尚未消耗，首次调用后开始计窗", "pool-sub"));
     } else {
       s2.append(make("strong", "缺少证据", "pool-big muted-val"));
       s2.append(make("span", "整窗估值：缺少证据", "pool-sub"));
@@ -1197,17 +1220,33 @@ function drawPool(pool, now, limit, family, personal) {
 
   if (measured) item.append(track(left));
 
+  if (!stale && numeric(pool.sessionUsed) && pool.sessionUsed >= 0 && pool.sessionUsed <= 100) {
+    const sLeft = Math.max(0, Math.min(100, 100 - pool.sessionUsed));
+    const sTone = sLeft < 15 ? "var(--danger)" : sLeft < 35 ? "var(--warn)" : "var(--good)";
+    const sBox = make("div", "", "pool-session");
+    sBox.style.setProperty("--scolor", sTone);
+    const sHead = make("div", "", "pool-session-head");
+    const sLabel = make("span");
+    sLabel.append("5h 额度 ", make("strong", `剩余 ${percentage(sLeft)}`));
+    const sSub = make("span", validTime(pool.sessionReset) ? formatCountdown(pool.sessionReset, now) : "未触发重置");
+    sHead.append(sLabel, sSub);
+    sBox.append(sHead, track(sLeft));
+    item.append(sBox);
+  }
+
   const meta = make("div", "", "pool-meta-bar");
   const leftMeta = make("span");
   if (Number.isFinite(memberAmount?.amount) && memberAmount.amount > 0) {
     const tokStr = memberAmount.tokens > 0 ? ` · ${formatTokens(memberAmount.tokens, memberAmount.estimatedTokens)} tokens` : "";
     leftMeta.append("本期成员合计 ", make("strong", money(memberAmount.amount)), tokStr + (memberAmount.partial ? " · 部分证据" : ""));
+  } else if (untriggered) {
+    leftMeta.textContent = "本期暂无消耗";
   } else {
     leftMeta.textContent = "本期成员合计：缺少证据";
   }
   meta.append(leftMeta);
   const begin = validTime(pool.start) ? pool.start : (validTime(pool.reset) ? pool.reset - week : 0);
-  const rightMeta = make("span", `${showDate(begin)} → ${showDate(pool.reset)}`);
+  const rightMeta = make("span", validTime(pool.reset) ? `${showDate(begin)} → ${showDate(pool.reset)}` : "未触发周期");
   meta.append(rightMeta);
   item.append(meta);
 
@@ -2058,15 +2097,15 @@ function draw(result) {
   const colorMap = drawFamilyDashboard(family, pools, now);
   if (!pools.length) node("pools").append(make("small", "暂无共享周额度读数"));
   node("members").replaceChildren(...members.map(m => drawMember(m, family, pools, colorMap, memberPool || pools[0]?.name || "", now)));
-  setPersonal(node("personal").hidden ? [] : list(result.personal), pools, now);
+  setPersonal(node("personal").hidden ? [] : list(result.personal), pools, now, family, local);
 }
 
-/* ---- Personal Usage Section (Preserved) ---- */
+/* ---- Personal Usage Section (Preserved + Server Report Fallback for View-Only / External Uploaders) ---- */
 const palette = ["var(--member-0)", "var(--member-1)", "var(--member-2)", "var(--member-3)", "var(--member-4)", "var(--member-5)", "#868693"];
 const typeNames = ["非缓存输入", "输出含思考", "缓存读取"];
 const quantities = [...parts, "requests"];
 const pick = { period: "0", poolPick: "", metric: "model", model: "" };
-let cycles = [], asOf = 0, missingPools = false, chart = null;
+let cycles = [], reportFallback = [], asOf = 0, missingPools = false, chart = null;
 const colors = new Map();
 node("filtered").onclick = () => {
   pick.model = "";
@@ -2081,10 +2120,29 @@ for (const id of ["period", "poolPick", "metric"]) {
     drawUsage();
   };
 }
-function setPersonal(personal, pools, now) {
+function extractReportPersonal(family, pools, local, now) {
+  const self = list(family?.members).find(m => m?.you);
+  if (!self) return [];
+  const poolByName = new Map(list(pools).map(p => [p.name, p]));
+  const items = [];
+  for (const use of list(self.usage)) {
+    if (!use?.pool) continue;
+    const pool = poolByName.get(use.pool);
+    if (pool && validTime(pool.reset) && pool.reset <= now) continue;
+    const usd = knownAmount(use);
+    const tk = usageTokens(use);
+    const hasRich = list(use.models).length > 0 || list(use.timeline).length >= 2 || tk.total > 0;
+    const allowSummary = local?.state === "view-only" && Number.isFinite(usd) && usd > 0;
+    if (!hasRich && !allowSummary) continue;
+    items.push({ use, pool });
+  }
+  return items;
+}
+function setPersonal(personal, pools, now, family, local) {
   asOf = now;
   const volume = new Map();
   cycles = [];
+  reportFallback = [];
   for (const entry of personal) {
     if (!entry?.pool || !validTime(entry.start) || !validTime(entry.reset) || entry.start > now || now >= entry.reset || entry.reset - entry.start > week) continue;
     const cycle = { ...entry, buckets: [], partial: entry.partial || !Array.isArray(entry.buckets) };
@@ -2099,23 +2157,168 @@ function setPersonal(personal, pools, now) {
     }
     cycles.push(cycle);
   }
+  if (!cycles.length) {
+    reportFallback = extractReportPersonal(family, pools, local, now);
+    for (const item of reportFallback) {
+      for (const m of list(item.use.models)) {
+        const weight = usageTokens(m).total || (knownAmount(m) || 0) * 1e6;
+        if (m.model && weight > 0) volume.set(m.model, (volume.get(m.model) || 0) + weight);
+      }
+    }
+  }
   colors.clear();
   [...volume].sort((first, second) => second[1] - first[1]).forEach(([model], index) => colors.set(model, palette[index % palette.length]));
-  missingPools = pools.some(pool => !cycles.some(entry => entry.pool === pool.name));
-  if (!cycles.some(entry => entry.pool === pick.poolPick)) pick.poolPick = "";
+  const activePoolNames = cycles.length ? cycles.map(entry => entry.pool) : reportFallback.map(item => item.use.pool);
+  missingPools = pools.some(pool => validTime(pool.reset) && pool.reset > now && !activePoolNames.includes(pool.name));
+  if (!activePoolNames.includes(pick.poolPick)) pick.poolPick = "";
   if (!cycles.length) {
     pick.model = "";
     pick.period = "0";
   }
   const selector = node("poolPick");
-  selector.hidden = cycles.length < 2;
+  selector.hidden = activePoolNames.length < 2;
   selector.replaceChildren();
-  for (const pool of ["", ...cycles.map(entry => entry.pool)]) {
+  for (const pool of ["", ...activePoolNames]) {
     const button = make("button", pool ? poolName(pool) : "全部");
     button.dataset.value = pool;
     selector.append(button);
   }
   drawUsage();
+}
+function drawReportPersonal() {
+  const selected = reportFallback.filter(item => !pick.poolPick || pick.poolPick === item.use.pool);
+  node("fromReport").hidden = false;
+  node("period").hidden = true;
+  node("scope").hidden = !selected.length;
+  node("filtered").hidden = true;
+  const partial = selected.some(item => amountFlags(item.use));
+  node("partial").hidden = !partial || !selected.length;
+
+  let totalUsd = 0, inUsd = 0, outUsd = 0, cacheUsd = 0;
+  let inTok = 0, outTok = 0, cacheTok = 0, totalTok = 0, estTok = false;
+  const modelMap = new Map();
+  const timelinePts = [];
+  let minStart = Infinity;
+  for (const { use, pool } of selected) {
+    if (numeric(use.input)) inUsd += use.input;
+    if (numeric(use.output)) outUsd += use.output;
+    if (numeric(use.cache)) cacheUsd += use.cache;
+    const uUsd = knownAmount(use);
+    if (Number.isFinite(uUsd)) totalUsd += uUsd;
+    const tk = usageTokens(use);
+    if (tk.total > 0) {
+      totalTok += tk.total;
+      inTok += use.inputTokens || 0;
+      outTok += use.outputTokens || 0;
+      cacheTok += use.cacheTokens || 0;
+      if (tk.estimated) estTok = true;
+    }
+    const start = validTime(pool?.start) ? pool.start : (validTime(pool?.reset) ? pool.reset - week : 0);
+    if (validTime(start)) minStart = Math.min(minStart, start);
+    for (const m of list(use.models)) {
+      if (!m?.model) continue;
+      const cur = modelMap.get(m.model) || { model: m.model, input: 0, output: 0, cache: 0, usd: 0, inUsd: 0, outUsd: 0, cacheUsd: 0 };
+      const mUsd = knownAmount(m) || 0;
+      cur.usd += mUsd;
+      cur.inUsd += numeric(m.input) ? m.input : 0;
+      cur.outUsd += numeric(m.output) ? m.output : 0;
+      cur.cacheUsd += numeric(m.cache) ? m.cache : 0;
+      cur.input += m.inputTokens || 0;
+      cur.output += m.outputTokens || 0;
+      cur.cache += m.cacheTokens || 0;
+      modelMap.set(m.model, cur);
+    }
+    const pts = list(use.timeline).filter(p => validTime(p.at)).sort((a, b) => a.at - b.at);
+    for (let i = 1; i < pts.length; i++) {
+      const prev = pts[i - 1], cur = pts[i];
+      const dUsd = numeric(cur.deltaUsd) ? cur.deltaUsd : Math.max(0, (cur.usd || 0) - (prev.usd || 0));
+      const dIn = Math.max(0, (cur.inputTokens || 0) - (prev.inputTokens || 0));
+      const dOut = Math.max(0, (cur.outputTokens || 0) - (prev.outputTokens || 0));
+      const dCache = Math.max(0, (cur.cacheTokens || 0) - (prev.cacheTokens || 0));
+      const dTok = Math.max(dIn + dOut + dCache, Math.max(0, (cur.totalTokens || 0) - (prev.totalTokens || 0)));
+      if (dUsd > 1e-6 || dTok > 0) {
+        timelinePts.push({ at: cur.at, input: dIn, output: dOut, cache: dCache, total: dTok, usd: dUsd });
+      }
+    }
+  }
+  node("range").textContent = Number.isFinite(minStart) ? `${showDate(minStart)} – ${showDate(asOf)} · 已上报本期` : "已上报本期";
+  node("empty").hidden = true;
+  node("totals").hidden = false;
+  node("dashboard").hidden = false;
+
+  const hasTok = totalTok > 0;
+  const statItems = hasTok
+    ? [
+        ["Token 总量", formatTokens(totalTok, estTok), number(totalTok)],
+        ["非缓存输入", formatTokens(inTok, estTok) || "0", number(inTok)],
+        ["输出含思考", formatTokens(outTok, estTok) || "0", number(outTok)],
+        ["缓存读取", formatTokens(cacheTok, estTok) || "0", number(cacheTok)],
+        ["API 等值", money(totalUsd), ""]
+      ]
+    : [
+        ["API 等值", money(totalUsd), ""],
+        ["非缓存输入", money(inUsd), ""],
+        ["输出含思考", money(outUsd), ""],
+        ["缓存读取", money(cacheUsd), ""]
+      ];
+  for (const [label, display, title] of statItems) {
+    const stat = make("div");
+    const figure = make("strong", display);
+    if (title) figure.title = title;
+    stat.append(make("small", label), figure);
+    node("totals").append(stat);
+  }
+
+  const ranking = [...modelMap.values()].sort((a, b) => (b.usd - a.usd) || ((b.input + b.output + b.cache) - (a.input + a.output + a.cache)));
+  const host = node("models");
+  node("rankTitle").textContent = "模型用量";
+  node("modelHint").textContent = "已上报明细";
+  if (ranking.length) {
+    const sumVal = ranking.reduce((s, r) => s + (r.usd > 0 ? r.usd : (r.input + r.output + r.cache)), 0);
+    for (const entry of ranking) {
+      const btn = color(make("button"), colors.get(entry.model) || palette[0]);
+      btn.disabled = true;
+      const heading = make("span", "", "pair");
+      const mTok = entry.input + entry.output + entry.cache;
+      const share = sumVal > 0 ? ((entry.usd > 0 ? entry.usd : mTok) / sumVal) * 100 : 0;
+      heading.append(make("span", entry.model, "key"), make("strong", entry.usd > 0 ? money(entry.usd) : compact(mTok)));
+      const capText = mTok > 0
+        ? `输入 ${compact(entry.input)} · 输出 ${compact(entry.output)} · 缓存 ${compact(entry.cache)}`
+        : `输入 ${money(entry.inUsd)} · 输出 ${money(entry.outUsd)} · 缓存 ${money(entry.cacheUsd)}`;
+      btn.append(heading, track(share), make("small", capText));
+      host.append(btn);
+    }
+  } else {
+    host.append(make("small", "当前报表未含模型拆分"));
+  }
+
+  const plotEl = document.querySelector("#dashboard .plot");
+  if (timelinePts.length >= 2) {
+    if (plotEl) plotEl.hidden = false;
+    node("metric").hidden = true;
+    node("grain").textContent = hasTok ? "30 分钟分桶 · Token" : "30 分钟分桶 · API 等值";
+    const peak = Math.max(1e-6, ...timelinePts.map(p => hasTok ? p.total : p.usd));
+    const top = hasTok ? chartScale(peak) : peak * 1.15;
+    node("axis").replaceChildren(...[4, 3, 2, 1, 0].map(i => make("span", hasTok ? compact(i * top / 4) : moneyAxis(i * top / 4))));
+    node("bars").replaceChildren(...timelinePts.map(p => {
+      const col = make("div", "", "slot");
+      const seg = color(make("i"), "var(--member-0)");
+      const v = hasTok ? p.total : p.usd;
+      seg.style.height = Math.max(2, (v / top) * 100) + "%";
+      col.title = `${showDate(p.at)} · ${money(p.usd)}${p.total > 0 ? " · " + compact(p.total) + " Token" : ""}`;
+      col.append(seg);
+      return col;
+    }));
+    const firstAt = timelinePts[0].at, lastAt = timelinePts.at(-1).at;
+    node("ticks").replaceChildren(
+      make("span", showDate(firstAt)),
+      make("span", showDate(Math.round((firstAt + lastAt) / 2))),
+      make("span", showDate(lastAt))
+    );
+    node("legend").textContent = `${ranking.length || selected.length} 项 · API 等值 ${money(totalUsd)}`;
+  } else {
+    if (plotEl) plotEl.hidden = true;
+  }
 }
 function validBucket(bucket) {
   return validTime(bucket?.at) && typeof bucket.model === "string" && bucket.model.trim() &&
@@ -2135,6 +2338,17 @@ function drawUsage() {
   for (const id of ["period", "poolPick", "metric"]) {
     for (const button of node(id).children) button.setAttribute("aria-pressed", String(pick[id] === button.dataset.value));
   }
+  const plotEl = document.querySelector("#dashboard .plot");
+  if (plotEl) plotEl.hidden = false;
+  node("metric").hidden = false;
+  node("fromReport").hidden = true;
+  chart = null;
+  hideTip();
+  for (const id of ["totals", "models", "bars", "legend"]) node(id).replaceChildren();
+  if (!cycles.length && reportFallback.length) {
+    drawReportPersonal();
+    return;
+  }
   const selected = cycles.filter(entry => !pick.poolPick || pick.poolPick === entry.pool);
   const from = Math.max(Math.min(...selected.map(entry => entry.start)), pick.period === "0" ? 0 : asOf - Number(pick.period) * hour);
   const entries = [];
@@ -2151,9 +2365,6 @@ function drawUsage() {
   if (!models.has(pick.model)) pick.model = "";
   const ranking = [...models.values()].sort((first, second) => value(second) - value(first));
   const rows = pick.model ? entries.filter(entry => entry.model === pick.model) : entries;
-  chart = null;
-  hideTip();
-  for (const id of ["totals", "models", "bars", "legend"]) node(id).replaceChildren();
   node("scope").hidden = node("period").hidden = !selected.length;
   node("partial").hidden = !partial || !selected.length;
   node("filtered").hidden = !pick.model;
@@ -2384,7 +2595,7 @@ node("leaveNo").onclick = () => { node("leaveConfirm").hidden = true; };
 node("leaveYes").onclick = () => { node("leaveConfirm").hidden = true; act("leave", { consent: true }); };
 (async () => {
   try {
-    const host = await request("ui/initialize", { appInfo: { name: "家庭组用量", version: "0.4.3" }, appCapabilities: {}, protocolVersion: "2026-01-26" });
+    const host = await request("ui/initialize", { appInfo: { name: "家庭组用量", version: "0.4.4" }, appCapabilities: {}, protocolVersion: "2026-01-26" });
     theme(host?.hostContext?.theme);
     send({ method: "ui/notifications/initialized" });
     new ResizeObserver(() => send({ method: "ui/notifications/size-changed", params: { height: document.body.offsetHeight, width: document.documentElement.clientWidth } })).observe(document.body);
