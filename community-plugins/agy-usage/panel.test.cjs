@@ -388,6 +388,61 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.match(await find("#members").innerText(), /超限 · 上限 5×/);
     assert.ok(await find("#members .mem-win-limit-mark.over").count() >= 1);
     assert.ok(await find("#members .mem-tl svg path").count() >= 2);
+    const assertCrispChartSvgs = async (width, label) => {
+      await capture(label, width, "light");
+      const stage = find("#familyTrend .svg-stage");
+      const box = await stage.boundingBox();
+      assert.ok(box && box.width > 180, `${label}: trend stage rendered`);
+      await stage.hover({ position: { x: Math.round(box.width * 0.55), y: Math.round(box.height * 0.5) } });
+      await find("#familyTrend .chart-tip").waitFor({ state: "visible" });
+      const metrics = await find("main").evaluate(root => {
+        const svgs = [...root.querySelectorAll("#familyTrend svg, #members .mem-tl svg")];
+        return svgs.map(svg => {
+          const rect = svg.getBoundingClientRect();
+          const vb = (svg.getAttribute("viewBox") || "").trim().split(/\s+/).map(Number);
+          const circles = [...svg.querySelectorAll("circle")]
+            .filter(c => c.getAttribute("opacity") !== "0")
+            .map(c => {
+              const r = c.getBoundingClientRect();
+              return { w: r.width, h: r.height, ratio: r.height > 0 ? r.width / r.height : 0 };
+            });
+          const texts = [...svg.querySelectorAll("text")].map(t => {
+            const r = t.getBoundingClientRect();
+            return { text: t.textContent, left: r.left, right: r.right, svgLeft: rect.left, svgRight: rect.right };
+          });
+          const hbRects = svg.classList.contains("heartbeat-svg")
+            ? [...svg.querySelectorAll("rect")].map(r => r.getBoundingClientRect().width)
+            : [];
+          return {
+            cls: svg.getAttribute("class") || "chart",
+            par: svg.getAttribute("preserveAspectRatio"),
+            vbW: vb[2], vbH: vb[3],
+            rectW: rect.width, rectH: rect.height,
+            circles, texts, hbRects
+          };
+        });
+      });
+      assert.ok(metrics.length >= 4, `${label}: expected trend, heartbeat, and member timeline SVGs`);
+      for (const m of metrics) {
+        assert.notEqual(m.par, "none", `${label} ${m.cls}: must not use preserveAspectRatio="none"`);
+        assert.ok(Math.abs(m.vbW - m.rectW) <= 2, `${label} ${m.cls}: viewBox width ${m.vbW} matches rendered ${m.rectW}`);
+        assert.ok(Math.abs(m.vbH - m.rectH) <= 2, `${label} ${m.cls}: viewBox height ${m.vbH} matches rendered ${m.rectH}`);
+        const distortion = Math.abs((m.vbW / m.vbH) / (m.rectW / m.rectH) - 1);
+        assert.ok(distortion <= 0.03, `${label} ${m.cls}: aspect distortion ${distortion} <= 3%`);
+        for (const c of m.circles) {
+          assert.ok(c.ratio >= 0.95 && c.ratio <= 1.05, `${label} ${m.cls}: hover dot is round (w=${c.w}, h=${c.h}, ratio=${c.ratio})`);
+        }
+        for (const t of m.texts) {
+          assert.ok(t.left >= t.svgLeft - 2 && t.right <= t.svgRight + 2, `${label} ${m.cls}: axis text "${t.text}" fits inside SVG bounds`);
+        }
+        for (const w of m.hbRects) {
+          assert.ok(w > 0 && w <= 4, `${label} heartbeat tick width ${w} stays crisp`);
+        }
+      }
+    };
+    await assertCrispChartSvgs(1600, "v6-ultrawide-1600-light");
+    await assertCrispChartSvgs(380, "v6-sidebar-380-light");
+    await assertCrispChartSvgs(1600, "v6-ultrawide-resize-back");
     await capture("v6-sidebar-380-dark", 380, "dark");
     await capture("v6-wide-light", 1040, "light");
   });

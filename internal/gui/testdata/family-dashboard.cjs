@@ -76,6 +76,15 @@ async function dashboard(page,frame,snapshot) {
     assert.deepEqual(await frame.locator("section,article,button,summary").evaluateAll(nodes=>nodes
       .filter(node=>node.scrollWidth>node.clientWidth+1).map(node=>node.className)),[]);
     assert.doesNotMatch(await frame.locator("body").innerText(),/NaN|Infinity|undefined|1970|contact-fixture/);
+    const badSvgs = await frame.locator(".chart-stage svg, .heartbeat-svg, .mem-tl-stage svg").evaluateAll(svgs=>svgs.map(svg=>{
+      const rect = svg.getBoundingClientRect();
+      const vb = (svg.getAttribute("viewBox")||"").trim().split(/\s+/).map(Number);
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const par = svg.getAttribute("preserveAspectRatio");
+      const ratio = (vb[2]/vb[3]) / (rect.width/rect.height);
+      return (par === "none" || Math.abs(ratio - 1) > 0.04) ? {par, vb, w:rect.width, h:rect.height, ratio} : null;
+    }).filter(Boolean));
+    assert.deepEqual(badSvgs, []);
   };
   try {
     await refresh();

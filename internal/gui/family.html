@@ -876,7 +876,7 @@ section.card.pad {
   cursor: crosshair;
   user-select: none;
 }
-.chart-stage svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.chart-stage svg { position: absolute; inset: 0; display: block; width: 100%; height: 100%; overflow: visible; }
 .chart-grid { stroke: var(--line); stroke-width: 1; stroke-dasharray: 2 3; }
 .chart-axis-txt { fill: var(--faint); font-size: 9.5px; font-family: var(--font); }
 .chart-crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 2 2; opacity: .6; }
@@ -885,8 +885,8 @@ section.card.pad {
   position: absolute;
   top: 4px;
   z-index: 4;
-  min-width: 168px;
-  max-width: 248px;
+  min-width: 152px;
+  max-width: min(248px, calc(100% - 8px));
   padding: 7px 10px;
   border-radius: 8px;
   background: var(--pop-bg);
@@ -957,7 +957,8 @@ section.card.pad {
   font-size: 10.5px;
   color: var(--muted);
 }
-.heartbeat-svg { width: 100%; height: 14px; display: block; }
+.heartbeat-stage { position: relative; width: 100%; height: 14px; }
+.heartbeat-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 
 /* Model Breakdown */
 .model-section {
@@ -1516,6 +1517,8 @@ section.card.pad {
   user-select: none;
 }
 .mem-tl-stage svg {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
@@ -1987,6 +1990,68 @@ const svgEl = (parent, tag, attrs = {}) => {
   }
   if (parent) parent.append(el);
   return el;
+};
+const activeChartObservers = new Set();
+function sweepChartObservers() {
+  const nowTs = performance.now();
+  for (const item of activeChartObservers) {
+    if (!item.el.isConnected && (item.seenConnected || nowTs - item.createdAt > 2000)) {
+      item.ro?.disconnect();
+      if (item.raf) cancelAnimationFrame(item.raf);
+      activeChartObservers.delete(item);
+    }
+  }
+}
+function measureChartBox(el, fallbackW, fallbackH, minW = 160, minH = 14) {
+  const rect = el.getBoundingClientRect();
+  const rawW = Math.round(rect.width || el.clientWidth || 0);
+  const rawH = Math.round(rect.height || el.clientHeight || 0);
+  return {
+    w: rawW > 0 ? Math.max(minW, rawW) : fallbackW,
+    h: rawH > 0 ? Math.max(minH, rawH) : fallbackH,
+    measured: rawW > 0 && rawH > 0
+  };
+}
+function watchChartBox(el, draw, fallbackW, fallbackH, minW = 160, minH = 14) {
+  sweepChartObservers();
+  let lastW = 0, lastH = 0;
+  const run = force => {
+    const box = measureChartBox(el, fallbackW, fallbackH, minW, minH);
+    if (!force && box.w === lastW && box.h === lastH) return;
+    lastW = box.w;
+    lastH = box.h;
+    draw(box.w, box.h);
+  };
+  run(true);
+  if (typeof ResizeObserver !== "function") return;
+  const item = { el, ro: null, raf: 0, seenConnected: el.isConnected, createdAt: performance.now() };
+  const ro = new ResizeObserver(() => {
+    if (!el.isConnected) {
+      if (item.seenConnected) {
+        ro.disconnect();
+        if (item.raf) cancelAnimationFrame(item.raf);
+        activeChartObservers.delete(item);
+      }
+      return;
+    }
+    item.seenConnected = true;
+    const box = measureChartBox(el, fallbackW, fallbackH, minW, minH);
+    if (!box.measured || (box.w === lastW && box.h === lastH)) return;
+    if (!item.raf) {
+      run(false);
+      item.raf = requestAnimationFrame(() => {
+        item.raf = 0;
+        if (el.isConnected) run(false);
+      });
+    }
+  });
+  item.ro = ro;
+  ro.observe(el);
+  activeChartObservers.add(item);
+}
+const axisPad = (labels, minPad = 34, maxPad = 60) => {
+  const maxChars = Math.max(0, ...labels.map(s => String(s).length));
+  return Math.max(minPad, Math.min(maxPad, Math.ceil(maxChars * 6.2) + 12));
 };
 
 const numeric = v => typeof v === "number" && Number.isFinite(v);
@@ -3434,64 +3499,68 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
     : "采样心跳（曲线休眠平接 · 心跳留白为无新采样）");
   add(hbHead, "span", `${date(t0)} → ${date(t1)}`);
 
-  const W = 300, H = 14, BINS = 136;
-  const hbSvg = svgEl(hb, "svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none", class: "heartbeat-svg" });
-  svgEl(hbSvg, "line", { x1: 0, y1: H - 0.5, x2: W, y2: H - 0.5, stroke: "var(--line)", "stroke-width": 1 });
+  const hbStage = add(hb, "div", "", "heartbeat-stage");
+  watchChartBox(hbStage, (W, H) => {
+    hbStage.replaceChildren();
+    const BINS = Math.max(48, Math.min(260, Math.floor((W - 4) / 4.5)));
+    const hbSvg = svgEl(hbStage, "svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, class: "heartbeat-svg" });
+    svgEl(hbSvg, "line", { x1: 0, y1: H - 0.5, x2: W, y2: H - 0.5, stroke: "var(--line)", "stroke-width": 1 });
 
-  // Quantize into bins so overlapping multi-member ticks stack cleanly vertically without hiding each other
-  const bins = Array.from({ length: BINS }, () => ({ members: new Map(), hasObs: false }));
-  const binOf = at => Math.max(0, Math.min(BINS - 1, Math.floor(((at - t0) / span) * (BINS - 1))));
+    // Quantize into bins so overlapping multi-member ticks stack cleanly vertically without hiding each other
+    const bins = Array.from({ length: BINS }, () => ({ members: new Map(), hasObs: false }));
+    const binOf = at => Math.max(0, Math.min(BINS - 1, Math.floor(((at - t0) / span) * (BINS - 1))));
 
-  for (const at of obsEvents) {
-    if (at < t0 || at > t1) continue;
-    bins[binOf(at)].hasObs = true;
-  }
-  for (const ev of memberEvents) {
-    if (ev.at < t0 || ev.at > t1) continue;
-    const b = bins[binOf(ev.at)];
-    const prev = b.members.get(ev.color);
-    if (!prev || ev.strong) b.members.set(ev.color, ev);
-  }
+    for (const at of obsEvents) {
+      if (at < t0 || at > t1) continue;
+      bins[binOf(at)].hasObs = true;
+    }
+    for (const ev of memberEvents) {
+      if (ev.at < t0 || ev.at > t1) continue;
+      const b = bins[binOf(ev.at)];
+      const prev = b.members.get(ev.color);
+      if (!prev || ev.strong) b.members.set(ev.color, ev);
+    }
 
-  const slotW = (W - 4) / BINS;
-  const barW = Math.max(1.4, Math.min(2.0, slotW * 0.78));
-  for (let i = 0; i < BINS; i++) {
-    const bin = bins[i];
-    const x = 2 + i * slotW;
-    if (bin.members.size > 0) {
-      const list = [...bin.members.values()];
-      const count = list.length;
-      const availH = H - 2;
-      const gapY = count > 1 ? 0.9 : 0;
-      const segH = count === 1
-        ? (list[0].strong ? 10.5 : 6.5)
-        : Math.max(2.2, (availH - gapY * (count - 1)) / count);
-      let curBottom = H - 1;
-      for (const item of list) {
-        const y = Math.max(0.5, curBottom - segH);
+    const slotW = (W - 4) / BINS;
+    const barW = Math.max(1.6, Math.min(2.6, slotW * 0.62));
+    for (let i = 0; i < BINS; i++) {
+      const bin = bins[i];
+      const x = 2 + i * slotW;
+      if (bin.members.size > 0) {
+        const list = [...bin.members.values()];
+        const count = list.length;
+        const availH = H - 2;
+        const gapY = count > 1 ? 0.9 : 0;
+        const segH = count === 1
+          ? (list[0].strong ? 10.5 : 6.5)
+          : Math.max(2.2, (availH - gapY * (count - 1)) / count);
+        let curBottom = H - 1;
+        for (const item of list) {
+          const y = Math.max(0.5, curBottom - segH);
+          svgEl(hbSvg, "rect", {
+            x: x.toFixed(1),
+            y: y.toFixed(1),
+            width: barW.toFixed(1),
+            height: (curBottom - y).toFixed(1),
+            rx: 0.7,
+            fill: item.color,
+            opacity: item.strong ? "0.92" : "0.68"
+          });
+          curBottom = y - gapY;
+        }
+      } else if (bin.hasObs) {
         svgEl(hbSvg, "rect", {
           x: x.toFixed(1),
-          y: y.toFixed(1),
-          width: barW.toFixed(1),
-          height: (curBottom - y).toFixed(1),
+          y: (H - 5).toFixed(1),
+          width: (barW * 0.85).toFixed(1),
+          height: "4",
           rx: 0.6,
-          fill: item.color,
-          opacity: item.strong ? "0.92" : "0.68"
+          fill: "var(--tone-5)",
+          opacity: "0.32"
         });
-        curBottom = y - gapY;
       }
-    } else if (bin.hasObs) {
-      svgEl(hbSvg, "rect", {
-        x: x.toFixed(1),
-        y: (H - 5).toFixed(1),
-        width: (barW * 0.85).toFixed(1),
-        height: "4",
-        rx: 0.5,
-        fill: "var(--tone-5)",
-        opacity: "0.32"
-      });
     }
-  }
+  }, 300, 14, 160, 14);
 }
 
 function renderAnalyticsRow(parent, report, pool, memberColors) {
@@ -3537,6 +3606,7 @@ function renderAnalyticsRow(parent, report, pool, memberColors) {
     const drawMode = mode => {
       trendBox.replaceChildren();
       hbSlot.replaceChildren();
+      queueMicrotask(sweepChartObservers);
       if (mode === "history") {
         addDotLegend(trendBox, [["var(--tone-3)", "已结束周期 ($)"]]);
         drawColumnPlot(trendBox, past, [["usd", "已计价", "tone-3"]], money, true);
@@ -3690,165 +3760,23 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
   const rSecondary = add(rVals, "b", "", "tr-usd");
   const rDelta = add(readout, "span");
 
-  const stage = add(target, "div", "", "chart-stage");
-  const W = 640, H = 158, padL = 38, padR = isDual ? 44 : 10, padT = 10, padB = 6;
-  const plotW = W - padL - padR, plotH = H - padT - padB;
-  const baseY = padT + plotH;
-  const xOf = at => padL + (last > first ? ((at - first) / (last - first)) * plotW : plotW / 2);
-  const yUsed = v => padT + plotH - (Math.max(0, Math.min(maxUsed, v)) / maxUsed) * plotH;
-  const yUsd = v => padT + plotH - (Math.max(0, Math.min(maxUsd, v)) / maxUsd) * plotH;
-
-  const svg = svgEl(stage, "svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" });
-
-  for (const frac of [0, 0.5, 1]) {
-    const y = padT + plotH * (1 - frac);
-    svgEl(svg, "line", { x1: padL, y1: y.toFixed(1), x2: W - padR, y2: y.toFixed(1), class: "chart-grid", "vector-effect": "non-scaling-stroke" });
-    const leftVal = isUsed ? percent(maxUsed * frac) : money(maxUsd * frac);
-    const tLeft = svgEl(svg, "text", { x: padL - 6, y: (y + 3.5).toFixed(1), "text-anchor": "end", class: "chart-axis-txt" });
-    tLeft.textContent = leftVal;
-    if (isDual) {
-      const tRight = svgEl(svg, "text", { x: W - padR + 6, y: (y + 3.5).toFixed(1), "text-anchor": "start", class: "chart-axis-txt" });
-      tRight.textContent = "$" + (maxUsd * frac).toFixed(maxUsd >= 50 ? 0 : 1);
-    }
-  }
-
-  // 1. Stacked Member Areas (bottom -> top, continuous flat-bridged with ZERO holes!)
-  if (useStacked) {
-    const { members, grid, isSleepGap } = stacked;
-    const n = grid.length;
-    const cumBot = grid.map(() => 0);
-    const fillOpacity = isDual ? "0.24" : "0.28";
-
-    for (let mIdx = 0; mIdx < members.length; mIdx++) {
-      const m = members[mIdx];
-      const cumTop = grid.map((pt, i) => cumBot[i] + pt.vals[mIdx]);
-
-      // Build continuous polygon (top forward, bottom backward) -> zero black holes!
-      if (n >= 2) {
-        let poly = "";
-        for (let i = 0; i < n; i++) {
-          const px = xOf(grid[i].at).toFixed(1);
-          const py = yUsd(cumTop[i]).toFixed(1);
-          if (i === 0) {
-            poly = `M${px},${py}`;
-          } else if (isSleepGap[i]) {
-            const prevY = yUsd(cumTop[i - 1]).toFixed(1);
-            poly += `L${px},${prevY}L${px},${py}`;
-          } else {
-            poly += `L${px},${py}`;
-          }
-        }
-        for (let i = n - 1; i >= 0; i--) {
-          const px = xOf(grid[i].at).toFixed(1);
-          const py = yUsd(cumBot[i]).toFixed(1);
-          if (i < n - 1 && isSleepGap[i + 1]) {
-            const nextX = xOf(grid[i + 1].at).toFixed(1);
-            poly += `L${nextX},${py}`;
-          }
-          poly += `L${px},${py}`;
-        }
-        poly += "Z";
-        svgEl(svg, "path", { d: poly, fill: m.color, "fill-opacity": fillOpacity, stroke: "none" });
-
-        // Top 1.5px edge stroke (solid on active segments, subtle dashed on >90m sleep plateaus)
-        let solidEdge = "", gapEdge = "";
-        let run = `M${xOf(grid[0].at).toFixed(1)},${yUsd(cumTop[0]).toFixed(1)}`, hasSeg = false;
-        for (let i = 1; i < n; i++) {
-          const px = xOf(grid[i - 1].at).toFixed(1), py = yUsd(cumTop[i - 1]).toFixed(1);
-          const cx = xOf(grid[i].at).toFixed(1), cy = yUsd(cumTop[i]).toFixed(1);
-          if (isSleepGap[i]) {
-            if (hasSeg) { solidEdge += run; hasSeg = false; }
-            gapEdge += `M${px},${py}L${cx},${py}`;
-            if (Math.abs(cumTop[i] - cumTop[i - 1]) > 1e-6) gapEdge += `L${cx},${cy}`;
-            run = `M${cx},${cy}`;
-          } else {
-            run += `L${cx},${cy}`;
-            hasSeg = true;
-          }
-        }
-        if (hasSeg) solidEdge += run;
-        if (gapEdge) {
-          svgEl(svg, "path", {
-            d: gapEdge, fill: "none", stroke: m.color, "stroke-width": 1.2,
-            "stroke-dasharray": "3 3", "stroke-opacity": "0.48",
-            "vector-effect": "non-scaling-stroke"
-          });
-        }
-        if (solidEdge) {
-          svgEl(svg, "path", {
-            d: solidEdge, fill: "none", stroke: m.color, "stroke-width": 1.5,
-            "stroke-linecap": "round", "stroke-linejoin": "round",
-            "vector-effect": "non-scaling-stroke"
-          });
-        }
-      }
-      for (let i = 0; i < n; i++) cumBot[i] = cumTop[i];
-    }
-  } else if (isUsd && fallbackUsdPts.length) {
-    // Fallback continuous USD path (zero holes across >90m gaps)
-    const p = buildContinuousLineAndArea(fallbackUsdPts, xOf, yUsd, baseY);
-    if (!isUsed && p.area) svgEl(svg, "path", { d: p.area, fill: "var(--member-0)", "fill-opacity": ".16", stroke: "none" });
-    if (p.gap) svgEl(svg, "path", {
-      d: p.gap, fill: "none", stroke: "var(--member-0)", "stroke-width": 1.25,
-      "stroke-dasharray": "3 3", "stroke-opacity": ".45", "vector-effect": "non-scaling-stroke"
-    });
-    if (p.solid) svgEl(svg, "path", {
-      d: p.solid, fill: "none", stroke: "var(--member-0)", "stroke-width": 1.6,
-      "stroke-linecap": "round", "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke"
-    });
-  }
-
-  // 2. Official Quota Used % Curve (continuous area in `used` mode; crisp high-contrast overlay line in `dual` mode)
+  const leftLabels = [0, 0.5, 1].map(frac => isUsed ? percent(maxUsed * frac) : moneyAxis(maxUsd * frac));
+  const rightLabels = isDual ? [0, 0.5, 1].map(frac => "$" + (maxUsd * frac).toFixed(maxUsd >= 50 ? 0 : 1)) : [];
   const usedStrokeColor = isDual && useStacked ? "var(--fg)" : "var(--tone-3)";
-  if (isUsed && usedPts.length) {
-    const p = buildContinuousLineAndArea(usedPts, xOf, yUsed, baseY);
-    if (!isDual && p.area) {
-      svgEl(svg, "path", { d: p.area, fill: "var(--tone-3)", "fill-opacity": ".12", stroke: "none" });
-    }
-    if (isDual && useStacked) {
-      // Subtle card-colored casing makes the official % curve pop cleanly over colored stacked layers
-      if (p.solid) svgEl(svg, "path", {
-        d: p.solid, fill: "none", stroke: "var(--card)", "stroke-width": 3.4, "stroke-opacity": ".82",
-        "stroke-linecap": "round", "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke"
-      });
-    }
-    if (p.gap) svgEl(svg, "path", {
-      d: p.gap, fill: "none", stroke: usedStrokeColor, "stroke-width": 1.3,
-      "stroke-dasharray": "3 3", "stroke-opacity": ".45", "vector-effect": "non-scaling-stroke"
-    });
-    if (p.solid) svgEl(svg, "path", {
-      d: p.solid, fill: "none", stroke: usedStrokeColor, "stroke-width": isDual && useStacked ? 1.9 : 1.75,
-      "stroke-linecap": "round", "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke"
-    });
-  }
 
-  const cross = svgEl(svg, "line", { x1: padL, y1: padT, x2: padL, y2: baseY, class: "chart-crosshair", opacity: "0" });
-  const dotUsed = svgEl(svg, "circle", { cx: -10, cy: -10, r: 3.6, fill: usedStrokeColor, stroke: "var(--card)", "stroke-width": 1.8 });
-  const dotUsd = svgEl(svg, "circle", { cx: -10, cy: -10, r: 3.3, fill: useStacked ? stacked.members[stacked.members.length - 1].color : "var(--member-0)", stroke: "var(--card)", "stroke-width": 1.8 });
+  const stage = add(target, "div", "", "chart-stage");
   const tip = add(stage, "div", "", "chart-tip");
   tip.hidden = true;
 
   let active = scrubValues.length - 1;
+  let tipVisible = false;
+  let cur = null;
+
   const show = (idx, showTip) => {
     active = idx;
+    tipVisible = showTip;
     const r = scrubValues[idx];
     const prev = idx > 0 ? scrubValues[idx - 1] : null;
-    const x = xOf(r.at);
-    cross.setAttribute("x1", x.toFixed(1));
-    cross.setAttribute("x2", x.toFixed(1));
-    cross.setAttribute("opacity", showTip ? "0.65" : "0.22");
-
-    if (isUsed && numeric(r.used)) {
-      dotUsed.setAttribute("cx", x.toFixed(1));
-      dotUsed.setAttribute("cy", yUsed(r.used).toFixed(1));
-      dotUsed.setAttribute("opacity", "1");
-    } else dotUsed.setAttribute("opacity", "0");
-
-    if (isUsd && numeric(r.usd)) {
-      dotUsd.setAttribute("cx", x.toFixed(1));
-      dotUsd.setAttribute("cy", yUsd(r.usd).toFixed(1));
-      dotUsd.setAttribute("opacity", "1");
-    } else dotUsd.setAttribute("opacity", "0");
 
     rTime.textContent = (isUsed && !isDual ? "官方已用比例" : !isUsed ? "成员累计已计价" : date(r.at)) + (isDual ? "" : " · " + date(r.at));
     if (isUsed) {
@@ -3873,6 +3801,25 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
       stage.setAttribute("aria-valuenow", idx + 1);
       stage.setAttribute("aria-valuetext", [rTime.textContent, rPrimary.textContent, rSecondary.textContent].filter(Boolean).join("，"));
     }
+
+    if (!cur) return;
+    const { W, xOf, yUsed, yUsd, cross, dotUsed, dotUsd } = cur;
+    const x = xOf(r.at);
+    cross.setAttribute("x1", x.toFixed(1));
+    cross.setAttribute("x2", x.toFixed(1));
+    cross.setAttribute("opacity", showTip ? "0.65" : "0.22");
+
+    if (isUsed && numeric(r.used)) {
+      dotUsed.setAttribute("cx", x.toFixed(1));
+      dotUsed.setAttribute("cy", yUsed(r.used).toFixed(1));
+      dotUsed.setAttribute("opacity", "1");
+    } else dotUsed.setAttribute("opacity", "0");
+
+    if (isUsd && numeric(r.usd)) {
+      dotUsd.setAttribute("cx", x.toFixed(1));
+      dotUsd.setAttribute("cy", yUsd(r.usd).toFixed(1));
+      dotUsd.setAttribute("opacity", "1");
+    } else dotUsd.setAttribute("opacity", "0");
 
     if (showTip) {
       tip.replaceChildren();
@@ -3906,14 +3853,155 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
         add(row3, "em", dParts.join(" · "));
       }
       tip.hidden = false;
-      const pctX = (x / W) * 100;
-      if (pctX > 55) { tip.style.left = "auto"; tip.style.right = `${Math.max(4, 100 - pctX + 3)}%`; }
-      else { tip.style.right = "auto"; tip.style.left = `${Math.max(4, pctX + 3)}%`; }
+      tip.style.right = "auto";
+      const stageW = stage.clientWidth || W;
+      const tipW = tip.offsetWidth || 168;
+      const anchorPx = (x / W) * stageW;
+      const preferLeft = anchorPx + 10 + tipW <= stageW - 4 ? anchorPx + 10 : anchorPx - tipW - 10;
+      tip.style.left = Math.max(4, Math.min(Math.max(4, stageW - tipW - 4), preferLeft)).toFixed(1) + "px";
     } else {
       tip.hidden = true;
     }
   };
-  show(active, false);
+
+  watchChartBox(stage, (W, H) => {
+    stage.querySelector("svg")?.remove();
+    const padL = axisPad(leftLabels, 36, 60);
+    const padR = isDual ? axisPad(rightLabels, 38, 60) : 10;
+    const padT = 10, padB = 6;
+    const plotW = Math.max(40, W - padL - padR), plotH = Math.max(40, H - padT - padB);
+    const baseY = padT + plotH;
+    const xOf = at => padL + (last > first ? ((at - first) / (last - first)) * plotW : plotW / 2);
+    const yUsed = v => padT + plotH - (Math.max(0, Math.min(maxUsed, v)) / maxUsed) * plotH;
+    const yUsd = v => padT + plotH - (Math.max(0, Math.min(maxUsd, v)) / maxUsd) * plotH;
+
+    const svg = svgEl(null, "svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H });
+    stage.prepend(svg);
+
+    [0, 0.5, 1].forEach((frac, fi) => {
+      const y = padT + plotH * (1 - frac);
+      svgEl(svg, "line", { x1: padL, y1: y.toFixed(1), x2: W - padR, y2: y.toFixed(1), class: "chart-grid" });
+      const tLeft = svgEl(svg, "text", { x: padL - 6, y: (y + 3.5).toFixed(1), "text-anchor": "end", class: "chart-axis-txt" });
+      tLeft.textContent = leftLabels[fi];
+      if (isDual) {
+        const tRight = svgEl(svg, "text", { x: W - padR + 6, y: (y + 3.5).toFixed(1), "text-anchor": "start", class: "chart-axis-txt" });
+        tRight.textContent = rightLabels[fi];
+      }
+    });
+
+    // 1. Stacked Member Areas (bottom -> top, continuous flat-bridged with ZERO holes!)
+    if (useStacked) {
+      const { members, grid, isSleepGap } = stacked;
+      const n = grid.length;
+      const cumBot = grid.map(() => 0);
+      const fillOpacity = isDual ? "0.24" : "0.28";
+
+      for (let mIdx = 0; mIdx < members.length; mIdx++) {
+        const m = members[mIdx];
+        const cumTop = grid.map((pt, i) => cumBot[i] + pt.vals[mIdx]);
+
+        // Build continuous polygon (top forward, bottom backward) -> zero black holes!
+        if (n >= 2) {
+          let poly = "";
+          for (let i = 0; i < n; i++) {
+            const px = xOf(grid[i].at).toFixed(1);
+            const py = yUsd(cumTop[i]).toFixed(1);
+            if (i === 0) {
+              poly = `M${px},${py}`;
+            } else if (isSleepGap[i]) {
+              const prevY = yUsd(cumTop[i - 1]).toFixed(1);
+              poly += `L${px},${prevY}L${px},${py}`;
+            } else {
+              poly += `L${px},${py}`;
+            }
+          }
+          for (let i = n - 1; i >= 0; i--) {
+            const px = xOf(grid[i].at).toFixed(1);
+            const py = yUsd(cumBot[i]).toFixed(1);
+            if (i < n - 1 && isSleepGap[i + 1]) {
+              const nextX = xOf(grid[i + 1].at).toFixed(1);
+              poly += `L${nextX},${py}`;
+            }
+            poly += `L${px},${py}`;
+          }
+          poly += "Z";
+          svgEl(svg, "path", { d: poly, fill: m.color, "fill-opacity": fillOpacity, stroke: "none" });
+
+          // Top 1.5px edge stroke (solid on active segments, subtle dashed on >90m sleep plateaus)
+          let solidEdge = "", gapEdge = "";
+          let run = `M${xOf(grid[0].at).toFixed(1)},${yUsd(cumTop[0]).toFixed(1)}`, hasSeg = false;
+          for (let i = 1; i < n; i++) {
+            const px = xOf(grid[i - 1].at).toFixed(1), py = yUsd(cumTop[i - 1]).toFixed(1);
+            const cx = xOf(grid[i].at).toFixed(1), cy = yUsd(cumTop[i]).toFixed(1);
+            if (isSleepGap[i]) {
+              if (hasSeg) { solidEdge += run; hasSeg = false; }
+              gapEdge += `M${px},${py}L${cx},${py}`;
+              if (Math.abs(cumTop[i] - cumTop[i - 1]) > 1e-6) gapEdge += `L${cx},${cy}`;
+              run = `M${cx},${cy}`;
+            } else {
+              run += `L${cx},${cy}`;
+              hasSeg = true;
+            }
+          }
+          if (hasSeg) solidEdge += run;
+          if (gapEdge) {
+            svgEl(svg, "path", {
+              d: gapEdge, fill: "none", stroke: m.color, "stroke-width": 1.2,
+              "stroke-dasharray": "3 3", "stroke-opacity": "0.48"
+            });
+          }
+          if (solidEdge) {
+            svgEl(svg, "path", {
+              d: solidEdge, fill: "none", stroke: m.color, "stroke-width": 1.5,
+              "stroke-linecap": "round", "stroke-linejoin": "round"
+            });
+          }
+        }
+        for (let i = 0; i < n; i++) cumBot[i] = cumTop[i];
+      }
+    } else if (isUsd && fallbackUsdPts.length) {
+      // Fallback continuous USD path (zero holes across >90m gaps)
+      const p = buildContinuousLineAndArea(fallbackUsdPts, xOf, yUsd, baseY);
+      if (!isUsed && p.area) svgEl(svg, "path", { d: p.area, fill: "var(--member-0)", "fill-opacity": ".16", stroke: "none" });
+      if (p.gap) svgEl(svg, "path", {
+        d: p.gap, fill: "none", stroke: "var(--member-0)", "stroke-width": 1.25,
+        "stroke-dasharray": "3 3", "stroke-opacity": ".45"
+      });
+      if (p.solid) svgEl(svg, "path", {
+        d: p.solid, fill: "none", stroke: "var(--member-0)", "stroke-width": 1.6,
+        "stroke-linecap": "round", "stroke-linejoin": "round"
+      });
+    }
+
+    // 2. Official Quota Used % Curve (continuous area in `used` mode; crisp high-contrast overlay line in `dual` mode)
+    if (isUsed && usedPts.length) {
+      const p = buildContinuousLineAndArea(usedPts, xOf, yUsed, baseY);
+      if (!isDual && p.area) {
+        svgEl(svg, "path", { d: p.area, fill: "var(--tone-3)", "fill-opacity": ".12", stroke: "none" });
+      }
+      if (isDual && useStacked) {
+        // Subtle card-colored casing makes the official % curve pop cleanly over colored stacked layers
+        if (p.solid) svgEl(svg, "path", {
+          d: p.solid, fill: "none", stroke: "var(--card)", "stroke-width": 3.4, "stroke-opacity": ".82",
+          "stroke-linecap": "round", "stroke-linejoin": "round"
+        });
+      }
+      if (p.gap) svgEl(svg, "path", {
+        d: p.gap, fill: "none", stroke: usedStrokeColor, "stroke-width": 1.3,
+        "stroke-dasharray": "3 3", "stroke-opacity": ".45"
+      });
+      if (p.solid) svgEl(svg, "path", {
+        d: p.solid, fill: "none", stroke: usedStrokeColor, "stroke-width": isDual && useStacked ? 1.9 : 1.75,
+        "stroke-linecap": "round", "stroke-linejoin": "round"
+      });
+    }
+
+    const cross = svgEl(svg, "line", { x1: padL, y1: padT, x2: padL, y2: baseY, class: "chart-crosshair", opacity: "0" });
+    const dotUsed = svgEl(svg, "circle", { cx: -10, cy: -10, r: 3.6, fill: usedStrokeColor, stroke: "var(--card)", "stroke-width": 1.8 });
+    const dotUsd = svgEl(svg, "circle", { cx: -10, cy: -10, r: 3.3, fill: useStacked ? stacked.members[stacked.members.length - 1].color : "var(--member-0)", stroke: "var(--card)", "stroke-width": 1.8 });
+    cur = { W, H, padL, padR, plotW, xOf, yUsed, yUsd, cross, dotUsed, dotUsd };
+    show(active, tipVisible);
+  }, 640, 158, 180, 100);
 
   if (scrubValues.length > 1) {
     stage.tabIndex = 0;
@@ -3922,8 +4010,9 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
     stage.setAttribute("aria-valuemin", 1);
     stage.setAttribute("aria-valuemax", scrubValues.length);
     stage.onpointermove = stage.onpointerdown = ev => {
+      if (!cur) return;
       const rect = stage.getBoundingClientRect();
-      const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left - (padL / W) * rect.width) / ((plotW / W) * rect.width)));
+      const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left - (cur.padL / cur.W) * rect.width) / Math.max(1, (cur.plotW / cur.W) * rect.width)));
       const at = first + (last - first) * frac;
       let idx = scrubValues.findIndex(r => r.at >= at);
       if (idx < 0) idx = scrubValues.length - 1;
@@ -3975,6 +4064,7 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
 
   const drawMetric = modeKey => {
     bodySlot.replaceChildren();
+    queueMicrotask(sweepChartObservers);
     const spec = modes.find(x => x.key === modeKey) || modes[0];
     const color = spec.color;
     const valOf = p => modeKey === "tokens" ? (p.totalTokens || 0) : modeKey === "pct" ? (numeric(p.windowPct) ? p.windowPct : 0) : (p.usd || 0);
@@ -4003,109 +4093,33 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
     const plotWrap = add(bodySlot, "div", "", "mem-tl-plot-wrap");
     const yAxis = add(plotWrap, "div", "", "mem-tl-yaxis");
     const stage = add(plotWrap, "div", "", "mem-tl-stage");
-    const W = 1000, H = 124, padT = 16, padB = 4;
-    const plotH = H - padT - padB;
     const span = Math.max(1, cycleReset - cycleStart);
     const fracX = at => Math.max(0, Math.min(1, (at - cycleStart) / span));
-    const xOf = at => fracX(at) * W;
     const fracY = v => Math.max(0, Math.min(1, v / yMax));
-    const yOf = v => padT + plotH * (1 - fracY(v));
 
-    const svg = svgEl(stage, "svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" });
-
-    for (const frac of [0, 0.5, 1]) {
-      const y = padT + plotH * (1 - frac);
-      svgEl(svg, "line", { x1: 0, y1: y.toFixed(1), x2: W, y2: y.toFixed(1), class: "chart-grid", "vector-effect": "non-scaling-stroke" });
-      const lbl = add(yAxis, "span", fmtAxis(yMax * frac));
-      lbl.style.top = Math.max(0, y - 5).toFixed(1) + "px";
-    }
-
-    // Horizontal soft-limit dashed line in 整窗 % mode
-    if (limitPct > 0) {
-      const ly = yOf(limitPct);
-      const lineColor = softLimit.over ? "var(--danger)" : "var(--warn)";
-      svgEl(svg, "line", {
-        x1: 0, y1: ly.toFixed(1), x2: W, y2: ly.toFixed(1),
-        stroke: lineColor, "stroke-width": 1.35, "stroke-dasharray": "4 3", "stroke-opacity": ".85",
-        "vector-effect": "non-scaling-stroke"
-      });
-      const lb = add(stage, "span", softLimit.badgeText, "mem-limit-badge-svg" + (softLimit.over ? " over" : ""));
-      lb.style.top = Math.max(12, ly - 2).toFixed(1) + "px";
-    }
-
-    // Current time ("现在") vertical dashed marker
+    const lb = limitPct > 0 ? add(stage, "span", softLimit.badgeText, "mem-limit-badge-svg" + (softLimit.over ? " over" : "")) : null;
     const nowMs = numeric(report.now) ? report.now : Date.now();
-    if (nowMs > cycleStart && nowMs < cycleReset) {
+    const showNow = nowMs > cycleStart && nowMs < cycleReset;
+    if (showNow) {
       const nf = fracX(nowMs);
-      const nx = nf * W;
-      svgEl(svg, "line", { x1: nx.toFixed(1), y1: padT, x2: nx.toFixed(1), y2: padT + plotH, class: "mem-now-line" });
       const nb = add(stage, "span", "现在", "mem-now-badge");
       if (nf > 0.9) nb.style.right = `${((1 - nf) * 100 + 0.6).toFixed(2)}%`;
       else nb.style.left = `${(nf * 100 + 0.6).toFixed(2)}%`;
     }
 
-    // Faint dotted lead-in ONLY for legacy non-bucket samples that started mid-cycle with prior usage
-    if (source !== "buckets" && points[0].at > cycleStart + 6 * 3600000 && valOf(points[0]) > 0) {
-      svgEl(svg, "line", {
-        x1: 0, y1: yOf(0).toFixed(1),
-        x2: xOf(points[0].at).toFixed(1), y2: yOf(valOf(points[0])).toFixed(1),
-        stroke: color, "stroke-width": 1.2, "stroke-dasharray": "3 3", "stroke-opacity": ".35",
-        "vector-effect": "non-scaling-stroke"
-      });
-    }
-
-    // Incremental delta bars
-    if (maxDelta > 0) {
-      const barMaxH = plotH * 0.42;
-      const barW = Math.max(3, Math.min(8, (W / Math.max(24, points.length)) * 0.55));
-      for (let i = 1; i < points.length; i++) {
-        const d = deltas[i];
-        if (!(d > 0)) continue;
-        const bh = Math.max(2.5, (d / maxDelta) * barMaxH);
-        const bx = xOf(points[i].at) - barW / 2;
-        svgEl(svg, "rect", {
-          x: bx.toFixed(1), y: (padT + plotH - bh).toFixed(1),
-          width: barW.toFixed(1), height: bh.toFixed(1),
-          rx: 1.2, fill: color, "fill-opacity": ".28"
-        });
-      }
-    }
-
-    // Cumulative curve + 8% area fill
-    let lineD = "";
-    for (let i = 0; i < points.length; i++) {
-      const px = xOf(points[i].at).toFixed(1), py = yOf(valOf(points[i])).toFixed(1);
-      lineD += (i === 0 ? "M" : "L") + `${px},${py}`;
-    }
-    if (points.length >= 2) {
-      const xFirst = xOf(points[0].at).toFixed(1);
-      const xLast = xOf(points.at(-1).at).toFixed(1);
-      const yBase = (padT + plotH).toFixed(1);
-      const areaD = `${lineD}L${xLast},${yBase}L${xFirst},${yBase}Z`;
-      svgEl(svg, "path", { d: areaD, fill: color, "fill-opacity": ".08", stroke: "none" });
-      svgEl(svg, "path", {
-        d: lineD, fill: "none", stroke: color, "stroke-width": 1.8,
-        "stroke-linecap": "round", "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke"
-      });
-    }
-
-    const cross = svgEl(svg, "line", { x1: 0, y1: padT, x2: 0, y2: padT + plotH, class: "chart-crosshair", opacity: "0", "vector-effect": "non-scaling-stroke" });
     const dot = add(stage, "i", "", "mem-tl-dot");
     dot.style.background = color;
     const tip = add(stage, "div", "", "chart-tip");
     tip.hidden = true;
 
     let active = points.length - 1;
+    let tipVisible = false;
+    let cur = null;
+
     const show = (idx, showTip) => {
       active = idx;
+      tipVisible = showTip;
       const p = points[idx];
-      const fx = fracX(p.at), x = fx * W, y = yOf(valOf(p));
-      cross.setAttribute("x1", x.toFixed(1));
-      cross.setAttribute("x2", x.toFixed(1));
-      cross.setAttribute("opacity", showTip ? "0.65" : "0.18");
-      dot.style.left = (fx * 100).toFixed(2) + "%";
-      dot.style.top = ((y / H) * 100).toFixed(2) + "%";
-
       const dStep = deltas[idx];
       readout.replaceChildren();
       readout.append(date(p.at) + " · 累计 ");
@@ -4113,6 +4127,14 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
       if (dStep > (modeKey === "usd" ? 0.005 : modeKey === "pct" ? 0.05 : 100)) {
         readout.append(` · 本段 +${fmtVal(dStep, false)}`);
       }
+      if (!cur) return;
+      const { W, H, yOf, cross } = cur;
+      const fx = fracX(p.at), x = fx * W, y = yOf(valOf(p));
+      cross.setAttribute("x1", x.toFixed(1));
+      cross.setAttribute("x2", x.toFixed(1));
+      cross.setAttribute("opacity", showTip ? "0.65" : "0.18");
+      dot.style.left = (fx * 100).toFixed(2) + "%";
+      dot.style.top = ((y / H) * 100).toFixed(2) + "%";
 
       if (showTip) {
         tip.replaceChildren();
@@ -4136,14 +4158,100 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
           add(r3, "em", percent(p.windowPct));
         }
         tip.hidden = false;
-        const pctX = fx * 100;
-        if (pctX > 56) { tip.style.left = "auto"; tip.style.right = `${Math.max(2, 100 - pctX + 2)}%`; }
-        else { tip.style.right = "auto"; tip.style.left = `${Math.max(2, pctX + 2)}%`; }
+        tip.style.right = "auto";
+        const stageW = stage.clientWidth || W;
+        const tipW = tip.offsetWidth || 168;
+        const anchorPx = fx * stageW;
+        const preferLeft = anchorPx + 10 + tipW <= stageW - 4 ? anchorPx + 10 : anchorPx - tipW - 10;
+        tip.style.left = Math.max(4, Math.min(Math.max(4, stageW - tipW - 4), preferLeft)).toFixed(1) + "px";
       } else {
         tip.hidden = true;
       }
     };
-    show(active, false);
+
+    watchChartBox(stage, (W, H) => {
+      stage.querySelector("svg")?.remove();
+      yAxis.replaceChildren();
+      const padT = 16, padB = 4;
+      const plotH = Math.max(30, H - padT - padB);
+      const xOf = at => fracX(at) * W;
+      const yOf = v => padT + plotH * (1 - fracY(v));
+
+      const svg = svgEl(null, "svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H });
+      stage.prepend(svg);
+
+      for (const frac of [0, 0.5, 1]) {
+        const y = padT + plotH * (1 - frac);
+        svgEl(svg, "line", { x1: 0, y1: y.toFixed(1), x2: W, y2: y.toFixed(1), class: "chart-grid" });
+        const lbl = add(yAxis, "span", fmtAxis(yMax * frac));
+        lbl.style.top = Math.max(0, y - 5).toFixed(1) + "px";
+      }
+
+      // Horizontal soft-limit dashed line in 整窗 % mode
+      if (limitPct > 0) {
+        const ly = yOf(limitPct);
+        const lineColor = softLimit.over ? "var(--danger)" : "var(--warn)";
+        svgEl(svg, "line", {
+          x1: 0, y1: ly.toFixed(1), x2: W, y2: ly.toFixed(1),
+          stroke: lineColor, "stroke-width": 1.35, "stroke-dasharray": "4 3", "stroke-opacity": ".85"
+        });
+        if (lb) lb.style.top = Math.max(12, ly - 2).toFixed(1) + "px";
+      }
+
+      // Current time ("现在") vertical dashed marker
+      if (showNow) {
+        const nx = fracX(nowMs) * W;
+        svgEl(svg, "line", { x1: nx.toFixed(1), y1: padT, x2: nx.toFixed(1), y2: padT + plotH, class: "mem-now-line" });
+      }
+
+      // Faint dotted lead-in ONLY for legacy non-bucket samples that started mid-cycle with prior usage
+      if (source !== "buckets" && points[0].at > cycleStart + 6 * 3600000 && valOf(points[0]) > 0) {
+        svgEl(svg, "line", {
+          x1: 0, y1: yOf(0).toFixed(1),
+          x2: xOf(points[0].at).toFixed(1), y2: yOf(valOf(points[0])).toFixed(1),
+          stroke: color, "stroke-width": 1.2, "stroke-dasharray": "3 3", "stroke-opacity": ".35"
+        });
+      }
+
+      // Incremental delta bars
+      if (maxDelta > 0) {
+        const barMaxH = plotH * 0.42;
+        const barW = Math.max(2.5, Math.min(6.5, (W / Math.max(24, points.length)) * 0.55));
+        for (let i = 1; i < points.length; i++) {
+          const d = deltas[i];
+          if (!(d > 0)) continue;
+          const bh = Math.max(2.5, (d / maxDelta) * barMaxH);
+          const bx = xOf(points[i].at) - barW / 2;
+          svgEl(svg, "rect", {
+            x: bx.toFixed(1), y: (padT + plotH - bh).toFixed(1),
+            width: barW.toFixed(1), height: bh.toFixed(1),
+            rx: 1.2, fill: color, "fill-opacity": ".28"
+          });
+        }
+      }
+
+      // Cumulative curve + 8% area fill
+      let lineD = "";
+      for (let i = 0; i < points.length; i++) {
+        const px = xOf(points[i].at).toFixed(1), py = yOf(valOf(points[i])).toFixed(1);
+        lineD += (i === 0 ? "M" : "L") + `${px},${py}`;
+      }
+      if (points.length >= 2) {
+        const xFirst = xOf(points[0].at).toFixed(1);
+        const xLast = xOf(points.at(-1).at).toFixed(1);
+        const yBase = (padT + plotH).toFixed(1);
+        const areaD = `${lineD}L${xLast},${yBase}L${xFirst},${yBase}Z`;
+        svgEl(svg, "path", { d: areaD, fill: color, "fill-opacity": ".08", stroke: "none" });
+        svgEl(svg, "path", {
+          d: lineD, fill: "none", stroke: color, "stroke-width": 1.8,
+          "stroke-linecap": "round", "stroke-linejoin": "round"
+        });
+      }
+
+      const cross = svgEl(svg, "line", { x1: 0, y1: padT, x2: 0, y2: padT + plotH, class: "chart-crosshair", opacity: "0" });
+      cur = { W, H, yOf, cross };
+      show(active, tipVisible);
+    }, 640, 124, 120, 64);
 
     if (points.length > 1) {
       stage.tabIndex = 0;

@@ -139,7 +139,7 @@ button:disabled { opacity: .52; cursor: default }
 .trend-legend-item i.tl-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none }
 .trend-legend-item i.tl-line { width: 11px; height: 2px; border-radius: 1px; display: inline-block; flex: none; background: var(--fg) }
 .svg-stage { position: relative; height: 146px; width: 100%; cursor: crosshair; user-select: none }
-.svg-stage svg { display: block; width: 100%; height: 100%; overflow: visible }
+.svg-stage svg { position: absolute; inset: 0; display: block; width: 100%; height: 100%; overflow: visible }
 .chart-grid { stroke: var(--line); stroke-width: 1; stroke-dasharray: 2 3 }
 .chart-axis-txt { fill: var(--faint); font-size: 9.5px; font-family: var(--font) }
 .chart-crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 2 2; opacity: .6 }
@@ -157,7 +157,8 @@ button:disabled { opacity: .52; cursor: default }
 .chart-tip-sep { height: 1px; background: var(--line-2); margin: 3px 0 }
 .heartbeat-strip { padding-top: 6px; border-top: 1px solid var(--line-2); display: grid; gap: 4px }
 .heartbeat-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; font-size: 10px; color: var(--muted) }
-.heartbeat-svg { width: 100%; height: 14px; display: block }
+.heartbeat-stage { position: relative; width: 100%; height: 14px }
+.heartbeat-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block }
 
 .mem-list { display: grid; gap: 8px }
 .mem-card { background: var(--card-2); border: 1px solid var(--line); border-radius: 9px; padding: 10px 11px; display: grid; gap: 7px; min-width: 0 }
@@ -184,7 +185,7 @@ button:disabled { opacity: .52; cursor: default }
 .mem-tl-yaxis { position: relative; height: 96px; font-size: 9.5px; color: var(--faint); text-align: right }
 .mem-tl-yaxis span { position: absolute; right: 0; line-height: 1; white-space: nowrap }
 .mem-tl-stage { position: relative; height: 96px; width: 100%; cursor: crosshair }
-.mem-tl-stage svg { display: block; width: 100%; height: 100%; overflow: visible }
+.mem-tl-stage svg { position: absolute; inset: 0; display: block; width: 100%; height: 100%; overflow: visible }
 .mem-tl-dot { position: absolute; width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid var(--card); transform: translate(-50%, -50%); pointer-events: none; z-index: 2 }
 .mem-tl-xwrap { padding-left: 43px }
 
@@ -258,6 +259,68 @@ const svgEl = (parent, tag, attrs = {}) => {
   for (const [k, v] of Object.entries(attrs)) if (v !== undefined && v !== null) el.setAttribute(k, String(v));
   if (parent) parent.append(el);
   return el;
+};
+const activeChartObservers = new Set();
+function sweepChartObservers() {
+  const nowTs = performance.now();
+  for (const item of activeChartObservers) {
+    if (!item.el.isConnected && (item.seenConnected || nowTs - item.createdAt > 2000)) {
+      item.ro?.disconnect();
+      if (item.raf) cancelAnimationFrame(item.raf);
+      activeChartObservers.delete(item);
+    }
+  }
+}
+function measureChartBox(el, fallbackW, fallbackH, minW = 160, minH = 14) {
+  const rect = el.getBoundingClientRect();
+  const rawW = Math.round(rect.width || el.clientWidth || 0);
+  const rawH = Math.round(rect.height || el.clientHeight || 0);
+  return {
+    w: rawW > 0 ? Math.max(minW, rawW) : fallbackW,
+    h: rawH > 0 ? Math.max(minH, rawH) : fallbackH,
+    measured: rawW > 0 && rawH > 0
+  };
+}
+function watchChartBox(el, draw, fallbackW, fallbackH, minW = 160, minH = 14) {
+  sweepChartObservers();
+  let lastW = 0, lastH = 0;
+  const run = force => {
+    const box = measureChartBox(el, fallbackW, fallbackH, minW, minH);
+    if (!force && box.w === lastW && box.h === lastH) return;
+    lastW = box.w;
+    lastH = box.h;
+    draw(box.w, box.h);
+  };
+  run(true);
+  if (typeof ResizeObserver !== "function") return;
+  const item = { el, ro: null, raf: 0, seenConnected: el.isConnected, createdAt: performance.now() };
+  const ro = new ResizeObserver(() => {
+    if (!el.isConnected) {
+      if (item.seenConnected) {
+        ro.disconnect();
+        if (item.raf) cancelAnimationFrame(item.raf);
+        activeChartObservers.delete(item);
+      }
+      return;
+    }
+    item.seenConnected = true;
+    const box = measureChartBox(el, fallbackW, fallbackH, minW, minH);
+    if (!box.measured || (box.w === lastW && box.h === lastH)) return;
+    if (!item.raf) {
+      run(false);
+      item.raf = requestAnimationFrame(() => {
+        item.raf = 0;
+        if (el.isConnected) run(false);
+      });
+    }
+  });
+  item.ro = ro;
+  ro.observe(el);
+  activeChartObservers.add(item);
+}
+const axisPad = (labels, minPad = 32, maxPad = 56) => {
+  const maxChars = Math.max(0, ...labels.map(s => String(s).length));
+  return Math.max(minPad, Math.min(maxPad, Math.ceil(maxChars * 6.2) + 10));
 };
 const numeric = v => typeof v === "number" && Number.isFinite(v);
 const validTime = t => Number.isSafeInteger(t) && t > 0 && t <= 8.64e15;
@@ -409,6 +472,7 @@ function renderFamilyTrend(host, report, pool, colorMap) {
 
   const drawMode = mode => {
     body.replaceChildren();
+    queueMicrotask(sweepChartObservers);
     const isDual = mode === "dual", isUsed = mode === "used" || isDual, isUsd = mode === "usd" || isDual;
     if (isUsd && members.length) {
       const leg = mk("div", "", "trend-legend");
@@ -419,60 +483,25 @@ function renderFamilyTrend(host, report, pool, colorMap) {
     const first = grid[0].at, last = grid.at(-1).at, span = Math.max(1, last - first);
     const maxUsed = Math.max(10, Math.ceil(Math.max(0, ...usedPts.map(p => p.val)) / 10) * 10);
     const maxUsd = Math.max(0, ...grid.map(g => g.total)) * 1.12 || 1;
-    const stage = mk("div", "", "svg-stage");
-    const W = 560, H = 146, padL = 34, padR = isDual ? 38 : 8, padT = 8, padB = 6, plotW = W - padL - padR, plotH = H - padT - padB, baseY = padT + plotH;
-    const xOf = at => padL + ((at - first) / span) * plotW;
-    const yUsed = v => padT + plotH - (Math.max(0, Math.min(maxUsed, v)) / maxUsed) * plotH;
-    const yUsd = v => padT + plotH - (Math.max(0, Math.min(maxUsd, v)) / maxUsd) * plotH;
-    const svg = svgEl(stage, "svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" });
-
-    for (const f of [0, 0.5, 1]) {
-      const y = padT + plotH * (1 - f);
-      svgEl(svg, "line", { x1: padL, y1: y.toFixed(1), x2: W - padR, y2: y.toFixed(1), class: "chart-grid", "vector-effect": "non-scaling-stroke" });
-      svgEl(svg, "text", { x: padL - 5, y: (y + 3).toFixed(1), "text-anchor": "end", class: "chart-axis-txt" }).textContent = isUsed ? pct(maxUsed * f) : moneyAxis(maxUsd * f);
-      if (isDual) svgEl(svg, "text", { x: W - padR + 5, y: (y + 3).toFixed(1), "text-anchor": "start", class: "chart-axis-txt" }).textContent = moneyAxis(maxUsd * f);
-    }
-
-    if (isUsd) {
-      const n = grid.length, cumBot = grid.map(() => 0);
-      for (let j = 0; j < members.length; j++) {
-        const m = members[j], cumTop = grid.map((g, i) => cumBot[i] + g.vals[j]);
-        let poly = "";
-        for (let i = 0; i < n; i++) {
-          const px = xOf(grid[i].at).toFixed(1), py = yUsd(cumTop[i]).toFixed(1);
-          poly += i === 0 ? `M${px},${py}` : (isSleep[i] ? `L${px},${yUsd(cumTop[i - 1]).toFixed(1)}L${px},${py}` : `L${px},${py}`);
-        }
-        for (let i = n - 1; i >= 0; i--) {
-          const px = xOf(grid[i].at).toFixed(1), py = yUsd(cumBot[i]).toFixed(1);
-          if (i < n - 1 && isSleep[i + 1]) poly += `L${xOf(grid[i + 1].at).toFixed(1)},${py}`;
-          poly += `L${px},${py}`;
-        }
-        svgEl(svg, "path", { d: poly + "Z", fill: m.color, "fill-opacity": isDual ? "0.24" : "0.28", stroke: "none" });
-        let solid = "", gap = "", run = `M${xOf(grid[0].at).toFixed(1)},${yUsd(cumTop[0]).toFixed(1)}`, has = false;
-        for (let i = 1; i < n; i++) {
-          const px = xOf(grid[i - 1].at).toFixed(1), py = yUsd(cumTop[i - 1]).toFixed(1), cx = xOf(grid[i].at).toFixed(1), cy = yUsd(cumTop[i]).toFixed(1);
-          if (isSleep[i]) { if (has) { solid += run; has = false; } gap += `M${px},${py}L${cx},${py}` + (Math.abs(cumTop[i] - cumTop[i - 1]) > 1e-6 ? `L${cx},${cy}` : ""); run = `M${cx},${cy}`; }
-          else { run += `L${cx},${cy}`; has = true; }
-        }
-        if (has) solid += run;
-        if (gap) svgEl(svg, "path", { d: gap, fill: "none", stroke: m.color, "stroke-width": 1.15, "stroke-dasharray": "3 3", "stroke-opacity": ".48", "vector-effect": "non-scaling-stroke" });
-        if (solid) svgEl(svg, "path", { d: solid, fill: "none", stroke: m.color, "stroke-width": 1.5, "stroke-linecap": "round", "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke" });
-        for (let i = 0; i < n; i++) cumBot[i] = cumTop[i];
-      }
-    }
+    const leftLabels = [0, 0.5, 1].map(f => isUsed ? pct(maxUsed * f) : moneyAxis(maxUsd * f));
+    const rightLabels = isDual ? [0, 0.5, 1].map(f => moneyAxis(maxUsd * f)) : [];
     const usedStroke = isDual && hasUsd ? "var(--fg)" : "var(--member-0)";
-    if (isUsed && usedPts.length) {
-      const p = continuousLine(usedPts, xOf, yUsed, baseY);
-      if (!isDual && p.area) svgEl(svg, "path", { d: p.area, fill: "var(--member-0)", "fill-opacity": ".12", stroke: "none" });
-      if (isDual && hasUsd && p.solid) svgEl(svg, "path", { d: p.solid, fill: "none", stroke: "var(--card-2)", "stroke-width": 3.2, "stroke-opacity": ".85", "vector-effect": "non-scaling-stroke" });
-      if (p.gap) svgEl(svg, "path", { d: p.gap, fill: "none", stroke: usedStroke, "stroke-width": 1.2, "stroke-dasharray": "3 3", "stroke-opacity": ".45", "vector-effect": "non-scaling-stroke" });
-      if (p.solid) svgEl(svg, "path", { d: p.solid, fill: "none", stroke: usedStroke, "stroke-width": 1.8, "stroke-linecap": "round", "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke" });
-    }
-    const cross = svgEl(svg, "line", { x1: padL, y1: padT, x2: padL, y2: baseY, class: "chart-crosshair", opacity: "0" });
+
+    const stage = mk("div", "", "svg-stage");
     const tip = mk("div", "", "chart-tip"); tip.hidden = true; stage.append(tip);
+    body.append(stage);
+
+    let activeIdx = grid.length - 1, tipVisible = false, cur = null;
     const show = (idx, visible) => {
+      activeIdx = idx; tipVisible = visible;
+      if (!cur) return;
+      const { W, xOf, yUsed, yUsd, cross, dotUsed, dotUsd } = cur;
       const pt = grid[idx], x = xOf(pt.at);
-      cross.setAttribute("x1", x.toFixed(1)); cross.setAttribute("x2", x.toFixed(1)); cross.setAttribute("opacity", visible ? "0.65" : "0");
+      cross.setAttribute("x1", x.toFixed(1)); cross.setAttribute("x2", x.toFixed(1)); cross.setAttribute("opacity", visible ? "0.65" : "0.22");
+      if (isUsed && numeric(pt.used)) { dotUsed.setAttribute("cx", x.toFixed(1)); dotUsed.setAttribute("cy", yUsed(pt.used).toFixed(1)); dotUsed.setAttribute("opacity", "1"); }
+      else dotUsed.setAttribute("opacity", "0");
+      if (isUsd) { dotUsd.setAttribute("cx", x.toFixed(1)); dotUsd.setAttribute("cy", yUsd(pt.total).toFixed(1)); dotUsd.setAttribute("opacity", "1"); }
+      else dotUsd.setAttribute("opacity", "0");
       if (!visible) { tip.hidden = true; return; }
       tip.replaceChildren(mk("b", shortDate(pt.at)));
       if (numeric(pt.used)) { const r = mk("div", "", "chart-tip-row"); r.append(mk("span", "周已用 / 剩余"), mk("em", `${pct(pt.used)} / ${pct(100 - pt.used)}`)); tip.append(r); }
@@ -488,20 +517,82 @@ function renderFamilyTrend(host, report, pool, colorMap) {
         }
       }
       tip.hidden = false;
-      const px = (x / W) * 100;
-      if (px > 54) { tip.style.left = "auto"; tip.style.right = `${Math.max(2, 100 - px + 2)}%`; }
-      else { tip.style.right = "auto"; tip.style.left = `${Math.max(2, px + 2)}%`; }
+      tip.style.right = "auto";
+      const stageW = stage.clientWidth || W;
+      const tipW = tip.offsetWidth || 160;
+      const anchorPx = (x / W) * stageW;
+      const preferLeft = anchorPx + 10 + tipW <= stageW - 4 ? anchorPx + 10 : anchorPx - tipW - 10;
+      tip.style.left = Math.max(4, Math.min(Math.max(4, stageW - tipW - 4), preferLeft)).toFixed(1) + "px";
     };
+
+    watchChartBox(stage, (W, H) => {
+      stage.querySelector("svg")?.remove();
+      const padL = axisPad(leftLabels, 34, 56), padR = isDual ? axisPad(rightLabels, 36, 58) : 8, padT = 8, padB = 6;
+      const plotW = Math.max(40, W - padL - padR), plotH = Math.max(40, H - padT - padB), baseY = padT + plotH;
+      const xOf = at => padL + ((at - first) / span) * plotW;
+      const yUsed = v => padT + plotH - (Math.max(0, Math.min(maxUsed, v)) / maxUsed) * plotH;
+      const yUsd = v => padT + plotH - (Math.max(0, Math.min(maxUsd, v)) / maxUsd) * plotH;
+      const svg = svgEl(null, "svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H });
+      stage.prepend(svg);
+
+      [0, 0.5, 1].forEach((f, fi) => {
+        const y = padT + plotH * (1 - f);
+        svgEl(svg, "line", { x1: padL, y1: y.toFixed(1), x2: W - padR, y2: y.toFixed(1), class: "chart-grid" });
+        svgEl(svg, "text", { x: padL - 6, y: (y + 3).toFixed(1), "text-anchor": "end", class: "chart-axis-txt" }).textContent = leftLabels[fi];
+        if (isDual) svgEl(svg, "text", { x: W - padR + 6, y: (y + 3).toFixed(1), "text-anchor": "start", class: "chart-axis-txt" }).textContent = rightLabels[fi];
+      });
+
+      if (isUsd) {
+        const n = grid.length, cumBot = grid.map(() => 0);
+        for (let j = 0; j < members.length; j++) {
+          const m = members[j], cumTop = grid.map((g, i) => cumBot[i] + g.vals[j]);
+          let poly = "";
+          for (let i = 0; i < n; i++) {
+            const px = xOf(grid[i].at).toFixed(1), py = yUsd(cumTop[i]).toFixed(1);
+            poly += i === 0 ? `M${px},${py}` : (isSleep[i] ? `L${px},${yUsd(cumTop[i - 1]).toFixed(1)}L${px},${py}` : `L${px},${py}`);
+          }
+          for (let i = n - 1; i >= 0; i--) {
+            const px = xOf(grid[i].at).toFixed(1), py = yUsd(cumBot[i]).toFixed(1);
+            if (i < n - 1 && isSleep[i + 1]) poly += `L${xOf(grid[i + 1].at).toFixed(1)},${py}`;
+            poly += `L${px},${py}`;
+          }
+          svgEl(svg, "path", { d: poly + "Z", fill: m.color, "fill-opacity": isDual ? "0.24" : "0.28", stroke: "none" });
+          let solid = "", gap = "", run = `M${xOf(grid[0].at).toFixed(1)},${yUsd(cumTop[0]).toFixed(1)}`, has = false;
+          for (let i = 1; i < n; i++) {
+            const px = xOf(grid[i - 1].at).toFixed(1), py = yUsd(cumTop[i - 1]).toFixed(1), cx = xOf(grid[i].at).toFixed(1), cy = yUsd(cumTop[i]).toFixed(1);
+            if (isSleep[i]) { if (has) { solid += run; has = false; } gap += `M${px},${py}L${cx},${py}` + (Math.abs(cumTop[i] - cumTop[i - 1]) > 1e-6 ? `L${cx},${cy}` : ""); run = `M${cx},${cy}`; }
+            else { run += `L${cx},${cy}`; has = true; }
+          }
+          if (has) solid += run;
+          if (gap) svgEl(svg, "path", { d: gap, fill: "none", stroke: m.color, "stroke-width": 1.15, "stroke-dasharray": "3 3", "stroke-opacity": ".48" });
+          if (solid) svgEl(svg, "path", { d: solid, fill: "none", stroke: m.color, "stroke-width": 1.5, "stroke-linecap": "round", "stroke-linejoin": "round" });
+          for (let i = 0; i < n; i++) cumBot[i] = cumTop[i];
+        }
+      }
+      if (isUsed && usedPts.length) {
+        const p = continuousLine(usedPts, xOf, yUsed, baseY);
+        if (!isDual && p.area) svgEl(svg, "path", { d: p.area, fill: "var(--member-0)", "fill-opacity": ".12", stroke: "none" });
+        if (isDual && hasUsd && p.solid) svgEl(svg, "path", { d: p.solid, fill: "none", stroke: "var(--card-2)", "stroke-width": 3.2, "stroke-opacity": ".85" });
+        if (p.gap) svgEl(svg, "path", { d: p.gap, fill: "none", stroke: usedStroke, "stroke-width": 1.2, "stroke-dasharray": "3 3", "stroke-opacity": ".45" });
+        if (p.solid) svgEl(svg, "path", { d: p.solid, fill: "none", stroke: usedStroke, "stroke-width": 1.8, "stroke-linecap": "round", "stroke-linejoin": "round" });
+      }
+      const cross = svgEl(svg, "line", { x1: padL, y1: padT, x2: padL, y2: baseY, class: "chart-crosshair", opacity: "0" });
+      const dotUsed = svgEl(svg, "circle", { cx: -10, cy: -10, r: 3.4, fill: usedStroke, stroke: "var(--card)", "stroke-width": 1.6 });
+      const dotUsd = svgEl(svg, "circle", { cx: -10, cy: -10, r: 3.1, fill: members.length ? members.at(-1).color : "var(--member-0)", stroke: "var(--card)", "stroke-width": 1.6 });
+      cur = { W, H, padL, padR, plotW, xOf, yUsed, yUsd, cross, dotUsed, dotUsd };
+      show(activeIdx, tipVisible);
+    }, 560, 146, 180, 100);
+
     stage.onpointermove = stage.onpointerdown = ev => {
+      if (!cur) return;
       const rect = stage.getBoundingClientRect();
-      const at = first + span * Math.max(0, Math.min(1, (ev.clientX - rect.left - (padL / W) * rect.width) / Math.max(1, (plotW / W) * rect.width)));
+      const at = first + span * Math.max(0, Math.min(1, (ev.clientX - rect.left - (cur.padL / cur.W) * rect.width) / Math.max(1, (cur.plotW / cur.W) * rect.width)));
       let idx = grid.findIndex(r => r.at >= at);
       if (idx < 0) idx = grid.length - 1;
       else if (idx > 0 && at - grid[idx - 1].at < grid[idx].at - at) idx--;
       show(idx, true);
     };
     stage.onpointerleave = () => show(grid.length - 1, false);
-    body.append(stage);
 
     const xAxis = mk("div", "", "chart-x-axis");
     for (const at of [first, Math.round((first + last) / 2), last]) xAxis.append(mk("span", shortDate(at)));
@@ -521,24 +612,29 @@ function renderFamilyTrend(host, report, pool, colorMap) {
       const hb = mk("div", "", "heartbeat-strip"), hbH = mk("div", "", "heartbeat-head");
       hbH.append(mk("span", members.length > 1 ? "成员采样心跳（留白 = 休眠无新采样）" : "采样心跳（留白 = 休眠无新采样）"), mk("span", `${shortDate(first)} → ${shortDate(last)}`));
       hb.append(hbH);
-      const BW = 300, BH = 14, BINS = 110;
-      const hbSvg = svgEl(hb, "svg", { viewBox: `0 0 ${BW} ${BH}`, preserveAspectRatio: "none", class: "heartbeat-svg" });
-      svgEl(hbSvg, "line", { x1: 0, y1: BH - 0.5, x2: BW, y2: BH - 0.5, stroke: "var(--line)", "stroke-width": 1 });
-      const bins = Array.from({ length: BINS }, () => ({ members: new Map(), hasObs: false }));
-      const binOf = at => Math.max(0, Math.min(BINS - 1, Math.floor(((at - first) / span) * (BINS - 1))));
-      for (const r of obs) if (r.at >= first && r.at <= last) bins[binOf(r.at)].hasObs = true;
-      for (const ev of events) { if (ev.at >= first && ev.at <= last) { const b = bins[binOf(ev.at)]; if (!b.members.has(ev.color) || ev.strong) b.members.set(ev.color, ev); } }
-      const slotW = (BW - 4) / BINS, barW = Math.max(1.5, Math.min(2.2, slotW * 0.78));
-      bins.forEach((bin, i) => {
-        const x = 2 + i * slotW;
-        if (bin.members.size) {
-          const items = [...bin.members.values()], cnt = items.length, gapY = cnt > 1 ? 0.9 : 0;
-          const segH = cnt === 1 ? (items[0].strong ? 10.5 : 6.5) : Math.max(2.2, (BH - 2 - gapY * (cnt - 1)) / cnt);
-          let curB = BH - 1;
-          for (const it of items) { const y = Math.max(0.5, curB - segH); svgEl(hbSvg, "rect", { x: x.toFixed(1), y: y.toFixed(1), width: barW.toFixed(1), height: (curB - y).toFixed(1), rx: 0.6, fill: it.color, opacity: it.strong ? "0.92" : "0.68" }); curB = y - gapY; }
-        } else if (bin.hasObs) svgEl(hbSvg, "rect", { x: x.toFixed(1), y: (BH - 5).toFixed(1), width: (barW * 0.85).toFixed(1), height: "4", rx: 0.5, fill: "var(--tone-5)", opacity: "0.3" });
-      });
+      const hbStage = mk("div", "", "heartbeat-stage");
+      hb.append(hbStage);
       body.append(hb);
+      watchChartBox(hbStage, (BW, BH) => {
+        hbStage.replaceChildren();
+        const BINS = Math.max(48, Math.min(260, Math.floor((BW - 4) / 4.5)));
+        const hbSvg = svgEl(hbStage, "svg", { viewBox: `0 0 ${BW} ${BH}`, width: BW, height: BH, class: "heartbeat-svg" });
+        svgEl(hbSvg, "line", { x1: 0, y1: BH - 0.5, x2: BW, y2: BH - 0.5, stroke: "var(--line)", "stroke-width": 1 });
+        const bins = Array.from({ length: BINS }, () => ({ members: new Map(), hasObs: false }));
+        const binOf = at => Math.max(0, Math.min(BINS - 1, Math.floor(((at - first) / span) * (BINS - 1))));
+        for (const r of obs) if (r.at >= first && r.at <= last) bins[binOf(r.at)].hasObs = true;
+        for (const ev of events) { if (ev.at >= first && ev.at <= last) { const b = bins[binOf(ev.at)]; if (!b.members.has(ev.color) || ev.strong) b.members.set(ev.color, ev); } }
+        const slotW = (BW - 4) / BINS, barW = Math.max(1.6, Math.min(2.6, slotW * 0.62));
+        bins.forEach((bin, i) => {
+          const x = 2 + i * slotW;
+          if (bin.members.size) {
+            const items = [...bin.members.values()], cnt = items.length, gapY = cnt > 1 ? 0.9 : 0;
+            const segH = cnt === 1 ? (items[0].strong ? 10.5 : 6.5) : Math.max(2.2, (BH - 2 - gapY * (cnt - 1)) / cnt);
+            let curB = BH - 1;
+            for (const it of items) { const y = Math.max(0.5, curB - segH); svgEl(hbSvg, "rect", { x: x.toFixed(1), y: y.toFixed(1), width: barW.toFixed(1), height: (curB - y).toFixed(1), rx: 0.7, fill: it.color, opacity: it.strong ? "0.92" : "0.68" }); curB = y - gapY; }
+          } else if (bin.hasObs) svgEl(hbSvg, "rect", { x: x.toFixed(1), y: (BH - 5).toFixed(1), width: (barW * 0.85).toFixed(1), height: "4", rx: 0.6, fill: "var(--tone-5)", opacity: "0.3" });
+        });
+      }, 300, 14, 160, 14);
     }
   };
   for (const [label, key] of modes) {
@@ -546,8 +642,8 @@ function renderFamilyTrend(host, report, pool, colorMap) {
     b.onclick = () => { for (const x of seg.children) x.setAttribute("aria-pressed", String(x === b)); drawMode(key); };
     seg.append(b);
   }
-  seg.firstChild?.click();
   host.append(card);
+  seg.firstChild?.click();
 }
 
 function renderMemberTimeline(host, use, pool, color, limPct, over, now) {
@@ -565,42 +661,47 @@ function renderMemberTimeline(host, use, pool, color, limPct, over, now) {
   wrap.append(head, slot);
   const draw = key => {
     slot.replaceChildren();
+    queueMicrotask(sweepChartObservers);
     const spec = modes.find(x => x.key === key) || modes[0];
     const valOf = p => key === "tok" ? (p.totalTokens || 0) : key === "pct" ? (numeric(p.windowPct) ? p.windowPct : 0) : (p.usd || 0);
     const fmt = v => key === "tok" ? (v > 0 ? compact(v) : "0") : key === "pct" ? Math.round(v) + "%" : moneyAxis(v);
     const rawMax = Math.max(0, ...pts.map(valOf));
     const yMax = key === "pct" ? (Math.max(rawMax, limPct || 0) > 75 ? 100 : Math.max(10, Math.ceil((Math.max(rawMax, limPct || 0) * 1.15) / 10) * 10)) : (rawMax * 1.15 || 1);
     const plot = mk("div", "", "mem-tl-plot"), yAx = mk("div", "", "mem-tl-yaxis"), stage = mk("div", "", "mem-tl-stage");
-    const W = 500, H = 96, padT = 10, padB = 4, plotH = H - padT - padB;
-    const xOf = at => Math.max(0, Math.min(1, (at - start) / span)) * W;
-    const yOf = v => padT + plotH * (1 - Math.max(0, Math.min(1, v / yMax)));
-    const svg = svgEl(stage, "svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" });
-    for (const f of [0, 0.5, 1]) {
-      const y = padT + plotH * (1 - f);
-      svgEl(svg, "line", { x1: 0, y1: y.toFixed(1), x2: W, y2: y.toFixed(1), class: "chart-grid", "vector-effect": "non-scaling-stroke" });
-      const sp = mk("span", fmt(yMax * f)); sp.style.top = Math.max(0, y - 5).toFixed(1) + "px"; yAx.append(sp);
-    }
-    if (key === "pct" && limPct > 0) {
-      const ly = yOf(limPct);
-      svgEl(svg, "line", { x1: 0, y1: ly.toFixed(1), x2: W, y2: ly.toFixed(1), stroke: over ? "var(--danger)" : "var(--warn)", "stroke-width": 1.3, "stroke-dasharray": "4 3", "vector-effect": "non-scaling-stroke" });
-    }
-    let d = "";
-    pts.forEach((p, i) => { d += (i === 0 ? "M" : "L") + `${xOf(p.at).toFixed(1)},${yOf(valOf(p)).toFixed(1)}`; });
-    svgEl(svg, "path", { d: `${d}L${xOf(pts.at(-1).at).toFixed(1)},${(padT + plotH).toFixed(1)}L${xOf(pts[0].at).toFixed(1)},${(padT + plotH).toFixed(1)}Z`, fill: spec.col, "fill-opacity": ".12", stroke: "none" });
-    svgEl(svg, "path", { d, fill: "none", stroke: spec.col, "stroke-width": 1.7, "stroke-linecap": "round", "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke" });
     plot.append(yAx, stage);
     slot.append(plot);
     const xw = mk("div", "", "mem-tl-xwrap"), xa = mk("div", "", "chart-x-axis");
     for (const f of [0, 0.5, 1]) xa.append(mk("span", f === 1 ? shortDate(start + span) + " 重置" : shortDate(start + span * f).slice(0, 5)));
     xw.append(xa); slot.append(xw);
+    watchChartBox(stage, (W, H) => {
+      stage.querySelector("svg")?.remove();
+      yAx.replaceChildren();
+      const padT = 10, padB = 4, plotH = Math.max(30, H - padT - padB);
+      const xOf = at => Math.max(0, Math.min(1, (at - start) / span)) * W;
+      const yOf = v => padT + plotH * (1 - Math.max(0, Math.min(1, v / yMax)));
+      const svg = svgEl(stage, "svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H });
+      for (const f of [0, 0.5, 1]) {
+        const y = padT + plotH * (1 - f);
+        svgEl(svg, "line", { x1: 0, y1: y.toFixed(1), x2: W, y2: y.toFixed(1), class: "chart-grid" });
+        const sp = mk("span", fmt(yMax * f)); sp.style.top = Math.max(0, y - 5).toFixed(1) + "px"; yAx.append(sp);
+      }
+      if (key === "pct" && limPct > 0) {
+        const ly = yOf(limPct);
+        svgEl(svg, "line", { x1: 0, y1: ly.toFixed(1), x2: W, y2: ly.toFixed(1), stroke: over ? "var(--danger)" : "var(--warn)", "stroke-width": 1.3, "stroke-dasharray": "4 3" });
+      }
+      let d = "";
+      pts.forEach((p, i) => { d += (i === 0 ? "M" : "L") + `${xOf(p.at).toFixed(1)},${yOf(valOf(p)).toFixed(1)}`; });
+      svgEl(svg, "path", { d: `${d}L${xOf(pts.at(-1).at).toFixed(1)},${(padT + plotH).toFixed(1)}L${xOf(pts[0].at).toFixed(1)},${(padT + plotH).toFixed(1)}Z`, fill: spec.col, "fill-opacity": ".12", stroke: "none" });
+      svgEl(svg, "path", { d, fill: "none", stroke: spec.col, "stroke-width": 1.7, "stroke-linecap": "round", "stroke-linejoin": "round" });
+    }, 500, 96, 120, 64);
   };
   for (const m of modes) {
     const b = mk("button", m.label); b.type = "button";
     b.onclick = () => { for (const x of seg.children) x.setAttribute("aria-pressed", String(x === b)); draw(m.key); };
     seg.append(b);
   }
-  seg.firstChild?.click();
   host.append(wrap);
+  seg.firstChild?.click();
 }
 
 function renderFamilyReport(report) {
