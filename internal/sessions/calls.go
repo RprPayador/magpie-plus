@@ -1684,8 +1684,8 @@ func putListingBuf(fs []file) {
 
 func callSourcesOf(fs []file) []CallSource {
 	pruneCalls(fs)
-	dropRelisted(fs)      // a kept call read from a live file again counts there only
-	kept := keptSources() // the calls of files no longer there (kept_calls.go)
+	dropRelisted(fs)           // a kept call read from a live file again counts there only
+	kept := keptSourcesFor(fs) // the calls of files no longer there (kept_calls.go)
 	out := make([]CallSource, 0, len(fs)+len(kept))
 	for _, f := range fs {
 		var changed time.Time

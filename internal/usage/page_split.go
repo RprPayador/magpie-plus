@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"os"
 	"path/filepath"
@@ -68,6 +69,7 @@ func pageSplit(p Period, f Filter, now time.Time, take int, pass *cellPass, gate
 	}
 	kept := same(old) && slices.Equal(old.settled, serials) && time.Since(old.at) < heatOldFresh
 	key := ""
+	scope := pageScopeOf(until, f, pass)
 	if !kept {
 		k, named := heatSettledKey(cache.disk, cut, since, f, identities, settled, before)
 		if !named {
@@ -83,12 +85,12 @@ func pageSplit(p Period, f Filter, now time.Time, take int, pass *cellPass, gate
 			if c, at, found := pageDiskRead(key); found {
 				if at >= pageDiskPages/2 {
 					// read again near the end: kept from being the next dropped
-					_ = pageDiskWrite(key, cut, since, c)
+					_ = pageDiskWriteScoped(key, scope, cut, since, c)
 				}
 				old, kept = &pageOld{cut: cut, since: since, settled: serials, before: before, at: time.Now(), key: key, cells: c}, true
-			} else if c, found := pageAdvance(cache.disk, cut, since, until, f, pass, identities, sets, key); found {
+			} else if c, found := pageAdvance(cache.disk, cut, since, until, f, pass, identities, sets, key, scope); found {
 				old, kept = &pageOld{cut: cut, since: since, settled: serials, before: before, at: time.Now(), key: key, cells: c}, true
-			} else if c, found := pageCold(cut, since, pass, identities, sets, key, effortKeyOf(f, k)); found {
+			} else if c, found := pageCold(cut, since, pass, identities, sets, key, scope, effortKeyOf(f, k)); found {
 				old, kept = &pageOld{cut: cut, since: since, settled: serials, before: before, at: time.Now(), key: key, cells: c}, true
 			}
 		}
@@ -102,7 +104,7 @@ func pageSplit(p Period, f Filter, now time.Time, take int, pass *cellPass, gate
 		next := &pageOld{cut: cut, since: since, settled: serials, before: before, at: time.Now(), key: key, cells: ps.cellsBefore(pass, cut)}
 		cache.pageOldNext = next
 		// not written, the cells are counted again on the next start
-		_ = pageDiskWrite(key, cut, since, next.cells)
+		_ = pageDiskWriteScoped(key, scope, cut, since, next.cells)
 		return parts, ps, parts, true
 	}
 	if pageSplitting != nil {
@@ -255,11 +257,21 @@ func pageKeyOf(until time.Time, pass *cellPass, k string) string {
 	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "page-v2\x00%d\x00%t\x00%t\x00%s", until.UnixNano(), pass.names, pass.hours, k)))
 }
 
+// pageScopeOf identifies the logical query slice (filter, clear generation,
+// until, cell pass shape) independent of which chunks were discovered, so
+// pageDiskWriteScoped can refuse overwriting a previously non-empty settled
+// page with a degraded kept=0 entry unless usageCleared advanced.
+func pageScopeOf(until time.Time, f Filter, pass *cellPass) string {
+	f.Zone = nil
+	fb, _ := json.Marshal(f)
+	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "scope-v1\x00%d\x00%t\x00%t\x00%s\x00%s", until.UnixNano(), pass.names, pass.hours, clearedKey(), fb)))
+}
+
 // pageAdvance is a page's cells before cut, from a page of the file's
 // cells before an earlier cut counted under the same key there and the
 // cells of a pairing of the chunks of the days between, written under
 // key; or false.
-func pageAdvance(d heatDiskRef, cut, since, until time.Time, f Filter, pass *cellPass, identities map[string]sessions.CodexIdentity, sets [3][]*rowChunk, key string) (*chunkPart, bool) {
+func pageAdvance(d heatDiskRef, cut, since, until time.Time, f Filter, pass *cellPass, identities map[string]sessions.CodexIdentity, sets [3][]*rowChunk, key, scope string) (*chunkPart, bool) {
 	keys := map[int64]string{}
 	var cells *chunkPart
 	pageDiskOlder(cut, since, func(h pageDiskHead, entry func() (pageDiskEntry, bool)) bool {
@@ -288,7 +300,7 @@ func pageAdvance(d heatDiskRef, cut, since, until time.Time, f Filter, pass *cel
 		}
 		between := pairRowsIn(at, until, recent[0], recent[1], recent[2], identities).cellsBefore(pass, cut)
 		cells = addCells(pageDiskPart(e), between)
-		_ = pageDiskWrite(key, cut, since, cells)
+		_ = pageDiskWriteScoped(key, scope, cut, since, cells)
 		return true
 	})
 	if cells != nil {
@@ -304,7 +316,7 @@ func pageAdvance(d heatDiskRef, cut, since, until time.Time, f Filter, pass *cel
 // whole history for the warm-up's page and again for the effort of the
 // same period, ~65 and ~105 MB of its live heap one after the other, and
 // seconds of CPU each (#2278).
-func pageCold(cut, since time.Time, pass *cellPass, identities map[string]sessions.CodexIdentity, sets [3][]*rowChunk, key, effortKey string) (*chunkPart, bool) {
+func pageCold(cut, since time.Time, pass *cellPass, identities map[string]sessions.CodexIdentity, sets [3][]*rowChunk, key, scope, effortKey string) (*chunkPart, bool) {
 	cells := &chunkPart{}
 	var effort effortSums
 	if effortKey != "" {
@@ -321,7 +333,7 @@ func pageCold(cut, since time.Time, pass *cellPass, identities map[string]sessio
 	}) {
 		return nil, false
 	}
-	_ = pageDiskWrite(key, cut, since, cells)
+	_ = pageDiskWriteScoped(key, scope, cut, since, cells)
 	if effort != nil {
 		_ = effortDiskWrite(effortKey, cut, since, effort.values())
 	}
@@ -454,6 +466,7 @@ type pageDiskCell struct {
 // under.
 type pageDiskEntry struct {
 	Key   string         `json:"key"`
+	Scope string         `json:"scope,omitempty"`
 	Cut   time.Time      `json:"cut,omitzero"`
 	Since time.Time      `json:"since,omitzero"`
 	At    time.Time      `json:"at"`
@@ -490,12 +503,14 @@ var pageDiskIndex struct {
 	heads []pageDiskHead
 }
 
-// pageDiskHead is a page of the file without its cells: its key, cut and
-// since, and its bytes' place in the file.
+// pageDiskHead is a page of the file without its cells: its key, scope, cut,
+// since and kept count, and its bytes' place in the file.
 type pageDiskHead struct {
 	Key      string    `json:"key"`
+	Scope    string    `json:"scope,omitempty"`
 	Cut      time.Time `json:"cut,omitzero"`
 	Since    time.Time `json:"since,omitzero"`
+	Kept     int       `json:"kept,omitempty"`
 	from, to int64
 }
 
@@ -651,8 +666,15 @@ func pageDiskPart(e pageDiskEntry) *chunkPart {
 // pageDiskWrite keeps part, a page's cells before cut from since, under
 // key with the pages written last, through a file renamed over the last.
 func pageDiskWrite(key string, cut, since time.Time, part *chunkPart) error {
+	return pageDiskWriteScoped(key, "", cut, since, part)
+}
+
+// pageDiskWriteScoped is pageDiskWrite guarded by scope against persisting a
+// degenerate kept=0 entry over a previously non-empty settled period unless
+// usageCleared advanced (which changes scope).
+func pageDiskWriteScoped(key, scope string, cut, since time.Time, part *chunkPart) error {
 	saveAsks() // the asks its rows were made of first (catalogBase)
-	e := pageDiskEntry{Key: key, Cut: cut, Since: since, At: time.Now(), Kept: part.kept, First: part.first, Cells: make([]pageDiskCell, len(part.cells)), Speeds: part.speeds, Big: part.bigWrite()}
+	e := pageDiskEntry{Key: key, Scope: scope, Cut: cut, Since: since, At: time.Now(), Kept: part.kept, First: part.first, Cells: make([]pageDiskCell, len(part.cells)), Speeds: part.speeds, Big: part.bigWrite()}
 	for i := range part.cells {
 		c := &part.cells[i]
 		e.Cells[i] = pageDiskCell{
@@ -668,10 +690,21 @@ func pageDiskWrite(key string, cut, since time.Time, part *chunkPart) error {
 	pageDiskIndex.Lock()
 	defer pageDiskIndex.Unlock()
 	heads, old := pageDiskHeads(true)
+	if part.kept == 0 {
+		for _, h := range heads {
+			if h.Kept <= 0 {
+				continue
+			}
+			if h.Key == key || (scope != "" && h.Scope == scope && h.Since.Equal(since)) {
+				log.Printf("usage: skipping degenerate kept=0 page-v1.json write (since=%s cut=%s prev_kept=%d)", since.Format(time.RFC3339), cut.Format(time.RFC3339), h.Kept)
+				return nil
+			}
+		}
+	}
 	// the other pages' bytes as the file has them, after this one
 	b := make([]byte, 0, len(first)+len(old)+2)
 	b = append(append(b, '['), first...)
-	kept := []pageDiskHead{{Key: e.Key, Cut: e.Cut, Since: e.Since, from: 1, to: int64(len(b))}}
+	kept := []pageDiskHead{{Key: e.Key, Scope: e.Scope, Cut: e.Cut, Since: e.Since, Kept: e.Kept, from: 1, to: int64(len(b))}}
 	for _, h := range heads {
 		if h.Key == key || len(kept) >= pageDiskPages {
 			continue

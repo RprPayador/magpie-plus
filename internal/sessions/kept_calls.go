@@ -1,9 +1,11 @@
 package sessions
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io/fs"
 	"log"
 	"os"
@@ -57,9 +59,14 @@ type keptDoc struct {
 }
 
 // keptCall is one kept call, and the trash entry whose files held it
-// (Delete), so Restore takes it out again.
+// (Delete), so Restore takes it out again. Settled calls are monotonically
+// checkpointed from confirmed idle historical files and are never removed
+// by dropRelisted or withKept; SourceHash is hashHead(path) (16 hex chars,
+// zero path text) used to suppress live-covered entries with zero double-counting.
 type keptCall struct {
-	Trash string `json:"trash,omitempty"`
+	Trash      string `json:"trash,omitempty"`
+	Settled    bool   `json:"settled,omitempty"`
+	SourceHash string `json:"sh,omitempty"`
 	Call
 }
 
@@ -146,10 +153,118 @@ func keptMonthFiles() []keptListed {
 var (
 	keptMu    sync.Mutex
 	keptReads = map[string]*keptRead{}
+	// settledStamped records (size, mod) of live files already checkpointed
+	// monotonically into kept-calls so repeated reads do zero disk I/O.
+	settledStamped = map[string][2]int64{}
+	// keptActive holds the uncovered call slices prepared by keptSourcesFor
+	// for the latest CallSources listing, keyed by month-file path.
+	keptActive = map[string]keptActiveSlice{}
 	// keptWrite holds one change of the files at a time in this magpie
 	// (the lock file, across magpies)
 	keptWrite sync.Mutex
 )
+
+type keptActiveSlice struct {
+	size  int64
+	mod   time.Time
+	calls []Call
+}
+
+// settleAfter is how long a local session file must be idle (both its latest
+// call and its file modification/change time) before its confirmed calls are
+// monotonically checkpointed into kept-calls/<agent>/<YYYY-MM>.json.
+var settleAfter = 2 * time.Hour
+
+// SettledBatchItem pairs a CallSource with its freshly parsed calls for
+// batched monotonic settlement.
+type SettledBatchItem struct {
+	Source CallSource
+	Calls  []Call
+}
+
+// CheckpointSettledBatch monotonically merges confirmed calls from settled
+// local session files into kept-calls/<agent>/<YYYY-MM>.json using idempotent
+// keptKey union-merge. Active files, WSL files, and already-stamped unchanged
+// files are skipped without disk I/O.
+func CheckpointSettledBatch(items []SettledBatchItem, now time.Time) {
+	if len(items) == 0 {
+		return
+	}
+	cutoff := now.Add(-settleAfter)
+	type pending struct {
+		call       Call
+		sourceHash string
+	}
+	by := map[string][]pending{}
+	var newlyStamped []CallSource
+	keptMu.Lock()
+	for _, it := range items {
+		s := it.Source
+		if len(it.Calls) == 0 || s.WSL != "" || isKeptPath(s.Path) || !keptAgent.MatchString(s.Agent) || inWSL(s.Path) {
+			continue
+		}
+		stamp := [2]int64{s.Size, s.Modified.UnixNano()}
+		if prev, ok := settledStamped[s.Path]; ok && prev == stamp {
+			continue
+		}
+		latest := latestCallNano(it.Calls)
+		if latest == 0 || !time.Unix(0, latest).Before(cutoff) {
+			continue
+		}
+		if !s.Modified.Before(cutoff) || (!s.Changed.IsZero() && !s.Changed.Before(cutoff)) {
+			continue
+		}
+		sh := hashHead(s.Path)
+		for _, c := range it.Calls {
+			if !keptAgent.MatchString(c.Agent) || c.Time.IsZero() {
+				continue
+			}
+			k := c.Agent + "/" + keptMonthOf(&c)
+			by[k] = append(by[k], pending{call: numbersOnly(c), sourceHash: sh})
+		}
+		newlyStamped = append(newlyStamped, s)
+	}
+	keptMu.Unlock()
+	if len(by) == 0 {
+		return
+	}
+	months := make([]string, 0, len(by))
+	for k := range by {
+		months = append(months, k)
+	}
+	slices.Sort(months)
+	defer keptLock()()
+	allOK := true
+	for _, k := range months {
+		agent, month, _ := strings.Cut(k, "/")
+		err := keptChange(keptPath(agent, month), func(had []keptCall) ([]keptCall, bool) {
+			there := make(map[string]int, len(had))
+			for i := range had {
+				there[keptKey(&had[i].Call)]++
+			}
+			seen := map[string]int{}
+			out := slices.Clip(had)
+			for _, p := range by[k] {
+				key := keptKey(&p.call)
+				if seen[key]++; seen[key] > there[key] {
+					out = append(out, keptCall{Settled: true, SourceHash: p.sourceHash, Call: p.call})
+				}
+			}
+			return out, len(out) > len(had)
+		})
+		if err != nil {
+			allOK = false
+			log.Printf("sessions: monotonic checkpoint %s: %v", k, err)
+		}
+	}
+	if allOK {
+		keptMu.Lock()
+		for _, s := range newlyStamped {
+			settledStamped[s.Path] = [2]int64{s.Size, s.Modified.UnixNano()}
+		}
+		keptMu.Unlock()
+	}
+}
 
 type keptRead struct {
 	size     int64
@@ -161,7 +276,9 @@ type keptRead struct {
 func newKeptRead(size int64, mod time.Time, calls []keptCall) *keptRead {
 	r := &keptRead{size: size, mod: mod, calls: calls, sessions: map[string]bool{}}
 	for i := range calls {
-		r.sessions[calls[i].Session] = true
+		if !calls[i].Settled {
+			r.sessions[calls[i].Session] = true
+		}
 	}
 	return r
 }
@@ -387,7 +504,7 @@ func withKept(live []Call, since time.Time, agent string) []Call {
 		}
 	}
 	n := len(live)
-	var again []Call // kept, and read from a live file too
+	var again []Call // kept (non-settled), and read from a live file too
 	kmsgs := msgCalls{}
 	for i := range kept {
 		c := &kept[i]
@@ -448,7 +565,7 @@ func keptDrop(calls []Call) (none bool) {
 	var some []string
 	for p, keys := range by {
 		for _, c := range keptLoad(p) {
-			if keys[keptKey(&c.Call)] {
+			if !c.Settled && keys[keptKey(&c.Call)] {
 				some = append(some, p)
 				break
 			}
@@ -462,7 +579,7 @@ func keptDrop(calls []Call) (none bool) {
 	for _, p := range some {
 		keys := by[p]
 		err := keptChange(p, func(had []keptCall) ([]keptCall, bool) {
-			out := slices.DeleteFunc(slices.Clone(had), func(c keptCall) bool { return keys[keptKey(&c.Call)] })
+			out := slices.DeleteFunc(slices.Clone(had), func(c keptCall) bool { return !c.Settled && keys[keptKey(&c.Call)] })
 			return out, len(out) < len(had)
 		})
 		if err != nil {
@@ -472,21 +589,120 @@ func keptDrop(calls []Call) (none bool) {
 	return false
 }
 
-// keptSources are the month files as call sources, read by ReadCallSource.
-func keptSources() []CallSource {
-	fs := keptMonthFiles()
-	out := make([]CallSource, 0, len(fs))
+// keptSourcesFor are the month files as call sources, filtering out settled
+// calls currently covered by live files in fs so every consumer sees zero
+// double-counting while retaining monotonic historical fallback when a live
+// file disappears.
+func keptSourcesFor(fs []file) []CallSource {
+	months := keptMonthFiles()
+	if len(months) == 0 {
+		keptMu.Lock()
+		clear(keptActive)
+		keptMu.Unlock()
+		return nil
+	}
+	liveHashes := make(map[string]bool, len(fs))
+	liveBySess := make(map[[2]string][]file)
 	for _, f := range fs {
-		if r := keptLoadRead(f.path); r != nil && len(r.calls) == 0 {
+		liveHashes[hashHead(f.path)] = true
+		sid := strings.TrimPrefix(f.key, f.agent+":")
+		if sid != "" && sid != f.key {
+			k := [2]string{f.agent, sid}
+			liveBySess[k] = append(liveBySess[k], f)
+		}
+	}
+	// Lazily load keptKeys for moved sessions only when a settled call's
+	// SourceHash is absent from liveHashes yet its (agent, session) is live.
+	movedKeys := map[[2]string]map[string]bool{}
+	movedHas := func(c *Call) bool {
+		sk := [2]string{c.Agent, c.Session}
+		mfs := liveBySess[sk]
+		if len(mfs) == 0 {
+			return false
+		}
+		ks, loaded := movedKeys[sk]
+		if !loaded {
+			ks = map[string]bool{}
+			for _, f := range mfs {
+				if f.cold {
+					continue
+				}
+				callsMu.Lock()
+				_, cached := callCache[f.path]
+				callsMu.Unlock()
+				st := readCallsFor(f, !cached)
+				for i := range st.Calls {
+					ks[keptKey(&st.Calls[i])] = true
+				}
+				if !cached {
+					letGoCalls(f.path, st)
+				}
+			}
+			movedKeys[sk] = ks
+		}
+		return ks[keptKey(c)]
+	}
+
+	out := make([]CallSource, 0, len(months))
+	nextActive := make(map[string]keptActiveSlice, len(months))
+	for _, f := range months {
+		r := keptLoadRead(f.path)
+		if r == nil || len(r.calls) == 0 {
 			continue // every call taken out again (read again, restored)
 		}
-		out = append(out, CallSource{Path: f.path, Key: "kept:" + f.agent, Agent: f.agent, Size: f.size, Modified: f.mod})
+		var uncovered []Call
+		allUncovered := true
+		var latest time.Time
+		h := fnv.New64a()
+		var buf [8]byte
+		binary.LittleEndian.PutUint64(buf[:], uint64(f.size))
+		h.Write(buf[:])
+		for idx, c := range r.calls {
+			if c.Agent != f.agent {
+				allUncovered = false
+				continue
+			}
+			if c.Settled && c.SourceHash != "" && (liveHashes[c.SourceHash] || movedHas(&c.Call)) {
+				allUncovered = false
+				continue
+			}
+			uncovered = append(uncovered, c.Call)
+			if c.Time.After(latest) {
+				latest = c.Time
+			}
+			binary.LittleEndian.PutUint64(buf[:], uint64(idx))
+			h.Write(buf[:])
+		}
+		if len(uncovered) == 0 {
+			continue // every settled call is currently covered by live files
+		}
+		effSize := f.size
+		if !allUncovered {
+			// Deterministic positive size fingerprint reflecting the active
+			// uncovered subset so requests-v1.bin rebuilds immediately when a
+			// live file vanishes or reappears.
+			effSize = int64(h.Sum64()&0x7fffffffffffffff) | 1
+		}
+		nextActive[f.path] = keptActiveSlice{size: effSize, mod: f.mod, calls: uncovered}
+		out = append(out, CallSource{Path: f.path, Key: "kept:" + f.agent, Agent: f.agent, Size: effSize, Modified: f.mod, Latest: latest})
 	}
+	keptMu.Lock()
+	keptActive = nextActive
+	keptMu.Unlock()
 	return out
 }
 
-// readKeptSource is the calls of a month file listed by keptSources.
+// keptSources are the month files as call sources without live-file filtering.
+func keptSources() []CallSource { return keptSourcesFor(nil) }
+
+// readKeptSource is the calls of a month file listed by keptSourcesFor.
 func readKeptSource(s CallSource) []Call {
+	keptMu.Lock()
+	act, ok := keptActive[s.Path]
+	keptMu.Unlock()
+	if ok && act.size == s.Size && act.mod.Equal(s.Modified) {
+		return slices.Clone(act.calls)
+	}
 	cs := keptLoad(s.Path)
 	out := make([]Call, 0, len(cs))
 	for _, c := range cs {
@@ -501,6 +717,8 @@ func readKeptSource(s CallSource) []Call {
 func forgetKeptReads() {
 	keptMu.Lock()
 	keptReads = map[string]*keptRead{}
+	settledStamped = map[string][2]int64{}
+	keptActive = map[string]keptActiveSlice{}
 	keptMu.Unlock()
 }
 

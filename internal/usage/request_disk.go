@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -182,8 +183,60 @@ func diskEntry(b []byte, c *rowChunk) []byte {
 
 var errDiskEntry = errors.New("bad requests entry")
 
+// diskEntryHead holds the fixed header fields of a requests-v1.bin entry,
+// parsed in one place so readDiskEntry, diskEntryKnown and diskEntryArchive
+// can never drift on wire field order.
+type diskEntryHead struct {
+	path, key, agent []byte
+	size, modified   int64
+	count            int
+	forwarded        bool
+	latest           int64
+}
+
+func parseDiskEntryHead(b []byte) (h diskEntryHead, rest []byte, ok bool) {
+	take := func() uint64 {
+		n, m := binary.Uvarint(b)
+		if m <= 0 {
+			b = nil
+			return 0
+		}
+		b = b[m:]
+		return n
+	}
+	takeBytes := func() ([]byte, bool) {
+		n := take()
+		if b == nil || n > uint64(len(b)) {
+			return nil, false
+		}
+		out := b[:n]
+		b = b[n:]
+		return out, true
+	}
+	var good [3]bool
+	h.path, good[0] = takeBytes()
+	h.key, good[1] = takeBytes()
+	h.agent, good[2] = takeBytes()
+	if good != [3]bool{true, true, true} {
+		return diskEntryHead{}, nil, false
+	}
+	h.size = int64(take())
+	h.modified = int64(take())
+	h.count = int(take())
+	h.forwarded = take() != 0
+	h.latest = int64(take())
+	if b == nil {
+		return diskEntryHead{}, nil, false
+	}
+	return h, b, true
+}
+
 // readDiskEntry is the chunk an entry holds.
 func readDiskEntry(b []byte) (*rowChunk, error) {
+	h, b, ok := parseDiskEntryHead(b)
+	if !ok {
+		return nil, errDiskEntry
+	}
 	take := func() uint64 {
 		n, k := binary.Uvarint(b)
 		if k <= 0 {
@@ -203,19 +256,15 @@ func readDiskEntry(b []byte) (*rowChunk, error) {
 		return s, true
 	}
 	c := &rowChunk{}
-	var ok [3]bool
-	c.Source.Path, ok[0] = text()
-	c.Source.Key, ok[1] = text()
-	c.Source.Agent, ok[2] = text()
-	if ok != [3]bool{true, true, true} {
-		return nil, errDiskEntry
-	}
-	c.Source.Size = int64(take())
-	c.Source.Modified = time.Unix(0, int64(take()))
-	c.Count = int(take())
-	c.forwarded = take() != 0
-	if latest := int64(take()); latest != 0 {
-		c.Latest = time.Unix(0, latest).In(time.Local)
+	c.Source.Path = string(h.path)
+	c.Source.Key = string(h.key)
+	c.Source.Agent = string(h.agent)
+	c.Source.Size = h.size
+	c.Source.Modified = time.Unix(0, h.modified)
+	c.Count = h.count
+	c.forwarded = h.forwarded
+	if h.latest != 0 {
+		c.Latest = time.Unix(0, h.latest).In(time.Local)
 	}
 	n := take()
 	if b == nil || n > uint64(len(b)) {
@@ -434,7 +483,8 @@ func toDisk(root, meta string, chunks map[string]*rowChunk, on map[string]bool) 
 			if !ok {
 				return false
 			}
-			if on[string(p)] && chunks[string(p)] == nil {
+			ps := string(p)
+			if chunks[ps] == nil && (on[ps] || !entryConfirmedGone(ps)) {
 				err = writeDiskEntry(w, raw)
 			}
 			return err == nil
@@ -493,6 +543,40 @@ func diskEntryPath(b []byte) ([]byte, bool) {
 	return b[k : k+int(n)], true
 }
 
+// entryConfirmedGone reports whether a cached session path is confirmed
+// absent on disk inside a readable parent directory. A file that still exists
+// (or lives in an unreachable folder or WSL share) is retained during toDisk
+// so a partial or degraded discovery scan never wipes cached history.
+func entryConfirmedGone(path string) bool {
+	if path == "" {
+		return true
+	}
+	if strings.HasPrefix(path, `\\wsl.localhost\`) || strings.HasPrefix(path, `\\wsl$\`) {
+		return false
+	}
+	if i := strings.LastIndex(path, "#"); i > 0 {
+		if _, err := os.Lstat(path); err == nil {
+			return false
+		}
+		path = path[:i]
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	for dir, n := filepath.Dir(path), 0; n < 2; dir, n = filepath.Dir(dir), n+1 {
+		d, err := os.Open(dir)
+		if err == nil {
+			_, err = d.Readdirnames(1)
+			d.Close()
+			return err == nil || err == io.EOF
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return false
+		}
+	}
+	return false
+}
+
 // sourceKnown records the (size, modified) fingerprint and latest row
 // timestamp of a cached chunk so since-filtered reads can prune unchanged old
 // files accurately even when ModTime stayed behind on Windows NTFS.
@@ -500,59 +584,38 @@ type sourceKnown struct {
 	size, modified, latest int64
 }
 
-func knownOf(c *rowChunk) sourceKnown {
+func knownOf(c *rowChunk) (sourceKnown, bool) {
+	if c == nil || (c.Count > 0 && c.Latest.IsZero()) {
+		return sourceKnown{}, false
+	}
 	var latest int64
 	if !c.Latest.IsZero() {
 		latest = c.Latest.UnixNano()
 	}
-	return sourceKnown{size: c.Source.Size, modified: c.Source.Modified.UnixNano(), latest: latest}
+	return sourceKnown{size: c.Source.Size, modified: c.Source.Modified.UnixNano(), latest: latest}, true
 }
 
 func diskEntryKnown(b []byte) (path []byte, k sourceKnown, ok bool) {
-	take := func() uint64 {
-		n, m := binary.Uvarint(b)
-		if m <= 0 {
-			b = nil
-			return 0
-		}
-		b = b[m:]
-		return n
-	}
-	skip := func() bool {
-		n := take()
-		if b == nil || n > uint64(len(b)) {
-			return false
-		}
-		b = b[n:]
-		return true
-	}
-	n := take()
-	if b == nil || n > uint64(len(b)) {
+	h, _, ok := parseDiskEntryHead(b)
+	if !ok {
 		return nil, sourceKnown{}, false
 	}
-	path = b[:n]
-	b = b[n:]
-	if !skip() || !skip() { // key, agent
+	// Defense-in-depth fail-open guard: a non-empty chunk must carry a
+	// non-zero latest timestamp; never trust a zero latest to prune it.
+	if h.count > 0 && h.latest == 0 {
 		return nil, sourceKnown{}, false
 	}
-	size := int64(take())
-	modified := int64(take())
-	take() // count
-	latest := int64(take())
-	if b == nil {
-		return nil, sourceKnown{}, false
-	}
-	return path, sourceKnown{size: size, modified: modified, latest: latest}, true
+	return h.path, sourceKnown{size: h.size, modified: h.modified, latest: h.latest}, true
 }
 
-// readDiskKnown reads the (size, modified, latest) prefix of every entry in
-// requests-v1.bin matching root and meta without decoding archives.
+// readDiskKnown reads the (size, modified, latest) prefix of every valid entry
+// in requests-v1.bin matching root and meta without decoding archives.
 func readDiskKnown(root, meta string) map[string]sourceKnown {
 	var known map[string]sourceKnown
 	readDiskEntries(requestDiskPath(), requestDiskBinary(), root, meta, func(raw []byte, _ *diskMapping) bool {
 		path, k, ok := diskEntryKnown(raw)
 		if !ok {
-			return false
+			return true // fail open on this entry rather than aborting or pruning
 		}
 		if known == nil {
 			known = map[string]sourceKnown{}
@@ -568,6 +631,10 @@ func readDiskKnown(root, meta string) map[string]sourceKnown {
 // the entry copied out (readDiskEntry's strings were ~95 MB of a first
 // write's ~440 MB, #2278).
 func diskEntryArchive(b []byte) (size, modified int64, archive []byte, ok bool) {
+	h, b, ok := parseDiskEntryHead(b)
+	if !ok {
+		return 0, 0, nil, false
+	}
 	take := func() uint64 {
 		n, k := binary.Uvarint(b)
 		if k <= 0 {
@@ -585,15 +652,7 @@ func diskEntryArchive(b []byte) (size, modified int64, archive []byte, ok bool) 
 		b = b[n:]
 		return true
 	}
-	for range 3 { // path, key, agent
-		if !skip() {
-			return 0, 0, nil, false
-		}
-	}
-	size, modified = int64(take()), int64(take())
-	take() // count
-	take() // forwarded
-	take() // latest
+	size, modified = h.size, h.modified
 	n := take()
 	if b == nil || n > uint64(len(b)) {
 		return 0, 0, nil, false

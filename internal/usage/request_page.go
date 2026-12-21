@@ -1521,12 +1521,20 @@ func readRequestBlocks(idx *requestIndex, st requestState, p Period, now, settle
 		spill = newArchiveSpill()
 	}
 	built, builtRows := 0, 0
+	var settleMu sync.Mutex
+	var settledBatch []sessions.SettledBatchItem
 	// A file's rows are made by the reader that read it: made one after
 	// another, they were most of a cold build's wait (#3493).
 	makeChunk := func() func(sessions.CallSource) *rowChunk {
 		priceRow := pricers()
 		build := func(s sessions.CallSource) *rowChunk {
-			return sessionChunk(s, readSource(s), priceRow, resolver())
+			calls := readSource(s)
+			if share && len(calls) > 0 && s.WSL == "" && !strings.HasPrefix(s.Key, "kept:") {
+				settleMu.Lock()
+				settledBatch = append(settledBatch, sessions.SettledBatchItem{Source: s, Calls: calls})
+				settleMu.Unlock()
+			}
+			return sessionChunk(s, calls, priceRow, resolver())
 		}
 		if !share {
 			return build
@@ -1562,6 +1570,9 @@ func readRequestBlocks(idx *requestIndex, st requestState, p Period, now, settle
 		}
 	}
 	spill.done(func(i int) *rowChunk { return makeChunk()(sources[i]) })
+	if len(settledBatch) > 0 {
+		sessions.CheckpointSettledBatch(settledBatch, now)
+	}
 	// the other computers' days (#542), a chunk each, read again only when
 	// sync brought a new copy
 	var others []*rowChunk
@@ -1938,10 +1949,12 @@ func (idx *requestIndex) trim(bound int64) {
 		}
 		delete(idx.chunks, c.path)
 		if bound > 0 && c.row.Computer == "" {
-			if idx.evicted == nil {
-				idx.evicted = map[string]sourceKnown{}
+			if k, ok := knownOf(c.row); ok {
+				if idx.evicted == nil {
+					idx.evicted = map[string]sourceKnown{}
+				}
+				idx.evicted[c.path] = k
 			}
-			idx.evicted[c.path] = knownOf(c.row)
 		}
 		bytes -= c.row.Bytes
 		dropped++
