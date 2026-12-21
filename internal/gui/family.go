@@ -449,7 +449,7 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 				"cooldown":        cooldownCount > 0,
 				"cooldownUntil":   maxCooldownUntil,
 				"requestedAt":     requestedAt,
-				"message":         "主号尚未在 VPS 授权，请运行 .\\scripts\\family-owner-login 完成登录（当前展示已有读数）",
+				"message":         "主号尚未在服务端完成授权，请运行 family-owner-login 完成一次性登录（当前展示已有读数）",
 			})
 			return
 		}

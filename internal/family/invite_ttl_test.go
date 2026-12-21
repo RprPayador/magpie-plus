@@ -3,6 +3,7 @@ package family
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -40,11 +41,16 @@ func TestCustomInviteTTL(t *testing.T) {
 	}
 	env.bindClock()
 
+	redeemSeq := 1
 	redeem := func(code, login string) *httptest.ResponseRecorder {
 		t.Helper()
+		redeemSeq++
 		secret := code[:64]
 		proof := identityTag(secret, login)
 		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/redeem", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("X-Magpie-Edge", "member-proxy")
+		req.Header.Set("X-Real-IP", fmt.Sprintf("198.51.100.%d", redeemSeq))
 		req.Header.Set("Authorization", "Bearer "+proof)
 		req.Header.Set("X-Magpie-Family-History", "allow")
 		rec := httptest.NewRecorder()
@@ -59,6 +65,7 @@ func TestCustomInviteTTL(t *testing.T) {
 			t.Fatal(err)
 		}
 		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/admin", bytes.NewReader(raw))
+		req.RemoteAddr = "127.0.0.1:12345"
 		req.Header.Set("Authorization", "Bearer "+env.manager.key)
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", adminMediaType)

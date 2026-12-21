@@ -145,6 +145,8 @@ func TestFamilyInvitation(t *testing.T) {
 	if cached, err := Load(); err != nil || cached.LocalPermit(login, now) {
 		t.Fatal("revoked desktop grant still active")
 	}
+	now = now.Add(2 * time.Minute)
+	clock.Store(now.UnixMilli())
 	code = issue()
 	if err := Join(t.Context(), srv.URL, code, login); err != nil {
 		t.Fatal(err)

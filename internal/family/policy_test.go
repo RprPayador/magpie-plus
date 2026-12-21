@@ -24,6 +24,7 @@ func TestManagedMemberPolicy(t *testing.T) {
 			data, _ = json.Marshal(body)
 		}
 		req := httptest.NewRequest(method, path, bytes.NewReader(data))
+		req.RemoteAddr = "127.0.0.1:12345"
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", adminMediaType)
@@ -55,12 +56,12 @@ func TestManagedMemberPolicy(t *testing.T) {
 		change(AdminRequest{Action: "add", Email: person.Email, Source: "闲鱼", Intent: "待跟进",
 			Term: term, Family: &person.Group, ViewOnly: &person.ViewOnly})
 		program := []byte(person.Client + " executable fixture")
-		release := updateRelease{Client: person.Client, Version: "2.0.0",
+		release := updateRelease{Client: person.Client, Version: "0.4.5",
 			Size: int64(len(program)), SHA256: digest(string(program)), Signature: strings.Repeat("b", 128)}
 		raw, _ := json.Marshal(release)
 		folder := filepath.Join(dir, "updates", person.Client)
-		if os.MkdirAll(folder, 0700) != nil || os.WriteFile(filepath.Join(folder, "2.0.0.exe"), program, 0600) != nil ||
-			os.WriteFile(filepath.Join(folder, "2.0.0.json"), raw, 0600) != nil {
+		if os.MkdirAll(folder, 0700) != nil || os.WriteFile(filepath.Join(folder, "0.4.5.exe"), program, 0600) != nil ||
+			os.WriteFile(filepath.Join(folder, "0.4.5.json"), raw, 0600) != nil {
 			t.Fatal("write release fixture")
 		}
 	}
@@ -99,9 +100,9 @@ func TestManagedMemberPolicy(t *testing.T) {
 		Key, Client string
 		Upload      bool
 	}{{aliceKey, "agy", true}, {bobKey, "magpie", false}} {
-		policy := poll(person.Key, person.Client, "1.0.0")
+		policy := poll(person.Key, person.Client, "0.4.4")
 		if policy.IntervalSeconds != 300 || policy.UploadAllowed != person.Upload ||
-			policy.Update == nil || policy.Update.Client != person.Client || policy.Update.Version != "2.0.0" {
+			policy.Update == nil || policy.Update.Client != person.Client || policy.Update.Version != "0.4.5" {
 			t.Fatalf("wrong initial policy %s: %+v", person.Client, policy)
 		}
 		out := request("GET", "/v1/update", person.Key, nil)
@@ -112,26 +113,26 @@ func TestManagedMemberPolicy(t *testing.T) {
 	if out := request("POST", "/v1/usage", bobKey, NewSnapshot(time.Now())); out.Code != 403 {
 		t.Fatal("exempt member reached upload")
 	}
-	if out := request("POST", "/v1/policy", aliceKey, map[string]string{"client": "agy", "version": "1.0.0", "state": "private contents"}); out.Code != 400 {
+	if out := request("POST", "/v1/policy", aliceKey, map[string]string{"client": "agy", "version": "0.4.4", "state": "private contents"}); out.Code != 400 {
 		t.Fatal("heartbeats accepted arbitrary user data")
 	}
 	auto := false
 	change(AdminRequest{Action: "policy", IntervalSeconds: 120, AutoUpgrade: &auto})
-	if got := poll(aliceKey, "agy", "1.0.0"); got.IntervalSeconds != 120 || got.Update != nil {
+	if got := poll(aliceKey, "agy", "0.4.4"); got.IntervalSeconds != 120 || got.Update != nil {
 		t.Fatalf("administrator changes not applied: %+v", got)
 	}
-	change(AdminRequest{Action: "upgrade", Email: alice, Client: "agy", Version: "2.0.0"})
-	if !admin.Clients[alice].UpgradePending || !admin.Clients[alice].ManualTarget || admin.Clients[alice].Version != "1.0.0" {
+	change(AdminRequest{Action: "upgrade", Email: alice, Client: "agy", Version: "0.4.5"})
+	if !admin.Clients[alice].UpgradePending || !admin.Clients[alice].ManualTarget || admin.Clients[alice].Version != "0.4.4" {
 		t.Fatalf("admin did not see queued upgrade: %+v", admin.Clients[alice])
 	}
-	if poll(aliceKey, "agy", "1.0.0").Update == nil || poll(bobKey, "magpie", "1.0.0").Update != nil {
+	if poll(aliceKey, "agy", "0.4.4").Update == nil || poll(bobKey, "magpie", "0.4.4").Update != nil {
 		t.Fatal("manual upgrade was not scoped to the chosen member")
 	}
-	if poll(aliceKey, "agy", "2.0.0").Update != nil {
+	if poll(aliceKey, "agy", "0.4.5").Update != nil {
 		t.Fatal("installed release was offered again")
 	}
 	change(AdminRequest{Action: "list"})
-	if entry := admin.Clients[alice]; entry.Version != "2.0.0" || entry.UpgradePending || entry.LastSeen <= 0 {
+	if entry := admin.Clients[alice]; entry.Version != "0.4.5" || entry.UpgradePending || entry.LastSeen <= 0 {
 		t.Fatalf("upgrade result not visible: %+v", entry)
 	}
 	change(AdminRequest{Action: "revoke", Email: alice})

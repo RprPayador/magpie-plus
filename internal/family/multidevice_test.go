@@ -553,6 +553,7 @@ func TestMultiDeviceConcurrentMergingAndAntiRollback(t *testing.T) {
 	getAdminReport := func() Member {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, "/v1/admin/reports", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
 		req.Header.Set("Authorization", "Bearer "+env.manager.key)
 		req.Header.Set("Accept", auditMediaType)
 		rec := httptest.NewRecorder()

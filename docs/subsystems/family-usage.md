@@ -4,7 +4,7 @@
 
 ## 当前安装方式
 
-管理员使用 Magpie Plus 的家庭管理页。成员可以在原版 Magpie 安装[家庭组插件](../../community-plugins/family-usage/INSTALL.md)，也可以在 Antigravity 安装 [AGY 用量插件](../../community-plugins/agy-usage/INSTALL.md)，从桌面侧栏打开「家庭组用量」。两款插件使用同一邀请、校验和上报协议。下面的 RC4 安装说明供维护旧安装时查阅。
+管理员使用 Magpie Plus 的家庭管理页。成员可以在原版 Magpie 安装[家庭组插件](../../community-plugins/family-usage/INSTALL.md)，也可以在 Antigravity 安装独立仓库的 [AGY 用量插件（`RprPayador/agy-family-usage`）](https://github.com/RprPayador/agy-family-usage)（参见 [community-plugins/agy-usage/README.md](../../community-plugins/agy-usage/README.md)），从桌面侧栏打开「家庭组用量」。两款插件使用同一邀请、校验和上报协议。下面的 RC4 安装说明供维护旧安装时查阅。
 
 上传正文最多 256 KiB，服务先在台账和授权锁之外接收数据，再按此时有效的授权核验并写入。上传途中撤销授权会阻止该次入账。管理、报表、兑换和上传均拒绝带查询串或网页来源头的请求。
 
@@ -145,7 +145,9 @@
 
 ## 数据边界
 
-远程成员使用 HTTPS 的 `POST /v1/redeem`、`POST /v1/check`、`POST /v1/usage`、`POST /v1/policy` 和 `GET /v1/update`。版本心跳只传插件类型、版本和状态。反向代理若启用 `proxy_pass_request_headers off`（白名单转发），必须在成员接口显式透传 `Authorization`、`Accept`、`X-Magpie-Family-History`、`X-Magpie-Family-Metrics` 和 `X-Magpie-Family-Limits`，否则新版客户端会被静默降级为旧版简化报表。禁用缓存和请求头、正文日志。`GET /v1/report` 和 `POST /v1/admin` 保持私有。数据目录不得对外提供静态访问。客户端拒绝跳转。
+远程成员使用 HTTPS 的 `POST /v1/redeem`、`POST /v1/check`、`POST /v1/usage`、`POST /v1/policy` 和 `GET /v1/update`。版本心跳只传插件类型、版本、状态和客户端完整性摘要。反向代理若启用 `proxy_pass_request_headers off`（白名单转发），必须在成员接口显式透传 `Authorization`、`Accept`、`X-Magpie-Family-History`、`X-Magpie-Family-Metrics`、`X-Magpie-Family-Limits` 以及 `0.4.6+` 完整性校验头（`X-Magpie-Client-Version`、`X-Magpie-Client-Hash`、`X-Magpie-Client-Manifest-Hash`、`X-Magpie-Client-Manifest-Sig`），并由代理盖章 `X-Magpie-Edge: member-proxy`、`X-Real-IP` 与 `X-Forwarded-For`。服务端在 Go 应用层对 `/v1/admin`、`/v1/admin/reports`、`/v1/agent/*` 和 `/v1/report` 强制要求直连回环地址且无任何代理头（`X-Forwarded-For`、`X-Real-IP`、`Forwarded`、`X-Forwarded-Host`、`X-Forwarded-Proto`、`Via`、`X-Magpie-Edge`），即使携带有效 `admin.key` 也直接返回 `403`；并对 `/v1/redeem`（5 次/分钟）、成员鉴权失败（20 次/分钟，先于 `access.json.lock` 检查）和管理端鉴权失败（10 次/分钟）实施进程内按 IP 限流（`429`）。
+
+**客户端哈希完整性策略（`agy-usage 0.4.6+`）**：服务端从 `updates/agy/*.json` 加载经官方 Ed25519 发布公钥验签的官方版本白名单。`0.4.6+` 官方签名版通过二进制 SHA-256 与 Ed25519 签名 `manifest.json` 校验后放行并在管理端显示绿色「官方校验」徽章；历史官方旧版（`0.4.3`–`0.4.5`）仍允许上报并在管理端标注琥珀色「旧版待升级」提示；哈希不匹配、未签名/未知版本或 `manifestOk=false` 的疑似篡改/非官方客户端在 `/v1/usage`、`/v1/check`、`/v1/policy` 硬拒绝 `403`（`X-Magpie-Integrity: rejected`），持久化篡改状态并在管理端显示红色「疑似篡改/非官方版本」徽章及 `GET /v1/agent/alerts` 高危告警（`code: client_integrity_tampered`）。Magpie Plus 桌面内置上报器与原版 Magpie 家庭组插件保持豁免。禁用缓存和请求头、正文日志。`GET /v1/report` 和 `POST /v1/admin` 保持私有。数据目录不得对外提供静态访问。客户端拒绝跳转。
 
 [协议](../../internal/family/report.go) `agy-bound-week-usd-v3` 记录统计口径、采集时刻、池类别或代号、预绑定匿名指纹、读数和截止、已用比例、冲突与恢复和覆盖标记、最近用量时间、读数时金额、本期与匹配旧期的分项美元和未计价笔数。可选的 `models` 按已计价模型汇总输入、输出和缓存金额。未计价记录仅计笔数。缺少模型明细的历史金额显示为未分类。
 
@@ -155,7 +157,7 @@
 
 新版面板通过原有成员授权调用 `POST /v1/check`，使用原报表媒体类型并附带 `X-Magpie-Family-Limits: 1`。只有主动请求的客户端收到可选的 `limits`。按本家庭当前池名和重置时间匹配管理员配置的整窗倍数及服务端可计算的美元估值。服务端没有整窗估值时，面板用同一共享池的已计价成员或模型金额除以官方已用百分比，跨模型先保持各自美元金额再求和。成员记录不完整时仅显示可证据支持的下界，并标注本地估算和部分证据。缺少有效金额或只有零值时保持缺少证据，不把缺失当作零。概览自动显示共享池成员对比图和可核验人数，不要求用户手动打开图表。新版扩展请求还显示反向校验状态、样本数和匿名化异常信号，旧客户端收不到新增字段，旧服务不返回 `limits` 时仍显示实测百分比。金额是 API 价格等值，不代表供应商账单。成员不接收审计、跨家庭比较或管理台账。
 
-本机个人明细按各池周窗口和模型分为五分钟一桶，来自已校验去重的调用。仅在本机登录、授权范围、周窗口及本人报表时间都匹配时交给面板。无可核验请求时，本机可显示新鲜额度读数，但不能凭空补零用量。可在安装了 Playwright 及对应浏览器的环境运行 `node --test community-plugins/agy-usage/panel.test.cjs` 检查侧栏与宽屏。
+本机个人明细按各池周窗口和模型分为五分钟一桶，来自已校验去重的调用。仅在本机登录、授权范围、周窗口及本人报表时间都匹配时交给面板。无可核验请求时，本机可显示新鲜额度读数，但不能凭空补零用量。可在独立仓库 `RprPayador/agy-family-usage` 安装了 Playwright 及对应浏览器的环境运行 `node --test panel.test.cjs` 检查侧栏与宽屏。
 
 ## 验证
 

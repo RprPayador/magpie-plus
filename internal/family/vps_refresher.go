@@ -32,7 +32,7 @@ const (
 )
 
 // VPSRefresherConfig configures the server-side isolated official `agy usage`
-// refresher running on family-host over the US GCP egress loopback proxy.
+// refresher running on the family host over the egress loopback proxy.
 type VPSRefresherConfig struct {
 	AgyBin         string
 	HomesDir       string
@@ -85,10 +85,10 @@ func OwnerHomeKey(email string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// VPSLoginCommand returns the PowerShell helper command to authorize an owner
-// account inside family-host's isolated agy home directory over US GCP egress.
+// VPSLoginCommand returns the helper command to authorize an owner
+// account inside the family host's isolated agy home directory.
 func VPSLoginCommand(owner string) string {
-	return fmt.Sprintf(`.\scripts\family-owner-login -Email %s`, strings.TrimSpace(owner))
+	return fmt.Sprintf(`family-owner-login -Email %s`, strings.TrimSpace(owner))
 }
 
 // NewVPSRefresherFromEnv returns a configured VPSRefresher when both AGY_BIN
@@ -222,7 +222,7 @@ func (r *VPSRefresher) HasCredentials(email string) bool {
 }
 
 // UnauthenticatedStatus builds the standard status for an owner that has not
-// yet completed the one-time isolated official sign-in on family-host.
+// yet completed the one-time isolated official sign-in on the family host.
 func (r *VPSRefresher) UnauthenticatedStatus(owner string, existing *FamilyRefreshStatus, now time.Time) FamilyRefreshStatus {
 	st := FamilyRefreshStatus{
 		Mode:       "unauthenticated",

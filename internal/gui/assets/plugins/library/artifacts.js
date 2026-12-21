@@ -923,6 +923,26 @@ function artifactsPage() {
         if (pendingDevN > 0 && activeDevN > 0) accessHead.append(badge(`${pendingDevN} 待兑换`, "fd-info"));
         if (customer.viewOnly && !customer.family) accessHead.append(badge("无需上报", "fd-muted"));
         access.append(accessHead);
+        const integrityBadge = (item) => {
+          if (!item?.integrityStatus) return null;
+          if (item.integrityStatus === "tampered") {
+            const b = badge("疑似篡改/非官方版本", "fd-danger-badge");
+            const cnt = item.integrityRejectCount > 0 ? ` · 已 403 拦截 ${item.integrityRejectCount} 次` : "";
+            b.title = `${item.integrityReason || "客户端未通过官方哈希或签名校验"}${cnt}`;
+            return b;
+          }
+          if (item.integrityStatus === "legacy") {
+            const b = badge("旧版待升级", "fd-warn");
+            b.title = item.integrityReason || "旧版未启用哈希校验，建议升级到官方 0.4.6+";
+            return b;
+          }
+          if (item.integrityStatus === "verified") {
+            const b = badge("官方校验", "fd-ok");
+            b.title = item.integrityHash ? `已通过官方签名与 SHA-256 校验 (${item.integrityHash.slice(0, 12)}…)` : "已通过官方签名与 SHA-256 校验";
+            return b;
+          }
+          return null;
+        };
         if (devices.length > 0) {
           const devList = el("div", "fd-device-list");
           for (const dev of devices) {
@@ -941,8 +961,11 @@ function artifactsPage() {
             } else {
               devTop.append(badge("已绑定", "fd-ok"));
             }
+            const ib = integrityBadge(dev);
+            if (ib) devTop.append(ib);
             devMain.append(devTop);
             const sub = [];
+            if (dev.integrityStatus === "tampered" && dev.integrityReason) sub.push(`校验拦截: ${dev.integrityReason}`);
             if (dev.state === "pending" && dev.expiresAt) sub.push("有效至 " + stamp(dev.expiresAt));
             else if (dev.lastSeen) sub.push("最近 " + stamp(dev.lastSeen));
             if (dev.manualTarget && dev.targetVersion) sub.push(`手动升级到 v${dev.targetVersion}`);
@@ -961,8 +984,11 @@ function artifactsPage() {
           if (plugin.version) line.append(el("span", "fd-version", "v" + plugin.version));
           const [label, cls] = pluginState(plugin);
           line.append(badge(label, cls));
+          const ib = integrityBadge(plugin);
+          if (ib) line.append(ib);
           access.append(line);
           const details = [];
+          if (plugin.integrityStatus === "tampered" && plugin.integrityReason) details.push(`校验拦截: ${plugin.integrityReason}`);
           if (plugin.lastSeen) details.push("最近 " + stamp(plugin.lastSeen));
           if (plugin.manualTarget && plugin.targetVersion) details.push(`手动升级到 v${plugin.targetVersion}`);
           else if (plugin.upgradePending && plugin.targetVersion) details.push(`待升级到 v${plugin.targetVersion}`);

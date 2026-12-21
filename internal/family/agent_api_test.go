@@ -58,6 +58,7 @@ func (e *agentTestEnv) do(method, path string, body any, headers map[string]stri
 		reader = bytes.NewReader(nil)
 	}
 	req := httptest.NewRequest(method, "http://127.0.0.1:3496"+path, reader)
+	req.RemoteAddr = "127.0.0.1:12345"
 	if withAuth {
 		req.Header.Set("Authorization", "Bearer "+e.manager.key)
 	}
@@ -655,6 +656,7 @@ func TestAgentAPIWriteDryRunOptimisticLockIdempotencyAndCooldown(t *testing.T) {
 	// Verify existing /v1/admin still works cleanly without regression
 	adminBody, _ := json.Marshal(AdminRequest{Action: "list"})
 	adminReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/admin", bytes.NewReader(adminBody))
+	adminReq.RemoteAddr = "127.0.0.1:12345"
 	adminReq.Header.Set("Authorization", "Bearer "+env.manager.key)
 	adminReq.Header.Set("Content-Type", "application/json")
 	adminReq.Header.Set("Accept", adminMediaType)

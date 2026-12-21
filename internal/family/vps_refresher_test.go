@@ -182,7 +182,7 @@ func TestVPSRefresherUnauthenticatedCooldownAndSerialJitter(t *testing.T) {
 	// 1. Unauthenticated owner must be skipped immediately without calling agy.
 	stUnauth, queued := refresher.Enqueue("Fam-NoCred", ownerNoCred, "manual", nil)
 	if queued || stUnauth.Mode != "unauthenticated" || !stUnauth.NeedsLogin ||
-		!strings.Contains(stUnauth.Message, `.\scripts\family-owner-login -Email `+ownerNoCred) {
+		!strings.Contains(stUnauth.Message, `family-owner-login -Email `+ownerNoCred) {
 		t.Fatalf("unexpected unauthenticated status: queued=%v st=%+v", queued, stUnauth)
 	}
 	if calls.Load() != 0 {
@@ -476,6 +476,7 @@ func TestBehindUsageAntiMisalignedDivisionAndLazyTriggers(t *testing.T) {
 	// Verify POST /v1/admin request-refresh works and returns refreshStatuses.
 	reqBody := `{"action":"request-refresh","ledgerOnly":true}`
 	req := httptest.NewRequest(http.MethodPost, srv.URL+"/v1/admin", strings.NewReader(reqBody))
+	req.RemoteAddr = "127.0.0.1:12345"
 	req.Header.Set("Authorization", "Bearer "+manager.key)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", adminMediaType)

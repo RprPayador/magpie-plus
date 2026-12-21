@@ -413,6 +413,11 @@ func enrichAdminReport(report *Report, book directory, records map[string]author
 			if state, _ := rec.summaryState(now); state != "" {
 				member.AccessState = state
 			}
+			worstSt, worstReason, worstHash, _, _, worstRejCnt := worstIntegrityStatus(rec.slots())
+			member.IntegrityStatus = worstSt
+			member.IntegrityReason = worstReason
+			member.IntegrityHash = worstHash
+			member.IntegrityRejectCount = worstRejCnt
 			if primary := rec.primaryClientSlot(now, interval); primary != nil {
 				clientName, version, _, lastSeen, online := primary.clientInfo(now, interval)
 				if clientName != "" {
@@ -440,6 +445,10 @@ func enrichAdminReport(report *Report, book directory, records map[string]author
 						dev.State = st
 						dev.LastSeen = lastSeen
 						dev.Online = online
+						dev.IntegrityStatus = slot.IntegrityStatus
+						dev.IntegrityReason = slot.IntegrityReason
+						dev.IntegrityHash = slot.IntegrityHash
+						dev.IntegrityRejectCount = slot.IntegrityRejectCount
 					} else {
 						dev.Label = displayDeviceLabel(dev.DeviceID, dev.Label)
 					}

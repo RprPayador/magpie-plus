@@ -1,0 +1,392 @@
+package family
+
+import (
+	"crypto/ed25519"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+)
+
+const (
+	defaultReleasePublicKeyHex = "3878f705a8b1f3c95e4b1436de7f3092c5d61b46d2a039bf8011835ef786da2e"
+	minIntegrityVersion        = "0.4.6"
+
+	integrityStatusVerified = "verified"
+	integrityStatusLegacy   = "legacy"
+	integrityStatusTampered = "tampered"
+
+	hdrClientVersion      = "X-Magpie-Client-Version"
+	hdrClientHash         = "X-Magpie-Client-Hash"
+	hdrClientManifestHash = "X-Magpie-Client-Manifest-Hash"
+	hdrClientManifestSig  = "X-Magpie-Client-Manifest-Sig"
+	hdrIntegrityResult    = "X-Magpie-Integrity"
+)
+
+type integrityVerdict struct {
+	Allowed         bool
+	Status          string // "", "verified", "legacy", "tampered"
+	Reason          string
+	ObservedHash    string
+	ObservedVersion string
+	ShouldRecord    bool
+}
+
+func (srv *Server) effectiveReleasePublicKey() (ed25519.PublicKey, bool) {
+	hexKey := ""
+	if srv != nil && strings.TrimSpace(srv.releasePublicKey) != "" {
+		hexKey = strings.TrimSpace(srv.releasePublicKey)
+	} else if envKey := strings.TrimSpace(os.Getenv("FAMILY_RELEASE_PUBLIC_KEY")); envKey != "" {
+		hexKey = envKey
+	} else {
+		hexKey = defaultReleasePublicKeyHex
+	}
+	raw, err := hex.DecodeString(hexKey)
+	if err != nil || len(raw) != ed25519.PublicKeySize {
+		return nil, false
+	}
+	return ed25519.PublicKey(raw), true
+}
+
+func releaseSignMessage(client, version string, size int64, sha256Hex string) []byte {
+	return fmt.Appendf(nil, "magpie-family-plugin/windows-amd64/v1\n%s\n%s\n%d\n%s\n",
+		client, version, size, strings.ToLower(sha256Hex))
+}
+
+func manifestSignMessage(client, version, binarySHA256, manifestHash string) []byte {
+	return fmt.Appendf(nil, "agy-family-usage/manifest/v1\n%s\n%s\n%s\n%s\n",
+		client, version, strings.ToLower(binarySHA256), strings.ToLower(manifestHash))
+}
+
+func verifyReleaseSignature(pub ed25519.PublicKey, rel updateRelease) bool {
+	if len(pub) != ed25519.PublicKeySize {
+		return false
+	}
+	sig, err := hex.DecodeString(rel.Signature)
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return false
+	}
+	msg := releaseSignMessage(rel.Client, rel.Version, rel.Size, rel.SHA256)
+	return ed25519.Verify(pub, msg, sig)
+}
+
+func verifyManifestOrReleaseSignature(pub ed25519.PublicKey, rel updateRelease, manifestHash, manifestSigHex string) bool {
+	if len(pub) != ed25519.PublicKeySize {
+		return false
+	}
+	sig, err := hex.DecodeString(strings.TrimSpace(manifestSigHex))
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return false
+	}
+	mh := strings.TrimSpace(manifestHash)
+	// Staged auto-updated binary verifies via its signed release descriptor
+	// ("release:<size>") alongside local plugin-root manifest validation.
+	if sizeStr, isRel := strings.CutPrefix(mh, "release:"); isRel {
+		sz, err := strconv.ParseInt(sizeStr, 10, 64)
+		if err != nil || sz != rel.Size {
+			return false
+		}
+		msg := releaseSignMessage(rel.Client, rel.Version, rel.Size, rel.SHA256)
+		return ed25519.Verify(pub, msg, sig)
+	}
+	if !validHex(mh, 64) {
+		return false
+	}
+	msg := manifestSignMessage(rel.Client, rel.Version, rel.SHA256, mh)
+	return ed25519.Verify(pub, msg, sig)
+}
+
+type officialAllowlist struct {
+	pub       ed25519.PublicKey
+	byVersion map[string]updateRelease
+	byHash    map[string]updateRelease
+}
+
+func (srv *Server) buildOfficialAllowlist(policy storedPolicy) officialAllowlist {
+	pub, hasPub := srv.effectiveReleasePublicKey()
+	list := officialAllowlist{
+		pub:       pub,
+		byVersion: map[string]updateRelease{},
+		byHash:    map[string]updateRelease{},
+	}
+	if !hasPub {
+		return list
+	}
+	for _, rel := range policy.releases["agy"] {
+		if !verifyReleaseSignature(pub, rel) {
+			continue
+		}
+		normHash := strings.ToLower(rel.SHA256)
+		rel.SHA256 = normHash
+		list.byVersion[rel.Version] = rel
+		list.byHash[normHash] = rel
+	}
+	return list
+}
+
+func integrityRank(status string) int {
+	switch status {
+	case integrityStatusTampered:
+		return 3
+	case integrityStatusLegacy:
+		return 2
+	case integrityStatusVerified:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// worstIntegrityStatus aggregates per-device integrity states into a member-level
+// summary with strict precedence: tampered > legacy > verified.
+func worstIntegrityStatus(slots []deviceAccess) (status, reason, hash, observedVer string, rejectedAt int64, rejectCount int) {
+	bestRank := 0
+	for _, slot := range slots {
+		if slot.Revoked {
+			continue
+		}
+		if slot.IntegrityRejectCount > 0 {
+			rejectCount += slot.IntegrityRejectCount
+		}
+		if slot.IntegrityRejectedAt > rejectedAt {
+			rejectedAt = slot.IntegrityRejectedAt
+		}
+		rank := integrityRank(slot.IntegrityStatus)
+		if rank > bestRank {
+			bestRank = rank
+			status = slot.IntegrityStatus
+			reason = slot.IntegrityReason
+			hash = slot.IntegrityHash
+			observedVer = slot.IntegrityObservedVersion
+		}
+	}
+	return status, reason, hash, observedVer, rejectedAt, rejectCount
+}
+
+// evaluateClientIntegrity enforces the owner's exact client integrity policy on
+// /v1/policy, /v1/check, and /v1/usage:
+//   - magpie-plus built-in uploader & magpie family-usage plugin are exempt;
+//   - official signed >= 0.4.6 builds matching updates/agy/*.json SHA-256 + valid
+//     Ed25519 manifest signature are ALLOWED and marked "verified";
+//   - official historical legacy versions (< 0.4.6, e.g. 0.4.3/0.4.4/0.4.5) are
+//     ALLOWED and visibly marked "legacy";
+//   - unofficial / tampered builds (mismatched hash, modified plugin files,
+//     unknown version, or >= 0.4.6 without valid official hash+sig) are HARD
+//     REJECTED (HTTP 403) and recorded as "tampered".
+func (srv *Server) evaluateClientIntegrity(req *http.Request, hello *clientHello, slot deviceAccess, policy storedPolicy) integrityVerdict {
+	hdrVer := strings.TrimSpace(req.Header.Get(hdrClientVersion))
+	hdrHash := strings.ToLower(strings.TrimSpace(req.Header.Get(hdrClientHash)))
+	hdrManifestHash := strings.TrimSpace(req.Header.Get(hdrClientManifestHash))
+	hdrManifestSig := strings.TrimSpace(req.Header.Get(hdrClientManifestSig))
+
+	if hello != nil {
+		if hello.Client == "magpie-plus" || hello.Client == "magpie" {
+			return integrityVerdict{Allowed: true}
+		}
+		if hdrVer == "" {
+			hdrVer = strings.TrimSpace(hello.Version)
+		}
+		if hdrHash == "" && strings.TrimSpace(hello.BinaryHash) != "" {
+			hdrHash = strings.ToLower(strings.TrimSpace(hello.BinaryHash))
+		}
+	} else {
+		// Non-hello routes (/v1/check, /v1/usage): exempt magpie-plus and magpie
+		// slots unless they explicitly supply agy integrity headers.
+		if hdrVer == "" && hdrHash == "" && hdrManifestHash == "" && hdrManifestSig == "" {
+			if slot.Client == "magpie" || (slot.Client == "" && slot.PlusVersion != "") {
+				return integrityVerdict{Allowed: true}
+			}
+		}
+	}
+
+	allowlist := srv.buildOfficialAllowlist(policy)
+
+	// Explicitly reported client-side manifest tampering on /v1/policy.
+	if hello != nil && hello.ManifestOK != nil && !*hello.ManifestOK {
+		reason := "本地插件文件校验失败（疑似被修改）"
+		if len(hello.ManifestIssues) > 0 {
+			reason = "插件文件被修改：" + strings.Join(hello.ManifestIssues, ", ")
+		}
+		return integrityVerdict{
+			Allowed:         false,
+			Status:          integrityStatusTampered,
+			Reason:          reason,
+			ObservedHash:    hdrHash,
+			ObservedVersion: hdrVer,
+			ShouldRecord:    true,
+		}
+	}
+
+	hasAnyIntegrityHeader := hdrHash != "" || hdrManifestHash != "" || hdrManifestSig != ""
+	effectiveVer := hdrVer
+	if effectiveVer == "" && slot.Client == "agy" {
+		effectiveVer = strings.TrimSpace(slot.Version)
+	}
+
+	// If no integrity headers and no hello version on /v1/check or /v1/usage:
+	if hello == nil && !hasAnyIntegrityHeader && hdrVer == "" {
+		if slot.Client != "agy" {
+			// Brand-new slot before first /v1/policy hello, or non-agy test.
+			return integrityVerdict{Allowed: true}
+		}
+		if slot.IntegrityStatus == integrityStatusTampered {
+			return integrityVerdict{
+				Allowed:         false,
+				Status:          integrityStatusTampered,
+				Reason:          "该设备此前未通过官方完整性校验，请重新安装官方签名版本",
+				ObservedHash:    slot.IntegrityHash,
+				ObservedVersion: effectiveVer,
+				ShouldRecord:    true,
+			}
+		}
+		if validUpdateVersion(effectiveVer) && compareUpdateVersions(effectiveVer, minIntegrityVersion) >= 0 {
+			return integrityVerdict{
+				Allowed:         false,
+				Status:          integrityStatusTampered,
+				Reason:          fmt.Sprintf("声称版本 v%s 缺少官方哈希与签名头", effectiveVer),
+				ObservedVersion: effectiveVer,
+				ShouldRecord:    true,
+			}
+		}
+		if validUpdateVersion(effectiveVer) {
+			if len(allowlist.byVersion) > 0 {
+				if _, known := allowlist.byVersion[effectiveVer]; !known {
+					return integrityVerdict{
+						Allowed:         false,
+						Status:          integrityStatusTampered,
+						Reason:          fmt.Sprintf("未知或非官方插件版本 v%s", effectiveVer),
+						ObservedVersion: effectiveVer,
+						ShouldRecord:    true,
+					}
+				}
+			}
+			return integrityVerdict{
+				Allowed:         true,
+				Status:          integrityStatusLegacy,
+				Reason:          "旧版未启用哈希校验，建议升级",
+				ObservedVersion: effectiveVer,
+				ShouldRecord:    true,
+			}
+		}
+		return integrityVerdict{Allowed: true}
+	}
+
+	// Validate version syntax if provided.
+	if effectiveVer != "" && !validUpdateVersion(effectiveVer) {
+		return integrityVerdict{
+			Allowed:         false,
+			Status:          integrityStatusTampered,
+			Reason:          fmt.Sprintf("非法版本号格式 %q", effectiveVer),
+			ObservedHash:    hdrHash,
+			ObservedVersion: effectiveVer,
+			ShouldRecord:    true,
+		}
+	}
+
+	// Check if version requires mandatory hash+manifest verification (>= 0.4.6)
+	// OR if caller sent any hash/manifest header.
+	requiresStrict := hasAnyIntegrityHeader || (effectiveVer != "" && compareUpdateVersions(effectiveVer, minIntegrityVersion) >= 0)
+	if requiresStrict {
+		if !validHex(hdrHash, 64) {
+			return integrityVerdict{
+				Allowed:         false,
+				Status:          integrityStatusTampered,
+				Reason:          fmt.Sprintf("v%s 缺少有效的 SHA-256 客户端哈希", effectiveVer),
+				ObservedHash:    hdrHash,
+				ObservedVersion: effectiveVer,
+				ShouldRecord:    true,
+			}
+		}
+		rel, okHash := allowlist.byHash[hdrHash]
+		if !okHash {
+			return integrityVerdict{
+				Allowed:         false,
+				Status:          integrityStatusTampered,
+				Reason:          "客户端二进制 SHA-256 不在官方签名白名单内",
+				ObservedHash:    hdrHash,
+				ObservedVersion: effectiveVer,
+				ShouldRecord:    true,
+			}
+		}
+		if effectiveVer != "" && rel.Version != effectiveVer {
+			return integrityVerdict{
+				Allowed:         false,
+				Status:          integrityStatusTampered,
+				Reason:          fmt.Sprintf("声明版本 v%s 与签名哈希对应版本 v%s 不一致", effectiveVer, rel.Version),
+				ObservedHash:    hdrHash,
+				ObservedVersion: effectiveVer,
+				ShouldRecord:    true,
+			}
+		}
+		if !verifyManifestOrReleaseSignature(allowlist.pub, rel, hdrManifestHash, hdrManifestSig) {
+			return integrityVerdict{
+				Allowed:         false,
+				Status:          integrityStatusTampered,
+				Reason:          "插件 manifest Ed25519 签名校验失败或缺失",
+				ObservedHash:    hdrHash,
+				ObservedVersion: rel.Version,
+				ShouldRecord:    true,
+			}
+		}
+		return integrityVerdict{
+			Allowed:         true,
+			Status:          integrityStatusVerified,
+			Reason:          "",
+			ObservedHash:    hdrHash,
+			ObservedVersion: rel.Version,
+			ShouldRecord:    true,
+		}
+	}
+
+	// Historical legacy version (< 0.4.6) with no hash headers.
+	if len(allowlist.byVersion) > 0 {
+		if _, known := allowlist.byVersion[effectiveVer]; !known {
+			return integrityVerdict{
+				Allowed:         false,
+				Status:          integrityStatusTampered,
+				Reason:          fmt.Sprintf("未知或非官方历史版本 v%s", effectiveVer),
+				ObservedVersion: effectiveVer,
+				ShouldRecord:    true,
+			}
+		}
+	}
+	return integrityVerdict{
+		Allowed:         true,
+		Status:          integrityStatusLegacy,
+		Reason:          "旧版未启用哈希校验，建议升级",
+		ObservedVersion: effectiveVer,
+		ShouldRecord:    true,
+	}
+}
+
+func applyIntegrityToSlot(slot *deviceAccess, verdict integrityVerdict, nowMS int64) bool {
+	if slot == nil || !verdict.ShouldRecord {
+		return false
+	}
+	changed := false
+	if slot.IntegrityStatus != verdict.Status {
+		slot.IntegrityStatus = verdict.Status
+		changed = true
+	}
+	if slot.IntegrityReason != verdict.Reason {
+		slot.IntegrityReason = verdict.Reason
+		changed = true
+	}
+	if verdict.ObservedHash != "" && slot.IntegrityHash != verdict.ObservedHash {
+		slot.IntegrityHash = verdict.ObservedHash
+		changed = true
+	}
+	if verdict.ObservedVersion != "" && slot.IntegrityObservedVersion != verdict.ObservedVersion {
+		slot.IntegrityObservedVersion = verdict.ObservedVersion
+		changed = true
+	}
+	slot.IntegrityCheckedAt = nowMS
+	if !verdict.Allowed && verdict.Status == integrityStatusTampered {
+		slot.IntegrityRejectedAt = nowMS
+		slot.IntegrityRejectCount++
+		changed = true
+	}
+	return changed
+}

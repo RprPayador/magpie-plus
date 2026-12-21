@@ -7,7 +7,7 @@ Magpie Plus 基于 [Magpie](https://github.com/yetone/magpie) 开发，增加模
 | 使用者 | 安装与配置 |
 | --- | --- |
 | 管理员 | [家庭服务源码](cmd/family-usage/) · [部署说明](build/family/部署说明.md) |
-| Antigravity 成员 | [AGY 用量插件](community-plugins/agy-usage/INSTALL.md) |
+| Antigravity 成员 | [AGY 用量插件（独立仓库 `RprPayador/agy-family-usage`）](https://github.com/RprPayador/agy-family-usage) |
 | 原版 Magpie 成员 | [Magpie 家庭组插件](community-plugins/family-usage/INSTALL.md) |
 
 管理员可同时查看所有家庭组，成员只能查看自己所在的家庭组。台账按订单和客户管理资料，家庭组用量页按总览、成员、模型和明细展示统计。没有模型信息的历史记录列为未分类。

@@ -30,17 +30,26 @@ type updateRelease struct {
 }
 
 type clientHello struct {
-	Client  string `json:"client"`
-	Version string `json:"version"`
-	State   string `json:"state"`
+	Client         string   `json:"client"`
+	Version        string   `json:"version"`
+	State          string   `json:"state"`
+	BinaryHash     string   `json:"binaryHash,omitempty"`
+	ManifestOK     *bool    `json:"manifestOk,omitempty"`
+	ManifestIssues []string `json:"manifestIssues,omitempty"`
 }
 
 func (hello clientHello) valid() bool {
 	if hello.Client != "magpie-plus" && !validUpdateClient(hello.Client) || !validUpdateVersion(hello.Version) {
 		return false
 	}
+	if hello.BinaryHash != "" && !validHex(strings.ToLower(strings.TrimSpace(hello.BinaryHash)), 64) {
+		return false
+	}
+	if len(hello.ManifestIssues) > 16 {
+		return false
+	}
 	switch hello.State {
-	case "", "waiting", "sent", "offline", "view-only", "quota", "evidence", "refresh", "update-failed", "storage", "identity":
+	case "", "waiting", "sent", "offline", "view-only", "quota", "evidence", "refresh", "update-failed", "storage", "identity", "integrity":
 		return true
 	}
 	return false
@@ -53,14 +62,21 @@ type clientPolicy struct {
 }
 
 type ClientStatus struct {
-	Client         string `json:"client,omitempty"`
-	Version        string `json:"version,omitempty"`
-	State          string `json:"state,omitempty"`
-	LastSeen       int64  `json:"lastSeen,omitempty"`
-	Available      string `json:"available,omitempty"`
-	TargetVersion  string `json:"targetVersion,omitempty"`
-	ManualTarget   bool   `json:"manualTarget,omitempty"`
-	UpgradePending bool   `json:"upgradePending,omitempty"`
+	Client                   string `json:"client,omitempty"`
+	Version                  string `json:"version,omitempty"`
+	State                    string `json:"state,omitempty"`
+	LastSeen                 int64  `json:"lastSeen,omitempty"`
+	Available                string `json:"available,omitempty"`
+	TargetVersion            string `json:"targetVersion,omitempty"`
+	ManualTarget             bool   `json:"manualTarget,omitempty"`
+	UpgradePending           bool   `json:"upgradePending,omitempty"`
+	IntegrityStatus          string `json:"integrityStatus,omitempty"`
+	IntegrityReason          string `json:"integrityReason,omitempty"`
+	IntegrityHash            string `json:"integrityHash,omitempty"`
+	IntegrityObservedVersion string `json:"integrityObservedVersion,omitempty"`
+	IntegrityCheckedAt       int64  `json:"integrityCheckedAt,omitempty"`
+	IntegrityRejectedAt      int64  `json:"integrityRejectedAt,omitempty"`
+	IntegrityRejectCount     int    `json:"integrityRejectCount,omitempty"`
 }
 
 type PolicyStatus struct {
@@ -266,10 +282,10 @@ func (policy storedPolicy) status() PolicyStatus {
 }
 
 func (srv *Server) recordHello(rw http.ResponseWriter, input []byte, records map[string]authorization, id string, access grant, now time.Time) {
-	srv.recordHelloDevice(rw, input, records, id, defaultDeviceID, access, now)
+	srv.recordHelloDevice(rw, nil, input, records, id, defaultDeviceID, access, now)
 }
 
-func (srv *Server) recordHelloDevice(rw http.ResponseWriter, input []byte, records map[string]authorization, id, deviceID string, access grant, now time.Time) {
+func (srv *Server) recordHelloDevice(rw http.ResponseWriter, req *http.Request, input []byte, records map[string]authorization, id, deviceID string, access grant, now time.Time) {
 	var hello clientHello
 	if decode(input, &hello) != nil || !hello.valid() {
 		rw.WriteHeader(http.StatusBadRequest)
@@ -291,17 +307,33 @@ func (srv *Server) recordHelloDevice(rw http.ResponseWriter, input []byte, recor
 		rw.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	policy, err := srv.readPolicy()
+	if err != nil {
+		rw.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	plus := hello.Client == "magpie-plus"
 	if plus {
 		slots[targetIdx].PlusVersion, slots[targetIdx].PlusState, slots[targetIdx].PlusSeen = hello.Version, hello.State, now.UnixMilli()
 	} else {
 		slots[targetIdx].Client, slots[targetIdx].Version, slots[targetIdx].State, slots[targetIdx].LastSeen = hello.Client, hello.Version, hello.State, now.UnixMilli()
 	}
+	var verdict integrityVerdict
+	if req != nil {
+		verdict = srv.evaluateClientIntegrity(req, &hello, slots[targetIdx], policy)
+		applyIntegrityToSlot(&slots[targetIdx], verdict, now.UnixMilli())
+	} else {
+		verdict.Allowed = true
+	}
 	record.setDevices(slots)
 	records[id] = record
-	policy, err := srv.readPolicy()
-	if err != nil || srv.storeAccess(records) != nil {
+	if srv.storeAccess(records) != nil {
 		rw.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if !verdict.Allowed {
+		rw.Header().Set(hdrIntegrityResult, "rejected")
+		rw.WriteHeader(http.StatusForbidden)
 		return
 	}
 	result := clientPolicy{IntervalSeconds: policy.IntervalSeconds, UploadAllowed: !access.viewOnly}
@@ -313,8 +345,17 @@ func (srv *Server) recordHelloDevice(rw http.ResponseWriter, input []byte, recor
 }
 
 func (srv *Server) openUpdate(rw http.ResponseWriter, req *http.Request) (*os.File, time.Time) {
+	now := srv.Now()
+	clientIP := clientIPFromRequest(req)
+	if srv.limiter != nil && srv.limiter.isBlocked("member-auth", clientIP, memberAuthFailLimitPerMin, now) {
+		writeRateLimited(rw)
+		return nil, time.Time{}
+	}
 	token, status := requestToken(req)
 	if status != 0 {
+		if status == http.StatusUnauthorized && srv.limiter != nil {
+			srv.limiter.recordFailure("member-auth", clientIP, now)
+		}
 		rw.WriteHeader(status)
 		return nil, time.Time{}
 	}
@@ -326,6 +367,9 @@ func (srv *Server) openUpdate(rw http.ResponseWriter, req *http.Request) (*os.Fi
 	defer unlock()
 	access, id, _, slot := srv.memberAccess(records, token, srv.Now())
 	if access.group == nil {
+		if srv.limiter != nil {
+			srv.limiter.recordFailure("member-auth", clientIP, srv.Now())
+		}
 		rw.WriteHeader(http.StatusUnauthorized)
 		return nil, time.Time{}
 	}

@@ -117,6 +117,7 @@ func TestFamilyQuotaHistoryAcrossRestart(t *testing.T) {
 		t.Fatal("audit visible to non-admin viewer", err)
 	}
 	legacy := httptest.NewRequest(http.MethodGet, "/v1/admin/reports", nil)
+	legacy.RemoteAddr = "127.0.0.1:12345"
 	legacy.Header.Set("Authorization", "Bearer "+manager.key)
 	response := httptest.NewRecorder()
 	manager.ServeHTTP(response, legacy)

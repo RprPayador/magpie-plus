@@ -241,6 +241,7 @@ func TestMemberTimelineWindowPctAndDownsample(t *testing.T) {
 
 	// Legacy /v1/admin/reports without audit Accept header must NOT include new member timeline/windowPct.
 	legacyReq := httptest.NewRequest(http.MethodGet, "/v1/admin/reports", nil)
+	legacyReq.RemoteAddr = "127.0.0.1:12345"
 	legacyReq.Header.Set("Authorization", "Bearer "+manager.key)
 	legacyRes := httptest.NewRecorder()
 	manager.ServeHTTP(legacyRes, legacyReq)

@@ -121,23 +121,30 @@ type Permit struct {
 }
 
 type deviceAccess struct {
-	DeviceID    string `json:"deviceId"`
-	Label       string `json:"label,omitempty"`
-	Exchange    string `json:"exchange,omitempty"`
-	Expires     int64  `json:"expires,omitempty"`
-	Upload      string `json:"upload,omitempty"`
-	Permit      Permit `json:"permit"`
-	History     bool   `json:"history,omitempty"`
-	IssuedAt    int64  `json:"issuedAt,omitempty"`
-	RedeemedAt  int64  `json:"redeemedAt,omitempty"`
-	Revoked     bool   `json:"revoked,omitempty"`
-	Client      string `json:"client,omitempty"`
-	Version     string `json:"version,omitempty"`
-	State       string `json:"state,omitempty"`
-	LastSeen    int64  `json:"lastSeen,omitempty"`
-	PlusVersion string `json:"plusVersion,omitempty"`
-	PlusState   string `json:"plusState,omitempty"`
-	PlusSeen    int64  `json:"plusSeen,omitempty"`
+	DeviceID                 string `json:"deviceId"`
+	Label                    string `json:"label,omitempty"`
+	Exchange                 string `json:"exchange,omitempty"`
+	Expires                  int64  `json:"expires,omitempty"`
+	Upload                   string `json:"upload,omitempty"`
+	Permit                   Permit `json:"permit"`
+	History                  bool   `json:"history,omitempty"`
+	IssuedAt                 int64  `json:"issuedAt,omitempty"`
+	RedeemedAt               int64  `json:"redeemedAt,omitempty"`
+	Revoked                  bool   `json:"revoked,omitempty"`
+	Client                   string `json:"client,omitempty"`
+	Version                  string `json:"version,omitempty"`
+	State                    string `json:"state,omitempty"`
+	LastSeen                 int64  `json:"lastSeen,omitempty"`
+	PlusVersion              string `json:"plusVersion,omitempty"`
+	PlusState                string `json:"plusState,omitempty"`
+	PlusSeen                 int64  `json:"plusSeen,omitempty"`
+	IntegrityStatus          string `json:"integrityStatus,omitempty"`
+	IntegrityReason          string `json:"integrityReason,omitempty"`
+	IntegrityHash            string `json:"integrityHash,omitempty"`
+	IntegrityObservedVersion string `json:"integrityObservedVersion,omitempty"`
+	IntegrityCheckedAt       int64  `json:"integrityCheckedAt,omitempty"`
+	IntegrityRejectedAt      int64  `json:"integrityRejectedAt,omitempty"`
+	IntegrityRejectCount     int    `json:"integrityRejectCount,omitempty"`
 }
 
 func (slot deviceAccess) isActive(now time.Time) bool {

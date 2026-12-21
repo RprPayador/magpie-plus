@@ -7,7 +7,7 @@ Magpie Plus brings model grouping, routing rules, cross-device allowance estimat
 | Role | Start here |
 | --- | --- |
 | Administrator | [Family service](cmd/family-usage/) and [deployment guide](build/family/部署说明.md) |
-| Antigravity member | [AGY usage plugin](community-plugins/agy-usage/INSTALL.md) |
+| Antigravity member | [AGY usage plugin (`RprPayador/agy-family-usage`)](https://github.com/RprPayador/agy-family-usage) |
 | Original Magpie member | [Magpie family plugin](community-plugins/family-usage/INSTALL.md) |
 
 The administrator can review all households. Members see their own household. The order and customer ledger stays separate from usage reports. [Build and test the components](FORK.md#7-family-usage-and-build-updates).

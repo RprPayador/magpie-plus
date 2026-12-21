@@ -2367,7 +2367,7 @@ const formatReadStamp = (pool, nowMs) => {
   };
 };
 function vpsLoginCmd(owner) {
-  return `.\\scripts\\family-owner-login -Email ${owner}`;
+  return `family-owner-login -Email ${owner}`;
 }
 function vpsRefreshBadge(report) {
   const rs = report?.refreshStatus;
@@ -4390,6 +4390,17 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
     const online = m.clientState === "online";
     const cTag = add(meta, "span", m.client, "usage-source");
     cTag.title = m.lastSeen > 0 ? `${online ? "在线" : "离线"} · 最后心跳 ${date(m.lastSeen)} (${relAgo(m.lastSeen, report.now)})` : m.client;
+  }
+  if (m.integrityStatus === "tampered") {
+    const iTag = add(meta, "span", "疑似篡改/非官方版本", "usage-source danger");
+    const cnt = m.integrityRejectCount > 0 ? `（已 403 拦截 ${m.integrityRejectCount} 次）` : "";
+    iTag.title = `${m.integrityReason || "未通过官方哈希或签名校验"}${cnt}`;
+  } else if (m.integrityStatus === "legacy") {
+    const iTag = add(meta, "span", "旧版待升级", "usage-source warn");
+    iTag.title = m.integrityReason || "旧版未启用哈希校验，建议升级到官方 0.4.6+";
+  } else if (m.integrityStatus === "verified") {
+    const iTag = add(meta, "span", "官方校验", "usage-source good");
+    iTag.title = m.integrityHash ? `已通过官方签名与 SHA-256 校验 (${m.integrityHash.slice(0, 12)}…)` : "已通过官方签名与 SHA-256 校验";
   }
   const limBtn = add(meta, "button", softLimit ? "改上限" : "设上限", "text mem-limit-btn");
   limBtn.type = "button";

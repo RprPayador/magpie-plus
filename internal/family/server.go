@@ -49,15 +49,17 @@ type grant struct {
 }
 
 type Server struct {
-	dir          string
-	capacities   map[string]map[string]float64
-	grants       map[string]grant
-	people       map[string]grant
-	groups       map[string]*group
-	Now          func() time.Time
-	onUsageSaved func(familyName string, deltaUSD float64, lastUsageMS int64)
-	agentHandler http.HandlerFunc
-	mu           sync.RWMutex
+	dir              string
+	capacities       map[string]map[string]float64
+	grants           map[string]grant
+	people           map[string]grant
+	groups           map[string]*group
+	Now              func() time.Time
+	onUsageSaved     func(familyName string, deltaUSD float64, lastUsageMS int64)
+	agentHandler     http.HandlerFunc
+	releasePublicKey string
+	limiter          *rateLimiter
+	mu               sync.RWMutex
 }
 
 func digest(text string) string {
@@ -77,7 +79,7 @@ func NewServer(config []byte, dir string) (*Server, error) {
 	if decode(config, &groups) != nil || len(groups) == 0 {
 		return nil, bad
 	}
-	srv := &Server{dir: dir, grants: map[string]grant{}, people: map[string]grant{}, groups: map[string]*group{}, Now: time.Now}
+	srv := &Server{dir: dir, grants: map[string]grant{}, people: map[string]grant{}, groups: map[string]*group{}, Now: time.Now, limiter: newRateLimiter()}
 	bind := func(hash string, access grant) bool {
 		hash = strings.ToLower(hash)
 		if !validHex(hash, 64) || srv.grants[hash].group != nil {
@@ -185,17 +187,37 @@ func (srv *Server) memberAccess(records map[string]authorization, token string, 
 func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byte) {
 	rw.Header().Set("Cache-Control", "no-store")
 	rw.Header().Set("X-Content-Type-Options", "nosniff")
+	now := srv.Now()
+	clientIP := clientIPFromRequest(req)
+	if req.URL.Path == "/v1/report" && !requireDirectLoopback(req) {
+		rw.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if req.URL.Path == "/v1/redeem" {
+		if srv.limiter != nil && !srv.limiter.allowAndRecord("redeem", clientIP, redeemRateLimitPerMin, now) {
+			writeRateLimited(rw)
+			return
+		}
+	} else if req.URL.Path == "/v1/check" || req.URL.Path == "/v1/usage" || req.URL.Path == "/v1/policy" {
+		if srv.limiter != nil && srv.limiter.isBlocked("member-auth", clientIP, memberAuthFailLimitPerMin, now) {
+			writeRateLimited(rw)
+			return
+		}
+	}
 	token, status := requestToken(req)
 	if status != 0 {
+		if status == http.StatusUnauthorized && srv.limiter != nil && req.URL.Path != "/v1/redeem" && req.URL.Path != "/v1/report" {
+			srv.limiter.recordFailure("member-auth", clientIP, now)
+		}
 		rw.WriteHeader(status)
 		return
 	}
 	access := srv.grants[digest(token)]
-	now := srv.Now()
 	var permit Permit
 	var records map[string]authorization
 	var accessID string
 	var deviceID string
+	var activeSlot deviceAccess
 	if access.group == nil {
 		loaded, unlock, err := srv.lockAccess()
 		if err != nil {
@@ -209,13 +231,45 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 			srv.redeem(rw, records, token, now, req.Header.Get("X-Magpie-Family-History") == "allow")
 			return
 		}
-		var slot deviceAccess
-		access, accessID, deviceID, slot = srv.memberAccess(records, token, now)
+		access, accessID, deviceID, activeSlot = srv.memberAccess(records, token, now)
 		if access.group == nil {
+			if srv.limiter != nil && req.URL.Path != "/v1/redeem" && req.URL.Path != "/v1/report" {
+				srv.limiter.recordFailure("member-auth", clientIP, now)
+			}
 			rw.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		permit = slot.Permit
+		permit = activeSlot.Permit
+	}
+	if req.URL.Path == "/v1/policy" && req.Method == http.MethodPost && accessID != "" {
+		srv.recordHelloDevice(rw, req, upload, records, accessID, deviceID, access, now)
+		return
+	}
+	// Enforce client hash integrity policy on /v1/check and /v1/usage for member devices.
+	if accessID != "" && (req.URL.Path == "/v1/check" || req.URL.Path == "/v1/usage") && req.Method == http.MethodPost {
+		policy, pErr := srv.readPolicy()
+		if pErr == nil {
+			verdict := srv.evaluateClientIntegrity(req, nil, activeSlot, policy)
+			if verdict.ShouldRecord {
+				rec := records[accessID]
+				slots := rec.slots()
+				for i := range slots {
+					if slots[i].DeviceID == deviceID {
+						if applyIntegrityToSlot(&slots[i], verdict, now.UnixMilli()) {
+							rec.setDevices(slots)
+							records[accessID] = rec
+							_ = srv.storeAccess(records)
+						}
+						break
+					}
+				}
+			}
+			if !verdict.Allowed {
+				rw.Header().Set(hdrIntegrityResult, "rejected")
+				rw.WriteHeader(http.StatusForbidden)
+				return
+			}
+		}
 	}
 	if req.URL.Path == "/v1/check" && req.Method == http.MethodPost && req.ContentLength == 0 &&
 		access.writer != "" && req.Header.Get("Accept") == "application/vnd.magpie.family-report+json" {
@@ -243,10 +297,6 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		}
 		rw.Header().Set("Content-Type", "application/vnd.magpie.family-report+json")
 		json.NewEncoder(rw).Encode(report)
-		return
-	}
-	if req.URL.Path == "/v1/policy" && req.Method == http.MethodPost && accessID != "" {
-		srv.recordHelloDevice(rw, upload, records, accessID, deviceID, access, now)
 		return
 	}
 	if access.viewOnly && (req.URL.Path == "/v1/check" || req.URL.Path == "/v1/usage") {

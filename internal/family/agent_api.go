@@ -133,16 +133,33 @@ func writeAgentError(rw http.ResponseWriter, status, revision int, code, message
 
 func (manager *Managed) requireAdmin(rw http.ResponseWriter, req *http.Request) bool {
 	setAgentSecurityHeaders(rw)
+	if !requireDirectLoopback(req) {
+		writeAgentError(rw, http.StatusForbidden, 0, "unauthorized", "direct loopback access required; reverse-proxied requests are forbidden", nil)
+		return false
+	}
+	now := manager.now()
+	clientIP := clientIPFromRequest(req)
+	if manager.limiter != nil && manager.limiter.isBlocked("admin-auth", clientIP, adminAuthFailLimitPerMin, now) {
+		rw.Header().Set("Retry-After", "60")
+		writeAgentError(rw, http.StatusTooManyRequests, 0, "rate_limited", "too many failed administrator authentication attempts", nil)
+		return false
+	}
 	if len(req.Header.Values("Origin")) != 0 {
 		writeAgentError(rw, http.StatusForbidden, 0, "unauthorized", "cross-origin requests are forbidden", nil)
 		return false
 	}
 	if hasForbiddenSecretQuery(req.URL.RawQuery, manager.key) {
+		if manager.limiter != nil {
+			manager.limiter.recordFailure("admin-auth", clientIP, now)
+		}
 		writeAgentError(rw, http.StatusUnauthorized, 0, "unauthorized", "credentials must be sent in Authorization Bearer header, never in query string", nil)
 		return false
 	}
 	authValues := req.Header.Values("Authorization")
 	if len(authValues) != 1 || !hmac.Equal([]byte(authValues[0]), []byte("Bearer "+manager.key)) {
+		if manager.limiter != nil {
+			manager.limiter.recordFailure("admin-auth", clientIP, now)
+		}
 		writeAgentError(rw, http.StatusUnauthorized, 0, "unauthorized", "missing or invalid administrator bearer token", nil)
 		return false
 	}
@@ -523,34 +540,48 @@ type agentCustomerAccess struct {
 }
 
 type agentCustomerClient struct {
-	Client         string `json:"client,omitempty"`
-	Version        string `json:"version,omitempty"`
-	State          string `json:"state,omitempty"`
-	Online         bool   `json:"online"`
-	LastSeen       int64  `json:"lastSeen,omitempty"`
-	Available      string `json:"available,omitempty"`
-	TargetVersion  string `json:"targetVersion,omitempty"`
-	ManualTarget   bool   `json:"manualTarget,omitempty"`
-	UpgradePending bool   `json:"upgradePending,omitempty"`
+	Client                   string `json:"client,omitempty"`
+	Version                  string `json:"version,omitempty"`
+	State                    string `json:"state,omitempty"`
+	Online                   bool   `json:"online"`
+	LastSeen                 int64  `json:"lastSeen,omitempty"`
+	Available                string `json:"available,omitempty"`
+	TargetVersion            string `json:"targetVersion,omitempty"`
+	ManualTarget             bool   `json:"manualTarget,omitempty"`
+	UpgradePending           bool   `json:"upgradePending,omitempty"`
+	IntegrityStatus          string `json:"integrityStatus,omitempty"`
+	IntegrityReason          string `json:"integrityReason,omitempty"`
+	IntegrityHash            string `json:"integrityHash,omitempty"`
+	IntegrityObservedVersion string `json:"integrityObservedVersion,omitempty"`
+	IntegrityCheckedAt       int64  `json:"integrityCheckedAt,omitempty"`
+	IntegrityRejectedAt      int64  `json:"integrityRejectedAt,omitempty"`
+	IntegrityRejectCount     int    `json:"integrityRejectCount,omitempty"`
 }
 
 type agentCustomerDevice struct {
-	DeviceID        string  `json:"deviceId"`
-	Label           string  `json:"label,omitempty"`
-	State           string  `json:"state"`
-	Client          string  `json:"client,omitempty"`
-	Version         string  `json:"version,omitempty"`
-	ClientState     string  `json:"clientState,omitempty"`
-	Online          bool    `json:"online"`
-	LastSeen        int64   `json:"lastSeen,omitempty"`
-	IssuedAt        int64   `json:"issuedAt,omitempty"`
-	RedeemedAt      int64   `json:"redeemedAt,omitempty"`
-	ExpiresAt       int64   `json:"expiresAt,omitempty"`
-	Until           int64   `json:"until,omitempty"`
-	USD             float64 `json:"usd"`
-	TotalTokens     int64   `json:"totalTokens"`
-	EstimatedTokens bool    `json:"estimatedTokens,omitempty"`
-	LastReportAt    int64   `json:"lastReportAt,omitempty"`
+	DeviceID                 string  `json:"deviceId"`
+	Label                    string  `json:"label,omitempty"`
+	State                    string  `json:"state"`
+	Client                   string  `json:"client,omitempty"`
+	Version                  string  `json:"version,omitempty"`
+	ClientState              string  `json:"clientState,omitempty"`
+	Online                   bool    `json:"online"`
+	LastSeen                 int64   `json:"lastSeen,omitempty"`
+	IssuedAt                 int64   `json:"issuedAt,omitempty"`
+	RedeemedAt               int64   `json:"redeemedAt,omitempty"`
+	ExpiresAt                int64   `json:"expiresAt,omitempty"`
+	Until                    int64   `json:"until,omitempty"`
+	USD                      float64 `json:"usd"`
+	TotalTokens              int64   `json:"totalTokens"`
+	EstimatedTokens          bool    `json:"estimatedTokens,omitempty"`
+	LastReportAt             int64   `json:"lastReportAt,omitempty"`
+	IntegrityStatus          string  `json:"integrityStatus,omitempty"`
+	IntegrityReason          string  `json:"integrityReason,omitempty"`
+	IntegrityHash            string  `json:"integrityHash,omitempty"`
+	IntegrityObservedVersion string  `json:"integrityObservedVersion,omitempty"`
+	IntegrityCheckedAt       int64   `json:"integrityCheckedAt,omitempty"`
+	IntegrityRejectedAt      int64   `json:"integrityRejectedAt,omitempty"`
+	IntegrityRejectCount     int     `json:"integrityRejectCount,omitempty"`
 }
 
 type agentCustomerPoolUsage struct {
@@ -857,15 +888,23 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 				access.UntilAt = time.UnixMilli(until).UTC().Format(time.RFC3339)
 			}
 		}
+		worstSt, worstReason, worstHash, worstVer, worstRejAt, worstRejCnt := worstIntegrityStatus(rec.slots())
 		if primary := rec.primaryClientSlot(snap.now, interval); primary != nil {
 			clientName, version, st, lastSeen, online := primary.clientInfo(snap.now, interval)
 			if clientName != "" {
 				cv := &agentCustomerClient{
-					Client:   clientName,
-					Version:  version,
-					State:    st,
-					Online:   online,
-					LastSeen: lastSeen,
+					Client:                   clientName,
+					Version:                  version,
+					State:                    st,
+					Online:                   online,
+					LastSeen:                 lastSeen,
+					IntegrityStatus:          worstSt,
+					IntegrityReason:          worstReason,
+					IntegrityHash:            worstHash,
+					IntegrityObservedVersion: worstVer,
+					IntegrityCheckedAt:       primary.IntegrityCheckedAt,
+					IntegrityRejectedAt:      worstRejAt,
+					IntegrityRejectCount:     worstRejCnt,
 				}
 				if snap.hasPolicy && primary.Client != "" {
 					if target := snap.policy.selected(primary.Client); snap.policy.release(primary.Client, target) != nil &&
@@ -877,6 +916,15 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 					cv.ManualTarget = snap.policy.manualSlot(pid, *primary) && cv.UpgradePending
 				}
 				clientView = cv
+			}
+		} else if worstSt != "" {
+			clientView = &agentCustomerClient{
+				IntegrityStatus:          worstSt,
+				IntegrityReason:          worstReason,
+				IntegrityHash:            worstHash,
+				IntegrityObservedVersion: worstVer,
+				IntegrityRejectedAt:      worstRejAt,
+				IntegrityRejectCount:     worstRejCnt,
 			}
 		}
 		for _, slot := range rec.slots() {
@@ -892,17 +940,24 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 				lastActivityMS = lastSeen
 			}
 			dev := agentCustomerDevice{
-				DeviceID:    slot.DeviceID,
-				Label:       displayDeviceLabel(slot.DeviceID, slot.Label),
-				State:       st,
-				Client:      clientName,
-				Version:     version,
-				ClientState: clientSt,
-				Online:      online,
-				LastSeen:    lastSeen,
-				IssuedAt:    slot.IssuedAt,
-				RedeemedAt:  slot.RedeemedAt,
-				ExpiresAt:   slot.Expires,
+				DeviceID:                 slot.DeviceID,
+				Label:                    displayDeviceLabel(slot.DeviceID, slot.Label),
+				State:                    st,
+				Client:                   clientName,
+				Version:                  version,
+				ClientState:              clientSt,
+				Online:                   online,
+				LastSeen:                 lastSeen,
+				IssuedAt:                 slot.IssuedAt,
+				RedeemedAt:               slot.RedeemedAt,
+				ExpiresAt:                slot.Expires,
+				IntegrityStatus:          slot.IntegrityStatus,
+				IntegrityReason:          slot.IntegrityReason,
+				IntegrityHash:            slot.IntegrityHash,
+				IntegrityObservedVersion: slot.IntegrityObservedVersion,
+				IntegrityCheckedAt:       slot.IntegrityCheckedAt,
+				IntegrityRejectedAt:      slot.IntegrityRejectedAt,
+				IntegrityRejectCount:     slot.IntegrityRejectCount,
 			}
 			if slot.isActive(snap.now) {
 				dev.Until = slot.Permit.Until
@@ -1538,6 +1593,42 @@ func (snap agentSnapshot) buildAlerts(expiringDays int, mask bool) []agentAlert 
 				})
 			}
 		}
+
+		// 3b. Client integrity tamper / unofficial build alert
+		if c.Family != "" && snap.records != nil {
+			pid := c.person().id(c.Family)
+			for _, slot := range snap.records[pid].slots() {
+				if slot.Revoked || slot.IntegrityStatus != integrityStatusTampered {
+					continue
+				}
+				reason := slot.IntegrityReason
+				if reason == "" {
+					reason = "客户端未通过官方哈希或签名校验"
+				}
+				hashPreview := slot.IntegrityHash
+				if len(hashPreview) > 16 {
+					hashPreview = hashPreview[:16]
+				}
+				alerts = append(alerts, agentAlert{
+					Severity:        "high",
+					Code:            "client_integrity_tampered",
+					Family:          c.Family,
+					CustomerID:      cv.ID,
+					CustomerName:    name,
+					Summary:         fmt.Sprintf("成员 %s（%s · 设备 %s）检测到非官方或疑似篡改客户端（已被 403 拦截 %d 次）：%s", name, c.Family, displayDeviceLabel(slot.DeviceID, slot.Label), max(1, slot.IntegrityRejectCount), reason),
+					SuggestedAction: fmt.Sprintf("核查成员端是否自行修改/编译插件，必要时撤销该设备 POST /v1/agent/invites {\"action\":\"revoke\",\"customerId\":%q,\"deviceId\":%q} 并要求重装官方签名版", cv.ID, slot.DeviceID),
+					Details: map[string]any{
+						"deviceId":        slot.DeviceID,
+						"deviceLabel":     displayDeviceLabel(slot.DeviceID, slot.Label),
+						"observedVersion": slot.IntegrityObservedVersion,
+						"observedHash":    hashPreview,
+						"reason":          reason,
+						"rejectedAt":      slot.IntegrityRejectedAt,
+						"rejectCount":     slot.IntegrityRejectCount,
+					},
+				})
+			}
+		}
 	}
 
 	for _, fam := range snap.reportOrder {
@@ -1711,8 +1802,15 @@ func (manager *Managed) lookupIdempotencyLocked(action, key, payloadHash string,
 }
 
 func (manager *Managed) recordIdempotencyLocked(action, key, payloadHash string, status int, body []byte, now time.Time) {
+	manager.recordIdempotencyWithTTLLocked(action, key, payloadHash, status, body, now, agentIdempotencyTTL)
+}
+
+func (manager *Managed) recordIdempotencyWithTTLLocked(action, key, payloadHash string, status int, body []byte, now time.Time, ttl time.Duration) {
 	if key == "" {
 		return
+	}
+	if ttl <= 0 || ttl > agentIdempotencyTTL {
+		ttl = agentIdempotencyTTL
 	}
 	manager.loadIdempotencyLocked(now)
 	rec := agentIdempotencyRecord{
@@ -1722,7 +1820,7 @@ func (manager *Managed) recordIdempotencyLocked(action, key, payloadHash string,
 		Status:      status,
 		Body:        append(json.RawMessage(nil), body...),
 		CreatedAt:   now.Unix(),
-		ExpiresAt:   now.Add(agentIdempotencyTTL).Unix(),
+		ExpiresAt:   now.Add(ttl).Unix(),
 	}
 	manager.idempotency[action+"\x00"+key] = rec
 	manager.pruneIdempotencyLocked(now)
@@ -4180,7 +4278,11 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		"ttlSeconds":         int(ttl / time.Second),
 		"ttlMinutes":         int(ttl / time.Minute),
 	})
-	manager.recordIdempotencyLocked(actionKey, idempKey, payloadHash, http.StatusOK, body, now)
+	inviteIdempTTL := ttl
+	if inviteIdempTTL > agentIdempotencyTTL {
+		inviteIdempTTL = agentIdempotencyTTL
+	}
+	manager.recordIdempotencyWithTTLLocked(actionKey, idempKey, payloadHash, http.StatusOK, body, now, inviteIdempTTL)
 }
 
 func (manager *Managed) handleAgentRefresh(rw http.ResponseWriter, req *http.Request) {

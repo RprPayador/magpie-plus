@@ -106,22 +106,29 @@ type directory struct {
 }
 
 type AdminDeviceStatus struct {
-	DeviceID       string `json:"deviceId"`
-	Label          string `json:"label,omitempty"`
-	State          string `json:"state"`
-	IssuedAt       int64  `json:"issuedAt,omitempty"`
-	RedeemedAt     int64  `json:"redeemedAt,omitempty"`
-	ExpiresAt      int64  `json:"expiresAt,omitempty"`
-	Until          int64  `json:"until,omitempty"`
-	Client         string `json:"client,omitempty"`
-	Version        string `json:"version,omitempty"`
-	ClientState    string `json:"clientState,omitempty"`
-	Online         bool   `json:"online"`
-	LastSeen       int64  `json:"lastSeen,omitempty"`
-	Available      string `json:"available,omitempty"`
-	TargetVersion  string `json:"targetVersion,omitempty"`
-	ManualTarget   bool   `json:"manualTarget,omitempty"`
-	UpgradePending bool   `json:"upgradePending,omitempty"`
+	DeviceID                 string `json:"deviceId"`
+	Label                    string `json:"label,omitempty"`
+	State                    string `json:"state"`
+	IssuedAt                 int64  `json:"issuedAt,omitempty"`
+	RedeemedAt               int64  `json:"redeemedAt,omitempty"`
+	ExpiresAt                int64  `json:"expiresAt,omitempty"`
+	Until                    int64  `json:"until,omitempty"`
+	Client                   string `json:"client,omitempty"`
+	Version                  string `json:"version,omitempty"`
+	ClientState              string `json:"clientState,omitempty"`
+	Online                   bool   `json:"online"`
+	LastSeen                 int64  `json:"lastSeen,omitempty"`
+	Available                string `json:"available,omitempty"`
+	TargetVersion            string `json:"targetVersion,omitempty"`
+	ManualTarget             bool   `json:"manualTarget,omitempty"`
+	UpgradePending           bool   `json:"upgradePending,omitempty"`
+	IntegrityStatus          string `json:"integrityStatus,omitempty"`
+	IntegrityReason          string `json:"integrityReason,omitempty"`
+	IntegrityHash            string `json:"integrityHash,omitempty"`
+	IntegrityObservedVersion string `json:"integrityObservedVersion,omitempty"`
+	IntegrityCheckedAt       int64  `json:"integrityCheckedAt,omitempty"`
+	IntegrityRejectedAt      int64  `json:"integrityRejectedAt,omitempty"`
+	IntegrityRejectCount     int    `json:"integrityRejectCount,omitempty"`
 }
 
 type AdminResult struct {
@@ -152,13 +159,15 @@ type AdminReports struct {
 }
 
 type Managed struct {
-	mu          sync.RWMutex
-	dir, key    string
-	book        directory
-	service     *Server
-	refresher   *VPSRefresher
-	idempotency map[string]agentIdempotencyRecord
-	idempLoaded bool
+	mu               sync.RWMutex
+	dir, key         string
+	book             directory
+	service          *Server
+	refresher        *VPSRefresher
+	limiter          *rateLimiter
+	releasePublicKey string
+	idempotency      map[string]agentIdempotencyRecord
+	idempLoaded      bool
 }
 
 const adminMediaType = "application/vnd.magpie.family-admin+json"
@@ -183,7 +192,7 @@ func NewManaged(dir string) (*Managed, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	manager := &Managed{dir: dir, key: strings.TrimSpace(string(key)), book: directory{Families: []string{}}}
+	manager := &Managed{dir: dir, key: strings.TrimSpace(string(key)), book: directory{Families: []string{}}, limiter: newRateLimiter()}
 	manager.refresher = NewVPSRefresherFromEnv(manager.onVPSRefreshDone)
 	if !validHex(manager.key, 64) {
 		return nil, ErrDenied
@@ -262,7 +271,22 @@ func (manager *Managed) build(book directory) (*Server, error) {
 	service.capacities = book.Capacities
 	service.onUsageSaved = manager.onUsageSaved
 	service.agentHandler = manager.serveAgent
+	if manager.limiter != nil {
+		service.limiter = manager.limiter
+	}
+	service.releasePublicKey = manager.releasePublicKey
 	return service, nil
+}
+
+// SetReleasePublicKey overrides the Ed25519 release public key used to verify
+// updates/agy/*.json descriptors and client manifests (used in unit tests).
+func (manager *Managed) SetReleasePublicKey(hexKey string) {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	manager.releasePublicKey = strings.TrimSpace(hexKey)
+	if manager.service != nil {
+		manager.service.releasePublicKey = manager.releasePublicKey
+	}
 }
 
 // SetVPSRefresher attaches or replaces the server-side VPS isolated AGY
@@ -358,9 +382,26 @@ func (manager *Managed) onUsageSaved(familyName string, deltaUSD float64, lastUs
 
 func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) {
 	rw.Header().Set("Cache-Control", "no-store")
+	if !requireDirectLoopback(req) {
+		rw.WriteHeader(http.StatusForbidden)
+		return
+	}
+	nowRL := manager.now()
+	clientIP := clientIPFromRequest(req)
+	if manager.limiter != nil && manager.limiter.isBlocked("admin-auth", clientIP, adminAuthFailLimitPerMin, nowRL) {
+		writeRateLimited(rw)
+		return
+	}
 	if req.Method != http.MethodGet || req.URL.RawQuery != "" || req.URL.ForceQuery ||
-		len(req.Header.Values("Origin")) != 0 || len(req.Header.Values("Authorization")) != 1 ||
+		len(req.Header.Values("Origin")) != 0 {
+		rw.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if len(req.Header.Values("Authorization")) != 1 ||
 		!hmac.Equal([]byte(req.Header.Get("Authorization")), []byte("Bearer "+manager.key)) {
+		if manager.limiter != nil {
+			manager.limiter.recordFailure("admin-auth", clientIP, nowRL)
+		}
 		rw.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -544,7 +585,7 @@ func (manager *Managed) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		service, bookName := manager.service, manager.book.Name
 		manager.mu.RUnlock()
 		if service == nil || req.URL.Path == "/v1/report" && service.groups[bookName] == nil {
-			if req.Method != http.MethodGet || req.URL.Path != "/v1/report" || req.URL.RawQuery != "" || req.URL.ForceQuery ||
+			if !requireDirectLoopback(req) || req.Method != http.MethodGet || req.URL.Path != "/v1/report" || req.URL.RawQuery != "" || req.URL.ForceQuery ||
 				len(req.Header.Values("Origin")) != 0 || len(req.Header.Values("Authorization")) != 1 ||
 				!hmac.Equal([]byte(req.Header.Get("Authorization")), []byte("Bearer "+viewerKey(manager.key))) {
 				rw.WriteHeader(http.StatusForbidden)
@@ -561,8 +602,24 @@ func (manager *Managed) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		service.serve(rw, req, upload)
 		return
 	}
-	if req.Method != "POST" || req.URL.RawQuery != "" || req.URL.ForceQuery || len(req.Header.Values("Origin")) != 0 || req.Header.Get("Content-Type") != "application/json" ||
-		len(req.Header.Values("Authorization")) != 1 || !hmac.Equal([]byte(req.Header.Get("Authorization")), []byte("Bearer "+manager.key)) {
+	if !requireDirectLoopback(req) {
+		rw.WriteHeader(http.StatusForbidden)
+		return
+	}
+	nowRL := manager.now()
+	clientIP := clientIPFromRequest(req)
+	if manager.limiter != nil && manager.limiter.isBlocked("admin-auth", clientIP, adminAuthFailLimitPerMin, nowRL) {
+		writeRateLimited(rw)
+		return
+	}
+	if req.Method != "POST" || req.URL.RawQuery != "" || req.URL.ForceQuery || len(req.Header.Values("Origin")) != 0 || req.Header.Get("Content-Type") != "application/json" {
+		rw.WriteHeader(403)
+		return
+	}
+	if len(req.Header.Values("Authorization")) != 1 || !hmac.Equal([]byte(req.Header.Get("Authorization")), []byte("Bearer "+manager.key)) {
+		if manager.limiter != nil {
+			manager.limiter.recordFailure("admin-auth", clientIP, nowRL)
+		}
 		rw.WriteHeader(403)
 		return
 	}
@@ -1214,10 +1271,23 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				result.Until[customer.Email] = until
 			}
 		}
+		worstStatus, worstReason, worstHash, worstVer, worstRejAt, worstRejCnt := worstIntegrityStatus(record.slots())
 		if primary := record.primaryClientSlot(now, interval); primary != nil {
 			clientName, version, st, lastSeen, _ := primary.clientInfo(now, interval)
 			if clientName != "" {
-				client := ClientStatus{Client: clientName, Version: version, State: st, LastSeen: lastSeen}
+				client := ClientStatus{
+					Client:                   clientName,
+					Version:                  version,
+					State:                    st,
+					LastSeen:                 lastSeen,
+					IntegrityStatus:          worstStatus,
+					IntegrityReason:          worstReason,
+					IntegrityHash:            worstHash,
+					IntegrityObservedVersion: worstVer,
+					IntegrityCheckedAt:       primary.IntegrityCheckedAt,
+					IntegrityRejectedAt:      worstRejAt,
+					IntegrityRejectCount:     worstRejCnt,
+				}
 				if primary.Client != "" {
 					if target := policy.selected(primary.Client); policy.release(primary.Client, target) != nil &&
 						primary.Permit.active(now) && compareUpdateVersions(target, primary.Version) > 0 {
@@ -1228,6 +1298,15 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 					client.ManualTarget = policy.manualSlot(id, *primary) && client.UpgradePending
 				}
 				result.Clients[customer.Email] = client
+			}
+		} else if worstStatus != "" {
+			result.Clients[customer.Email] = ClientStatus{
+				IntegrityStatus:          worstStatus,
+				IntegrityReason:          worstReason,
+				IntegrityHash:            worstHash,
+				IntegrityObservedVersion: worstVer,
+				IntegrityRejectedAt:      worstRejAt,
+				IntegrityRejectCount:     worstRejCnt,
 			}
 		}
 		var devStatuses []AdminDeviceStatus
@@ -1241,17 +1320,24 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			}
 			clientName, version, clientSt, lastSeen, online := slot.clientInfo(now, interval)
 			ds := AdminDeviceStatus{
-				DeviceID:    slot.DeviceID,
-				Label:       displayDeviceLabel(slot.DeviceID, slot.Label),
-				State:       st,
-				IssuedAt:    slot.IssuedAt,
-				RedeemedAt:  slot.RedeemedAt,
-				ExpiresAt:   slot.Expires,
-				Client:      clientName,
-				Version:     version,
-				ClientState: clientSt,
-				Online:      online,
-				LastSeen:    lastSeen,
+				DeviceID:                 slot.DeviceID,
+				Label:                    displayDeviceLabel(slot.DeviceID, slot.Label),
+				State:                    st,
+				IssuedAt:                 slot.IssuedAt,
+				RedeemedAt:               slot.RedeemedAt,
+				ExpiresAt:                slot.Expires,
+				Client:                   clientName,
+				Version:                  version,
+				ClientState:              clientSt,
+				Online:                   online,
+				LastSeen:                 lastSeen,
+				IntegrityStatus:          slot.IntegrityStatus,
+				IntegrityReason:          slot.IntegrityReason,
+				IntegrityHash:            slot.IntegrityHash,
+				IntegrityObservedVersion: slot.IntegrityObservedVersion,
+				IntegrityCheckedAt:       slot.IntegrityCheckedAt,
+				IntegrityRejectedAt:      slot.IntegrityRejectedAt,
+				IntegrityRejectCount:     slot.IntegrityRejectCount,
 			}
 			if slot.isActive(now) {
 				ds.Until = slot.Permit.Until

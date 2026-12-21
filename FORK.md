@@ -44,7 +44,7 @@
 - Source-qualified Windows vs WSL session grouping, multi-origin disclosure, preferred workspaces setting, CLI `queued` provider test status, and `cmd/direct-install`.
 
 ### 7. Family usage and build updates
-- Members use the [AGY plugin](community-plugins/agy-usage/INSTALL.md) or the [original Magpie plugin](community-plugins/family-usage/INSTALL.md). Both share the [signed updater](community-plugins/family-update/) and send usage summaries to the [family service](cmd/family-usage/). See [permissions and reporting](docs/subsystems/family-usage.md).
+- Members use the standalone [AGY plugin (`RprPayador/agy-family-usage`)](https://github.com/RprPayador/agy-family-usage) (see [community-plugins/agy-usage/README.md](community-plugins/agy-usage/README.md)) or the [original Magpie plugin](community-plugins/family-usage/INSTALL.md). Both share the signed updater protocol and send usage summaries to the [family service](cmd/family-usage/). See [permissions and reporting](docs/subsystems/family-usage.md).
 - The Plus entry point defaults to `main.pinned=true`. A release-style version still supports process handover. The updater skips the upstream feed, staged installs and requests to update other computers. A Plus update requires a separately built Plus binary. This does not change binaries already installed.
 
 Run these checks from the repository root on Windows. Each plugin has its own Go module.
@@ -52,7 +52,6 @@ Run these checks from the repository root on Windows. Each plugin has its own Go
 ```powershell
 go test ./internal/family/...
 go test ./internal/gui -run '^TestFamily'
-go -C community-plugins/agy-usage test ./...
 go -C community-plugins/family-usage test ./...
 go -C community-plugins/family-update test ./...
 ```
