@@ -49,7 +49,9 @@ func (hello clientHello) valid() bool {
 		return false
 	}
 	switch hello.State {
-	case "", "waiting", "sent", "offline", "view-only", "quota", "evidence", "refresh", "update-failed", "storage", "identity", "integrity":
+	case "", "waiting", "sent", "offline", "view-only", "quota",
+		"quota:no_exe", "quota:timeout", "quota:exec_err", "quota:parse_err", "quota:email_mismatch", "quota:no_reset",
+		"evidence", "refresh", "update-failed", "storage", "identity", "integrity":
 		return true
 	}
 	return false

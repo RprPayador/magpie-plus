@@ -605,15 +605,24 @@ function artifactsPage() {
         syncing: ["同步中", "fd-info"],
         waiting: ["等待首次同步", "fd-info"],
         quota: ["等待额度读数", "fd-info"],
+        "quota:no_exe": ["缺少 agy.exe", "fd-warn"],
+        "quota:timeout": ["额度读取超时（检查代理）", "fd-warn"],
+        "quota:exec_err": ["agy usage 执行失败", "fd-warn"],
+        "quota:parse_err": ["额度输出解析失败", "fd-warn"],
+        "quota:email_mismatch": ["AGY 账号与授权不符", "fd-warn"],
+        "quota:no_reset": ["暂无活跃周周期", "fd-info"],
         evidence: ["等待可核验记录", "fd-info"],
         identity: ["账号不匹配", "fd-warn"],
+        integrity: ["完整性校验未通过", "fd-warn"],
         refresh: ["额度刷新失败", "fd-warn"],
         storage: ["本地存储异常", "fd-warn"],
         "view-only": ["仅查看", "fd-muted"],
         offline: ["离线", "fd-muted"],
         "update-failed": ["升级失败，稍后重试", "fd-warn"],
       };
-      return states[plugin.state] || [plugin.state || "未知", "fd-muted"];
+      if (states[plugin.state]) return states[plugin.state];
+      if (typeof plugin.state === "string" && plugin.state.startsWith("quota:")) return states.quota;
+      return [plugin.state || "未知", "fd-muted"];
     }
     function familyPicker(picker, choices, value, change) {
       const summary = picker.querySelector("summary");

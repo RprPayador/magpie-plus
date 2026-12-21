@@ -2,6 +2,8 @@ package family
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"net/http/httptest"
 	"os"
@@ -138,5 +140,119 @@ func TestManagedMemberPolicy(t *testing.T) {
 	change(AdminRequest{Action: "revoke", Email: alice})
 	if out := request("GET", "/v1/update", aliceKey, nil); out.Code != 401 {
 		t.Fatal("revoked member could still download")
+	}
+}
+
+func TestPolicyAcceptsStructuredQuotaDiagnosticStates(t *testing.T) {
+	dir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, path, token string, body any) *httptest.ResponseRecorder {
+		t.Helper()
+		var data []byte
+		if body != nil {
+			data, _ = json.Marshal(body)
+		}
+		req := httptest.NewRequest(method, path, bytes.NewReader(data))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", adminMediaType)
+		out := httptest.NewRecorder()
+		manager.ServeHTTP(out, req)
+		return out
+	}
+	var admin AdminResult
+	change := func(input AdminRequest) {
+		t.Helper()
+		input.Revision = admin.Revision
+		out := request("POST", "/v1/admin", manager.key, input)
+		if out.Code != 200 || decode(out.Body.Bytes(), &admin) != nil {
+			t.Fatalf("%s returned %d", input.Action, out.Code)
+		}
+	}
+	change(AdminRequest{Action: "list"})
+	const alice = "alice@example.invalid"
+	groupName := "Home"
+	viewOnly := false
+	change(AdminRequest{Action: "create", Name: groupName})
+	change(AdminRequest{Action: "add", Email: alice, Source: "闲鱼", Intent: "待跟进",
+		Term: Term{Start: "2026-12-01", End: "2027-01-01", Product: "AGY 家庭组"}, Family: &groupName, ViewOnly: &viewOnly})
+	change(AdminRequest{Action: "invite", Email: alice, History: true})
+	secret := admin.Invite[:64]
+	redeemReq := httptest.NewRequest("POST", "/v1/redeem", nil)
+	redeemReq.Header.Set("Authorization", "Bearer "+identityTag(secret, alice))
+	redeemOut := httptest.NewRecorder()
+	manager.ServeHTTP(redeemOut, redeemReq)
+	var res redemption
+	if redeemOut.Code != 200 || decode(redeemOut.Body.Bytes(), &res) != nil {
+		t.Fatalf("redeem returned %d", redeemOut.Code)
+	}
+
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAMILY_RELEASE_PUBLIC_KEY", hex.EncodeToString(pub))
+	program := []byte("agy 0.4.8 signed test fixture")
+	binHash := digest(string(program))
+	relSig := hex.EncodeToString(ed25519.Sign(priv, releaseSignMessage("agy", "0.4.8", int64(len(program)), binHash)))
+	relRaw, _ := json.Marshal(updateRelease{
+		Client: "agy", Version: "0.4.8", Size: int64(len(program)), SHA256: binHash, Signature: relSig,
+	})
+	updDir := filepath.Join(dir, "updates", "agy")
+	if os.MkdirAll(updDir, 0700) != nil ||
+		os.WriteFile(filepath.Join(updDir, "0.4.8.exe"), program, 0600) != nil ||
+		os.WriteFile(filepath.Join(updDir, "0.4.8.json"), relRaw, 0600) != nil {
+		t.Fatal("write signed 0.4.8 release fixture")
+	}
+	manifestHash := digest("manifest-fixture-0.4.8")
+	manifestSig := hex.EncodeToString(ed25519.Sign(priv, manifestSignMessage("agy", "0.4.8", binHash, manifestHash)))
+
+	policyReq := func(state string) *httptest.ResponseRecorder {
+		t.Helper()
+		okVal := true
+		data, _ := json.Marshal(clientHello{
+			Client: "agy", Version: "0.4.8", State: state, BinaryHash: binHash, ManifestOK: &okVal,
+		})
+		req := httptest.NewRequest("POST", "/v1/policy", bytes.NewReader(data))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Authorization", "Bearer "+res.Upload)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(hdrClientVersion, "0.4.8")
+		req.Header.Set(hdrClientHash, binHash)
+		req.Header.Set(hdrClientManifestHash, manifestHash)
+		req.Header.Set(hdrClientManifestSig, manifestSig)
+		out := httptest.NewRecorder()
+		manager.ServeHTTP(out, req)
+		return out
+	}
+
+	validCodes := []string{
+		"quota:no_exe",
+		"quota:timeout",
+		"quota:exec_err",
+		"quota:parse_err",
+		"quota:email_mismatch",
+		"quota:no_reset",
+	}
+	for _, code := range validCodes {
+		out := policyReq(code)
+		if out.Code != 200 {
+			t.Fatalf("expected 200 for structured quota state %q, got %d", code, out.Code)
+		}
+		change(AdminRequest{Action: "list"})
+		if got := admin.Clients[alice].State; got != code {
+			t.Fatalf("expected recorded client state %q, got %q", code, got)
+		}
+	}
+
+	for _, bad := range []string{"quota:", "quota:unknown", "quota:C:\\Users\\secret", "quota:a@b.com"} {
+		out := policyReq(bad)
+		if out.Code != 400 {
+			t.Fatalf("expected 400 for rejected state %q, got %d", bad, out.Code)
+		}
 	}
 }
