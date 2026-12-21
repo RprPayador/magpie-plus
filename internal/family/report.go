@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"time"
 )
 
@@ -82,8 +83,9 @@ func (amount *Amount) addModel(model string, part Amount) {
 	if model == "" || part.USD() == 0 && part.TotalTokens() == 0 && part.Unpriced == 0 {
 		return
 	}
+	norm := strings.ToLower(strings.TrimSpace(model))
 	for index := range amount.Models {
-		if amount.Models[index].Model == model {
+		if strings.ToLower(strings.TrimSpace(amount.Models[index].Model)) == norm {
 			amount.Models[index].Input += part.Input
 			amount.Models[index].Output += part.Output
 			amount.Models[index].Cache += part.Cache
@@ -93,11 +95,12 @@ func (amount *Amount) addModel(model string, part Amount) {
 			amount.Models[index].Unpriced += part.Unpriced
 			amount.Models[index].Incomplete = amount.Models[index].Incomplete || part.Incomplete
 			amount.Models[index].Overlap = amount.Models[index].Overlap || part.Overlap
+			amount.Models[index].Retained = amount.Models[index].Retained || part.Retained
 			return
 		}
 	}
 	part.Models = nil
-	amount.Models = append(amount.Models, ModelAmount{Model: model, Amount: part})
+	amount.Models = append(amount.Models, ModelAmount{Model: strings.TrimSpace(model), Amount: part})
 }
 
 func (amount *Amount) add(other Amount) {
@@ -172,32 +175,49 @@ type MemberPoint struct {
 	WindowPct       *float64 `json:"windowPct,omitempty"`
 }
 
+type MemberDeviceUsage struct {
+	DeviceID        string  `json:"deviceId"`
+	Label           string  `json:"label,omitempty"`
+	USD             float64 `json:"usd"`
+	TotalTokens     int64   `json:"totalTokens,omitempty"`
+	EstimatedTokens bool    `json:"estimatedTokens,omitempty"`
+	LastReportAt    int64   `json:"lastReportAt,omitempty"`
+	Online          bool    `json:"online"`
+	Client          string  `json:"client,omitempty"`
+	Version         string  `json:"version,omitempty"`
+	State           string  `json:"state,omitempty"`
+	LastSeen        int64   `json:"lastSeen,omitempty"`
+	amount          Amount
+}
+
 type Member struct {
-	Name              string        `json:"name"`
-	At                int64         `json:"at"`
-	Codes             []string      `json:"codes"`
-	Coverage          string        `json:"coverage,omitempty"`
-	Reasons           []string      `json:"reasons,omitempty"`
-	Salutation        string        `json:"salutation,omitempty"`
-	Alias             string        `json:"alias,omitempty"`
-	Product           string        `json:"product,omitempty"`
-	TermStart         string        `json:"termStart,omitempty"`
-	TermEnd           string        `json:"termEnd,omitempty"`
-	Client            string        `json:"client,omitempty"`
-	ClientState       string        `json:"clientState,omitempty"`
-	LastSeen          int64         `json:"lastSeen,omitempty"`
-	AccessState       string        `json:"accessState,omitempty"`
-	WindowPct         *float64      `json:"windowPct,omitempty"`
-	WindowPctBasis    string        `json:"windowPctBasis,omitempty"`
-	SharePct          *float64      `json:"sharePct,omitempty"`
-	TotalTokens       int64         `json:"totalTokens,omitempty"`
-	EstimatedTokens   bool          `json:"estimatedTokens,omitempty"`
-	TimelineSource    string        `json:"timelineSource,omitempty"`
-	Timeline          []MemberPoint `json:"timeline,omitempty"`
-	QuotaLimitX       float64       `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct     float64       `json:"quotaLimitPct,omitempty"`
-	QuotaLimitUsedPct *float64      `json:"quotaLimitUsedPct,omitempty"`
-	OverQuotaLimit    bool          `json:"overQuotaLimit,omitempty"`
+	Name              string              `json:"name"`
+	At                int64               `json:"at"`
+	Codes             []string            `json:"codes"`
+	Coverage          string              `json:"coverage,omitempty"`
+	Reasons           []string            `json:"reasons,omitempty"`
+	Salutation        string              `json:"salutation,omitempty"`
+	Alias             string              `json:"alias,omitempty"`
+	Product           string              `json:"product,omitempty"`
+	TermStart         string              `json:"termStart,omitempty"`
+	TermEnd           string              `json:"termEnd,omitempty"`
+	Client            string              `json:"client,omitempty"`
+	ClientState       string              `json:"clientState,omitempty"`
+	LastSeen          int64               `json:"lastSeen,omitempty"`
+	AccessState       string              `json:"accessState,omitempty"`
+	WindowPct         *float64            `json:"windowPct,omitempty"`
+	WindowPctBasis    string              `json:"windowPctBasis,omitempty"`
+	SharePct          *float64            `json:"sharePct,omitempty"`
+	TotalTokens       int64               `json:"totalTokens,omitempty"`
+	EstimatedTokens   bool                `json:"estimatedTokens,omitempty"`
+	TimelineSource    string              `json:"timelineSource,omitempty"`
+	Timeline          []MemberPoint       `json:"timeline,omitempty"`
+	QuotaLimitX       float64             `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct     float64             `json:"quotaLimitPct,omitempty"`
+	QuotaLimitUsedPct *float64            `json:"quotaLimitUsedPct,omitempty"`
+	OverQuotaLimit    bool                `json:"overQuotaLimit,omitempty"`
+	DeviceCount       int                 `json:"deviceCount,omitempty"`
+	Devices           []MemberDeviceUsage `json:"devices,omitempty"`
 	buckets           []UsageBucket
 	Amount
 }

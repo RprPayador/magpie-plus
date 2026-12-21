@@ -12,6 +12,8 @@ import (
 	"net/mail"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,9 +27,54 @@ const (
 	maxInviteTTL        = 72 * time.Hour
 	minInviteTTLMinutes = int(minInviteTTL / time.Minute)
 	maxInviteTTLMinutes = int(maxInviteTTL / time.Minute)
+	defaultDeviceID     = "default"
+	maxDevicesPerUser   = 5
+	inviteModeAddDevice = "add_device"
+	inviteModeReplace   = "replace"
 )
 
 var errValidation = errors.New("validation error")
+
+func resolveInviteMode(mode string, replaceExisting bool) (string, error) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	switch mode {
+	case "":
+		if replaceExisting {
+			return inviteModeReplace, nil
+		}
+		return "", nil
+	case inviteModeAddDevice:
+		if replaceExisting {
+			return "", fmt.Errorf("%w: mode %q conflicts with replaceExisting=true", errValidation, mode)
+		}
+		return inviteModeAddDevice, nil
+	case inviteModeReplace:
+		return inviteModeReplace, nil
+	default:
+		return "", fmt.Errorf("%w: mode must be %q or %q", errValidation, inviteModeAddDevice, inviteModeReplace)
+	}
+}
+
+func normalizeDeviceLabel(label string) (string, error) {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return "", nil
+	}
+	if len([]rune(label)) > 40 || len(label) > 120 || strings.ContainsRune(label, '@') || !validName(label) {
+		return "", fmt.Errorf("%w: invalid deviceLabel (must be printable, <=40 chars, and not contain '@')", errValidation)
+	}
+	return label, nil
+}
+
+func displayDeviceLabel(deviceID, label string) string {
+	if label = strings.TrimSpace(label); label != "" {
+		return label
+	}
+	if deviceID == "" || deviceID == defaultDeviceID {
+		return "默认设备"
+	}
+	return deviceID
+}
 
 func resolveInviteTTL(ttlStr string, ttlMinutes int) (time.Duration, bool, error) {
 	ttlStr = strings.TrimSpace(ttlStr)
@@ -73,6 +120,70 @@ type Permit struct {
 	HistoryFrom int64  `json:"historyFrom,omitempty"`
 }
 
+type deviceAccess struct {
+	DeviceID    string `json:"deviceId"`
+	Label       string `json:"label,omitempty"`
+	Exchange    string `json:"exchange,omitempty"`
+	Expires     int64  `json:"expires,omitempty"`
+	Upload      string `json:"upload,omitempty"`
+	Permit      Permit `json:"permit"`
+	History     bool   `json:"history,omitempty"`
+	IssuedAt    int64  `json:"issuedAt,omitempty"`
+	RedeemedAt  int64  `json:"redeemedAt,omitempty"`
+	Revoked     bool   `json:"revoked,omitempty"`
+	Client      string `json:"client,omitempty"`
+	Version     string `json:"version,omitempty"`
+	State       string `json:"state,omitempty"`
+	LastSeen    int64  `json:"lastSeen,omitempty"`
+	PlusVersion string `json:"plusVersion,omitempty"`
+	PlusState   string `json:"plusState,omitempty"`
+	PlusSeen    int64  `json:"plusSeen,omitempty"`
+}
+
+func (slot deviceAccess) isActive(now time.Time) bool {
+	return !slot.Revoked && slot.Upload != "" && slot.Permit.active(now)
+}
+
+func (slot deviceAccess) isPending(now time.Time) bool {
+	return !slot.Revoked && slot.Upload == "" && slot.Exchange != "" && now.UnixMilli() < slot.Expires && slot.Permit.active(now)
+}
+
+func (slot deviceAccess) state(now time.Time) string {
+	switch {
+	case slot.Revoked:
+		return "revoked"
+	case slot.isActive(now):
+		return "active"
+	case slot.isPending(now):
+		return "pending"
+	case slot.Permit.From != 0:
+		return "expired"
+	default:
+		return "none"
+	}
+}
+
+func (slot deviceAccess) clientInfo(now time.Time, interval int) (client, version, state string, lastSeen int64, online bool) {
+	nowMS := now.UnixMilli()
+	if slot.Client != "" {
+		st := slot.State
+		on := slot.LastSeen > 0 && nowMS-slot.LastSeen <= int64(2*interval)*1000 && slot.State != "offline"
+		if !on {
+			st = "offline"
+		}
+		return slot.Client, slot.Version, st, slot.LastSeen, on
+	}
+	if slot.PlusVersion != "" {
+		st := slot.PlusState
+		on := slot.PlusSeen > 0 && nowMS-slot.PlusSeen <= int64(2*interval)*1000 && slot.PlusState != "offline"
+		if !on {
+			st = "offline"
+		}
+		return "magpie-plus", slot.PlusVersion, st, slot.PlusSeen, on
+	}
+	return "", "", "", 0, false
+}
+
 type authorization struct {
 	Exchange string `json:"exchange,omitempty"`
 	Expires  int64  `json:"expires,omitempty"`
@@ -85,9 +196,179 @@ type authorization struct {
 	LastSeen int64  `json:"lastSeen,omitempty"`
 	// Built-in Magpie Plus uploader telemetry, kept apart from the member
 	// plugin's so it cannot overwrite what the plugin reports.
-	PlusVersion string `json:"plusVersion,omitempty"`
-	PlusState   string `json:"plusState,omitempty"`
-	PlusSeen    int64  `json:"plusSeen,omitempty"`
+	PlusVersion string         `json:"plusVersion,omitempty"`
+	PlusState   string         `json:"plusState,omitempty"`
+	PlusSeen    int64          `json:"plusSeen,omitempty"`
+	Devices     []deviceAccess `json:"devices,omitempty"`
+}
+
+func (record authorization) slots() []deviceAccess {
+	if len(record.Devices) > 0 {
+		out := make([]deviceAccess, len(record.Devices))
+		copy(out, record.Devices)
+		for i := range out {
+			if out[i].DeviceID == "" {
+				out[i].DeviceID = defaultDeviceID
+			}
+		}
+		return out
+	}
+	if record.Upload == "" && record.Exchange == "" && record.Permit.From == 0 && record.Expires == 0 && record.Client == "" && record.PlusVersion == "" {
+		return nil
+	}
+	return []deviceAccess{{
+		DeviceID:    defaultDeviceID,
+		Exchange:    record.Exchange,
+		Expires:     record.Expires,
+		Upload:      record.Upload,
+		Permit:      record.Permit,
+		History:     record.History,
+		IssuedAt:    record.Permit.From,
+		Client:      record.Client,
+		Version:     record.Version,
+		State:       record.State,
+		LastSeen:    record.LastSeen,
+		PlusVersion: record.PlusVersion,
+		PlusState:   record.PlusState,
+		PlusSeen:    record.PlusSeen,
+	}}
+}
+
+func (record *authorization) setDevices(slots []deviceAccess) {
+	*record = authorization{Devices: slices.Clone(slots)}
+}
+
+func (record authorization) activeCount(now time.Time) int {
+	n := 0
+	for _, slot := range record.slots() {
+		if slot.isActive(now) {
+			n++
+		}
+	}
+	return n
+}
+
+func (record authorization) pendingCount(now time.Time) int {
+	n := 0
+	for _, slot := range record.slots() {
+		if slot.isPending(now) {
+			n++
+		}
+	}
+	return n
+}
+
+func (record authorization) liveSlots(now time.Time) []deviceAccess {
+	var out []deviceAccess
+	for _, slot := range record.slots() {
+		if slot.isActive(now) || slot.isPending(now) {
+			out = append(out, slot)
+		}
+	}
+	return out
+}
+
+func (record authorization) summaryState(now time.Time) (string, int64) {
+	var maxUntil int64
+	hasActive, hasPending, hasExpired := false, false, false
+	for _, slot := range record.slots() {
+		if slot.Revoked {
+			continue
+		}
+		switch {
+		case slot.isActive(now):
+			hasActive = true
+			if slot.Permit.Until > maxUntil {
+				maxUntil = slot.Permit.Until
+			}
+		case slot.isPending(now):
+			hasPending = true
+		case slot.Permit.From != 0:
+			hasExpired = true
+		}
+	}
+	switch {
+	case hasActive:
+		return "active", maxUntil
+	case hasPending:
+		return "pending", 0
+	case hasExpired:
+		return "expired", 0
+	default:
+		return "", 0
+	}
+}
+
+func (record authorization) primaryClientSlot(now time.Time, interval int) *deviceAccess {
+	var best *deviceAccess
+	bestScore := -1
+	var bestSeen int64
+	for _, slot := range record.slots() {
+		if slot.Revoked {
+			continue
+		}
+		client, _, _, lastSeen, online := slot.clientInfo(now, interval)
+		if client == "" {
+			continue
+		}
+		score := 0
+		if slot.isActive(now) {
+			score += 4
+		}
+		if online {
+			score += 2
+		}
+		if slot.Client != "" {
+			score += 1
+		}
+		if best == nil || score > bestScore || (score == bestScore && lastSeen > bestSeen) {
+			copied := slot
+			best = &copied
+			bestScore = score
+			bestSeen = lastSeen
+		}
+	}
+	return best
+}
+
+func newDeviceID(existing []deviceAccess) string {
+	used := make(map[string]bool, len(existing))
+	for _, slot := range existing {
+		used[slot.DeviceID] = true
+	}
+	for range 16 {
+		candidate := "dev_" + randomKey()[:8]
+		if !used[candidate] {
+			return candidate
+		}
+	}
+	return "dev_" + randomKey()[:12]
+}
+
+func nextDefaultDeviceLabel(existing []deviceAccess) string {
+	used := make(map[string]bool, len(existing))
+	for _, slot := range existing {
+		if slot.Label != "" {
+			used[slot.Label] = true
+		}
+	}
+	for i := len(existing) + 1; i <= len(existing)+maxDevicesPerUser+4; i++ {
+		candidate := "设备 " + strconv.Itoa(i)
+		if !used[candidate] {
+			return candidate
+		}
+	}
+	return "设备 " + strconv.Itoa(len(existing)+1)
+}
+
+type issueResult struct {
+	Code         string
+	DeviceID     string
+	Label        string
+	Mode         string
+	ExpiresAt    time.Time
+	ActiveCount  int
+	PendingCount int
 }
 
 type redemption struct {
@@ -190,37 +471,157 @@ func (srv *Server) issue(id, login string, fullLedger, history bool) (string, er
 }
 
 func (srv *Server) issueWithTTL(id, login string, fullLedger, history bool, ttl time.Duration) (string, time.Time, error) {
+	res, err := srv.issueDevice(id, login, fullLedger, history, ttl, "", "")
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return res.Code, res.ExpiresAt, nil
+}
+
+func (srv *Server) prepareIssueSlots(records map[string]authorization, id, login string, now time.Time, requestedMode, label string) (kept []deviceAccess, effectiveMode, effectiveLabel string, activeCount int, err error) {
+	for other, record := range records {
+		if other == id || srv.people[other].group == nil {
+			continue
+		}
+		for _, slot := range record.liveSlots(now) {
+			if slot.Permit.Matches(login, now) {
+				return nil, "", "", 0, ErrDenied
+			}
+		}
+	}
+	current := records[id]
+	live := current.liveSlots(now)
+	hasActive := false
+	for _, slot := range live {
+		if slot.isActive(now) {
+			hasActive = true
+			activeCount++
+		}
+	}
+	effectiveMode = requestedMode
+	if effectiveMode == "" {
+		if hasActive {
+			effectiveMode = inviteModeAddDevice
+		} else {
+			effectiveMode = inviteModeReplace
+		}
+	}
+	if effectiveMode == inviteModeReplace {
+		kept = nil
+		activeCount = 0
+	} else {
+		kept = live
+		if len(kept) >= maxDevicesPerUser {
+			return nil, "", "", activeCount, fmt.Errorf("%w: member already has %d active/pending devices (maximum %d); revoke a device or use mode=replace", errValidation, len(kept), maxDevicesPerUser)
+		}
+	}
+	effectiveLabel = label
+	if effectiveLabel == "" {
+		effectiveLabel = nextDefaultDeviceLabel(kept)
+	}
+	return kept, effectiveMode, effectiveLabel, activeCount, nil
+}
+
+func (srv *Server) previewIssueDevice(id, login string, ttl time.Duration, mode, label string) (issueResult, error) {
 	if ttl == 0 {
 		ttl = defaultInviteTTL
 	}
 	if ttl < minInviteTTL || ttl > maxInviteTTL {
-		return "", time.Time{}, fmt.Errorf("%w: invite ttl must be between 5m and 72h", errValidation)
+		return issueResult{}, fmt.Errorf("%w: invite ttl must be between 5m and 72h", errValidation)
+	}
+	normLabel, err := normalizeDeviceLabel(label)
+	if err != nil {
+		return issueResult{}, err
+	}
+	if srv.people[id].group == nil || identityTag("validate", login) == "" {
+		return issueResult{}, ErrDenied
+	}
+	records, unlock, err := srv.lockAccess()
+	if err != nil {
+		return issueResult{}, err
+	}
+	defer unlock()
+	now := srv.Now()
+	kept, effectiveMode, effectiveLabel, activeCount, err := srv.prepareIssueSlots(records, id, login, now, mode, normLabel)
+	if err != nil {
+		return issueResult{}, err
+	}
+	pendingCount := 1
+	for _, slot := range kept {
+		if slot.isPending(now) {
+			pendingCount++
+		}
+	}
+	return issueResult{
+		Label:        effectiveLabel,
+		Mode:         effectiveMode,
+		ExpiresAt:    now.Add(ttl),
+		ActiveCount:  activeCount,
+		PendingCount: pendingCount,
+	}, nil
+}
+
+func (srv *Server) issueDevice(id, login string, fullLedger, history bool, ttl time.Duration, mode, label string) (issueResult, error) {
+	if ttl == 0 {
+		ttl = defaultInviteTTL
+	}
+	if ttl < minInviteTTL || ttl > maxInviteTTL {
+		return issueResult{}, fmt.Errorf("%w: invite ttl must be between 5m and 72h", errValidation)
+	}
+	normLabel, err := normalizeDeviceLabel(label)
+	if err != nil {
+		return issueResult{}, err
 	}
 	secret := randomKey()
 	proof := identityTag(secret, login)
 	if srv.people[id].group == nil || proof == "" {
-		return "", time.Time{}, ErrDenied
+		return issueResult{}, ErrDenied
 	}
 	records, unlock, err := srv.lockAccess()
 	if err != nil {
-		return "", time.Time{}, err
+		return issueResult{}, err
 	}
 	defer unlock()
 	now := srv.Now()
-	for other, record := range records {
-		if other != id && srv.people[other].group != nil && (record.Upload != "" || record.Expires > now.UnixMilli()) && record.Permit.Matches(login, now) {
-			return "", time.Time{}, ErrDenied
-		}
+	kept, effectiveMode, effectiveLabel, activeCount, err := srv.prepareIssueSlots(records, id, login, now, mode, normLabel)
+	if err != nil {
+		return issueResult{}, err
 	}
 	salt := digest(secret)
 	code := identityTag(salt, login)[:16]
 	expiresAt := now.Add(ttl)
-	records[id] = authorization{Exchange: digest(proof), Expires: expiresAt.UnixMilli(), History: history,
-		Permit: Permit{Salt: salt, Code: code, From: now.UnixMilli(), Until: now.Add(30 * 24 * time.Hour).UnixMilli(), FullLedger: fullLedger}}
-	if err := srv.storeAccess(records); err != nil {
-		return "", time.Time{}, err
+	devID := newDeviceID(kept)
+	newSlot := deviceAccess{
+		DeviceID: devID,
+		Label:    effectiveLabel,
+		Exchange: digest(proof),
+		Expires:  expiresAt.UnixMilli(),
+		History:  history,
+		IssuedAt: now.UnixMilli(),
+		Permit:   Permit{Salt: salt, Code: code, From: now.UnixMilli(), Until: now.Add(30 * 24 * time.Hour).UnixMilli(), FullLedger: fullLedger},
 	}
-	return secret + code, expiresAt, nil
+	nextSlots := append(kept, newSlot)
+	var updated authorization
+	updated.setDevices(nextSlots)
+	records[id] = updated
+	if err := srv.storeAccess(records); err != nil {
+		return issueResult{}, err
+	}
+	pendingCount := 0
+	for _, slot := range nextSlots {
+		if slot.isPending(now) {
+			pendingCount++
+		}
+	}
+	return issueResult{
+		Code:         secret + code,
+		DeviceID:     devID,
+		Label:        effectiveLabel,
+		Mode:         effectiveMode,
+		ExpiresAt:    expiresAt,
+		ActiveCount:  activeCount,
+		PendingCount: pendingCount,
+	}, nil
 }
 
 func (srv *Server) Revoke(group, member string) error {
@@ -228,39 +629,80 @@ func (srv *Server) Revoke(group, member string) error {
 }
 
 func (srv *Server) revoke(id string) error {
+	_, err := srv.revokeDevice(id, "")
+	return err
+}
+
+func (srv *Server) revokeDevice(id, deviceID string) (int, error) {
 	records, unlock, err := srv.lockAccess()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer unlock()
-	if _, ok := records[id]; !ok {
-		return ErrDenied
+	record, ok := records[id]
+	if !ok {
+		return 0, ErrDenied
 	}
-	delete(records, id)
-	return srv.storeAccess(records)
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		delete(records, id)
+		return 0, srv.storeAccess(records)
+	}
+	slots := record.slots()
+	kept := make([]deviceAccess, 0, len(slots))
+	removed := false
+	for _, slot := range slots {
+		if slot.DeviceID == deviceID && !slot.Revoked {
+			removed = true
+			continue
+		}
+		kept = append(kept, slot)
+	}
+	if !removed {
+		return 0, ErrDenied
+	}
+	if len(kept) == 0 {
+		delete(records, id)
+	} else {
+		record.setDevices(kept)
+		records[id] = record
+	}
+	if err := srv.storeAccess(records); err != nil {
+		return 0, err
+	}
+	return len(kept), nil
 }
 
 func (srv *Server) redeem(rw http.ResponseWriter, records map[string]authorization, proof string, now time.Time, history bool) {
 	hash := digest(proof)
 	for id, record := range records {
 		access := srv.people[id]
-		if record.Exchange != hash || now.UnixMilli() >= record.Expires || !record.Permit.active(now) || access.group == nil {
+		if access.group == nil {
 			continue
 		}
-		key := randomKey()
-		record.Upload, record.Exchange, record.Expires = digest(key), "", 0
-		if history && record.History && !access.viewOnly {
-			record.Permit.HistoryFrom = record.Permit.From - weekMS
-		}
-		record.History = false
-		records[id] = record
-		if srv.storeAccess(records) != nil {
-			rw.WriteHeader(http.StatusInternalServerError)
+		slots := record.slots()
+		for i := range slots {
+			slot := &slots[i]
+			if slot.Revoked || slot.Exchange != hash || now.UnixMilli() >= slot.Expires || !slot.Permit.active(now) {
+				continue
+			}
+			key := randomKey()
+			slot.Upload, slot.Exchange, slot.Expires = digest(key), "", 0
+			slot.RedeemedAt = now.UnixMilli()
+			if history && slot.History && !access.viewOnly {
+				slot.Permit.HistoryFrom = slot.Permit.From - weekMS
+			}
+			slot.History = false
+			record.setDevices(slots)
+			records[id] = record
+			if srv.storeAccess(records) != nil {
+				rw.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			rw.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(rw).Encode(redemption{key, slot.Permit})
 			return
 		}
-		rw.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(rw).Encode(redemption{key, record.Permit})
-		return
 	}
 	rw.WriteHeader(http.StatusUnauthorized)
 }

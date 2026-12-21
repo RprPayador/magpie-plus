@@ -389,6 +389,26 @@ func (srv *Server) enrichMemberMetrics(group string, pool *Pool) {
 		}
 		rawAmount := member.Amount
 		inTok, outTok, cacheTok, totalTok, estimated := resolveAmountTokens(rawAmount, pool.Name)
+		if len(member.Devices) > 0 {
+			var devInSum, devOutSum, devCacheSum, devTotalSum int64
+			anyDevEstimated := false
+			for dIdx := range member.Devices {
+				dev := &member.Devices[dIdx]
+				di, do, dc, dt, dest := resolveAmountTokens(dev.amount, pool.Name)
+				dev.TotalTokens = dt
+				dev.EstimatedTokens = dest
+				devInSum += di
+				devOutSum += do
+				devCacheSum += dc
+				devTotalSum += dt
+				if dest {
+					anyDevEstimated = true
+				}
+			}
+			if len(member.Devices) > 1 && anyDevEstimated {
+				inTok, outTok, cacheTok, totalTok, estimated = devInSum, devOutSum, devCacheSum, devTotalSum, true
+			}
+		}
 		memberUSD := rawAmount.USD()
 		if len(member.buckets) > 0 {
 			hasAnyBuckets = true

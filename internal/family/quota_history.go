@@ -112,8 +112,13 @@ func (srv *Server) recordQuota(group, member string, entry sample) error {
 		var latest sample
 		if decode(line, &latest) != nil || latest.Reset != entry.Reset || !slices.Equal(latest.Codes, entry.Codes) {
 			history = nil
-		} else if entry.At <= latest.At {
+		} else if entry.At < latest.At {
 			return nil
+		} else if entry.At == latest.At {
+			if math.Abs(entry.USD()-latest.USD()) <= 1e-7 && entry.TotalTokens() == latest.TotalTokens() {
+				return nil
+			}
+			history = rest
 		} else if entry.At/60000 == latest.At/60000 {
 			history = rest
 		}

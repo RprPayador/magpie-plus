@@ -1198,6 +1198,38 @@ section.card.pad {
   color: var(--muted);
   min-width: 0;
 }
+.mem-dev-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 10px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: var(--card-2);
+  border: 1px solid var(--line-2);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.mem-dev-bar-label {
+  font-size: 11px;
+  color: var(--faint);
+  margin-right: 2px;
+}
+.mem-dev-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--fg-2);
+  white-space: nowrap;
+}
+.mem-dev-chip b {
+  font-weight: 600;
+  color: var(--fg);
+}
+.mem-dev-sep {
+  color: var(--line);
+  user-select: none;
+}
 .mem-term-inline {
   display: inline-flex;
   align-items: center;
@@ -4326,6 +4358,11 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
   b.title = m.name;
   if (showGroupBadge) add(ntop, "span", `${report.group} · ${poolLabel(pool.name)}`, "usage-source");
   if (m.product) add(ntop, "span", m.product, "usage-source");
+  const multiDevs = Array.isArray(m.devices) && m.devices.length > 1 ? m.devices : null;
+  if (multiDevs) {
+    const db = add(ntop, "span", `${multiDevs.length} 台设备汇总`, "usage-source accent");
+    db.title = "同一成员多台设备独立防回落并自动累加合并";
+  }
   if (numeric(estX)) add(ntop, "span", `约 ${times(estX)}`, "usage-source");
   if (softLimit) {
     const lp = add(ntop, "span", softLimit.over ? `超标记上限 · ${softLimit.shortTag}` : softLimit.shortTag, "usage-source " + (softLimit.over ? "danger" : "warn"));
@@ -4358,6 +4395,26 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
   limBtn.type = "button";
   const limSlot = add(panel, "div");
   attachMemberLimitEditor(limSlot, limBtn, m);
+
+  // 1b. Compact per-device breakdown line when > 1 reporting devices merged
+  if (multiDevs) {
+    const devBar = add(panel, "div", "", "mem-dev-bar");
+    add(devBar, "span", "多设备汇总", "mem-dev-bar-label");
+    multiDevs.forEach((d, idx) => {
+      if (idx > 0) add(devBar, "span", "·", "mem-dev-sep");
+      const chip = add(devBar, "span", "", "mem-dev-chip");
+      add(chip, "i", "", "s-dot" + (d.online ? " good" : ""));
+      const lbl = d.label || (d.deviceId === "default" ? "默认设备" : d.deviceId);
+      chip.append(lbl + " ");
+      add(chip, "b", money(d.usd));
+      const tipParts = [lbl];
+      if (d.client) tipParts.push(`${d.client}${d.version ? " v" + d.version : ""}`);
+      tipParts.push(d.online ? "在线" : "离线");
+      if (d.totalTokens > 0) tipParts.push(`${formatTokens(d.totalTokens, d.estimatedTokens)} tokens`);
+      if (d.lastReportAt > 0) tipParts.push("最近上报 " + date(d.lastReportAt));
+      chip.title = tipParts.join(" · ");
+    });
+  }
 
   // 2. Four-Dimension Quantitative Summary Strip
   const kpi = add(panel, "div", "", "mem-kpi-strip");

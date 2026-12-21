@@ -594,6 +594,10 @@ function artifactsPage() {
       return Number.isFinite(value) ? value : 0;
     };
     const stamp = at => at ? new Date(at).toLocaleString("zh-CN", {month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit"}) : "";
+    const ttlLabel = mins => {
+      const m = Number(mins) || 15;
+      return m >= 60 && m % 60 === 0 ? `${m / 60} 小时` : `${m} 分钟`;
+    };
     const clientName = client => ({agy:"AGY", magpie:"Magpie", "magpie-plus":"Magpie Plus"})[client] || client;
     function pluginState(plugin) {
       const states = {
@@ -711,16 +715,49 @@ function artifactsPage() {
       notice.textContent = "";
       (profile ? fields.salutation : customer ? fields.price : fields.email).focus();
     }
-    function confirmAction(customer, action) {
-      pending = {action, email:customer.email};
+    function updateConfirmWarning() {
+      if (!pending || !book) return;
+      if (pending.action === "invite") {
+        const modeVal = dialog.querySelector('input[name="fdInviteMode"]:checked')?.value || "add_device";
+        const ttlMin = Number(dialog.querySelector('input[name="fdInviteTTL"]:checked')?.value || 15);
+        const modeText = modeVal === "replace"
+          ? "将撤销该成员全部已有设备并重新签发"
+          : "保留已有活跃设备，新增 1 台设备（单人最多 5 台）";
+        find(".fd-warning").textContent = `${pending.email} · 家庭 ${pending.family || ""}。${modeText}，邀请码 ${ttlLabel(ttlMin)}内有效。`;
+      } else if (pending.action === "revoke" && pending.deviceId) {
+        find(".fd-warning").textContent = `${pending.email} · 撤销设备「${pending.deviceLabel || pending.deviceId}」（${pending.deviceId}），该成员其余设备及历史用量保留。`;
+      } else if (pending.action === "revoke") {
+        find(".fd-warning").textContent = `${pending.email} · 撤销全部设备的家庭查看和上报权限，已记录的用量和订单保留。`;
+      }
+    }
+    function confirmAction(customer, action, device = null) {
+      pending = {action, email:customer.email, family:customer.family};
+      if (device?.deviceId) {
+        pending.deviceId = device.deviceId;
+        pending.deviceLabel = device.label || device.deviceId;
+      }
       editor.hidden = ticket.hidden = true;
       confirmation.hidden = false;
-      find(".fd-history-opt").hidden = action !== "invite" || customer.viewOnly;
-      find(".fd-allow-history").checked = action === "invite" && !customer.viewOnly;
-      find(".fd-warning").textContent = customer.email + (action === "invite"
-        ? " · 家庭 " + customer.family + "。签发会替换原授权，邀请码 15 分钟内有效。"
-        : " · 撤销家庭查看和上报权限，已记录的用量和订单保留。");
-      find(".fd-yes").textContent = action === "invite" ? "已核验，生成邀请" : "确认撤销";
+      const isInvite = action === "invite";
+      find(".fd-history-opt").hidden = !isInvite || customer.viewOnly;
+      find(".fd-allow-history").checked = isInvite && !customer.viewOnly;
+      const inviteOpts = find(".fd-invite-opts");
+      if (inviteOpts) {
+        inviteOpts.hidden = !isInvite;
+        if (isInvite) {
+          const devices = book?.devices?.[customer.email] || [];
+          const hasActive = devices.some(d => d.state === "active") || book?.access?.[customer.email] === "active";
+          const defaultMode = hasActive ? "add_device" : "replace";
+          const modeRadio = dialog.querySelector(`input[name="fdInviteMode"][value="${defaultMode}"]`);
+          if (modeRadio) modeRadio.checked = true;
+          const ttlRadio = dialog.querySelector('input[name="fdInviteTTL"][value="15"]');
+          if (ttlRadio) ttlRadio.checked = true;
+          const labelInput = find(".fd-device-label");
+          if (labelInput) labelInput.value = "";
+        }
+      }
+      updateConfirmWarning();
+      find(".fd-yes").textContent = isInvite ? "已核验，生成邀请" : (device ? "确认撤销此设备" : "确认撤销");
       confirmation.scrollIntoView({block:"nearest"});
     }
     function render() {
@@ -776,6 +813,7 @@ function artifactsPage() {
               editor.hidden = ticket.hidden = find(".fd-owner-editor").hidden = true;
               confirmation.hidden = false;
               find(".fd-history-opt").hidden = true;
+              if (find(".fd-invite-opts")) find(".fd-invite-opts").hidden = true;
               find(".fd-warning").textContent = `确认删除空家庭组「${fam}」？此操作不可撤销。`;
               find(".fd-yes").textContent = "确认删除";
               confirmation.scrollIntoView({block: "nearest"});
@@ -873,14 +911,51 @@ function artifactsPage() {
           continue;
         }
         const plugin = book.clients?.[email];
+        const devices = book.devices?.[email] || [];
         const access = cell("", "", "fd-access");
         const accessState = !customer.family ? ["未分组", "fd-muted"] : customer.viewOnly ? ["无需上报", "fd-muted"] :
           ({active:["已授权", "fd-ok"], pending:["待兑换", "fd-info"], expired:["已失效", "fd-warn"]})[book.access?.[email]] || ["未授权", "fd-muted"];
         const accessHead = el("div", "fd-cell-head");
         accessHead.append(badge(accessState[0], accessState[1]));
+        const activeDevN = devices.filter(d => d.state === "active").length;
+        const pendingDevN = devices.filter(d => d.state === "pending").length;
+        if (activeDevN > 0) accessHead.append(badge(`${activeDevN} 台活跃`, activeDevN > 1 ? "fd-info" : "fd-muted"));
+        if (pendingDevN > 0 && activeDevN > 0) accessHead.append(badge(`${pendingDevN} 待兑换`, "fd-info"));
         if (customer.viewOnly && !customer.family) accessHead.append(badge("无需上报", "fd-muted"));
         access.append(accessHead);
-        if (plugin?.client) {
+        if (devices.length > 0) {
+          const devList = el("div", "fd-device-list");
+          for (const dev of devices) {
+            const devRow = el("div", "fd-device-item");
+            const devMain = el("div", "fd-device-main");
+            const devTop = el("div", "fd-plugin-line");
+            devTop.append(el("span", "fd-plugin-name", dev.label || (dev.deviceId === "default" ? "默认设备" : dev.deviceId)));
+            if (dev.state === "pending") {
+              devTop.append(badge("待兑换", "fd-info"));
+            } else if (dev.state === "expired") {
+              devTop.append(badge("已失效", "fd-warn"));
+            } else if (dev.client) {
+              devTop.append(el("span", "fd-version", `${clientName(dev.client)}${dev.version ? " v" + dev.version : ""}`));
+              const [lbl, cls] = pluginState({state: dev.clientState || (dev.online ? "sent" : "offline")});
+              devTop.append(badge(lbl, cls));
+            } else {
+              devTop.append(badge("已绑定", "fd-ok"));
+            }
+            devMain.append(devTop);
+            const sub = [];
+            if (dev.state === "pending" && dev.expiresAt) sub.push("有效至 " + stamp(dev.expiresAt));
+            else if (dev.lastSeen) sub.push("最近 " + stamp(dev.lastSeen));
+            if (dev.manualTarget && dev.targetVersion) sub.push(`手动升级到 v${dev.targetVersion}`);
+            else if (dev.upgradePending && dev.targetVersion) sub.push(`待升级到 v${dev.targetVersion}`);
+            if (sub.length) devMain.append(el("small", "", sub.join(" · ")));
+            devRow.append(devMain);
+            if (dev.state === "active" || dev.state === "pending") {
+              devRow.append(button("撤销此设备", () => confirmAction(customer, "revoke", dev), "fd-mini fd-danger fd-dev-revoke"));
+            }
+            devList.append(devRow);
+          }
+          access.append(devList);
+        } else if (plugin?.client) {
           const line = el("div", "fd-plugin-line");
           line.append(el("span", "fd-plugin-name", clientName(plugin.client)));
           if (plugin.version) line.append(el("span", "fd-version", "v" + plugin.version));
@@ -956,10 +1031,14 @@ function artifactsPage() {
         notice.textContent = request.action === "list" ? "" : "已保存";
         drawPolicy();
         if (book.invite) {
+          const ttlTxt = ttlLabel(book.ttlMinutes || request.ttlMinutes || 15);
+          const devTxt = book.deviceLabel ? `（${book.deviceLabel}）` : "";
           find(".fd-code").value = book.invite;
+          const ticketSub = find(".fd-ticket-head small");
+          if (ticketSub) ticketSub.textContent = `请单独发给对应客户${devTxt}，${ttlTxt}内有效；兑换后会自动开始同步。`;
           delete book.invite;
           ticket.hidden = false;
-          notice.textContent = `请将整串邀请单独发给 ${email}，15 分钟内有效。`;
+          notice.textContent = `请将整串邀请单独发给 ${email}${devTxt}，${ttlTxt}内有效。`;
         } else find(".fd-code").value = "";
         render();
         if (auth.key) load();
@@ -1055,7 +1134,25 @@ function artifactsPage() {
     };
     find(".fd-cancel").onclick = () => { editor.hidden = true; };
     find(".fd-no").onclick = () => { confirmation.hidden = true; };
-    find(".fd-yes").onclick = () => send({...pending, history:!find(".fd-history-opt").hidden && find(".fd-allow-history").checked});
+    confirmation.onchange = event => {
+      if (event.target?.name === "fdInviteMode" || event.target?.name === "fdInviteTTL") updateConfirmWarning();
+    };
+    find(".fd-yes").onclick = () => {
+      const req = {action: pending.action};
+      if (pending.name) req.name = pending.name;
+      if (pending.email) req.email = pending.email;
+      if (pending.deviceId) req.deviceId = pending.deviceId;
+      if (pending.action === "invite") {
+        req.history = !find(".fd-history-opt").hidden && find(".fd-allow-history").checked;
+        const modeVal = dialog.querySelector('input[name="fdInviteMode"]:checked')?.value || "add_device";
+        const ttlMin = Number(dialog.querySelector('input[name="fdInviteTTL"]:checked')?.value || 15);
+        const devLabel = find(".fd-device-label")?.value.trim() || "";
+        req.mode = modeVal;
+        if (devLabel) req.deviceLabel = devLabel;
+        if (ttlMin && ttlMin !== 15) req.ttlMinutes = ttlMin;
+      }
+      send(req);
+    };
     find(".fd-copy").onclick = async () => {
       const code = find(".fd-code");
       code.select();
@@ -1128,6 +1225,22 @@ function artifactsPage() {
       </section>
       <section class="fd-confirm" hidden>
         <span class="fd-warning"></span>
+        <div class="fd-invite-opts" hidden>
+          <fieldset class="fd-invite-pills">
+            <legend>签发方式</legend>
+            <label><input type="radio" name="fdInviteMode" value="add_device" checked>新增设备邀请（保留原设备）</label>
+            <label><input type="radio" name="fdInviteMode" value="replace">替换全部设备</label>
+          </fieldset>
+          <label class="fd-device-label-wrap"><span>设备备注（可选）</span><input type="text" class="fd-device-label" maxlength="40" placeholder="公司电脑 / 笔记本"></label>
+          <fieldset class="fd-invite-pills">
+            <legend>邀请码有效期</legend>
+            <label><input type="radio" name="fdInviteTTL" value="15" checked>15 分钟</label>
+            <label><input type="radio" name="fdInviteTTL" value="60">1 小时</label>
+            <label><input type="radio" name="fdInviteTTL" value="720">12 小时</label>
+            <label><input type="radio" name="fdInviteTTL" value="1440">24 小时</label>
+            <label><input type="radio" name="fdInviteTTL" value="4320">72 小时</label>
+          </fieldset>
+        </div>
         <label class="fd-history-opt" hidden><input type="checkbox" class="fd-allow-history">自动补报当前周期内、过去 7 天可核验的记录</label>
         <div class="fd-confirm-actions"><button type="button" class="fd-no">取消</button><button type="button" class="fd-yes primary"></button></div>
       </section>

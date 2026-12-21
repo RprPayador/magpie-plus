@@ -40,6 +40,7 @@ type memberUsage struct {
 	QuotaLimitPct     float64       `json:"quotaLimitPct,omitempty"`
 	QuotaLimitUsedPct *float64      `json:"quotaLimitUsedPct,omitempty"`
 	OverQuotaLimit    bool          `json:"overQuotaLimit,omitempty"`
+	DeviceCount       int           `json:"deviceCount,omitempty"`
 	Amount
 }
 
@@ -49,6 +50,7 @@ type memberRow struct {
 	ViewOnly      bool          `json:"viewOnly,omitempty"`
 	QuotaLimitX   float64       `json:"quotaLimitX,omitempty"`
 	QuotaLimitPct float64       `json:"quotaLimitPct,omitempty"`
+	DeviceCount   int           `json:"deviceCount,omitempty"`
 	Usage         []memberUsage `json:"usage"`
 }
 
@@ -99,9 +101,14 @@ func (srv *Server) memberReport(access grant, now time.Time, includeAudit bool) 
 }
 
 func (srv *Server) memberReportWithOptions(access grant, now time.Time, includeAudit, includeMetrics bool) (memberReport, error) {
+	rep, _, err := srv.memberReportWithDeviceOption(access, now, includeAudit, includeMetrics, false)
+	return rep, err
+}
+
+func (srv *Server) memberReportWithDeviceOption(access grant, now time.Time, includeAudit, includeMetrics, includeDevicesJSON bool) (memberReport, int, error) {
 	full, err := srv.report(access.group, now)
 	if err != nil {
-		return memberReport{}, err
+		return memberReport{}, 0, err
 	}
 	if includeMetrics {
 		if snaps, snapErr := readQuotaSnapshots(srv.dir); snapErr == nil && len(snaps[access.group.Name]) > 0 {
@@ -231,9 +238,12 @@ func (srv *Server) memberReportWithOptions(access grant, now time.Time, includeA
 					row.QuotaLimitPct = person.QuotaLimitPct
 				}
 			}
+			if includeDevicesJSON && person.DeviceCount > row.DeviceCount {
+				row.DeviceCount = person.DeviceCount
+			}
 			if person.At > 0 || (includeMetrics && len(person.Timeline) > 0) {
 				if includeMetrics {
-					row.Usage = append(row.Usage, memberUsage{
+					mu := memberUsage{
 						Pool:              pool.Name,
 						At:                person.At,
 						TotalTokens:       person.TotalTokens,
@@ -248,14 +258,26 @@ func (srv *Server) memberReportWithOptions(access grant, now time.Time, includeA
 						QuotaLimitUsedPct: cloneFloat(person.QuotaLimitUsedPct),
 						OverQuotaLimit:    person.OverQuotaLimit,
 						Amount:            person.Amount,
-					})
+					}
+					if includeDevicesJSON && person.DeviceCount > 0 {
+						mu.DeviceCount = person.DeviceCount
+					}
+					row.Usage = append(row.Usage, mu)
 				} else {
 					row.Usage = append(row.Usage, memberUsage{Pool: pool.Name, At: person.At, Amount: stripAmountTokens(person.Amount)})
 				}
 			}
 		}
 	}
-	return report, nil
+	myDeviceCount := 0
+	for _, pool := range full.Pools {
+		for _, person := range pool.Members {
+			if person.Name == access.writer && person.DeviceCount > myDeviceCount {
+				myDeviceCount = person.DeviceCount
+			}
+		}
+	}
+	return report, myDeviceCount, nil
 }
 
 func memberNames(people []memberSpec) map[string]string {

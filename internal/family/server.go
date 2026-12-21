@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -169,14 +170,16 @@ func requestToken(req *http.Request) (string, int) {
 	return token, 0
 }
 
-func (srv *Server) memberAccess(records map[string]authorization, token string, now time.Time) (grant, string) {
+func (srv *Server) memberAccess(records map[string]authorization, token string, now time.Time) (grant, string, string, deviceAccess) {
 	hash := digest(token)
 	for id, record := range records {
-		if record.Upload == hash && record.Permit.active(now) {
-			return srv.people[id], id
+		for _, slot := range record.slots() {
+			if !slot.Revoked && slot.Upload == hash && slot.Permit.active(now) {
+				return srv.people[id], id, slot.DeviceID, slot
+			}
 		}
 	}
-	return grant{}, ""
+	return grant{}, "", "", deviceAccess{}
 }
 
 func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byte) {
@@ -192,6 +195,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 	var permit Permit
 	var records map[string]authorization
 	var accessID string
+	var deviceID string
 	if access.group == nil {
 		loaded, unlock, err := srv.lockAccess()
 		if err != nil {
@@ -205,18 +209,21 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 			srv.redeem(rw, records, token, now, req.Header.Get("X-Magpie-Family-History") == "allow")
 			return
 		}
-		access, accessID = srv.memberAccess(records, token, now)
+		var slot deviceAccess
+		access, accessID, deviceID, slot = srv.memberAccess(records, token, now)
 		if access.group == nil {
 			rw.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		permit = records[accessID].Permit
+		permit = slot.Permit
 	}
 	if req.URL.Path == "/v1/check" && req.Method == http.MethodPost && req.ContentLength == 0 &&
 		access.writer != "" && req.Header.Get("Accept") == "application/vnd.magpie.family-report+json" {
-		includeMetrics := req.Header.Get("X-Magpie-Family-Metrics") == "1"
+		metricsHeader := req.Header.Get("X-Magpie-Family-Metrics")
+		includeMetrics := metricsHeader == "1" || metricsHeader == "2"
 		includeLimits := req.Header.Get("X-Magpie-Family-Limits") == "1"
-		report, err := srv.memberReportWithOptions(access, now, includeLimits && !includeMetrics, includeMetrics)
+		includeDevicesJSON := metricsHeader == "2" || req.Header.Get("X-Magpie-Family-Devices") == "1"
+		report, myDeviceCount, err := srv.memberReportWithDeviceOption(access, now, includeLimits && !includeMetrics, includeMetrics, includeDevicesJSON)
 		if err != nil {
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
@@ -224,12 +231,22 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		if !includeLimits && !includeMetrics {
 			report.Limits = nil
 		}
+		if includeMetrics {
+			activeDevs := 0
+			if records != nil && accessID != "" {
+				activeDevs = records[accessID].activeCount(now)
+			}
+			reportedCount := max(myDeviceCount, activeDevs)
+			if reportedCount > 0 {
+				rw.Header().Set("X-Magpie-Family-Device-Count", strconv.Itoa(reportedCount))
+			}
+		}
 		rw.Header().Set("Content-Type", "application/vnd.magpie.family-report+json")
 		json.NewEncoder(rw).Encode(report)
 		return
 	}
 	if req.URL.Path == "/v1/policy" && req.Method == http.MethodPost && accessID != "" {
-		srv.recordHello(rw, upload, records, accessID, access, now)
+		srv.recordHelloDevice(rw, upload, records, accessID, deviceID, access, now)
 		return
 	}
 	if access.viewOnly && (req.URL.Path == "/v1/check" || req.URL.Path == "/v1/usage") {
@@ -252,7 +269,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 			rw.WriteHeader(http.StatusForbidden)
 			return
 		}
-		if err := srv.save(access, snap, permit.UsageFrom()); err != nil {
+		if err := srv.saveDevice(access, deviceID, snap, permit.UsageFrom()); err != nil {
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
 		}
@@ -295,6 +312,13 @@ func (srv *Server) read(path string) (map[string]*ledger, error) {
 }
 
 func (srv *Server) save(access grant, snap Snapshot, coverageFrom int64) error {
+	return srv.saveDevice(access, defaultDeviceID, snap, coverageFrom)
+}
+
+func (srv *Server) saveDevice(access grant, deviceID string, snap Snapshot, coverageFrom int64) error {
+	if deviceID == "" {
+		deviceID = defaultDeviceID
+	}
 	var deltaUSD float64
 	var maxLastMS int64
 	err := func() error {
@@ -306,6 +330,7 @@ func (srv *Server) save(access grant, snap Snapshot, coverageFrom int64) error {
 			return err
 		}
 		memberKey := digest(access.writer)
+		acceptedPools := make(map[string]bool, len(snap.Windows))
 		for _, window := range snap.Windows {
 			window.CoverageFrom = coverageFrom
 			window.Incomplete = window.Reset-weekMS < coverageFrom || window.Overlap || window.Retained
@@ -323,7 +348,10 @@ func (srv *Server) save(access grant, snap Snapshot, coverageFrom int64) error {
 			}
 			prevReset := book.Current.Reset
 			prevUSD := book.Current.Entries[memberKey].USD()
-			book.accept(memberKey, snap.At, window)
+			accepted := book.acceptDevice(memberKey, deviceID, snap.At, window)
+			if accepted {
+				acceptedPools[window.Pool] = true
+			}
 			nextEntry := book.Current.Entries[memberKey]
 			if book.Current.Reset == prevReset {
 				if diff := nextEntry.USD() - prevUSD; diff > 1e-7 {
@@ -349,7 +377,7 @@ func (srv *Server) save(access grant, snap Snapshot, coverageFrom int64) error {
 				continue
 			}
 			entry := book.Current.Entries[memberKey]
-			if entry.At == snap.At {
+			if acceptedPools[window.Pool] || entry.At == snap.At {
 				if err := srv.recordQuota(access.group.Name, access.writer, entry); err != nil {
 					return err
 				}

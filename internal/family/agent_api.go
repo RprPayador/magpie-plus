@@ -534,27 +534,48 @@ type agentCustomerClient struct {
 	UpgradePending bool   `json:"upgradePending,omitempty"`
 }
 
+type agentCustomerDevice struct {
+	DeviceID        string  `json:"deviceId"`
+	Label           string  `json:"label,omitempty"`
+	State           string  `json:"state"`
+	Client          string  `json:"client,omitempty"`
+	Version         string  `json:"version,omitempty"`
+	ClientState     string  `json:"clientState,omitempty"`
+	Online          bool    `json:"online"`
+	LastSeen        int64   `json:"lastSeen,omitempty"`
+	IssuedAt        int64   `json:"issuedAt,omitempty"`
+	RedeemedAt      int64   `json:"redeemedAt,omitempty"`
+	ExpiresAt       int64   `json:"expiresAt,omitempty"`
+	Until           int64   `json:"until,omitempty"`
+	USD             float64 `json:"usd"`
+	TotalTokens     int64   `json:"totalTokens"`
+	EstimatedTokens bool    `json:"estimatedTokens,omitempty"`
+	LastReportAt    int64   `json:"lastReportAt,omitempty"`
+}
+
 type agentCustomerPoolUsage struct {
-	Pool              string        `json:"pool"`
-	USD               float64       `json:"usd"`
-	InputUSD          float64       `json:"inputUsd"`
-	OutputUSD         float64       `json:"outputUsd"`
-	CacheUSD          float64       `json:"cacheUsd"`
-	TotalTokens       int64         `json:"totalTokens"`
-	EstimatedTokens   bool          `json:"estimatedTokens"`
-	WindowPct         *float64      `json:"windowPct,omitempty"`
-	WindowPctBasis    string        `json:"windowPctBasis,omitempty"`
-	SharePct          *float64      `json:"sharePct,omitempty"`
-	QuotaLimitX       float64       `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct     float64       `json:"quotaLimitPct,omitempty"`
-	QuotaLimitUsedPct *float64      `json:"quotaLimitUsedPct,omitempty"`
-	OverQuotaLimit    bool          `json:"overQuotaLimit"`
-	LastReportAt      int64         `json:"lastReportAt,omitempty"`
-	Coverage          string        `json:"coverage,omitempty"`
-	Reasons           []string      `json:"reasons,omitempty"`
-	TimelineSource    string        `json:"timelineSource,omitempty"`
-	Timeline          []MemberPoint `json:"timeline,omitempty"`
-	Models            []ModelAmount `json:"models,omitempty"`
+	Pool              string              `json:"pool"`
+	USD               float64             `json:"usd"`
+	InputUSD          float64             `json:"inputUsd"`
+	OutputUSD         float64             `json:"outputUsd"`
+	CacheUSD          float64             `json:"cacheUsd"`
+	TotalTokens       int64               `json:"totalTokens"`
+	EstimatedTokens   bool                `json:"estimatedTokens"`
+	WindowPct         *float64            `json:"windowPct,omitempty"`
+	WindowPctBasis    string              `json:"windowPctBasis,omitempty"`
+	SharePct          *float64            `json:"sharePct,omitempty"`
+	QuotaLimitX       float64             `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct     float64             `json:"quotaLimitPct,omitempty"`
+	QuotaLimitUsedPct *float64            `json:"quotaLimitUsedPct,omitempty"`
+	OverQuotaLimit    bool                `json:"overQuotaLimit"`
+	LastReportAt      int64               `json:"lastReportAt,omitempty"`
+	Coverage          string              `json:"coverage,omitempty"`
+	Reasons           []string            `json:"reasons,omitempty"`
+	DeviceCount       int                 `json:"deviceCount,omitempty"`
+	Devices           []MemberDeviceUsage `json:"devices,omitempty"`
+	TimelineSource    string              `json:"timelineSource,omitempty"`
+	Timeline          []MemberPoint       `json:"timeline,omitempty"`
+	Models            []ModelAmount       `json:"models,omitempty"`
 }
 
 type agentCustomerUsage struct {
@@ -567,37 +588,39 @@ type agentCustomerUsage struct {
 }
 
 type agentCustomerView struct {
-	ID             string               `json:"id"`
-	StableID       string               `json:"stableId"`
-	Email          string               `json:"email"`
-	Salutation     string               `json:"salutation,omitempty"`
-	Contact        string               `json:"contact,omitempty"`
-	DisplayName    string               `json:"displayName"`
-	Alias          string               `json:"alias,omitempty"`
-	Family         string               `json:"family,omitempty"`
-	Assigned       bool                 `json:"assigned"`
-	Exempt         bool                 `json:"exempt"`
-	Source         string               `json:"source"`
-	Intent         string               `json:"intent"`
-	Note           string               `json:"note,omitempty"`
-	QuotaLimitX    float64              `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct  float64              `json:"quotaLimitPct,omitempty"`
-	OverQuotaLimit bool                 `json:"overQuotaLimit"`
-	ServiceStatus  string               `json:"serviceStatus"`
-	Product        string               `json:"product,omitempty"`
-	TermStart      string               `json:"termStart,omitempty"`
-	TermEnd        string               `json:"termEnd,omitempty"`
-	DaysRemaining  int                  `json:"daysRemaining"`
-	OrderCount     int                  `json:"orderCount"`
-	TotalPaidFen   int64                `json:"totalPaidFen"`
-	TotalPaidYuan  float64              `json:"totalPaidYuan"`
-	TotalCostFen   int64                `json:"totalCostFen"`
-	TotalCostYuan  float64              `json:"totalCostYuan"`
-	CurrentOrder   *agentOrderView      `json:"currentOrder,omitempty"`
-	Orders         []agentOrderView     `json:"orders"`
-	Access         agentCustomerAccess  `json:"access"`
-	Client         *agentCustomerClient `json:"client,omitempty"`
-	Usage          agentCustomerUsage   `json:"usage"`
+	ID             string                `json:"id"`
+	StableID       string                `json:"stableId"`
+	Email          string                `json:"email"`
+	Salutation     string                `json:"salutation,omitempty"`
+	Contact        string                `json:"contact,omitempty"`
+	DisplayName    string                `json:"displayName"`
+	Alias          string                `json:"alias,omitempty"`
+	Family         string                `json:"family,omitempty"`
+	Assigned       bool                  `json:"assigned"`
+	Exempt         bool                  `json:"exempt"`
+	Source         string                `json:"source"`
+	Intent         string                `json:"intent"`
+	Note           string                `json:"note,omitempty"`
+	QuotaLimitX    float64               `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct  float64               `json:"quotaLimitPct,omitempty"`
+	OverQuotaLimit bool                  `json:"overQuotaLimit"`
+	ServiceStatus  string                `json:"serviceStatus"`
+	Product        string                `json:"product,omitempty"`
+	TermStart      string                `json:"termStart,omitempty"`
+	TermEnd        string                `json:"termEnd,omitempty"`
+	DaysRemaining  int                   `json:"daysRemaining"`
+	OrderCount     int                   `json:"orderCount"`
+	TotalPaidFen   int64                 `json:"totalPaidFen"`
+	TotalPaidYuan  float64               `json:"totalPaidYuan"`
+	TotalCostFen   int64                 `json:"totalCostFen"`
+	TotalCostYuan  float64               `json:"totalCostYuan"`
+	CurrentOrder   *agentOrderView       `json:"currentOrder,omitempty"`
+	Orders         []agentOrderView      `json:"orders"`
+	Access         agentCustomerAccess   `json:"access"`
+	Client         *agentCustomerClient  `json:"client,omitempty"`
+	DeviceCount    int                   `json:"deviceCount"`
+	Devices        []agentCustomerDevice `json:"devices"`
+	Usage          agentCustomerUsage    `json:"usage"`
 	lastActivityMS int64
 }
 
@@ -639,22 +662,24 @@ type agentFamilyCard struct {
 }
 
 type agentFamilyMemberRow struct {
-	CustomerID    string               `json:"customerId"`
-	StableID      string               `json:"stableId"`
-	Email         string               `json:"email"`
-	Salutation    string               `json:"salutation,omitempty"`
-	Alias         string               `json:"alias,omitempty"`
-	DisplayName   string               `json:"displayName"`
-	Exempt        bool                 `json:"exempt"`
-	Product       string               `json:"product,omitempty"`
-	TermStart     string               `json:"termStart,omitempty"`
-	TermEnd       string               `json:"termEnd,omitempty"`
-	ServiceStatus string               `json:"serviceStatus"`
-	DaysRemaining int                  `json:"daysRemaining"`
-	QuotaLimitX   float64              `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct float64              `json:"quotaLimitPct,omitempty"`
-	AccessState   string               `json:"accessState"`
-	Client        *agentCustomerClient `json:"client,omitempty"`
+	CustomerID    string                `json:"customerId"`
+	StableID      string                `json:"stableId"`
+	Email         string                `json:"email"`
+	Salutation    string                `json:"salutation,omitempty"`
+	Alias         string                `json:"alias,omitempty"`
+	DisplayName   string                `json:"displayName"`
+	Exempt        bool                  `json:"exempt"`
+	Product       string                `json:"product,omitempty"`
+	TermStart     string                `json:"termStart,omitempty"`
+	TermEnd       string                `json:"termEnd,omitempty"`
+	ServiceStatus string                `json:"serviceStatus"`
+	DaysRemaining int                   `json:"daysRemaining"`
+	QuotaLimitX   float64               `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct float64               `json:"quotaLimitPct,omitempty"`
+	AccessState   string                `json:"accessState"`
+	Client        *agentCustomerClient  `json:"client,omitempty"`
+	DeviceCount   int                   `json:"deviceCount"`
+	Devices       []agentCustomerDevice `json:"devices"`
 }
 
 type agentPoolDetail struct {
@@ -816,66 +841,74 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 
 	access := agentCustomerAccess{State: "none"}
 	var clientView *agentCustomerClient
+	devices := []agentCustomerDevice{}
+	deviceIndex := map[string]int{}
 	interval := defaultSyncSeconds
 	if snap.hasPolicy {
 		interval = snap.policy.IntervalSeconds
 	}
-	nowMS := snap.now.UnixMilli()
 	if c.Family != "" && snap.records != nil {
 		pid := c.person().id(c.Family)
 		rec := snap.records[pid]
-		switch {
-		case rec.Upload != "" && rec.Permit.active(snap.now):
-			access.State = "active"
-			access.Until = rec.Permit.Until
-			access.UntilAt = time.UnixMilli(rec.Permit.Until).UTC().Format(time.RFC3339)
-		case rec.Expires > nowMS:
-			access.State = "pending"
-		case rec.Permit.From != 0:
-			access.State = "expired"
+		if st, until := rec.summaryState(snap.now); st != "" {
+			access.State = st
+			if until > 0 {
+				access.Until = until
+				access.UntilAt = time.UnixMilli(until).UTC().Format(time.RFC3339)
+			}
 		}
-		if rec.Client != "" {
-			st := rec.State
-			online := rec.LastSeen > 0 && nowMS-rec.LastSeen <= int64(2*interval)*1000 && rec.State != "offline"
-			if !online {
-				st = "offline"
-			}
-			cv := &agentCustomerClient{
-				Client:   rec.Client,
-				Version:  rec.Version,
-				State:    st,
-				Online:   online,
-				LastSeen: rec.LastSeen,
-			}
-			if snap.hasPolicy {
-				if target := snap.policy.selected(rec.Client); snap.policy.release(rec.Client, target) != nil &&
-					rec.Permit.active(snap.now) && compareUpdateVersions(target, rec.Version) > 0 {
-					cv.Available = target
+		if primary := rec.primaryClientSlot(snap.now, interval); primary != nil {
+			clientName, version, st, lastSeen, online := primary.clientInfo(snap.now, interval)
+			if clientName != "" {
+				cv := &agentCustomerClient{
+					Client:   clientName,
+					Version:  version,
+					State:    st,
+					Online:   online,
+					LastSeen: lastSeen,
 				}
-				cv.TargetVersion = snap.policy.target(pid, rec)
-				cv.UpgradePending = snap.policy.offer(pid, rec) != nil && rec.Permit.active(snap.now)
-				cv.ManualTarget = snap.policy.manual(pid, rec) && cv.UpgradePending
+				if snap.hasPolicy && primary.Client != "" {
+					if target := snap.policy.selected(primary.Client); snap.policy.release(primary.Client, target) != nil &&
+						primary.Permit.active(snap.now) && compareUpdateVersions(target, primary.Version) > 0 {
+						cv.Available = target
+					}
+					cv.TargetVersion = snap.policy.targetSlot(pid, *primary)
+					cv.UpgradePending = snap.policy.offerSlot(pid, *primary) != nil && primary.Permit.active(snap.now)
+					cv.ManualTarget = snap.policy.manualSlot(pid, *primary) && cv.UpgradePending
+				}
+				clientView = cv
 			}
-			clientView = cv
-			if rec.LastSeen > lastActivityMS {
-				lastActivityMS = rec.LastSeen
+		}
+		for _, slot := range rec.slots() {
+			if slot.Revoked {
+				continue
 			}
-		} else if rec.PlusVersion != "" {
-			st := rec.PlusState
-			online := rec.PlusSeen > 0 && nowMS-rec.PlusSeen <= int64(2*interval)*1000 && rec.PlusState != "offline"
-			if !online {
-				st = "offline"
+			st := slot.state(snap.now)
+			if st == "none" {
+				continue
 			}
-			clientView = &agentCustomerClient{
-				Client:   "magpie-plus",
-				Version:  rec.PlusVersion,
-				State:    st,
-				Online:   online,
-				LastSeen: rec.PlusSeen,
+			clientName, version, clientSt, lastSeen, online := slot.clientInfo(snap.now, interval)
+			if lastSeen > lastActivityMS {
+				lastActivityMS = lastSeen
 			}
-			if rec.PlusSeen > lastActivityMS {
-				lastActivityMS = rec.PlusSeen
+			dev := agentCustomerDevice{
+				DeviceID:    slot.DeviceID,
+				Label:       displayDeviceLabel(slot.DeviceID, slot.Label),
+				State:       st,
+				Client:      clientName,
+				Version:     version,
+				ClientState: clientSt,
+				Online:      online,
+				LastSeen:    lastSeen,
+				IssuedAt:    slot.IssuedAt,
+				RedeemedAt:  slot.RedeemedAt,
+				ExpiresAt:   slot.Expires,
 			}
+			if slot.isActive(snap.now) {
+				dev.Until = slot.Permit.Until
+			}
+			deviceIndex[slot.DeviceID] = len(devices)
+			devices = append(devices, dev)
 		}
 	}
 
@@ -910,11 +943,41 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 						LastReportAt:      m.At,
 						Coverage:          m.Coverage,
 						Reasons:           slices.Clone(m.Reasons),
+						DeviceCount:       m.DeviceCount,
+						Devices:           slices.Clone(m.Devices),
 					}
 					if includeDetail {
 						pu.TimelineSource = m.TimelineSource
 						pu.Timeline = slices.Clone(m.Timeline)
 						pu.Models = slices.Clone(m.Models)
+					}
+					for _, md := range m.Devices {
+						if pos, exists := deviceIndex[md.DeviceID]; exists {
+							devices[pos].USD = roundFloat4(devices[pos].USD + md.USD)
+							devices[pos].TotalTokens += md.TotalTokens
+							if md.EstimatedTokens {
+								devices[pos].EstimatedTokens = true
+							}
+							if md.LastReportAt > devices[pos].LastReportAt {
+								devices[pos].LastReportAt = md.LastReportAt
+							}
+						} else {
+							deviceIndex[md.DeviceID] = len(devices)
+							devices = append(devices, agentCustomerDevice{
+								DeviceID:        md.DeviceID,
+								Label:           displayDeviceLabel(md.DeviceID, md.Label),
+								State:           "reported",
+								Client:          md.Client,
+								Version:         md.Version,
+								ClientState:     md.State,
+								Online:          md.Online,
+								LastSeen:        md.LastSeen,
+								USD:             roundFloat4(md.USD),
+								TotalTokens:     md.TotalTokens,
+								EstimatedTokens: md.EstimatedTokens,
+								LastReportAt:    md.LastReportAt,
+							})
+						}
 					}
 					usageView.Pools = append(usageView.Pools, pu)
 					usageView.TotalUSD = roundFloat4(usageView.TotalUSD + usd)
@@ -967,6 +1030,8 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 		Orders:         orders,
 		Access:         access,
 		Client:         clientView,
+		DeviceCount:    len(devices),
+		Devices:        devices,
 		Usage:          usageView,
 		lastActivityMS: lastActivityMS,
 	}
@@ -1128,6 +1193,8 @@ func (snap agentSnapshot) buildFamilyDetail(name string, expiringDays int, mask 
 			QuotaLimitPct: cv.QuotaLimitPct,
 			AccessState:   cv.Access.State,
 			Client:        cv.Client,
+			DeviceCount:   cv.DeviceCount,
+			Devices:       cv.Devices,
 		})
 	}
 
@@ -1424,13 +1491,27 @@ func (snap agentSnapshot) buildAlerts(expiringDays int, mask bool) []agentAlert 
 			if cv.Client != nil && cv.Client.LastSeen > lastActive {
 				lastActive = cv.Client.LastSeen
 			}
+			for _, dev := range cv.Devices {
+				if dev.State == "active" {
+					if dev.LastSeen > lastActive {
+						lastActive = dev.LastSeen
+					}
+					if dev.LastReportAt > lastActive {
+						lastActive = dev.LastReportAt
+					}
+				}
+			}
 			if cv.Usage.LastReportAt > lastActive {
 				lastActive = cv.Usage.LastReportAt
 			}
 			pid := c.person().id(c.Family)
 			permitFrom := int64(0)
 			if snap.records != nil {
-				permitFrom = snap.records[pid].Permit.From
+				for _, slot := range snap.records[pid].slots() {
+					if slot.isActive(snap.now) && slot.Permit.From > permitFrom {
+						permitFrom = slot.Permit.From
+					}
+				}
 			}
 			offline := false
 			var silenceHours float64
@@ -3217,6 +3298,7 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 			wouldChange = true
 		}
 	}
+	var revokedOldPersonID string
 	if input.Family != nil {
 		next := strings.TrimSpace(*input.Family)
 		if next != "" {
@@ -3228,6 +3310,9 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 			next = resolved
 		}
 		if next != c.Family {
+			if c.Family != "" {
+				revokedOldPersonID = c.person().id(c.Family)
+			}
 			diff["family"] = map[string]string{"before": c.Family, "after": next}
 			diff["membershipRotated"] = true
 			c.Family = next
@@ -3301,6 +3386,13 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 		if err := manager.commitBookLocked(book); err != nil {
 			writeAgentError(rw, http.StatusInternalServerError, manager.book.Revision, "internal_error", "failed to update customer", nil)
 			return
+		}
+		if revokedOldPersonID != "" {
+			if svc := manager.service; svc != nil {
+				_ = svc.revoke(revokedOldPersonID)
+			} else {
+				_ = (&Server{dir: manager.dir}).revoke(revokedOldPersonID)
+			}
 		}
 	}
 
@@ -3805,13 +3897,17 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 	}
 	var input struct {
 		agentWriteMeta
-		Action     string `json:"action,omitempty"`
-		CustomerID string `json:"customerId,omitempty"`
-		Email      string `json:"email,omitempty"`
-		Backfill7d bool   `json:"backfill7d,omitempty"`
-		History    bool   `json:"history,omitempty"`
-		TTL        string `json:"ttl,omitempty"`
-		TTLMinutes int    `json:"ttlMinutes,omitempty"`
+		Action          string `json:"action,omitempty"`
+		CustomerID      string `json:"customerId,omitempty"`
+		Email           string `json:"email,omitempty"`
+		Backfill7d      bool   `json:"backfill7d,omitempty"`
+		History         bool   `json:"history,omitempty"`
+		TTL             string `json:"ttl,omitempty"`
+		TTLMinutes      int    `json:"ttlMinutes,omitempty"`
+		Mode            string `json:"mode,omitempty"`
+		ReplaceExisting bool   `json:"replaceExisting,omitempty"`
+		DeviceLabel     string `json:"deviceLabel,omitempty"`
+		DeviceID        string `json:"deviceId,omitempty"`
 	}
 	if decode(raw, &input) != nil {
 		writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "invalid JSON payload or unknown field", nil)
@@ -3840,6 +3936,9 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		return
 	}
 	var ttl time.Duration
+	var requestedMode string
+	var deviceLabel string
+	deviceID := strings.TrimSpace(input.DeviceID)
 	if action == "issue" {
 		var ttlErr error
 		ttl, _, ttlErr = resolveInviteTTL(input.TTL, input.TTLMinutes)
@@ -3847,16 +3946,39 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", strings.TrimPrefix(ttlErr.Error(), errValidation.Error()+": "), nil)
 			return
 		}
-	} else if strings.TrimSpace(input.TTL) != "" || input.TTLMinutes != 0 {
-		writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "ttl and ttlMinutes are only supported for action=issue", nil)
-		return
+		var modeErr error
+		requestedMode, modeErr = resolveInviteMode(input.Mode, input.ReplaceExisting)
+		if modeErr != nil {
+			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", strings.TrimPrefix(modeErr.Error(), errValidation.Error()+": "), nil)
+			return
+		}
+		var labelErr error
+		deviceLabel, labelErr = normalizeDeviceLabel(input.DeviceLabel)
+		if labelErr != nil {
+			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", strings.TrimPrefix(labelErr.Error(), errValidation.Error()+": "), nil)
+			return
+		}
+		if deviceID != "" {
+			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "deviceId is only supported for action=revoke", nil)
+			return
+		}
+	} else {
+		if strings.TrimSpace(input.TTL) != "" || input.TTLMinutes != 0 {
+			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "ttl and ttlMinutes are only supported for action=issue", nil)
+			return
+		}
+		if strings.TrimSpace(input.Mode) != "" || input.ReplaceExisting || strings.TrimSpace(input.DeviceLabel) != "" {
+			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "mode, replaceExisting, and deviceLabel are only supported for action=issue", nil)
+			return
+		}
 	}
 	backfill := input.Backfill7d || input.History
 
 	actionKey := "POST /v1/agent/invites"
 	payloadHash := hashAgentPayload(map[string]any{
 		"action": action, "target": strings.ToLower(target), "backfill7d": backfill,
-		"ttlSeconds": int(ttl / time.Second), "expectedRevision": expectedRev,
+		"ttlSeconds": int(ttl / time.Second), "mode": requestedMode,
+		"deviceLabel": deviceLabel, "deviceId": deviceID, "expectedRevision": expectedRev,
 	})
 
 	manager.mu.Lock()
@@ -3904,26 +4026,60 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 				writeAgentError(rw, http.StatusInternalServerError, manager.book.Revision, "internal_error", "failed to inspect access records", nil)
 				return
 			}
-			_, hasRec := records[pid]
+			rec, hasRec := records[pid]
 			unlock()
 			if !hasRec {
 				writeAgentError(rw, http.StatusNotFound, manager.book.Revision, "not_found", "customer has no active invite or upload authorization to revoke", nil)
 				return
 			}
+			slots := rec.slots()
+			remaining := 0
+			if deviceID != "" {
+				found := false
+				for _, s := range slots {
+					if s.DeviceID == deviceID && !s.Revoked {
+						found = true
+					} else if !s.Revoked {
+						remaining++
+					}
+				}
+				if !found {
+					writeAgentError(rw, http.StatusNotFound, manager.book.Revision, "not_found", fmt.Sprintf("device %q not found for customer", deviceID), nil)
+					return
+				}
+			}
+			diff := map[string]any{
+				"action":               action,
+				"customerId":           strconv.Itoa(idx + 1),
+				"family":               customer.Family,
+				"backfill7d":           effectiveBackfill,
+				"revokedAll":           deviceID == "",
+				"remainingDeviceCount": remaining,
+			}
+			if deviceID != "" {
+				diff["deviceId"] = deviceID
+			}
 			writeAgentOK(rw, manager.book.Revision, now, map[string]any{
 				"dryRun":       true,
 				"wouldChange":  true,
 				"nextRevision": manager.book.Revision,
-				"diff": map[string]any{
-					"action":     action,
-					"customerId": strconv.Itoa(idx + 1),
-					"family":     customer.Family,
-					"backfill7d": effectiveBackfill,
-				},
+				"diff":         diff,
 			})
 			return
 		}
-		expiresAt := now.Add(ttl)
+		previewRes, err := manager.service.previewIssueDevice(pid, customer.Email, ttl, requestedMode, deviceLabel)
+		if err != nil {
+			if errors.Is(err, errValidation) {
+				writeAgentError(rw, http.StatusBadRequest, manager.book.Revision, "validation_error", strings.TrimPrefix(err.Error(), errValidation.Error()+": "), nil)
+				return
+			}
+			if errors.Is(err, ErrDenied) {
+				writeAgentError(rw, http.StatusBadRequest, manager.book.Revision, "validation_error", "cannot issue invite (duplicate active login in another slot or invalid member)", nil)
+				return
+			}
+			writeAgentError(rw, http.StatusInternalServerError, manager.book.Revision, "internal_error", "failed to preview invite", nil)
+			return
+		}
 		ttlSeconds := int(ttl / time.Second)
 		ttlMinutes := int(ttl / time.Minute)
 		writeAgentOK(rw, manager.book.Revision, now, map[string]any{
@@ -3931,51 +4087,70 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 			"wouldChange":  true,
 			"nextRevision": manager.book.Revision,
 			"diff": map[string]any{
-				"action":       action,
-				"customerId":   strconv.Itoa(idx + 1),
-				"family":       customer.Family,
-				"backfill7d":   effectiveBackfill,
-				"expiresAt":    expiresAt.UnixMilli(),
-				"expiresAtISO": expiresAt.UTC().Format(time.RFC3339),
-				"ttlSeconds":   ttlSeconds,
-				"ttlMinutes":   ttlMinutes,
+				"action":             action,
+				"customerId":         strconv.Itoa(idx + 1),
+				"family":             customer.Family,
+				"backfill7d":         effectiveBackfill,
+				"mode":               previewRes.Mode,
+				"deviceLabel":        previewRes.Label,
+				"activeDeviceCount":  previewRes.ActiveCount,
+				"pendingDeviceCount": previewRes.PendingCount,
+				"expiresAt":          previewRes.ExpiresAt.UnixMilli(),
+				"expiresAtISO":       previewRes.ExpiresAt.UTC().Format(time.RFC3339),
+				"ttlSeconds":         ttlSeconds,
+				"ttlMinutes":         ttlMinutes,
 			},
 			"preview": map[string]any{
-				"action":       "issue",
-				"customerId":   strconv.Itoa(idx + 1),
-				"stableId":     agentCustomerStableID(customer.Email),
-				"family":       customer.Family,
-				"backfill7d":   effectiveBackfill,
-				"expiresAt":    expiresAt.UnixMilli(),
-				"expiresAtISO": expiresAt.UTC().Format(time.RFC3339),
-				"ttlSeconds":   ttlSeconds,
-				"ttlMinutes":   ttlMinutes,
+				"action":             "issue",
+				"customerId":         strconv.Itoa(idx + 1),
+				"stableId":           agentCustomerStableID(customer.Email),
+				"family":             customer.Family,
+				"backfill7d":         effectiveBackfill,
+				"mode":               previewRes.Mode,
+				"deviceLabel":        previewRes.Label,
+				"activeDeviceCount":  previewRes.ActiveCount,
+				"pendingDeviceCount": previewRes.PendingCount,
+				"expiresAt":          previewRes.ExpiresAt.UnixMilli(),
+				"expiresAtISO":       previewRes.ExpiresAt.UTC().Format(time.RFC3339),
+				"ttlSeconds":         ttlSeconds,
+				"ttlMinutes":         ttlMinutes,
 			},
 		})
 		return
 	}
 
 	if action == "revoke" {
-		if err := manager.service.revoke(pid); err != nil {
+		remaining, err := manager.service.revokeDevice(pid, deviceID)
+		if err != nil {
 			if errors.Is(err, ErrDenied) {
-				writeAgentError(rw, http.StatusNotFound, manager.book.Revision, "not_found", "customer has no active invite or upload authorization to revoke", nil)
+				msg := "customer has no active invite or upload authorization to revoke"
+				if deviceID != "" {
+					msg = fmt.Sprintf("device %q not found for customer", deviceID)
+				}
+				writeAgentError(rw, http.StatusNotFound, manager.book.Revision, "not_found", msg, nil)
 				return
 			}
 			writeAgentError(rw, http.StatusInternalServerError, manager.book.Revision, "internal_error", "failed to revoke authorization", nil)
 			return
 		}
-		body := writeAgentOK(rw, manager.book.Revision, now, map[string]any{
-			"action":     "revoke",
-			"revoked":    true,
-			"customerId": strconv.Itoa(idx + 1),
-			"stableId":   agentCustomerStableID(customer.Email),
-			"family":     customer.Family,
-		})
+		respData := map[string]any{
+			"action":               "revoke",
+			"revoked":              true,
+			"revokedAll":           deviceID == "",
+			"remainingDeviceCount": remaining,
+			"customerId":           strconv.Itoa(idx + 1),
+			"stableId":             agentCustomerStableID(customer.Email),
+			"family":               customer.Family,
+		}
+		if deviceID != "" {
+			respData["deviceId"] = deviceID
+		}
+		body := writeAgentOK(rw, manager.book.Revision, now, respData)
 		manager.recordIdempotencyLocked(actionKey, idempKey, payloadHash, http.StatusOK, body, now)
 		return
 	}
 
-	code, expiresAt, err := manager.service.issueWithTTL(pid, customer.Email, false, effectiveBackfill, ttl)
+	issued, err := manager.service.issueDevice(pid, customer.Email, false, effectiveBackfill, ttl, requestedMode, deviceLabel)
 	if err != nil {
 		if errors.Is(err, errValidation) {
 			writeAgentError(rw, http.StatusBadRequest, manager.book.Revision, "validation_error", strings.TrimPrefix(err.Error(), errValidation.Error()+": "), nil)
@@ -3989,16 +4164,21 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		return
 	}
 	body := writeAgentOK(rw, manager.book.Revision, now, map[string]any{
-		"action":       "issue",
-		"customerId":   strconv.Itoa(idx + 1),
-		"stableId":     agentCustomerStableID(customer.Email),
-		"family":       customer.Family,
-		"backfill7d":   effectiveBackfill,
-		"inviteCode":   code,
-		"expiresAt":    expiresAt.UnixMilli(),
-		"expiresAtISO": expiresAt.UTC().Format(time.RFC3339),
-		"ttlSeconds":   int(ttl / time.Second),
-		"ttlMinutes":   int(ttl / time.Minute),
+		"action":             "issue",
+		"customerId":         strconv.Itoa(idx + 1),
+		"stableId":           agentCustomerStableID(customer.Email),
+		"family":             customer.Family,
+		"backfill7d":         effectiveBackfill,
+		"mode":               issued.Mode,
+		"deviceId":           issued.DeviceID,
+		"deviceLabel":        issued.Label,
+		"activeDeviceCount":  issued.ActiveCount,
+		"pendingDeviceCount": issued.PendingCount,
+		"inviteCode":         issued.Code,
+		"expiresAt":          issued.ExpiresAt.UnixMilli(),
+		"expiresAtISO":       issued.ExpiresAt.UTC().Format(time.RFC3339),
+		"ttlSeconds":         int(ttl / time.Second),
+		"ttlMinutes":         int(ttl / time.Minute),
 	})
 	manager.recordIdempotencyLocked(actionKey, idempKey, payloadHash, http.StatusOK, body, now)
 }
@@ -4268,19 +4448,19 @@ func agentSchemaDocument() map[string]any {
 			{
 				"method":      "GET",
 				"path":        "/v1/agent/customers",
-				"summary":     "Filterable, sortable customer list joined with orders, active status, family pool usage, soft limits, and client heartbeat",
+				"summary":     "Filterable, sortable customer list joined with orders, active status, multi-device slots (deviceCount, devices[]), family pool usage, soft limits, and client heartbeat",
 				"queryParams": []string{"q", "family", "product", "status (active|expiring|expired|unassigned|upcoming)", "exempt (bool)", "overLimit (bool)", "expiringDays (int)", "sort (expiry|spend|name|updated)", "order (asc|desc)", "limit (int)", "offset (int)", "mask (bool)"},
 			},
 			{
 				"method":      "GET",
 				"path":        "/v1/agent/customers/{id}",
-				"summary":     "360-degree customer profile by 1-based id, stableId (cust_...), or exact email, including per-pool timelines and model breakdowns",
+				"summary":     "360-degree customer profile by 1-based id, stableId (cust_...), or exact email, including multi-device breakdown, per-pool timelines, and model breakdowns",
 				"queryParams": []string{"expiringDays (int)", "mask (bool)"},
 			},
 			{
 				"method":      "GET",
 				"path":        "/v1/agent/families",
-				"summary":     "All families with capacities, real-time pools, anti-proxy audits, usage timelines, members, empty seat slots, and VPS refresh status",
+				"summary":     "All families with capacities, real-time pools, anti-proxy audits, usage timelines, members (with deviceCount & devices[]), empty seat slots, and VPS refresh status",
 				"queryParams": []string{"expiringDays (int)", "mask (bool)"},
 			},
 			{
@@ -4351,10 +4531,14 @@ func agentSchemaDocument() map[string]any {
 			{
 				"method":  "POST",
 				"path":    "/v1/agent/invites",
-				"summary": "Issue a one-time invite code (default 15m TTL, optional custom ttl/ttlMinutes from 5m to 72h, optional 7-day history backfill) or revoke a customer's authorization",
+				"summary": "Issue a one-time invite code (up to 5 active/pending devices per member; mode add_device default when active device exists, or replace; optional deviceLabel, custom ttl/ttlMinutes 5m-72h, and 7-day backfill) or revoke a single device (deviceId) or all devices",
 				"requestBody": map[string]string{
 					"action":           "issue|revoke (default issue)",
 					"customerId":       "string? (or email)",
+					"mode":             "add_device|replace (optional; defaults to add_device when active device exists, replace otherwise)",
+					"replaceExisting":  "bool? (optional alias for mode=replace)",
+					"deviceLabel":      "string? (optional human label for the device, <=40 chars)",
+					"deviceId":         "string? (action=revoke only; omit to revoke all devices of the member)",
 					"backfill7d":       "bool?",
 					"ttl":              "string? (Go duration, e.g. 15m, 12h, 72h; default 15m; range 5m-72h)",
 					"ttlMinutes":       "int? (minutes, default 15; range 5-4320; must match ttl if both set)",

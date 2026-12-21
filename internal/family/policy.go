@@ -201,29 +201,56 @@ func (policy storedPolicy) selected(client string) string {
 	return policy.latest(client)
 }
 
-func (policy storedPolicy) manual(id string, record authorization) bool {
+func (policy storedPolicy) manualSlot(id string, slot deviceAccess) bool {
 	target := policy.Targets[id]
-	return target.Client == record.Client && compareUpdateVersions(target.Version, record.Version) > 0 &&
+	return target.Client == slot.Client && compareUpdateVersions(target.Version, slot.Version) > 0 &&
 		policy.release(target.Client, target.Version) != nil
 }
 
-func (policy storedPolicy) target(id string, record authorization) string {
-	if policy.manual(id, record) {
+func (policy storedPolicy) targetSlot(id string, slot deviceAccess) string {
+	if policy.manualSlot(id, slot) {
 		target := policy.Targets[id]
 		return target.Version
 	}
 	if policy.AutoUpgrade {
-		return policy.selected(record.Client)
+		return policy.selected(slot.Client)
+	}
+	return ""
+}
+
+func (policy storedPolicy) offerSlot(id string, slot deviceAccess) *updateRelease {
+	target := policy.targetSlot(id, slot)
+	if !validUpdateVersion(slot.Version) || compareUpdateVersions(target, slot.Version) <= 0 {
+		return nil
+	}
+	return policy.release(slot.Client, target)
+}
+
+func (policy storedPolicy) manual(id string, record authorization) bool {
+	for _, slot := range record.slots() {
+		if policy.manualSlot(id, slot) {
+			return true
+		}
+	}
+	return false
+}
+
+func (policy storedPolicy) target(id string, record authorization) string {
+	for _, slot := range record.slots() {
+		if slot.Client != "" {
+			return policy.targetSlot(id, slot)
+		}
 	}
 	return ""
 }
 
 func (policy storedPolicy) offer(id string, record authorization) *updateRelease {
-	target := policy.target(id, record)
-	if !validUpdateVersion(record.Version) || compareUpdateVersions(target, record.Version) <= 0 {
-		return nil
+	for _, slot := range record.slots() {
+		if offer := policy.offerSlot(id, slot); offer != nil {
+			return offer
+		}
 	}
-	return policy.release(record.Client, target)
+	return nil
 }
 
 func (policy storedPolicy) status() PolicyStatus {
@@ -239,18 +266,38 @@ func (policy storedPolicy) status() PolicyStatus {
 }
 
 func (srv *Server) recordHello(rw http.ResponseWriter, input []byte, records map[string]authorization, id string, access grant, now time.Time) {
+	srv.recordHelloDevice(rw, input, records, id, defaultDeviceID, access, now)
+}
+
+func (srv *Server) recordHelloDevice(rw http.ResponseWriter, input []byte, records map[string]authorization, id, deviceID string, access grant, now time.Time) {
 	var hello clientHello
 	if decode(input, &hello) != nil || !hello.valid() {
 		rw.WriteHeader(http.StatusBadRequest)
 		return
 	}
 	record := records[id]
+	slots := record.slots()
+	targetIdx := -1
+	for i := range slots {
+		if slots[i].DeviceID == deviceID {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 && len(slots) > 0 {
+		targetIdx = 0
+	}
+	if targetIdx < 0 {
+		rw.WriteHeader(http.StatusUnauthorized)
+		return
+	}
 	plus := hello.Client == "magpie-plus"
 	if plus {
-		record.PlusVersion, record.PlusState, record.PlusSeen = hello.Version, hello.State, now.UnixMilli()
+		slots[targetIdx].PlusVersion, slots[targetIdx].PlusState, slots[targetIdx].PlusSeen = hello.Version, hello.State, now.UnixMilli()
 	} else {
-		record.Client, record.Version, record.State, record.LastSeen = hello.Client, hello.Version, hello.State, now.UnixMilli()
+		slots[targetIdx].Client, slots[targetIdx].Version, slots[targetIdx].State, slots[targetIdx].LastSeen = hello.Client, hello.Version, hello.State, now.UnixMilli()
 	}
+	record.setDevices(slots)
 	records[id] = record
 	policy, err := srv.readPolicy()
 	if err != nil || srv.storeAccess(records) != nil {
@@ -259,7 +306,7 @@ func (srv *Server) recordHello(rw http.ResponseWriter, input []byte, records map
 	}
 	result := clientPolicy{IntervalSeconds: policy.IntervalSeconds, UploadAllowed: !access.viewOnly}
 	if !plus {
-		result.Update = policy.offer(id, record)
+		result.Update = policy.offerSlot(id, slots[targetIdx])
 	}
 	rw.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(rw).Encode(result)
@@ -277,7 +324,7 @@ func (srv *Server) openUpdate(rw http.ResponseWriter, req *http.Request) (*os.Fi
 		return nil, time.Time{}
 	}
 	defer unlock()
-	access, id := srv.memberAccess(records, token, srv.Now())
+	access, id, _, slot := srv.memberAccess(records, token, srv.Now())
 	if access.group == nil {
 		rw.WriteHeader(http.StatusUnauthorized)
 		return nil, time.Time{}
@@ -287,7 +334,7 @@ func (srv *Server) openUpdate(rw http.ResponseWriter, req *http.Request) (*os.Fi
 		rw.WriteHeader(http.StatusServiceUnavailable)
 		return nil, time.Time{}
 	}
-	if offer := policy.offer(id, records[id]); offer != nil {
+	if offer := policy.offerSlot(id, slot); offer != nil {
 		path := filepath.Join(srv.dir, "updates", offer.Client, offer.Version+".exe")
 		if file, err := os.Open(path); err == nil {
 			info, err := file.Stat()

@@ -78,6 +78,10 @@ type AdminRequest struct {
 	History         bool                           `json:"history,omitempty"`
 	TTL             string                         `json:"ttl,omitempty"`
 	TTLMinutes      int                            `json:"ttlMinutes,omitempty"`
+	Mode            string                         `json:"mode,omitempty"`
+	ReplaceExisting bool                           `json:"replaceExisting,omitempty"`
+	DeviceID        string                         `json:"deviceId,omitempty"`
+	DeviceLabel     string                         `json:"deviceLabel,omitempty"`
 	IntervalSeconds int                            `json:"intervalSeconds,omitempty"`
 	AutoUpgrade     *bool                          `json:"autoUpgrade,omitempty"`
 	Client          string                         `json:"client,omitempty"`
@@ -101,15 +105,39 @@ type directory struct {
 	Capacities map[string]map[string]float64 `json:"capacities,omitempty"`
 }
 
+type AdminDeviceStatus struct {
+	DeviceID       string `json:"deviceId"`
+	Label          string `json:"label,omitempty"`
+	State          string `json:"state"`
+	IssuedAt       int64  `json:"issuedAt,omitempty"`
+	RedeemedAt     int64  `json:"redeemedAt,omitempty"`
+	ExpiresAt      int64  `json:"expiresAt,omitempty"`
+	Until          int64  `json:"until,omitempty"`
+	Client         string `json:"client,omitempty"`
+	Version        string `json:"version,omitempty"`
+	ClientState    string `json:"clientState,omitempty"`
+	Online         bool   `json:"online"`
+	LastSeen       int64  `json:"lastSeen,omitempty"`
+	Available      string `json:"available,omitempty"`
+	TargetVersion  string `json:"targetVersion,omitempty"`
+	ManualTarget   bool   `json:"manualTarget,omitempty"`
+	UpgradePending bool   `json:"upgradePending,omitempty"`
+}
+
 type AdminResult struct {
 	directory
 	Invite             string                         `json:"invite,omitempty"`
 	ExpiresAt          int64                          `json:"expiresAt,omitempty"`
 	TTLMinutes         int                            `json:"ttlMinutes,omitempty"`
+	DeviceID           string                         `json:"deviceId,omitempty"`
+	DeviceLabel        string                         `json:"deviceLabel,omitempty"`
+	Mode               string                         `json:"mode,omitempty"`
+	ActiveDeviceCount  int                            `json:"activeDeviceCount,omitempty"`
 	Access             map[string]string              `json:"access"`
 	Until              map[string]int64               `json:"until"`
 	Policy             PolicyStatus                   `json:"policy"`
 	Clients            map[string]ClientStatus        `json:"clients"`
+	Devices            map[string][]AdminDeviceStatus `json:"devices,omitempty"`
 	RefreshRequestedAt int64                          `json:"refreshRequestedAt,omitempty"`
 	RefreshCompletedAt int64                          `json:"refreshCompletedAt,omitempty"`
 	RefreshStatuses    map[string]FamilyRefreshStatus `json:"refreshStatuses,omitempty"`
@@ -580,7 +608,8 @@ func (manager *Managed) legacyRequest(input *AdminRequest) bool {
 	if input.Salutation != nil || input.Contact != nil || input.OrderStart != "" || input.LedgerOnly {
 		return false
 	}
-	if input.Family != nil || input.Alias != nil || input.ViewOnly != nil || input.History || input.TTL != "" || input.TTLMinutes != 0 || input.Term.Product != "" ||
+	if input.Family != nil || input.Alias != nil || input.ViewOnly != nil || input.History || input.TTL != "" || input.TTLMinutes != 0 ||
+		input.Mode != "" || input.ReplaceExisting || input.DeviceID != "" || input.DeviceLabel != "" || input.Term.Product != "" ||
 		input.IntervalSeconds != 0 || input.AutoUpgrade != nil || input.Client != "" || input.Version != "" || len(input.Selections) != 0 ||
 		input.OwnerEmail != nil || len(input.QuotaSnapshots) != 0 || len(input.RefreshStatuses) != 0 ||
 		input.QuotaLimitX != nil || input.QuotaLimitPct != nil {
@@ -828,8 +857,17 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			}
 			member := records[id]
 			unlock()
-			if !member.Permit.active(manager.service.Now()) || member.Upload == "" || member.Client != input.Client ||
-				policy.release(input.Client, input.Version) == nil || compareUpdateVersions(input.Version, member.Version) <= 0 {
+			now := manager.service.Now()
+			eligible := false
+			if policy.release(input.Client, input.Version) != nil {
+				for _, slot := range member.slots() {
+					if slot.isActive(now) && slot.Client == input.Client && compareUpdateVersions(input.Version, slot.Version) > 0 {
+						eligible = true
+						break
+					}
+				}
+			}
+			if !eligible {
 				return result, ErrDenied
 			}
 			policy.Targets[id] = policyTarget{Client: input.Client, Version: input.Version}
@@ -839,6 +877,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 		}
 	case "create", "add", "edit", "renew", "profile", "capacity", "delete-family", "family-owner", "set-member-limit":
 		var deletedFamily string
+		var revokedOldPersonID string
 		if input.Action == "set-member-limit" {
 			if index < 0 || (input.QuotaLimitX == nil && input.QuotaLimitPct == nil) {
 				return result, ErrDenied
@@ -978,6 +1017,9 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				customer.Contact = strings.TrimSpace(*input.Contact)
 			}
 			if input.Family != nil && customer.Family != *input.Family {
+				if customer.Family != "" {
+					revokedOldPersonID = customer.person().id(customer.Family)
+				}
 				customer.Family, customer.Membership = *input.Family, randomKey()
 			}
 			if input.Alias != nil {
@@ -1047,6 +1089,13 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			return result, errUnavailable
 		}
 		manager.book, manager.service = book, service
+		if revokedOldPersonID != "" {
+			if svc := manager.service; svc != nil {
+				_ = svc.revoke(revokedOldPersonID)
+			} else {
+				_ = (&Server{dir: manager.dir}).revoke(revokedOldPersonID)
+			}
+		}
 		if deletedFamily != "" {
 			if store, snapErr := readQuotaSnapshots(manager.dir); snapErr == nil && len(store[deletedFamily]) > 0 {
 				delete(store, deletedFamily)
@@ -1065,19 +1114,33 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			if ttlErr != nil {
 				return result, ttlErr
 			}
+			mode, modeErr := resolveInviteMode(input.Mode, input.ReplaceExisting)
+			if modeErr != nil {
+				return result, modeErr
+			}
+			label, labelErr := normalizeDeviceLabel(input.DeviceLabel)
+			if labelErr != nil {
+				return result, labelErr
+			}
+			if strings.TrimSpace(input.DeviceID) != "" {
+				return result, ErrDenied
+			}
 			if index < 0 || manager.service == nil || book.Customers[index].Family == "" {
 				return result, ErrDenied
 			}
 			customer := book.Customers[index]
 			id := customer.person().id(customer.Family)
-			var expiresAt time.Time
-			var err error
-			result.Invite, expiresAt, err = manager.service.issueWithTTL(id, email, false, input.History && !customer.ViewOnly, ttl)
+			issued, err := manager.service.issueDevice(id, email, false, input.History && !customer.ViewOnly, ttl, mode, label)
 			if err != nil {
 				return result, err
 			}
+			result.Invite = issued.Code
+			result.DeviceID = issued.DeviceID
+			result.DeviceLabel = issued.Label
+			result.Mode = issued.Mode
+			result.ActiveDeviceCount = issued.ActiveCount
 			if customTTL {
-				result.ExpiresAt = expiresAt.UnixMilli()
+				result.ExpiresAt = issued.ExpiresAt.UnixMilli()
 				result.TTLMinutes = int(ttl / time.Minute)
 			}
 		} else {
@@ -1086,7 +1149,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			}
 			customer := book.Customers[index]
 			id := customer.person().id(customer.Family)
-			if err := manager.service.revoke(id); err != nil {
+			if _, err := manager.service.revokeDevice(id, input.DeviceID); err != nil {
 				return result, err
 			}
 		}
@@ -1140,38 +1203,76 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 	}
 	defer unlock()
 	now := manager.service.Now()
+	interval := policy.IntervalSeconds
+	devicesByEmail := map[string][]AdminDeviceStatus{}
 	for _, customer := range book.Customers {
 		id := customer.person().id(customer.Family)
 		record := records[id]
-		switch {
-		case record.Upload != "" && record.Permit.active(now):
-			result.Access[customer.Email] = "active"
-			result.Until[customer.Email] = record.Permit.Until
-		case record.Expires > now.UnixMilli():
-			result.Access[customer.Email] = "pending"
-		case record.Permit.From != 0:
-			result.Access[customer.Email] = "expired"
+		if state, until := record.summaryState(now); state != "" {
+			result.Access[customer.Email] = state
+			if until > 0 {
+				result.Until[customer.Email] = until
+			}
 		}
-		if record.Client != "" {
-			client := ClientStatus{Client: record.Client, Version: record.Version, State: record.State, LastSeen: record.LastSeen}
-			if target := policy.selected(record.Client); policy.release(record.Client, target) != nil &&
-				record.Permit.active(now) && compareUpdateVersions(target, record.Version) > 0 {
-				client.Available = target
+		if primary := record.primaryClientSlot(now, interval); primary != nil {
+			clientName, version, st, lastSeen, _ := primary.clientInfo(now, interval)
+			if clientName != "" {
+				client := ClientStatus{Client: clientName, Version: version, State: st, LastSeen: lastSeen}
+				if primary.Client != "" {
+					if target := policy.selected(primary.Client); policy.release(primary.Client, target) != nil &&
+						primary.Permit.active(now) && compareUpdateVersions(target, primary.Version) > 0 {
+						client.Available = target
+					}
+					client.TargetVersion = policy.targetSlot(id, *primary)
+					client.UpgradePending = policy.offerSlot(id, *primary) != nil && primary.Permit.active(now)
+					client.ManualTarget = policy.manualSlot(id, *primary) && client.UpgradePending
+				}
+				result.Clients[customer.Email] = client
 			}
-			client.TargetVersion = policy.target(id, record)
-			client.UpgradePending = policy.offer(id, record) != nil && record.Permit.active(now)
-			client.ManualTarget = policy.manual(id, record) && client.UpgradePending
-			if now.UnixMilli()-record.LastSeen > int64(2*policy.IntervalSeconds)*1000 {
-				client.State = "offline"
-			}
-			result.Clients[customer.Email] = client
-		} else if record.PlusVersion != "" {
-			client := ClientStatus{Client: "magpie-plus", Version: record.PlusVersion, State: record.PlusState, LastSeen: record.PlusSeen}
-			if now.UnixMilli()-record.PlusSeen > int64(2*policy.IntervalSeconds)*1000 {
-				client.State = "offline"
-			}
-			result.Clients[customer.Email] = client
 		}
+		var devStatuses []AdminDeviceStatus
+		for _, slot := range record.slots() {
+			if slot.Revoked {
+				continue
+			}
+			st := slot.state(now)
+			if st == "none" {
+				continue
+			}
+			clientName, version, clientSt, lastSeen, online := slot.clientInfo(now, interval)
+			ds := AdminDeviceStatus{
+				DeviceID:    slot.DeviceID,
+				Label:       displayDeviceLabel(slot.DeviceID, slot.Label),
+				State:       st,
+				IssuedAt:    slot.IssuedAt,
+				RedeemedAt:  slot.RedeemedAt,
+				ExpiresAt:   slot.Expires,
+				Client:      clientName,
+				Version:     version,
+				ClientState: clientSt,
+				Online:      online,
+				LastSeen:    lastSeen,
+			}
+			if slot.isActive(now) {
+				ds.Until = slot.Permit.Until
+				if slot.Client != "" {
+					if target := policy.selected(slot.Client); policy.release(slot.Client, target) != nil &&
+						compareUpdateVersions(target, slot.Version) > 0 {
+						ds.Available = target
+					}
+					ds.TargetVersion = policy.targetSlot(id, slot)
+					ds.UpgradePending = policy.offerSlot(id, slot) != nil
+					ds.ManualTarget = policy.manualSlot(id, slot) && ds.UpgradePending
+				}
+			}
+			devStatuses = append(devStatuses, ds)
+		}
+		if len(devStatuses) > 0 {
+			devicesByEmail[customer.Email] = devStatuses
+		}
+	}
+	if len(devicesByEmail) > 0 {
+		result.Devices = devicesByEmail
 	}
 	if input.LedgerOnly {
 		return result, nil

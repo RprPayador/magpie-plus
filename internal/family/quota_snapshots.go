@@ -364,7 +364,6 @@ func enrichAdminReport(report *Report, book directory, records map[string]author
 		auto := policy.AutoUpgrade
 		report.AutoUpgrade = &auto
 	}
-	nowMS := now.UnixMilli()
 	for _, customer := range book.Customers {
 		if customer.Family != report.Group {
 			continue
@@ -380,7 +379,7 @@ func enrichAdminReport(report *Report, book directory, records map[string]author
 		}
 		if records != nil {
 			rec := records[customer.person().id(report.Group)]
-			if rec.Upload != "" && rec.Permit.active(now) {
+			if rec.activeCount(now) > 0 {
 				activeEmails[key] = true
 			}
 		}
@@ -411,29 +410,39 @@ func enrichAdminReport(report *Report, book directory, records map[string]author
 				continue
 			}
 			rec := records[customer.person().id(report.Group)]
-			switch {
-			case rec.Upload != "" && rec.Permit.active(now):
-				member.AccessState = "active"
-			case rec.Expires > nowMS:
-				member.AccessState = "pending"
-			case rec.Permit.From != 0:
-				member.AccessState = "expired"
+			if state, _ := rec.summaryState(now); state != "" {
+				member.AccessState = state
 			}
-			if rec.Client != "" {
-				member.Client = strings.TrimSpace(rec.Client + " " + rec.Version)
-				member.LastSeen = rec.LastSeen
-				if rec.LastSeen == 0 || nowMS-rec.LastSeen > int64(2*interval)*1000 || rec.State == "offline" {
-					member.ClientState = "offline"
-				} else {
-					member.ClientState = "online"
+			if primary := rec.primaryClientSlot(now, interval); primary != nil {
+				clientName, version, _, lastSeen, online := primary.clientInfo(now, interval)
+				if clientName != "" {
+					member.Client = strings.TrimSpace(clientName + " " + version)
+					member.LastSeen = lastSeen
+					if online {
+						member.ClientState = "online"
+					} else {
+						member.ClientState = "offline"
+					}
 				}
-			} else if rec.PlusVersion != "" {
-				member.Client = "magpie-plus " + rec.PlusVersion
-				member.LastSeen = rec.PlusSeen
-				if rec.PlusSeen == 0 || nowMS-rec.PlusSeen > int64(2*interval)*1000 || rec.PlusState == "offline" {
-					member.ClientState = "offline"
-				} else {
-					member.ClientState = "online"
+			}
+			if len(member.Devices) > 0 {
+				slotByID := make(map[string]deviceAccess)
+				for _, slot := range rec.slots() {
+					slotByID[slot.DeviceID] = slot
+				}
+				for dIdx := range member.Devices {
+					dev := &member.Devices[dIdx]
+					if slot, ok := slotByID[dev.DeviceID]; ok {
+						dev.Label = displayDeviceLabel(slot.DeviceID, slot.Label)
+						clientName, version, st, lastSeen, online := slot.clientInfo(now, interval)
+						dev.Client = clientName
+						dev.Version = version
+						dev.State = st
+						dev.LastSeen = lastSeen
+						dev.Online = online
+					} else {
+						dev.Label = displayDeviceLabel(dev.DeviceID, dev.Label)
+					}
 				}
 			}
 		}

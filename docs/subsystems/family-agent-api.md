@@ -73,9 +73,9 @@
 | 方法与路径 | 说明 | 查询参数 |
 | --- | --- | --- |
 | `GET /v1/agent/overview` | 一次获取全局运营总览：`summary`（家庭数/席位/付费客户/空位/周总 USD & Token/到期/超软上限/落后组/未授权主号）、`families[]` 精简聚合卡、`finance`、`updates`（`agy`/`magpie` 最新上架版本）、`alerts[]` | `expiringDays`（默认 `7`）、`mask`（`true`/`false`） |
-| `GET /v1/agent/customers` | 联表聚合客户列表：档案 + 全部订单 + 有效服务期与剩余天数 + 所属家庭各池用量/软上限 + 邀请状态与客户端在线心跳 | `q`、`family`（支持 `unassigned`）、`product`、`status`（`active`/`expiring`/`expired`/`unassigned`/`upcoming`）、`exempt`、`overLimit`、`expiringDays`、`sort`（`expiry`/`spend`/`name`/`updated`，支持 `-` 降序）、`order`（`asc`/`desc`）、`limit`、`offset`、`mask`（`true` 脱敏邮箱与联系方式） |
-| `GET /v1/agent/customers/{id}` | 单客户 360° 完整档案，含各池 `timeline` 时序点列与 `models` 模型细分；`{id}` 支持 1-based 编号（如 `1`）、`stableId`（`cust_...`）或精确邮箱 | `expiringDays`、`mask` |
-| `GET /v1/agent/families` | 全部家庭组完整结构化视图：主号、容量倍数（`1× Pro` / `20× Ultra`）、各池实时余量/估值/落后对齐/反代审计/聚合时序、成员与空余可售席位列表、VPS 刷新状态 | `expiringDays`、`mask` |
+| `GET /v1/agent/customers` | 联表聚合客户列表：档案 + 全部订单 + 有效服务期与剩余天数 + 多设备槽位（`deviceCount`、`devices[]`）+ 所属家庭各池用量/软上限 + 邀请状态与客户端在线心跳 | `q`、`family`（支持 `unassigned`）、`product`、`status`（`active`/`expiring`/`expired`/`unassigned`/`upcoming`）、`exempt`、`overLimit`、`expiringDays`、`sort`（`expiry`/`spend`/`name`/`updated`，支持 `-` 降序）、`order`（`asc`/`desc`）、`limit`、`offset`、`mask`（`true` 脱敏邮箱与联系方式） |
+| `GET /v1/agent/customers/{id}` | 单客户 360° 完整档案，含多设备明细 `devices[]`、各池 `timeline` 时序点列与 `models` 模型细分；`{id}` 支持 1-based 编号（如 `1`）、`stableId`（`cust_...`）或精确邮箱 | `expiringDays`、`mask` |
+| `GET /v1/agent/families` | 全部家庭组完整结构化视图：主号、容量倍数（`1× Pro` / `20× Ultra`）、各池实时余量/估值/落后对齐/反代审计/聚合时序、成员（含 `deviceCount`/`devices[]`）与空余可售席位列表、VPS 刷新状态 | `expiringDays`、`mask` |
 | `GET /v1/agent/families/{name}` | 单个家庭组完整视图（不存在返回 `404 not_found`） | `expiringDays`、`mask` |
 | `GET /v1/agent/finance` | 按币种（CNY 等，精确返回分 `Fen` 与元 `Yuan`）、月份、家庭、产品维度汇总订单数、实收、成本、毛利、待核实/欠款订单列表与续费意向统计 | `month`（`YYYY-MM`）、`family`、`product`、`currency`（3 字母 ISO）、`expiringDays`、`mask` |
 | `GET /v1/agent/alerts` | 按优先级排序（`high` > `medium` > `info`）的结构化运维待办清单：到期/即将到期、超软上限、额度落后最新消费、VPS 主号未授权、活跃上报成员离线超 24h、空余可售席位 | `expiringDays`（默认 `7`）、`mask` |
@@ -103,7 +103,7 @@
 | `POST /v1/agent/customers/{id}/limit` | 快捷设置或清除单客户个人软上限标记（纯提示，绝不拦截使用） | `quotaLimitX`、`quotaLimitPct`、`clear: true` |
 | `POST /v1/agent/customers/{id}/orders` | 新增/续费订单（严格校验周期不重叠与金额范围） | `start`、`end`、`fen`/`yuan`、`product`、`costFen`/`costYuan`、`currency`、`paidAt`、`status`、`note` |
 | `PATCH /v1/agent/orders/{orderId}` | 修正既有订单字段并重校验不重叠边界（`orderId` 形如 `ord_<12hex>_<start>`，也支持 `<id>:<start>`） | `product`、`fen`/`yuan`、`costFen`/`costYuan`、`currency`、`paidAt`、`start`、`end`、`status`、`note` |
-| `POST /v1/agent/invites` | 签发一次性邀请码（默认 `15m` 有效，支持自定义 `ttl`/`ttlMinutes`，范围 `5m`–`72h`）或撤销授权（邀请码严禁写入服务端普通日志） | `action`（`issue` 默认 / `revoke`）、`customerId` 或 `email`、`backfill7d`（`bool`）、`ttl`（可选 Go 时长字符串，如 `"12h"`、`"30m"`、`"72h"`，省略/空串默认 `15m`）、`ttlMinutes`（可选整数分钟，`5`–`4320`，省略/`0` 默认 `15`；同时传入 `ttl` 与 `ttlMinutes` 时必须一致，否则返回 `400 validation_error`） |
+| `POST /v1/agent/invites` | 签发一次性邀请码（支持单人最多 5 台活跃/待兑换设备：`mode: "add_device"` 在已有活跃设备时默认保留旧设备，`mode: "replace"` / `replaceExisting: true` 替换全部设备；可选 `deviceLabel`、`ttl`/`ttlMinutes` 5m–72h、默认 15m）或撤销单台设备（`deviceId`）/全部设备（省略 `deviceId`）；邀请码严禁写入服务端普通日志 | `action`（`issue` 默认 / `revoke`）、`customerId` 或 `email`、`mode`（`add_device`/`replace`）、`replaceExisting`（`bool`）、`deviceLabel`（可选设备备注）、`deviceId`（仅 `revoke`）、`backfill7d`（`bool`）、`ttl`（如 `"12h"`）、`ttlMinutes`（`5`–`4320`） |
 | `POST /v1/agent/refresh` | 触发 VPS 美区出口官方 `agy usage` 刷新（严格遵守 3 分钟单号冷却与 8–12 秒串行错峰） | `family`（可选，省略则刷新全部已绑定主号的家庭组） |
 
 ---

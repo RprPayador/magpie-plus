@@ -1454,6 +1454,19 @@ body.window #view-artifacts.art-previewing, #view-artifacts.art-previewing { pad
 #familyDesk .fd-ticket-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 #familyDesk .fd-code { flex: 1 1 260px; font-family: var(--code, ui-monospace, monospace); font-size: 12px; }
 #familyDesk .fd-confirm { margin: 0 0 14px; padding: 14px; border: 1px solid color-mix(in srgb, var(--amber, #b45309) 35%, var(--line)); border-radius: 14px; background: var(--amber-soft, #fbf0df); display: grid; gap: 10px; }
+#familyDesk .fd-invite-opts { display: grid; gap: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--card, #fff); }
+#familyDesk .fd-invite-pills { display: flex; flex-wrap: wrap; gap: 6px; border: 0; margin: 0; padding: 0; min-width: 0; }
+#familyDesk .fd-invite-pills legend { padding: 0; margin-bottom: 5px; color: var(--fg-2, var(--muted)); font-size: 11.5px; font-weight: 600; }
+#familyDesk .fd-invite-pills label { display: inline-flex; align-items: center; gap: 5px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--card, #8881); cursor: pointer; font-size: 12px; font-weight: 500; color: var(--fg); }
+#familyDesk .fd-invite-pills label:has(input:checked) { border-color: var(--accent, #4f46e5); background: var(--accent-soft, #eeedfd); color: var(--accent, #4f46e5); }
+#familyDesk .fd-invite-pills input { margin: 0; accent-color: var(--accent, #4f46e5); }
+#familyDesk .fd-device-label-wrap { display: grid; gap: 4px; max-width: 320px; }
+#familyDesk .fd-device-label-wrap span { color: var(--fg-2, var(--muted)); font-size: 11.5px; font-weight: 600; }
+#familyDesk .fd-device-list { display: grid; gap: 6px; margin-top: 7px; }
+#familyDesk .fd-device-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 1px solid var(--line-2, var(--line)); border-radius: 8px; background: var(--card-2, #f9f9fb); }
+#familyDesk .fd-device-item .fd-plugin-line { margin-top: 0; }
+#familyDesk .fd-device-main { min-width: 0; flex: 1 1 auto; }
+#familyDesk .fd-dev-revoke { margin-top: 0; flex: none; padding: 3px 8px; font-size: 11.5px; }
 #familyDesk .fd-warning { color: var(--amber, #a55910); font-size: 12.5px; line-height: 1.6; overflow-wrap: anywhere; margin: 0; }
 #familyDesk .fd-confirm-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 #familyDesk .fd-history-opt { display: flex; align-items: center; gap: 8px; color: var(--fg); font-size: 12.5px; font-weight: 500; cursor: pointer; }
