@@ -139,6 +139,9 @@ func TestFamilyManagedGroupsAndMemberReports(t *testing.T) {
 			if limit := result.Limits["Gemini"]; limit.Reset != window.Reset || limit.CapacityX != 20 {
 				t.Fatal("family capacity or reset missing")
 			}
+			if len(result.Pools) != 1 || result.Pools[0].Audit == nil || result.Pools[0].Audit.Status == "" {
+				t.Fatal("family audit missing from extended member report")
+			}
 		} else if len(result.Limits) != 0 {
 			t.Fatal("family capacity leaked to another group")
 		}
@@ -158,7 +161,8 @@ func TestFamilyManagedGroupsAndMemberReports(t *testing.T) {
 		return report
 	}
 	if report := check(owner); report.Group != "Existing" || len(report.Members) != 1 || len(report.Members[0].Usage) != 1 ||
-		report.Members[0].Usage[0].Input != .3 || !report.Members[0].You || !report.UploadAllowed {
+		report.Members[0].Usage[0].Input != .3 || !report.Members[0].You || !report.UploadAllowed ||
+		len(report.Pools) != 1 || report.Pools[0].Audit != nil {
 		t.Fatal("wrong report for the uploading group")
 	}
 	if report := check(viewer); report.Group != "Separate" || len(report.Members) != 2 || report.UploadAllowed ||
@@ -218,5 +222,282 @@ func TestFamilyManagedGroupsAndMemberReports(t *testing.T) {
 	reopened, err := NewManaged(dir)
 	if err != nil || !strings.EqualFold(reopened.book.Customers[3].Family, "Separate") || reopened.book.Customers[3].Membership == "" {
 		t.Fatal("moved membership not persisted")
+	}
+}
+
+func TestMemberReportMetricsHeaderAndPrivacy(t *testing.T) {
+	dir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := func(request AdminRequest) AdminResult {
+		t.Helper()
+		if request.Action != "list" {
+			request.Revision = manager.book.Revision
+		}
+		result, err := manager.handle(request)
+		if err != nil {
+			t.Fatalf("%s: %v", request.Action, err)
+		}
+		return result
+	}
+
+	admin(AdminRequest{Action: "create", Name: "UltraGroup"})
+	admin(AdminRequest{Action: "create", Name: "SecretOtherGroup"})
+	ultra, secretGroup := "UltraGroup", "SecretOtherGroup"
+	aliasA, aliasB := "林尘", "苏砚"
+	salA, contactA := "私密称呼-林先生", "contact_secret_13800138000"
+	salB, contactB := "私密称呼-苏女士", "13900139000"
+	term := Term{Start: "2026-12-01", End: "2027-01-01", Fen: 9900, Product: "20x-Ultra-VIP"}
+	admin(AdminRequest{
+		Action: "add", Email: "linchen@example.invalid", Source: "wechat", Intent: "active",
+		Note: "私密成本备注", Family: &ultra, Alias: &aliasA, Salutation: &salA, Contact: &contactA, Term: term,
+	})
+	admin(AdminRequest{
+		Action: "add", Email: "suyan@example.invalid", Source: "referral", Intent: "active",
+		Note: "另一条订单备注", Family: &ultra, Alias: &aliasB, Salutation: &salB, Contact: &contactB, Term: term,
+	})
+	otherAlias := "跨组成员"
+	admin(AdminRequest{
+		Action: "add", Email: "other@example.invalid", Source: "referral", Intent: "active",
+		Note: "他组订单", Family: &secretGroup, Alias: &otherAlias, Term: term,
+	})
+	ownerEmail := "owner-secret@example.invalid"
+	admin(AdminRequest{Action: "family-owner", Name: ultra, OwnerEmail: &ownerEmail})
+	admin(AdminRequest{Action: "capacity", Name: ultra, Pool: "Gemini", CapacityX: new(20.0)})
+	admin(AdminRequest{Action: "set-member-limit", Email: "linchen@example.invalid", QuotaLimitX: new(4.0)})
+
+	server := httptest.NewServer(manager)
+	defer server.Close()
+
+	enroll := func(email string) redemption {
+		t.Helper()
+		invite := admin(AdminRequest{Action: "invite", Email: email, History: true}).Invite
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/v1/redeem", nil)
+		req.Header.Set("Authorization", "Bearer "+identityTag(invite[:64], email))
+		req.Header.Set("X-Magpie-Family-History", "allow")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out redemption
+		if res.StatusCode != 200 || json.NewDecoder(res.Body).Decode(&out) != nil {
+			t.Fatalf("redeem %s failed: %d", email, res.StatusCode)
+		}
+		return out
+	}
+
+	lin := enroll("linchen@example.invalid")
+	su := enroll("suyan@example.invalid")
+
+	// Advance server clock 10 minutes past permit.From so upload.Read >= permit.From
+	// while latest usage (At/Last) can be ahead of quota snapshot Read for lag checks.
+	baseTime := time.UnixMilli(lin.Permit.From).Add(10 * time.Minute).Truncate(time.Second)
+	manager.service.Now = func() time.Time { return baseTime }
+
+	nowMS := baseTime.UnixMilli()
+	resetMS := baseTime.Add(3 * 24 * time.Hour).UnixMilli()
+	startMS := resetMS - weekMS
+	b1 := (startMS/1000 + 3600) - ((startMS/1000 + 3600) % BucketSeconds)
+	b2 := (nowMS/1000 - 3600) - ((nowMS/1000 - 3600) % BucketSeconds)
+	readMS := max(lin.Permit.From, su.Permit.From)
+
+	upload := func(member redemption, used float64, readAt int64, inUSD, outUSD, cacheUSD float64, inTok, outTok, cacheTok int64, buckets []UsageBucket) {
+		t.Helper()
+		snap := Snapshot{
+			Basis: Basis,
+			At:    nowMS,
+			Windows: []Window{{
+				Pool:    "Gemini",
+				Codes:   []string{member.Permit.Code},
+				Read:    readAt,
+				Reset:   resetMS,
+				Used:    &used,
+				Last:    nowMS - 1000,
+				AtRead:  inUSD + outUSD + cacheUSD,
+				Buckets: buckets,
+				Amount: Amount{
+					Input:        inUSD,
+					Output:       outUSD,
+					Cache:        cacheUSD,
+					InputTokens:  inTok,
+					OutputTokens: outTok,
+					CacheTokens:  cacheTok,
+					Models: []ModelAmount{{
+						Model: "gemini-4-neon",
+						Amount: Amount{
+							Input:        inUSD,
+							Output:       outUSD,
+							Cache:        cacheUSD,
+							InputTokens:  inTok,
+							OutputTokens: outTok,
+							CacheTokens:  cacheTok,
+						},
+					}},
+				},
+			}},
+		}
+		raw, _ := json.Marshal(snap)
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/v1/usage", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+member.Upload)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 204 {
+			t.Fatalf("upload failed: %d", res.StatusCode)
+		}
+	}
+
+	upload(lin, 45.0, readMS, 12, 18, 5, 4_000_000, 1_200_000, 33_000_000, []UsageBucket{
+		{At: b1, Input: 5, Output: 7, Cache: 2, InputTokens: 1_500_000, OutputTokens: 500_000, CacheTokens: 13_000_000},
+		{At: b2, Input: 7, Output: 11, Cache: 3, InputTokens: 2_500_000, OutputTokens: 700_000, CacheTokens: 20_000_000},
+	})
+	upload(su, 45.0, readMS, 4, 6, 2, 1_300_000, 400_000, 13_000_000, []UsageBucket{
+		{At: b2, Input: 4, Output: 6, Cache: 2, InputTokens: 1_300_000, OutputTokens: 400_000, CacheTokens: 13_000_000},
+	})
+
+	// Push a VPS snapshot whose Read is 1s newer than upload readMS (so it fuses as vps-gcp-agy)
+	// yet still ~10 minutes behind nowMS (so QuotaBehindUsage and QuotaLagSeconds are populated).
+	snapRead := readMS + 1000
+	snapUsed := 45.0
+	admin(AdminRequest{
+		Action: "quota-snapshot",
+		QuotaSnapshots: []QuotaSnapshot{{
+			Family: ultra,
+			Pool:   "Gemini",
+			Used:   &snapUsed,
+			Reset:  resetMS,
+			Read:   snapRead,
+			Source: "vps-gcp-agy",
+		}},
+	})
+
+	const reportType = "application/vnd.magpie.family-report+json"
+
+	// 1. Legacy client (NO X-Magpie-Family-Metrics) MUST decode under strict legacy schema with zero unknown fields.
+	type legacyAmount struct {
+		Input      float64 `json:"input"`
+		Output     float64 `json:"output"`
+		Cache      float64 `json:"cache"`
+		Unpriced   int     `json:"unpriced"`
+		Incomplete bool    `json:"incomplete,omitempty"`
+		Overlap    bool    `json:"overlap,omitempty"`
+		Retained   bool    `json:"retained,omitempty"`
+		Models     []struct {
+			Model      string  `json:"model"`
+			Input      float64 `json:"input"`
+			Output     float64 `json:"output"`
+			Cache      float64 `json:"cache"`
+			Unpriced   int     `json:"unpriced"`
+			Incomplete bool    `json:"incomplete,omitempty"`
+			Overlap    bool    `json:"overlap,omitempty"`
+			Retained   bool    `json:"retained,omitempty"`
+		} `json:"models,omitempty"`
+	}
+	type legacyReport struct {
+		Group         string `json:"group"`
+		Now           int64  `json:"now"`
+		UploadAllowed bool   `json:"uploadAllowed"`
+		Pools         []struct {
+			Name  string      `json:"name"`
+			Used  *float64    `json:"used,omitempty"`
+			Read  int64       `json:"read"`
+			Reset int64       `json:"reset"`
+			Audit *QuotaAudit `json:"audit,omitempty"`
+		} `json:"pools"`
+		Members []struct {
+			Name     string `json:"name"`
+			You      bool   `json:"you,omitempty"`
+			ViewOnly bool   `json:"viewOnly,omitempty"`
+			Usage    []struct {
+				Pool string `json:"pool"`
+				At   int64  `json:"at"`
+				legacyAmount
+			} `json:"usage"`
+		} `json:"members"`
+		Limits map[string]memberLimit `json:"limits,omitempty"`
+	}
+
+	for _, withLimits := range []bool{false, true} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+		req.Header.Set("Authorization", "Bearer "+lin.Upload)
+		req.Header.Set("Accept", reportType)
+		if withLimits {
+			req.Header.Set("X-Magpie-Family-Limits", "1")
+		}
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("legacy check (limits=%v) status %d", withLimits, rec.Code)
+		}
+		var legacy legacyReport
+		if err := decode(rec.Body.Bytes(), &legacy); err != nil {
+			t.Fatalf("legacy strict decode failed (limits=%v): %v\nbody=%s", withLimits, err, rec.Body.String())
+		}
+	}
+
+	// 2. New client WITH X-Magpie-Family-Metrics: 1 (both alone and alongside X-Magpie-Family-Limits: 1).
+	for _, alsoLimits := range []bool{false, true} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+		req.Header.Set("Authorization", "Bearer "+lin.Upload)
+		req.Header.Set("Accept", reportType)
+		req.Header.Set("X-Magpie-Family-Metrics", "1")
+		if alsoLimits {
+			req.Header.Set("X-Magpie-Family-Limits", "1")
+		}
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("metrics check (alsoLimits=%v) status %d", alsoLimits, rec.Code)
+		}
+		raw := rec.Body.Bytes()
+		var got memberReport
+		if err := decode(raw, &got); err != nil {
+			t.Fatalf("metrics decode failed: %v\nbody=%s", err, string(raw))
+		}
+		if got.Group != ultra || len(got.Pools) != 1 {
+			t.Fatalf("unexpected metrics header report: %+v", got)
+		}
+		pool := got.Pools[0]
+		if pool.CapacityX != 20 || pool.Audit != nil || len(pool.UsageTimeline) == 0 || pool.QuotaSource == "" {
+			t.Fatalf("missing metrics fields or audit leaked: %+v", pool)
+		}
+		if !pool.QuotaBehindUsage || pool.QuotaLagSeconds <= 0 {
+			t.Fatalf("expected quotaBehindUsage lag metadata, got behind=%v lag=%d", pool.QuotaBehindUsage, pool.QuotaLagSeconds)
+		}
+		if got.Limits["Gemini"].CapacityX != 20 {
+			t.Fatalf("missing limits map in metrics response: %+v", got.Limits)
+		}
+		if len(got.Members) != 2 || got.Members[0].Name != aliasA || !got.Members[0].You || got.Members[1].Name != aliasB {
+			t.Fatalf("unexpected member display names: %+v", got.Members)
+		}
+		linUse := got.Members[0].Usage[0]
+		if linUse.TotalTokens != 38_200_000 || linUse.EstimatedTokens || linUse.TimelineSource != "buckets" || len(linUse.Timeline) < 2 {
+			t.Fatalf("missing rich member metrics: %+v", linUse)
+		}
+		if linUse.WindowPct == nil || *linUse.WindowPct <= 0 || linUse.SharePct == nil || *linUse.SharePct <= 0 {
+			t.Fatalf("missing windowPct/sharePct: %+v", linUse)
+		}
+		if linUse.QuotaLimitX != 4 || linUse.QuotaLimitPct != 20 || linUse.QuotaLimitUsedPct == nil || !linUse.OverQuotaLimit {
+			t.Fatalf("expected soft limit 4x / 20%% and overQuotaLimit=true, got: %+v", linUse)
+		}
+
+		// Strict privacy check: NEVER expose emails, contacts, salutations, prices/orders, other groups, or audit fields.
+		for _, forbidden := range []string{
+			"@", "example.invalid", "linchen", "suyan", "owner-secret",
+			salA, salB, contactA, contactB, "13800138000", "13900139000",
+			"私密成本备注", "另一条订单备注", "9900", "20x-Ultra-VIP", `"fen"`,
+			secretGroup, otherAlias,
+			`"audit"`, `"observedX"`, `"explainedX"`, `"unknownX"`, `"signals"`, `"intervals"`, `"rates"`,
+		} {
+			if bytes.Contains(raw, []byte(forbidden)) {
+				t.Fatalf("privacy violation: /v1/check metrics response leaked %q", forbidden)
+			}
+		}
 	}
 }

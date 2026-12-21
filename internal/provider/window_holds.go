@@ -162,8 +162,10 @@ func (w QuotaWindow) LineName() string {
 // CountsIn is whether a call to model counts against w, one of ws, the
 // windows of its account's card: a pool's window counts its models' calls
 // (PoolMembers), by the model's own id or the one its effort word is a
-// level of (gemini-3.8-flash is gemini-3.8-flash-medium's); any other as
-// Counts says.
+// level of (gemini-3.8-flash is gemini-3.8-flash-medium's); a pure pool
+// window with no per-model rows in ws (such as local `agy usage` output)
+// falls back to matching known Antigravity pool names; any other as Counts
+// says.
 func (w QuotaWindow) CountsIn(ws []QuotaWindow, model string) bool {
 	if !w.PoolWindow() {
 		return w.Counts(model)
@@ -172,13 +174,160 @@ func (w QuotaWindow) CountsIn(ws []QuotaWindow, model string) bool {
 	if m == "" {
 		return false
 	}
-	for _, o := range PoolMembers(ws, w) {
-		id := strings.ToLower(o.Model)
-		if id == m || strings.ToLower(EffortFamily(id)) == m || EffortFamily(m) == EffortFamily(id) {
+	if members := PoolMembers(ws, w); len(members) > 0 {
+		for _, o := range members {
+			id := strings.ToLower(o.Model)
+			if id == m || strings.ToLower(EffortFamily(id)) == m || EffortFamily(m) == EffortFamily(id) {
+				return true
+			}
+		}
+		return false
+	}
+	return purePoolCounts(ws, w, m)
+}
+
+// PoolValuable is whether w is a pool window whose models are known —
+// either through per-model member rows in ws (PoolMembers) or through a
+// recognized Antigravity pool name (e.g. "Gemini", "Claude & GPT", or a
+// versioned model pool like "Gemini 4 Argon") when ws carries pure pool
+// windows alone.
+func PoolValuable(ws []QuotaWindow, w QuotaWindow) bool {
+	if !w.PoolWindow() {
+		return false
+	}
+	return len(PoolMembers(ws, w)) > 0 || purePoolKnown(w.Pool)
+}
+
+func knownPoolFamily(word string) (string, bool) {
+	f, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(word)), "-")
+	switch f {
+	case "gemini", "claude", "gpt":
+		return f, true
+	default:
+		return "", false
+	}
+}
+
+func poolFamilyWords(pool string) []string {
+	if versioned(pool) {
+		return nil
+	}
+	raw := strings.FieldsFunc(strings.ToLower(strings.TrimSpace(pool)), func(r rune) bool { return r == ' ' || r == '&' })
+	if len(raw) == 0 {
+		return nil
+	}
+	words := make([]string, 0, len(raw))
+	for _, token := range raw {
+		f, ok := knownPoolFamily(token)
+		if !ok {
+			return nil
+		}
+		if !slices.Contains(words, f) {
+			words = append(words, f)
+		}
+	}
+	return words
+}
+
+func versionedPoolKnown(pool string) bool {
+	if !versioned(pool) {
+		return false
+	}
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(pool)))
+	if len(fields) == 0 {
+		return false
+	}
+	_, ok := knownPoolFamily(fields[0])
+	return ok
+}
+
+func purePoolKnown(pool string) bool {
+	return len(poolFamilyWords(pool)) > 0 || versionedPoolKnown(pool)
+}
+
+var poolNormReplacer = strings.NewReplacer("-", " ", ".", " ", "_", " ")
+
+func poolMatchNorm(s string) string {
+	return strings.Join(strings.Fields(poolNormReplacer.Replace(strings.ToLower(strings.TrimSpace(s)))), " ")
+}
+
+func versionedPoolMatches(pool, model string) bool {
+	if !versionedPoolKnown(pool) {
+		return false
+	}
+	p := poolMatchNorm(pool)
+	if p == "" {
+		return false
+	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.LastIndexByte(m, '/'); i >= 0 {
+		m = m[i+1:]
+	}
+	candidates := []string{m}
+	if role, ok := antigravityRole(m); ok && role != m {
+		candidates = append(candidates, role)
+	}
+	for _, cand := range candidates {
+		norm := poolMatchNorm(cand)
+		if norm == p || strings.HasPrefix(norm, p+" ") {
 			return true
 		}
 	}
 	return false
+}
+
+func modelFamilyWord(model string) string {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.LastIndexByte(m, '/'); i >= 0 {
+		m = m[i+1:]
+	}
+	if role, ok := antigravityRole(m); ok {
+		m = role
+	}
+	switch {
+	case strings.HasPrefix(m, "gemini"):
+		return "gemini"
+	case strings.HasPrefix(m, "claude"):
+		return "claude"
+	case strings.HasPrefix(m, "gpt"):
+		return "gpt"
+	default:
+		return ""
+	}
+}
+
+func purePoolCounts(ws []QuotaWindow, w QuotaWindow, model string) bool {
+	if versioned(w.Pool) {
+		return versionedPoolMatches(w.Pool, model)
+	}
+	words := poolFamilyWords(w.Pool)
+	if len(words) == 0 {
+		return false
+	}
+	fam := modelFamilyWord(model)
+	if fam == "" || !slices.Contains(words, fam) {
+		return false
+	}
+	// Exclude models claimed by a more specific sibling pool (e.g. a
+	// single-model pool like "Gemini 4 Argon" alongside "Gemini").
+	for _, o := range ws {
+		if !o.PoolWindow() || o.Pool == w.Pool {
+			continue
+		}
+		if members := PoolMembers(ws, o); len(members) > 0 {
+			for _, mem := range members {
+				id := strings.ToLower(mem.Model)
+				if id == model || strings.ToLower(EffortFamily(id)) == model || EffortFamily(model) == EffortFamily(id) {
+					return false
+				}
+			}
+			continue
+		}
+		if versionedPoolMatches(o.Pool, model) {
+			return false
+		}
+	}
+	return true
 }
 
 // CountsCall matches a logged, listed model id against its window.

@@ -124,10 +124,11 @@ func TestFamilyQuotaHistoryAcrossRestart(t *testing.T) {
 		bytes.Contains(response.Body.Bytes(), []byte(`"revision"`)) {
 		t.Fatal("legacy reply incompatible with strict client")
 	}
-	member, err := manager.service.memberReport(grant{group: manager.service.groups["first"], writer: "first@example.invalid"}, now)
+	member, err := manager.service.memberReport(grant{group: manager.service.groups["first"], writer: "first@example.invalid"}, now, true)
 	body, marshalErr := json.Marshal(member)
-	if err != nil || marshalErr != nil || bytes.Contains(body, []byte("audit")) || bytes.Contains(body, []byte("example.invalid")) {
-		t.Fatal("private information in member report")
+	if err != nil || marshalErr != nil || !bytes.Contains(body, []byte("audit")) || bytes.Contains(body, []byte("example.invalid")) ||
+		bytes.Contains(body, []byte("customers")) || bytes.Contains(body, []byte("private order")) {
+		t.Fatal("member audit missing or private information leaked")
 	}
 	path := service.quotaPath("first", "first@example.invalid", "Gemini")
 	data, err := os.ReadFile(path)

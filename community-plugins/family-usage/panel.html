@@ -4,180 +4,801 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>家庭组用量</title>
 <style>
-:root { color-scheme: light dark; --fg:light-dark(#192930,#e9f3f7); --muted:light-dark(#50636d,#aebfc8); --line:light-dark(#dce4e8,#374851); --accent:light-dark(#006e66,#64d8c4); --surface:light-dark(#f5f8f9,#202c31); }
-* { box-sizing:border-box }
-body { margin:0; padding:clamp(16px,4vw,44px); font:14px/1.65 "Segoe UI","Microsoft YaHei",sans-serif; color:var(--fg); background:light-dark(white,#152026) }
-main { max-width:700px; margin:auto }
-h1,h2,p { margin:0 0 8px }
-h1 { font-size:25px; font-weight:620 }
-h2 { font-size:16px }
-small,p { color:var(--muted); overflow-wrap:anywhere }
-small { font-size:12px }
-.label { letter-spacing:.09em; font-weight:600; color:var(--accent) }
-section { margin:20px 0; padding:20px; border:1px solid var(--line); border-radius:14px }
-.bar { padding:13px 16px; background:var(--surface); border-radius:10px; margin:18px 0; overflow-wrap:anywhere }
-#state[data-ok=true] { color:var(--accent) }
-input,button { font:inherit; color:inherit; accent-color:var(--accent) }
-input[type=password] { padding:10px 12px; width:100%; background:transparent; border:1px solid var(--line); border-radius:8px; margin:4px 0 8px }
-input[type=checkbox] { margin:0 9px 0 0; width:16px; height:16px; vertical-align:middle }
-label { display:block; margin:10px 0; cursor:pointer }
-button { padding:7px 15px; cursor:pointer; border:1px solid var(--line); background:transparent; border-radius:8px }
-button.primary { background:var(--accent); color:light-dark(white,#082b29); border-color:transparent }
-button.danger,.spent { color:light-dark(#a42c33,#ff9999) }
-button:disabled { opacity:.5; cursor:default }
-.row { display:flex; gap:10px; flex-wrap:wrap; margin-top:16px }
-hr { border:0; border-top:1px solid var(--line); margin:16px 0 }
-#pools div { border-top:1px solid var(--line); margin-top:14px; padding-top:14px }
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#f4f4f6, #1a1a1e);
+  --card: light-dark(#ffffff, #232327);
+  --card-2: light-dark(#f9f9fb, #1f1f23);
+  --fg: light-dark(#1c1c21, #ededf1);
+  --fg-2: light-dark(#4b4b53, #b9b9c1);
+  --muted: light-dark(#68686f, #9c9ca6);
+  --faint: light-dark(#76767e, #84848f);
+  --line: light-dark(#e3e3e8, rgba(255, 255, 255, .09));
+  --line-2: light-dark(#ececf0, rgba(255, 255, 255, .055));
+  --pill: light-dark(#f1f1f4, #2d2d33);
+  --seg-track: light-dark(#e6e6eb, rgba(255, 255, 255, .05));
+  --seg-thumb: light-dark(#ffffff, rgba(255, 255, 255, .14));
+  --seg-edge: light-dark(0 1px 2px rgba(0, 0, 0, .12), inset 0 .5px 0 rgba(255, 255, 255, .08));
+  --pop-bg: light-dark(rgba(255, 255, 255, .97), rgba(36, 36, 41, .97));
+  --shadow-pop: light-dark(0 10px 28px rgba(20, 22, 30, .14), 0 14px 34px rgba(0, 0, 0, .52));
+
+  --member-0: light-dark(#577bb7, #809ee0);
+  --member-1: light-dark(#338c80, #58b7a8);
+  --member-2: light-dark(#bd862b, #e4ac4a);
+  --member-3: light-dark(#9261b9, #bd91e2);
+  --member-4: light-dark(#ca6658, #ee897b);
+  --member-5: light-dark(#5e9968, #7dc288);
+  --tone-5: light-dark(#868693, #92929f);
+
+  --accent: var(--member-0);
+  --good: var(--member-1);
+  --warn: var(--member-2);
+  --danger: var(--member-4);
+  --input: var(--member-0);
+  --output: var(--member-1);
+  --cache: var(--member-2);
+  --soft: light-dark(rgba(87, 123, 183, .11), rgba(128, 158, 224, .16));
+  --warm: light-dark(rgba(189, 134, 43, .12), rgba(228, 172, 74, .16));
+  --danger-soft: light-dark(rgba(202, 102, 88, .12), rgba(238, 137, 123, .16));
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+html { -webkit-font-smoothing: antialiased }
+body {
+  margin: 0;
+  padding: clamp(12px, 3vw, 28px);
+  font: 13px/1.5 var(--font);
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+  background: var(--paper);
+  overflow-wrap: anywhere;
+}
+main { max-width: 880px; margin: auto; display: grid; gap: 12px }
+header, .row, .pair { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0 }
+h1, h2, h3, p { margin: 0 }
+h1 { font-size: 18px; font-weight: 600; letter-spacing: -.015em }
+h2 { font-size: 14.5px; font-weight: 600 }
+h3 { font-size: 12.5px; font-weight: 600 }
+small, .muted { color: var(--muted); font-size: 11.5px }
+section {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: clamp(12px, 2vw, 18px);
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.bar {
+  padding: 9px 12px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  font-size: 12px;
+  color: var(--muted);
+}
+#state[data-ok=true] { color: var(--good); border-color: color-mix(in srgb, var(--good) 32%, var(--line)) }
+input, button { font: inherit; color: inherit; min-width: 0; max-width: 100% }
+input[type=password] {
+  padding: 9px 11px;
+  width: 100%;
+  background: var(--card-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+label { display: block; font-weight: 500 }
+button {
+  padding: 5px 11px;
+  cursor: pointer;
+  border: 1px solid var(--line);
+  background: var(--card);
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+}
+button:hover:not(:disabled) { background: var(--pill) }
+button.primary { background: var(--fg); color: var(--card); border-color: var(--fg) }
+button.primary:hover:not(:disabled) { opacity: .88; background: var(--fg) }
+button.danger, .spent { color: var(--danger) }
+button:disabled { opacity: .52; cursor: default }
+.seg { display: inline-flex; flex-wrap: wrap; padding: 2px; gap: 1px; border-radius: 7px; background: var(--seg-track) }
+.seg button { border: 0; padding: 2px 7px; font-size: 11px; color: var(--muted); background: transparent; border-radius: 5px; font-weight: 400 }
+.seg button[aria-pressed=true] { background: var(--seg-thumb); color: var(--fg); font-weight: 500; box-shadow: var(--seg-edge) }
+.tag {
+  display: inline-flex; align-items: center; gap: 3px; font-size: 10.5px; line-height: 1.35;
+  padding: 1px 6px; border-radius: 5px; color: var(--accent); background: var(--soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent); white-space: nowrap;
+}
+.tag.cap { color: var(--fg); background: var(--pill); border-color: var(--line); font-weight: 600 }
+.tag.warning { color: var(--warn); background: var(--warm); border-color: color-mix(in srgb, var(--warn) 34%, transparent) }
+.tag.danger { color: var(--danger); background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 38%, transparent) }
+.track { display: block; height: 6px; background: var(--pill); border-radius: 4px; overflow: hidden }
+.track i { display: block; height: 100%; background: var(--color, var(--accent)); border-radius: inherit }
+
+.pool-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 10px }
+.pool-card {
+  background: var(--card-2); border: 1px solid var(--line); border-radius: 10px;
+  padding: 11px 12px; display: grid; gap: 7px; min-width: 0;
+}
+.pool-hero { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px }
+.pool-stat { display: flex; flex-direction: column; gap: 2px; min-width: 0 }
+.pool-stat + .pool-stat { border-left: 1px solid var(--line-2); padding-left: 12px }
+.pool-big { font-size: 20px; font-weight: 600; letter-spacing: -.02em; line-height: 1.15 }
+.pool-big.left { color: var(--color) }
+
+.trend-card { background: var(--card-2); border: 1px solid var(--line); border-radius: 9px; padding: 10px 11px; display: grid; gap: 6px; min-width: 0 }
+.trend-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 11px; color: var(--muted) }
+.trend-legend-item { display: inline-flex; align-items: center; gap: 4px; color: var(--fg-2); white-space: nowrap }
+.trend-legend-item i.tl-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none }
+.trend-legend-item i.tl-line { width: 11px; height: 2px; border-radius: 1px; display: inline-block; flex: none; background: var(--fg) }
+.svg-stage { position: relative; height: 146px; width: 100%; cursor: crosshair; user-select: none }
+.svg-stage svg { display: block; width: 100%; height: 100%; overflow: visible }
+.chart-grid { stroke: var(--line); stroke-width: 1; stroke-dasharray: 2 3 }
+.chart-axis-txt { fill: var(--faint); font-size: 9.5px; font-family: var(--font) }
+.chart-crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 2 2; opacity: .6 }
+.chart-x-axis { display: flex; justify-content: space-between; gap: 6px; font-size: 10px; color: var(--faint) }
+.chart-tip {
+  position: absolute; top: 4px; z-index: 5; min-width: 152px; max-width: min(230px, calc(100% - 8px));
+  padding: 6px 9px; border-radius: 8px; background: var(--pop-bg); border: 1px solid var(--line);
+  box-shadow: var(--shadow-pop); font-size: 11px; pointer-events: none;
+}
+.chart-tip b { display: block; margin-bottom: 3px; font-weight: 600 }
+.chart-tip-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; line-height: 1.48; color: var(--fg-2) }
+.chart-tip-row span { display: inline-flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.chart-tip-row i { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex: none }
+.chart-tip-row em { font-style: normal; font-weight: 600; color: var(--fg); white-space: nowrap }
+.chart-tip-sep { height: 1px; background: var(--line-2); margin: 3px 0 }
+.heartbeat-strip { padding-top: 6px; border-top: 1px solid var(--line-2); display: grid; gap: 4px }
+.heartbeat-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; font-size: 10px; color: var(--muted) }
+.heartbeat-svg { width: 100%; height: 14px; display: block }
+
+.mem-list { display: grid; gap: 8px }
+.mem-card { background: var(--card-2); border: 1px solid var(--line); border-radius: 9px; padding: 10px 11px; display: grid; gap: 7px; min-width: 0 }
+.mem-card.is-you { border-color: color-mix(in srgb, var(--accent) 42%, var(--line)) }
+.mem-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none }
+.mem-win-bar { display: grid; gap: 4px }
+.mem-win-track-wrap { position: relative; padding-top: 0 }
+.mem-win-track-wrap.has-limit { padding-top: 19px }
+.mem-win-track { position: relative; height: 9px; border-radius: 5px; background: var(--pill) }
+.mem-win-clip { position: absolute; inset: 0; border-radius: 5px; overflow: hidden }
+.mem-win-pool-bg { position: absolute; left: 0; top: 0; bottom: 0; background: color-mix(in srgb, var(--fg) 10%, transparent) }
+.mem-win-fill { position: relative; z-index: 1; height: 100%; display: flex; overflow: hidden; border-radius: 5px }
+.mem-win-fill > i { flex: 0 0 auto; height: 100%; display: block }
+.mem-win-fill > i + i { box-shadow: inset 1px 0 var(--card) }
+.mem-win-limit-mark { position: absolute; top: -4px; bottom: -3px; width: 2px; border-radius: 1px; background: var(--warn); transform: translateX(-1px); z-index: 3 }
+.mem-win-limit-mark.over { background: var(--danger) }
+.mem-win-limit-tag {
+  position: absolute; top: 0; font-size: 9.5px; font-weight: 600; padding: 1px 5px; border-radius: 4px;
+  background: var(--warm); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 36%, var(--line)); white-space: nowrap; z-index: 3;
+}
+.mem-win-limit-tag.over { background: var(--danger-soft); color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--line)) }
+.mem-tl { display: grid; gap: 5px; padding-top: 6px; border-top: 1px solid var(--line-2) }
+.mem-tl-plot { display: grid; grid-template-columns: 38px minmax(0, 1fr); gap: 5px }
+.mem-tl-yaxis { position: relative; height: 96px; font-size: 9.5px; color: var(--faint); text-align: right }
+.mem-tl-yaxis span { position: absolute; right: 0; line-height: 1; white-space: nowrap }
+.mem-tl-stage { position: relative; height: 96px; width: 100%; cursor: crosshair }
+.mem-tl-stage svg { display: block; width: 100%; height: 100%; overflow: visible }
+.mem-tl-dot { position: absolute; width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid var(--card); transform: translate(-50%, -50%); pointer-events: none; z-index: 2 }
+.mem-tl-xwrap { padding-left: 43px }
+
+.local-pools { display: grid; gap: 8px }
+.local-pool-item { border-top: 1px solid var(--line-2); padding-top: 8px; display: grid; gap: 3px }
+@media (max-width: 460px) {
+  .pool-hero { grid-template-columns: minmax(0, 1fr) }
+}
 </style>
 <main>
-  <h1>家庭组用量</h1>
-  <p>按共享池的实际周截止时间汇总。模型请求仍由你原来的应用发送。</p>
+  <header>
+    <div>
+      <h1>家庭组用量</h1>
+      <small>按共享池实际周截止时间汇总 · 模型请求仍由你原来的应用发送</small>
+    </div>
+    <div class="row">
+      <button id="syncBtn" hidden>立即同步</button>
+      <button id="readFamily" hidden>刷新报表</button>
+    </div>
+  </header>
   <div class="bar" role="status" id="state">正在核对本机授权…</div>
+
   <section id="setup" hidden>
     <h2>加入家庭组</h2>
     <label for="invite">管理员发给你的完整邀请</label>
     <input type="password" autocomplete="off" autocapitalize="off" spellcheck="false" id="invite" maxlength="1900" placeholder="服务地址#一次性邀请码">
-    <p id="server">请通过可信渠道核对服务地址和邀请来源。</p>
-    <p>加入后自动同步用量汇总。会话内容和项目文件保留在本机。</p>
-    <button class="primary" id="join" disabled>加入家庭</button>
+    <p id="server" class="muted">请通过可信渠道核对服务地址和邀请来源。</p>
+    <small>加入后自动同步用量汇总。会话内容和项目文件保留在本机。</small>
+    <div class="row"><button class="primary" id="join" disabled>加入家庭</button></div>
   </section>
-  <section id="member" hidden>
-    <h2 id="remote"></h2>
-    <p id="until"></p><p id="scope"></p><p id="sent"></p>
-    <div id="pools"></div>
-    <small>关闭本页后，插件宿主运行时继续同步。所有统计均标记为部分覆盖，金额为按本机目录价折算的估算值。</small>
-  </section>
+
   <section id="familyReport" hidden>
-    <h2 id="familyName">家庭组用量</h2>
-    <p id="familyState" role="status"></p>
-    <div id="familyMembers"></div>
-    <button id="readFamily">刷新家庭报表</button>
+    <div class="row">
+      <h2 id="familyName">家庭组用量</h2>
+      <small id="familyState" role="status"></small>
+    </div>
+    <div id="familyPools" class="pool-grid"></div>
+    <div id="familyTrend"></div>
+    <div id="familyMembers" class="mem-list"></div>
   </section>
-  <div id="stopBox" hidden>
+
+  <section id="member" hidden>
+    <div class="row"><h2 id="remote"></h2><small id="until"></small></div>
+    <small id="scope"></small>
+    <small id="sent"></small>
+    <div id="pools" class="local-pools"></div>
+    <small>关闭本页后，插件宿主运行时继续同步。金额为按本机目录价折算的 API 等值。</small>
+  </section>
+
+  <div id="stopBox" class="row" hidden>
     <button class="danger" id="stop">退出本机家庭</button>
-    <div hidden id="confirm">
-      <p>将删除本机授权和插件的本地记录。服务端历史保留，再次加入需要新邀请。</p>
-      <button id="cancel">取消</button> <button class="danger" id="remove">确认停报并删除授权</button>
+    <div hidden id="confirm" class="row">
+      <small>将删除本机授权和插件本地记录，再次加入需要新邀请。</small>
+      <button id="cancel">取消</button>
+      <button class="danger" id="remove">确认停报并删除授权</button>
     </div>
   </div>
 </main>
 <script>
-const get = id => document.getElementById(id)
+"use strict";
+const SVG_NS = "http://www.w3.org/2000/svg";
+const get = id => document.getElementById(id);
+const mk = (tag, text = "", cls = "") => {
+  const el = document.createElement(tag);
+  if (text !== "" && text !== null && text !== undefined) el.textContent = String(text);
+  if (cls) el.className = cls;
+  return el;
+};
+const svgEl = (parent, tag, attrs = {}) => {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) if (v !== undefined && v !== null) el.setAttribute(k, String(v));
+  if (parent) parent.append(el);
+  return el;
+};
+const numeric = v => typeof v === "number" && Number.isFinite(v);
+const validTime = t => Number.isSafeInteger(t) && t > 0 && t <= 8.64e15;
+const list = v => Array.isArray(v) ? v : [];
+const minute = 60_000, week = 168 * 60 * minute, SLEEP_GAP_MS = 90 * minute;
+const memberPalette = ["var(--member-0)", "var(--member-1)", "var(--member-2)", "var(--member-3)", "var(--member-4)", "var(--member-5)"];
+const parts = ["input", "output", "cache"];
+
 const messages = {
-  off:"尚未开启上报", waiting:"正在等待首次同步", syncing:"正在核验授权并同步…",
-  sent:"同步成功 · 仅含已核验记录", identity:"已暂停。请确认 AGY 登录的是邀请登记账号，已允许账号发现，且没有环境变量覆盖。",
-  invite:"请检查完整邀请和服务地址。", denied:"邀请失效、授权已撤销或绑定发生变化。请向管理员索取新邀请。",
-  expired:"授权已到期，请重新申请邀请。", storage:"本机加密记录无法读写，请检查目录权限。需要重新加入时可先清除授权。",
-  "view-only":"已加入家庭，可以查看组内用量。", "report-unavailable":"服务暂未开启成员报表。",
-  quota:"正在等待有效的 AGY 周额度读数，插件会自动重试。", evidence:"正在等待本周期可核验的用量。",
-  refresh:"暂时无法读取 AGY 周额度，插件会自动重试。",
-  offline:"未收到服务确认。请检查网络和证书，已有授权会自动重试。"
-}
-const token = location.hash.slice(1)
-const date = value => new Date(value).toLocaleString("zh-CN", {hour12:false})
-let busy = false, sending = false, reportLoaded = false, reportAllowed = true
+  off: "尚未开启上报", waiting: "正在等待首次同步", syncing: "正在核验授权并同步…",
+  sent: "同步成功 · 仅含已核验记录", identity: "已暂停。请确认 AGY 登录的是邀请登记账号，已允许账号发现，且没有环境变量覆盖。",
+  invite: "请检查完整邀请和服务地址。", denied: "邀请失效、授权已撤销或绑定发生变化。请向管理员索取新邀请。",
+  expired: "授权已到期，请重新申请邀请。", storage: "本机加密记录无法读写，请检查目录权限。需要重新加入时可先清除授权。",
+  "view-only": "已加入家庭，可以查看组内用量。", "report-unavailable": "服务暂未开启成员报表。",
+  quota: "正在等待有效的 AGY 周额度读数，插件会自动重试。", evidence: "正在等待本周期可核验的用量。",
+  refresh: "暂时无法读取 AGY 周额度，插件会自动重试。",
+  offline: "未收到服务确认。请检查网络和证书，已有授权会自动重试。"
+};
+const sourceLabels = { "vps-gcp-agy": "官方直刷", "agy-live": "官方直刷", orca: "Orca 读数", "orca-cache": "Orca 缓存", "agy-cli": "AGY 读数", member: "成员同步" };
+const token = location.hash.slice(1);
+const two = v => String(v).padStart(2, "0");
+const date = value => validTime(value) ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—";
+const shortDate = (t, clockOnly = false) => {
+  if (!validTime(t)) return "—";
+  const d = new Date(t);
+  return (clockOnly ? "" : `${two(d.getMonth() + 1)}/${two(d.getDate())} `) + `${two(d.getHours())}:${two(d.getMinutes())}`;
+};
+const money = v => numeric(v) && v >= 0 ? (v > 0 && v < .0001 ? "<$0.0001" : "$" + v.toFixed(v && v < .01 ? 4 : 2)) : "—";
+const moneyAxis = v => (!numeric(v) || Math.abs(v) < 1e-6) ? "$0" : (v >= 10 ? "$" + Math.round(v) : "$" + Number(v.toFixed(1)));
+const pct = v => numeric(v) ? Number(v.toFixed(1)) + "%" : "—";
+const compact = n => {
+  for (const [u, s] of [["B", 1e9], ["M", 1e6], ["K", 1e3]]) if (n >= s) return Number((n / s).toFixed(2)) + u;
+  return String(Math.round(n));
+};
+const formatTok = (n, est) => numeric(n) && n > 0 ? (est ? "≈ " : "") + compact(n) : "";
+const capLabel = cap => !numeric(cap) || cap <= 0 ? "" : Math.abs(cap - 1) < 1e-6 ? "1× Pro" : Math.abs(cap - 20) < 1e-6 ? "20× Ultra" : `${cap}×`;
+const poolLabel = name => /^[a-f0-9]{16}$/i.test(name) ? "其他模型" : name;
+const formatCountdown = (reset, now) => {
+  if (!validTime(reset)) return "未触发重置";
+  const diff = reset - (validTime(now) ? now : Date.now());
+  if (diff <= 0) return `已到期 · ${shortDate(reset)}`;
+  const mins = Math.floor(diff / minute), days = Math.floor(mins / 1440), hrs = Math.floor((mins % 1440) / 60);
+  return `剩 ${days ? days + "天 " : ""}${hrs}小时 · ${shortDate(reset)} 重置`;
+};
+const useUsd = u => u && parts.every(k => numeric(u[k])) ? u.input + u.output + u.cache : 0;
+
+let busy = false, sending = false, reportLoaded = false, reportAllowed = true;
+
 function preview() {
-  const parts = get("invite").value.trim().split("#")
-  const server = parts[0].replace(/\/$/, "")
-  const valid = parts.length === 2 && /^(https:\/\/[a-zA-Z0-9.-]+(:\d+)?|http:\/\/127\.0\.0\.1:\d+)$/.test(server) && /^[\da-f]{80}(\.[\w-]{1,1400})?$/i.test(parts[1])
-  get("server").textContent = valid ? "上报至 " + server + (parts[1].includes(".") ? " · 邀请内含指定证书" : "") : "请粘贴完整邀请并核对服务地址。"
-  get("join").disabled = busy || !valid
-  return server
+  const partsVal = get("invite").value.trim().split("#");
+  const server = partsVal[0].replace(/\/$/, "");
+  const valid = partsVal.length === 2 && /^(https:\/\/[a-zA-Z0-9.-]+(:\d+)?|http:\/\/127\.0\.0\.1:\d+)$/.test(server) && /^[\da-f]{80}(\.[\w-]{1,1400})?$/i.test(partsVal[1]);
+  get("server").textContent = valid ? "上报至 " + server + (partsVal[1].includes(".") ? " · 邀请内含指定证书" : "") : "请粘贴完整邀请并核对服务地址。";
+  get("join").disabled = busy || !valid;
+  return server;
 }
+
+function evalAt(pts, at, isBuckets) {
+  if (!pts.length || at < pts[0].at) return 0;
+  if (at >= pts.at(-1).at) return pts.at(-1).usd;
+  let lo = 0, hi = pts.length - 1;
+  while (lo + 1 < hi) { const mid = (lo + hi) >> 1; if (pts[mid].at <= at) lo = mid; else hi = mid; }
+  const a = pts[lo], b = pts[hi], dt = b.at - a.at;
+  if (at === a.at || dt <= 0) return a.usd;
+  if (at === b.at) return b.usd;
+  if (isBuckets ? (Math.abs(b.usd - a.usd) < 1e-6 || dt > 65 * minute) : dt > SLEEP_GAP_MS) return a.usd;
+  return a.usd + (b.usd - a.usd) * ((at - a.at) / dt);
+}
+
+function continuousLine(pts, xOf, yOf, baseY) {
+  if (!pts.length) return { area: "", solid: "", gap: "" };
+  const fx = xOf(pts[0].at).toFixed(1), fy = yOf(pts[0].val).toFixed(1);
+  let area = `M${fx},${fy}`, solid = "", gap = "", run = `M${fx},${fy}`, has = false;
+  for (let i = 1; i < pts.length; i++) {
+    const p = pts[i - 1], c = pts[i];
+    const px = xOf(p.at).toFixed(1), py = yOf(p.val).toFixed(1), cx = xOf(c.at).toFixed(1), cy = yOf(c.val).toFixed(1);
+    if (c.at - p.at > SLEEP_GAP_MS) {
+      if (has) { solid += run; has = false; }
+      area += `L${cx},${py}L${cx},${cy}`;
+      gap += `M${px},${py}L${cx},${py}`;
+      if (Math.abs(c.val - p.val) > 1e-6) gap += `L${cx},${cy}`;
+      run = `M${cx},${cy}`;
+    } else { area += `L${cx},${cy}`; run += `L${cx},${cy}`; has = true; }
+  }
+  if (has) solid += run;
+  if (pts.length >= 2) area += `L${xOf(pts.at(-1).at).toFixed(1)},${baseY.toFixed(1)}L${fx},${baseY.toFixed(1)}Z`;
+  else area = "";
+  return { area, solid, gap };
+}
+
+function renderFamilyTrend(host, report, pool, colorMap) {
+  host.replaceChildren();
+  if (!pool) return;
+  const members = [];
+  for (const m of list(report.members)) {
+    if (m.viewOnly) continue;
+    const use = list(m.usage).find(u => u.pool === pool.name);
+    if (!use) continue;
+    const rawPts = list(use.timeline).filter(p => validTime(p.at)).sort((a, b) => a.at - b.at)
+      .map(p => ({ at: p.at, usd: Math.max(0, numeric(p.usd) ? p.usd : 0), deltaUsd: numeric(p.deltaUsd) ? p.deltaUsd : 0 }));
+    let run = 0;
+    for (const p of rawPts) { if (p.usd < run) p.usd = run; else run = p.usd; }
+    const totalUsd = useUsd(use);
+    if (totalUsd <= 0 && !rawPts.length) continue;
+    members.push({ name: m.name + (m.you ? " (我)" : ""), color: colorMap.get(m) || memberPalette[members.length % memberPalette.length], totalUsd, isBuckets: use.timelineSource === "buckets", hasNative: rawPts.length >= 2, pts: rawPts, at: use.at || 0 });
+  }
+  members.sort((a, b) => b.totalUsd - a.totalUsd);
+  const obs = list(pool.observations).filter(r => validTime(r.at)).sort((a, b) => a.at - b.at);
+  const anyNative = members.some(m => m.hasNative);
+  const timeSet = new Set();
+  for (const r of obs) timeSet.add(r.at);
+  if (anyNative) for (const m of members) for (const p of m.pts) timeSet.add(p.at);
+  else for (const p of list(pool.usageTimeline)) if (validTime(p.at)) timeSet.add(p.at);
+  const times = [...timeSet].sort((a, b) => a - b);
+  if (times.length < 2) return;
+
+  const usedByAt = new Map(), obsUsdByAt = new Map();
+  for (const r of obs) { if (numeric(r.used)) usedByAt.set(r.at, r.used); if (numeric(r.usd)) obsUsdByAt.set(r.at, r.usd); }
+  const memSum = members.reduce((s, m) => s + m.totalUsd, 0);
+  let lastU = null, lastM = 0;
+  const grid = times.map(at => {
+    if (usedByAt.has(at)) lastU = usedByAt.get(at);
+    if (obsUsdByAt.has(at)) lastM = Math.max(lastM, obsUsdByAt.get(at));
+    const vals = members.map(m => m.hasNative ? evalAt(m.pts, at, m.isBuckets) : (obsUsdByAt.size && memSum > 0 ? lastM * (m.totalUsd / memSum) : m.totalUsd * ((at - times[0]) / Math.max(1, times.at(-1) - times[0]))));
+    return { at, used: lastU, vals, total: vals.reduce((a, b) => a + b, 0) };
+  });
+  for (let j = 0; j < members.length; j++) { let best = 0; for (const g of grid) { if (g.vals[j] < best) g.vals[j] = best; else best = g.vals[j]; } }
+  for (const g of grid) g.total = g.vals.reduce((a, b) => a + b, 0);
+  const isSleep = grid.map((g, i) => i > 0 && g.at - grid[i - 1].at > SLEEP_GAP_MS && (Math.abs(g.total - grid[i - 1].total) <= 1e-4 || !anyNative));
+  const usedPts = obs.filter(r => numeric(r.used)).map(r => ({ at: r.at, val: r.used }));
+  const hasUsed = usedPts.length >= 2, hasUsd = members.length > 0 && grid.some(g => g.total > 0);
+  if (!hasUsed && !hasUsd) return;
+
+  const card = mk("div", "", "trend-card");
+  const head = mk("div", "", "row");
+  const title = mk("span", "", "row");
+  title.append(mk("h3", `${poolLabel(pool.name)} 周期消耗趋势`));
+  if (members.length > 1 && hasUsd) title.append(mk("span", `${members.length} 人堆叠`, "tag"));
+  const seg = mk("div", "", "seg");
+  head.append(title, seg);
+  card.append(head);
+  const body = mk("div");
+  card.append(body);
+
+  const modes = [];
+  if (hasUsed && hasUsd) modes.push(["双轴", "dual"]);
+  if (hasUsed) modes.push(["额度", "used"]);
+  if (hasUsd) modes.push(["金额", "usd"]);
+
+  const drawMode = mode => {
+    body.replaceChildren();
+    const isDual = mode === "dual", isUsed = mode === "used" || isDual, isUsd = mode === "usd" || isDual;
+    if (isUsd && members.length) {
+      const leg = mk("div", "", "trend-legend");
+      if (isDual) { const o = mk("span", "", "trend-legend-item"); o.append(mk("i", "", "tl-line"), "官方已用 %"); leg.append(o); }
+      for (const m of members) { const it = mk("span", "", "trend-legend-item"); const d = mk("i", "", "tl-dot"); d.style.background = m.color; it.append(d, m.name); leg.append(it); }
+      body.append(leg);
+    }
+    const first = grid[0].at, last = grid.at(-1).at, span = Math.max(1, last - first);
+    const maxUsed = Math.max(10, Math.ceil(Math.max(0, ...usedPts.map(p => p.val)) / 10) * 10);
+    const maxUsd = Math.max(0, ...grid.map(g => g.total)) * 1.12 || 1;
+    const stage = mk("div", "", "svg-stage");
+    const W = 560, H = 146, padL = 34, padR = isDual ? 38 : 8, padT = 8, padB = 6, plotW = W - padL - padR, plotH = H - padT - padB, baseY = padT + plotH;
+    const xOf = at => padL + ((at - first) / span) * plotW;
+    const yUsed = v => padT + plotH - (Math.max(0, Math.min(maxUsed, v)) / maxUsed) * plotH;
+    const yUsd = v => padT + plotH - (Math.max(0, Math.min(maxUsd, v)) / maxUsd) * plotH;
+    const svg = svgEl(stage, "svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" });
+
+    for (const f of [0, 0.5, 1]) {
+      const y = padT + plotH * (1 - f);
+      svgEl(svg, "line", { x1: padL, y1: y.toFixed(1), x2: W - padR, y2: y.toFixed(1), class: "chart-grid", "vector-effect": "non-scaling-stroke" });
+      svgEl(svg, "text", { x: padL - 5, y: (y + 3).toFixed(1), "text-anchor": "end", class: "chart-axis-txt" }).textContent = isUsed ? pct(maxUsed * f) : moneyAxis(maxUsd * f);
+      if (isDual) svgEl(svg, "text", { x: W - padR + 5, y: (y + 3).toFixed(1), "text-anchor": "start", class: "chart-axis-txt" }).textContent = moneyAxis(maxUsd * f);
+    }
+
+    if (isUsd) {
+      const n = grid.length, cumBot = grid.map(() => 0);
+      for (let j = 0; j < members.length; j++) {
+        const m = members[j], cumTop = grid.map((g, i) => cumBot[i] + g.vals[j]);
+        let poly = "";
+        for (let i = 0; i < n; i++) {
+          const px = xOf(grid[i].at).toFixed(1), py = yUsd(cumTop[i]).toFixed(1);
+          poly += i === 0 ? `M${px},${py}` : (isSleep[i] ? `L${px},${yUsd(cumTop[i - 1]).toFixed(1)}L${px},${py}` : `L${px},${py}`);
+        }
+        for (let i = n - 1; i >= 0; i--) {
+          const px = xOf(grid[i].at).toFixed(1), py = yUsd(cumBot[i]).toFixed(1);
+          if (i < n - 1 && isSleep[i + 1]) poly += `L${xOf(grid[i + 1].at).toFixed(1)},${py}`;
+          poly += `L${px},${py}`;
+        }
+        svgEl(svg, "path", { d: poly + "Z", fill: m.color, "fill-opacity": isDual ? "0.24" : "0.28", stroke: "none" });
+        let solid = "", gap = "", run = `M${xOf(grid[0].at).toFixed(1)},${yUsd(cumTop[0]).toFixed(1)}`, has = false;
+        for (let i = 1; i < n; i++) {
+          const px = xOf(grid[i - 1].at).toFixed(1), py = yUsd(cumTop[i - 1]).toFixed(1), cx = xOf(grid[i].at).toFixed(1), cy = yUsd(cumTop[i]).toFixed(1);
+          if (isSleep[i]) { if (has) { solid += run; has = false; } gap += `M${px},${py}L${cx},${py}` + (Math.abs(cumTop[i] - cumTop[i - 1]) > 1e-6 ? `L${cx},${cy}` : ""); run = `M${cx},${cy}`; }
+          else { run += `L${cx},${cy}`; has = true; }
+        }
+        if (has) solid += run;
+        if (gap) svgEl(svg, "path", { d: gap, fill: "none", stroke: m.color, "stroke-width": 1.15, "stroke-dasharray": "3 3", "stroke-opacity": ".48", "vector-effect": "non-scaling-stroke" });
+        if (solid) svgEl(svg, "path", { d: solid, fill: "none", stroke: m.color, "stroke-width": 1.5, "stroke-linecap": "round", "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke" });
+        for (let i = 0; i < n; i++) cumBot[i] = cumTop[i];
+      }
+    }
+    const usedStroke = isDual && hasUsd ? "var(--fg)" : "var(--member-0)";
+    if (isUsed && usedPts.length) {
+      const p = continuousLine(usedPts, xOf, yUsed, baseY);
+      if (!isDual && p.area) svgEl(svg, "path", { d: p.area, fill: "var(--member-0)", "fill-opacity": ".12", stroke: "none" });
+      if (isDual && hasUsd && p.solid) svgEl(svg, "path", { d: p.solid, fill: "none", stroke: "var(--card-2)", "stroke-width": 3.2, "stroke-opacity": ".85", "vector-effect": "non-scaling-stroke" });
+      if (p.gap) svgEl(svg, "path", { d: p.gap, fill: "none", stroke: usedStroke, "stroke-width": 1.2, "stroke-dasharray": "3 3", "stroke-opacity": ".45", "vector-effect": "non-scaling-stroke" });
+      if (p.solid) svgEl(svg, "path", { d: p.solid, fill: "none", stroke: usedStroke, "stroke-width": 1.8, "stroke-linecap": "round", "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke" });
+    }
+    const cross = svgEl(svg, "line", { x1: padL, y1: padT, x2: padL, y2: baseY, class: "chart-crosshair", opacity: "0" });
+    const tip = mk("div", "", "chart-tip"); tip.hidden = true; stage.append(tip);
+    const show = (idx, visible) => {
+      const pt = grid[idx], x = xOf(pt.at);
+      cross.setAttribute("x1", x.toFixed(1)); cross.setAttribute("x2", x.toFixed(1)); cross.setAttribute("opacity", visible ? "0.65" : "0");
+      if (!visible) { tip.hidden = true; return; }
+      tip.replaceChildren(mk("b", shortDate(pt.at)));
+      if (numeric(pt.used)) { const r = mk("div", "", "chart-tip-row"); r.append(mk("span", "周已用 / 剩余"), mk("em", `${pct(pt.used)} / ${pct(100 - pt.used)}`)); tip.append(r); }
+      if (isUsd) {
+        const r = mk("div", "", "chart-tip-row"); r.append(mk("span", "全组累计"), mk("em", money(pt.total))); tip.append(r);
+        if (members.length) {
+          tip.append(mk("div", "", "chart-tip-sep"));
+          members.forEach((m, j) => {
+            const mv = pt.vals[j] || 0, sh = pt.total > 0 ? pct((mv / pt.total) * 100) : "0%";
+            const mr = mk("div", "", "chart-tip-row"), sp = mk("span"), d = mk("i"); d.style.background = m.color; sp.append(d, m.name);
+            mr.append(sp, mk("em", `${money(mv)} · ${sh}`)); tip.append(mr);
+          });
+        }
+      }
+      tip.hidden = false;
+      const px = (x / W) * 100;
+      if (px > 54) { tip.style.left = "auto"; tip.style.right = `${Math.max(2, 100 - px + 2)}%`; }
+      else { tip.style.right = "auto"; tip.style.left = `${Math.max(2, px + 2)}%`; }
+    };
+    stage.onpointermove = stage.onpointerdown = ev => {
+      const rect = stage.getBoundingClientRect();
+      const at = first + span * Math.max(0, Math.min(1, (ev.clientX - rect.left - (padL / W) * rect.width) / Math.max(1, (plotW / W) * rect.width)));
+      let idx = grid.findIndex(r => r.at >= at);
+      if (idx < 0) idx = grid.length - 1;
+      else if (idx > 0 && at - grid[idx - 1].at < grid[idx].at - at) idx--;
+      show(idx, true);
+    };
+    stage.onpointerleave = () => show(grid.length - 1, false);
+    body.append(stage);
+
+    const xAxis = mk("div", "", "chart-x-axis");
+    for (const at of [first, Math.round((first + last) / 2), last]) xAxis.append(mk("span", shortDate(at)));
+    body.append(xAxis);
+
+    // Colored Member Heartbeat Strip
+    const events = [];
+    for (const m of members) {
+      for (let i = 0; i < m.pts.length; i++) {
+        const p = m.pts[i], delta = numeric(p.deltaUsd) ? p.deltaUsd : (i > 0 ? Math.max(0, p.usd - m.pts[i - 1].usd) : 0);
+        if (m.isBuckets && !(delta > 1e-4)) continue;
+        events.push({ at: p.at, color: m.color, strong: delta > 0.5 });
+      }
+      if (!m.pts.length && validTime(m.at)) events.push({ at: m.at, color: m.color, strong: m.totalUsd > 0.5 });
+    }
+    if (events.length || obs.length) {
+      const hb = mk("div", "", "heartbeat-strip"), hbH = mk("div", "", "heartbeat-head");
+      hbH.append(mk("span", members.length > 1 ? "成员采样心跳（留白 = 休眠无新采样）" : "采样心跳（留白 = 休眠无新采样）"), mk("span", `${shortDate(first)} → ${shortDate(last)}`));
+      hb.append(hbH);
+      const BW = 300, BH = 14, BINS = 110;
+      const hbSvg = svgEl(hb, "svg", { viewBox: `0 0 ${BW} ${BH}`, preserveAspectRatio: "none", class: "heartbeat-svg" });
+      svgEl(hbSvg, "line", { x1: 0, y1: BH - 0.5, x2: BW, y2: BH - 0.5, stroke: "var(--line)", "stroke-width": 1 });
+      const bins = Array.from({ length: BINS }, () => ({ members: new Map(), hasObs: false }));
+      const binOf = at => Math.max(0, Math.min(BINS - 1, Math.floor(((at - first) / span) * (BINS - 1))));
+      for (const r of obs) if (r.at >= first && r.at <= last) bins[binOf(r.at)].hasObs = true;
+      for (const ev of events) { if (ev.at >= first && ev.at <= last) { const b = bins[binOf(ev.at)]; if (!b.members.has(ev.color) || ev.strong) b.members.set(ev.color, ev); } }
+      const slotW = (BW - 4) / BINS, barW = Math.max(1.5, Math.min(2.2, slotW * 0.78));
+      bins.forEach((bin, i) => {
+        const x = 2 + i * slotW;
+        if (bin.members.size) {
+          const items = [...bin.members.values()], cnt = items.length, gapY = cnt > 1 ? 0.9 : 0;
+          const segH = cnt === 1 ? (items[0].strong ? 10.5 : 6.5) : Math.max(2.2, (BH - 2 - gapY * (cnt - 1)) / cnt);
+          let curB = BH - 1;
+          for (const it of items) { const y = Math.max(0.5, curB - segH); svgEl(hbSvg, "rect", { x: x.toFixed(1), y: y.toFixed(1), width: barW.toFixed(1), height: (curB - y).toFixed(1), rx: 0.6, fill: it.color, opacity: it.strong ? "0.92" : "0.68" }); curB = y - gapY; }
+        } else if (bin.hasObs) svgEl(hbSvg, "rect", { x: x.toFixed(1), y: (BH - 5).toFixed(1), width: (barW * 0.85).toFixed(1), height: "4", rx: 0.5, fill: "var(--tone-5)", opacity: "0.3" });
+      });
+      body.append(hb);
+    }
+  };
+  for (const [label, key] of modes) {
+    const b = mk("button", label); b.type = "button";
+    b.onclick = () => { for (const x of seg.children) x.setAttribute("aria-pressed", String(x === b)); drawMode(key); };
+    seg.append(b);
+  }
+  seg.firstChild?.click();
+  host.append(card);
+}
+
+function renderMemberTimeline(host, use, pool, color, limPct, over, now) {
+  const pts = list(use.timeline).filter(p => validTime(p.at)).sort((a, b) => a.at - b.at);
+  if (pts.length < 2) return;
+  const reset = validTime(pool?.reset) ? pool.reset : pts.at(-1).at + 3600_000;
+  const start = validTime(pool?.start) ? pool.start : Math.min(pts[0].at, reset - week);
+  const span = Math.max(1, reset - start);
+  const modes = [{ key: "usd", label: "金额", col: color }];
+  if (pts.some(p => (p.totalTokens || 0) > 0)) modes.push({ key: "tok", label: "Token", col: "var(--member-1)" });
+  if (pts.some(p => numeric(p.windowPct))) modes.push({ key: "pct", label: "整窗 %", col: "var(--member-3)" });
+  const wrap = mk("div", "", "mem-tl"), head = mk("div", "", "row"), seg = mk("div", "", "seg");
+  head.append(mk("small", use.timelineSource === "buckets" ? "本周期 30m 分桶时序" : "本周期消耗时序"), seg);
+  const slot = mk("div");
+  wrap.append(head, slot);
+  const draw = key => {
+    slot.replaceChildren();
+    const spec = modes.find(x => x.key === key) || modes[0];
+    const valOf = p => key === "tok" ? (p.totalTokens || 0) : key === "pct" ? (numeric(p.windowPct) ? p.windowPct : 0) : (p.usd || 0);
+    const fmt = v => key === "tok" ? (v > 0 ? compact(v) : "0") : key === "pct" ? Math.round(v) + "%" : moneyAxis(v);
+    const rawMax = Math.max(0, ...pts.map(valOf));
+    const yMax = key === "pct" ? (Math.max(rawMax, limPct || 0) > 75 ? 100 : Math.max(10, Math.ceil((Math.max(rawMax, limPct || 0) * 1.15) / 10) * 10)) : (rawMax * 1.15 || 1);
+    const plot = mk("div", "", "mem-tl-plot"), yAx = mk("div", "", "mem-tl-yaxis"), stage = mk("div", "", "mem-tl-stage");
+    const W = 500, H = 96, padT = 10, padB = 4, plotH = H - padT - padB;
+    const xOf = at => Math.max(0, Math.min(1, (at - start) / span)) * W;
+    const yOf = v => padT + plotH * (1 - Math.max(0, Math.min(1, v / yMax)));
+    const svg = svgEl(stage, "svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" });
+    for (const f of [0, 0.5, 1]) {
+      const y = padT + plotH * (1 - f);
+      svgEl(svg, "line", { x1: 0, y1: y.toFixed(1), x2: W, y2: y.toFixed(1), class: "chart-grid", "vector-effect": "non-scaling-stroke" });
+      const sp = mk("span", fmt(yMax * f)); sp.style.top = Math.max(0, y - 5).toFixed(1) + "px"; yAx.append(sp);
+    }
+    if (key === "pct" && limPct > 0) {
+      const ly = yOf(limPct);
+      svgEl(svg, "line", { x1: 0, y1: ly.toFixed(1), x2: W, y2: ly.toFixed(1), stroke: over ? "var(--danger)" : "var(--warn)", "stroke-width": 1.3, "stroke-dasharray": "4 3", "vector-effect": "non-scaling-stroke" });
+    }
+    let d = "";
+    pts.forEach((p, i) => { d += (i === 0 ? "M" : "L") + `${xOf(p.at).toFixed(1)},${yOf(valOf(p)).toFixed(1)}`; });
+    svgEl(svg, "path", { d: `${d}L${xOf(pts.at(-1).at).toFixed(1)},${(padT + plotH).toFixed(1)}L${xOf(pts[0].at).toFixed(1)},${(padT + plotH).toFixed(1)}Z`, fill: spec.col, "fill-opacity": ".12", stroke: "none" });
+    svgEl(svg, "path", { d, fill: "none", stroke: spec.col, "stroke-width": 1.7, "stroke-linecap": "round", "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke" });
+    plot.append(yAx, stage);
+    slot.append(plot);
+    const xw = mk("div", "", "mem-tl-xwrap"), xa = mk("div", "", "chart-x-axis");
+    for (const f of [0, 0.5, 1]) xa.append(mk("span", f === 1 ? shortDate(start + span) + " 重置" : shortDate(start + span * f).slice(0, 5)));
+    xw.append(xa); slot.append(xw);
+  };
+  for (const m of modes) {
+    const b = mk("button", m.label); b.type = "button";
+    b.onclick = () => { for (const x of seg.children) x.setAttribute("aria-pressed", String(x === b)); draw(m.key); };
+    seg.append(b);
+  }
+  seg.firstChild?.click();
+  host.append(wrap);
+}
+
+function renderFamilyReport(report) {
+  reportAllowed = report.uploadAllowed;
+  get("familyName").textContent = report.group || "家庭组用量";
+  const now = validTime(report.now) ? report.now : Date.now();
+  const pools = list(report.pools);
+  const members = list(report.members);
+  get("familyState").textContent = `${members.length} 位成员 · ${report.uploadAllowed ? "已授权上报" : "仅查看"}`;
+
+  // Assign unified member colors sorted descending by spend
+  const ranked = [...members].sort((a, b) => list(b.usage).reduce((s, u) => s + useUsd(u), 0) - list(a.usage).reduce((s, u) => s + useUsd(u), 0));
+  const colorMap = new Map();
+  ranked.forEach((m, i) => colorMap.set(m, memberPalette[i % memberPalette.length]));
+
+  const pHost = get("familyPools");
+  pHost.replaceChildren();
+  const limits = report.limits || {};
+  for (const pool of pools) {
+    const card = mk("div", "", "pool-card");
+    const stale = validTime(pool.reset) && pool.reset <= now;
+    const measured = !stale && numeric(pool.used) && pool.used >= 0 && pool.used <= 100;
+    const left = measured ? Math.max(0, Math.min(100, 100 - pool.used)) : null;
+    const tone = measured ? (left < 15 ? "var(--danger)" : left < 35 ? "var(--warn)" : "var(--good)") : "var(--muted)";
+    card.style.setProperty("--color", tone);
+    const lim = limits[pool.name] && limits[pool.name].reset === pool.reset ? limits[pool.name] : null;
+    const cap = numeric(pool.capacityX) && pool.capacityX > 0 ? pool.capacityX : (numeric(lim?.capacityX) ? lim.capacityX : 0);
+    const groupUsd = members.reduce((s, m) => s + list(m.usage).filter(u => u.pool === pool.name).reduce((a, u) => a + useUsd(u), 0), 0);
+    const groupTok = members.reduce((s, m) => s + list(m.usage).filter(u => u.pool === pool.name).reduce((a, u) => a + (u.totalTokens || (u.inputTokens || 0) + (u.outputTokens || 0) + (u.cacheTokens || 0)), 0), 0);
+    const estVal = numeric(pool.estimate) && pool.estimate > 0 ? pool.estimate : (numeric(lim?.estimate) && lim.estimate > 0 ? lim.estimate : (measured && pool.used > 0 && groupUsd > 0 ? groupUsd / (pool.used / 100) : 0));
+
+    const top = mk("div", "", "row");
+    const tL = mk("span", "", "row");
+    tL.append(mk("strong", poolLabel(pool.name)));
+    if (cap > 0) tL.append(mk("span", capLabel(cap), "tag cap"));
+    top.append(tL);
+    if (pool.quotaBehindUsage && pool.quotaLagSeconds > 60) top.append(mk("span", `落后消费 ${Math.max(1, Math.round(pool.quotaLagSeconds / 60))}m`, "tag warning"));
+    else if (pool.quotaSource && sourceLabels[pool.quotaSource]) top.append(mk("span", sourceLabels[pool.quotaSource], "tag"));
+    card.append(top);
+
+    const hero = mk("div", "", "pool-hero");
+    const c1 = mk("div", "", "pool-stat");
+    c1.append(mk("small", measured ? `已用 ${pct(pool.used)}` : "等待读数"), mk("strong", measured ? `剩余 ${pct(left)}` : "—", "pool-big left"), mk("small", formatCountdown(pool.reset, now)));
+    const c2 = mk("div", "", "pool-stat");
+    c2.append(mk("small", "整窗估值"), mk("strong", estVal > 0 ? `≈ ${money(estVal)}` : "—", "pool-big"), mk("small", groupUsd > 0 ? `本期 ${money(groupUsd)}${groupTok > 0 ? " · " + compact(groupTok) + " tok" : ""}` : "等待成员上报"));
+    hero.append(c1, c2);
+    card.append(hero);
+
+    if (measured) {
+      const tr = mk("span", "", "track"), fi = mk("i"); fi.style.width = left.toFixed(2) + "%"; tr.append(fi); card.append(tr);
+    }
+    pHost.append(card);
+  }
+
+  renderFamilyTrend(get("familyTrend"), report, pools[0], colorMap);
+
+  const mHost = get("familyMembers");
+  mHost.replaceChildren();
+  const focusPool = pools[0] || null;
+  for (const member of members) {
+    const card = mk("div", "", "mem-card" + (member.you ? " is-you" : ""));
+    const col = colorMap.get(member) || "var(--member-0)";
+    const usage = list(member.usage);
+    const totalUsd = usage.reduce((s, u) => s + useUsd(u), 0);
+    const focusUse = focusPool ? usage.find(u => u.pool === focusPool.name) : usage[0];
+    const cap = numeric(focusPool?.capacityX) && focusPool.capacityX > 0 ? focusPool.capacityX : 0;
+    const limX = numeric(focusUse?.quotaLimitX) && focusUse.quotaLimitX > 0 ? focusUse.quotaLimitX : (numeric(member.quotaLimitX) ? member.quotaLimitX : 0);
+    let limPct = numeric(focusUse?.quotaLimitPct) && focusUse.quotaLimitPct > 0 ? focusUse.quotaLimitPct : (numeric(member.quotaLimitPct) ? member.quotaLimitPct : 0);
+    if (limX > 0 && cap > 0 && !(limPct > 0)) limPct = Math.min(100, (limX / cap) * 100);
+    const over = !!focusUse?.overQuotaLimit || (limPct > 0 && numeric(focusUse?.windowPct) && focusUse.windowPct > limPct + 1e-6);
+
+    const top = mk("div", "", "row");
+    const idL = mk("span", "", "row");
+    if (!member.viewOnly) { const d = mk("i", "", "mem-dot"); d.style.background = col; idL.append(d); }
+    idL.append(mk("strong", member.name));
+    if (member.you) idL.append(mk("span", "我", "tag"));
+    if (limX > 0 || limPct > 0) {
+      const lt = limX > 0 ? `上限 ${limX}×` : `上限 ${pct(limPct)}`;
+      idL.append(mk("span", over ? `超限 · ${lt}` : lt, "tag " + (over ? "danger" : "warning")));
+    }
+    const statusText = member.viewOnly ? "无需上报" : usage.length ? money(totalUsd) : "本周暂无上报";
+    const idR = mk("span", "", "row");
+    idR.append(mk("strong", statusText));
+    if (focusUse && (focusUse.totalTokens || 0) > 0) idR.append(mk("small", `${formatTok(focusUse.totalTokens, focusUse.estimatedTokens)} tok`));
+    if (numeric(focusUse?.windowPct)) idR.append(mk("small", `占整窗 ${pct(focusUse.windowPct)}`));
+    top.append(idL, idR);
+    card.append(top);
+
+    if (!member.viewOnly && focusUse && (numeric(focusUse.windowPct) || limPct > 0)) {
+      const mUsd = useUsd(focusUse);
+      const barPct = numeric(focusUse.windowPct) ? Math.max(0, Math.min(100, focusUse.windowPct)) : 0;
+      const wb = mk("div", "", "mem-win-bar");
+      const tw = mk("div", "", "mem-win-track-wrap" + (limPct > 0 ? " has-limit" : ""));
+      const tr = mk("div", "", "mem-win-track"), clip = mk("div", "", "mem-win-clip");
+      if (numeric(focusPool?.used) && focusPool.used > 0) {
+        const bg = mk("div", "", "mem-win-pool-bg"); bg.style.width = Math.min(100, focusPool.used).toFixed(2) + "%"; clip.append(bg);
+      }
+      const fi = mk("div", "", "mem-win-fill"); fi.style.width = barPct.toFixed(2) + "%";
+      if (mUsd > 0) {
+        for (const k of parts) {
+          if (!(focusUse[k] > 0)) continue;
+          const s = mk("i"); s.style.width = ((focusUse[k] / mUsd) * 100).toFixed(2) + "%"; s.style.background = `var(--${k})`; fi.append(s);
+        }
+      }
+      clip.append(fi); tr.append(clip);
+      if (limPct > 0) {
+        const lp = Math.max(0, Math.min(100, limPct));
+        const lm = mk("i", "", "mem-win-limit-mark" + (over ? " over" : "")); lm.style.left = lp.toFixed(2) + "%"; tr.append(lm);
+        const lt = mk("span", limX > 0 ? `上限 ${limX}× · ${pct(lp)}` : `上限 ${pct(lp)}`, "mem-win-limit-tag" + (over ? " over" : ""));
+        if (lp <= 14) lt.style.left = "0"; else if (lp >= 84) lt.style.right = "0"; else { lt.style.left = lp.toFixed(2) + "%"; lt.style.transform = "translateX(-50%)"; }
+        tw.append(lt);
+      }
+      tw.append(tr); wb.append(tw); card.append(wb);
+    }
+    if (!member.viewOnly && focusUse && list(focusUse.timeline).length >= 2) {
+      renderMemberTimeline(card, focusUse, focusPool, col, limPct, over, now);
+    }
+    mHost.append(card);
+  }
+}
+
 function render(data) {
-  busy = data.busy
-  get("state").textContent = messages[data.state] || "状态未知，已暂停。"
-  get("state").dataset.ok = data.state === "sent"
-  get("member").hidden = !data.server
-  get("familyReport").hidden = !data.server
-  get("setup").hidden = !!data.server || data.state === "storage"
-  get("stopBox").hidden = !data.server && data.state !== "storage"
-  preview()
+  busy = data.busy;
+  get("state").textContent = messages[data.state] || "状态未知，已暂停。";
+  get("state").dataset.ok = data.state === "sent";
+  get("member").hidden = !data.server;
+  get("familyReport").hidden = !data.server;
+  get("readFamily").hidden = !data.server;
+  get("syncBtn").hidden = !data.server || data.state === "view-only";
+  get("setup").hidden = !!data.server || data.state === "storage";
+  get("stopBox").hidden = !data.server && data.state !== "storage";
+  preview();
   if (!data.server) {
-    if (reportLoaded) get("familyMembers").replaceChildren()
-    reportLoaded = false
-    reportAllowed = true
-    return
+    if (reportLoaded) { get("familyPools").replaceChildren(); get("familyTrend").replaceChildren(); get("familyMembers").replaceChildren(); }
+    reportLoaded = false;
+    reportAllowed = true;
+    return;
   }
-  if (!reportLoaded) {
-    reportLoaded = true
-    readFamily()
-  }
-  get("remote").textContent = data.server
-  get("until").textContent = "授权截止 " + date(data.until)
-  get("scope").textContent = [data.scope.cli && "CLI / Orca", data.scope.desktop && (data.observing ? "桌面观察中" : "桌面缺少连续登录证据"), data.scope.gateway && "本机网关"].filter(Boolean).join(" · ")
+  if (!reportLoaded) { reportLoaded = true; readFamily(); }
+  get("remote").textContent = data.server;
+  get("until").textContent = "授权截止 " + date(data.until);
+  get("scope").textContent = [data.scope.cli && "CLI / Orca", data.scope.desktop && (data.observing ? "桌面观察中" : "桌面缺少连续登录证据"), data.scope.gateway && "本机网关"].filter(Boolean).join(" · ");
   get("sent").textContent = (data.sent ? "最近成功同步 " + date(data.sent) : "尚无成功同步记录") +
-    (data.intervalSeconds && data.state !== "view-only" && reportAllowed ? ` · 每 ${Math.max(1,Math.round(data.intervalSeconds/60))} 分钟自动同步` : "") +
-    (data.version ? ` · 插件 ${data.version}${data.update === "failed" ? " · 升级失败，将重试" : data.update ? ` · 已下载 ${data.update}` : ""}` : "")
-  get("pools").replaceChildren()
+    (data.intervalSeconds && data.state !== "view-only" && reportAllowed ? ` · 每 ${Math.max(1, Math.round(data.intervalSeconds / 60))} 分钟自动同步` : "") +
+    (data.version ? ` · 插件 ${data.version}${data.update === "failed" ? " · 升级失败，将重试" : data.update ? ` · 已下载 ${data.update}` : ""}` : "");
+  const poolsEl = get("pools");
+  poolsEl.replaceChildren();
   for (const pool of data.windows || []) {
-    const item = document.createElement("div")
-    const title = document.createElement("strong")
-    const stale = Date.now() >= pool.reset
-    const left = 100 - pool.used
-    const quota = stale ? "已过周截止，等待新读数" : left <= 0 ? "周额度已耗尽" : "读数时剩余 " + (left < .01 ? "不足 0.01" : left.toFixed(2)) + "%"
-    title.textContent = `${pool.pool} · ${quota}`
-    if (left <= 0) title.className = "spent"
-    const detail = document.createElement("p")
-    detail.textContent = `读数 ${date(pool.read)} · 周截止 ${date(pool.reset)}`
-    const costs = document.createElement("p")
-    costs.textContent = `已计价 $${(pool.input+pool.output+pool.cache).toFixed(4)} · 未计价 ${pool.unpriced} 笔` + (pool.overlap ? " · 可能重叠" : "") + (pool.recovered ? " · 本周额度曾恢复" : "")
-    item.append(title,detail,costs)
-    get("pools").append(item)
+    const item = mk("div", "", "local-pool-item");
+    const stale = Date.now() >= pool.reset, left = 100 - pool.used;
+    const quota = stale ? "已过周截止，等待新读数" : left <= 0 ? "周额度已耗尽" : "读数时剩余 " + (left < .01 ? "不足 0.01" : left.toFixed(2)) + "%";
+    item.append(
+      mk("strong", `${poolLabel(pool.pool)} · ${quota}`, left <= 0 ? "spent" : ""),
+      mk("small", `读数 ${date(pool.read)} · 周截止 ${date(pool.reset)}`),
+      mk("small", `已计价 $${(pool.input + pool.output + pool.cache).toFixed(4)} · 未计价 ${pool.unpriced} 笔` + (pool.overlap ? " · 可能重叠" : "") + (pool.recovered ? " · 本周额度曾恢复" : ""))
+    );
+    poolsEl.append(item);
   }
 }
+
 async function readFamily() {
-  const target = get("familyMembers")
-  get("familyState").textContent = "正在读取…"
+  get("familyState").textContent = "正在读取…";
   try {
-    const response = await fetch("/member",{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},body:'{"op":"report"}',credentials:"omit",redirect:"error"})
-    if (!response.ok) throw Error()
-    const report = await response.json()
+    const response = await fetch("/member", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: '{"op":"report"}', credentials: "omit", redirect: "error" });
+    if (!response.ok) throw Error();
+    const report = await response.json();
     if (report.state) {
-      target.replaceChildren()
-      get("familyState").textContent = messages[report.state] || "暂时无法读取家庭报表。"
-      return
+      get("familyPools").replaceChildren(); get("familyTrend").replaceChildren(); get("familyMembers").replaceChildren();
+      get("familyState").textContent = messages[report.state] || "暂时无法读取家庭报表。";
+      return;
     }
-    reportAllowed = report.uploadAllowed
-    get("familyName").textContent = report.group
-    get("familyState").textContent = report.pools.filter(pool => Number.isFinite(pool.used)).map(pool => `${pool.pool || pool.name} 已用 ${pool.used.toFixed(2)}%`).join(" · ")
-    target.replaceChildren()
-    for (const member of report.members) {
-      const row = document.createElement("p")
-      const amount = member.usage.reduce((sum, item) => sum + item.input + item.output + item.cache, 0)
-      const status = member.viewOnly ? "无需上报" : member.usage.length ? "API 等值 $" + amount.toFixed(4) + (member.usage.some(item => item.incomplete) ? " · 部分覆盖" : "") : "本周尚无上报"
-      row.textContent = `${member.name}${member.you ? "（你）" : ""} · ${status}`
-      target.append(row)
-    }
+    renderFamilyReport(report);
   } catch {
-    target.replaceChildren()
-    get("familyState").textContent = "暂时无法读取家庭报表。"
+    get("familyState").textContent = "暂时无法读取家庭报表。";
   }
 }
-async function act(op,extra={}) {
-  if (sending && op === "status") return
-  sending = true
+
+async function act(op, extra = {}) {
+  if (sending && op === "status") return;
+  sending = true;
   try {
-    const response = await fetch("/member",{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},body:JSON.stringify({op,...extra}),credentials:"omit",redirect:"error"})
-    if (!response.ok) throw Error()
-    render(await response.json())
+    const response = await fetch("/member", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: JSON.stringify({ op, ...extra }), credentials: "omit", redirect: "error" });
+    if (!response.ok) throw Error();
+    render(await response.json());
   } catch {
-    get("state").textContent = "无法连接本机插件。请确认插件已启用并重新打开本页。"
-  } finally { sending = false }
+    get("state").textContent = "无法连接本机插件。请确认插件已启用并重新打开本页。";
+  } finally { sending = false; }
 }
-get("setup").oninput = preview
+
+get("setup").oninput = preview;
 get("join").onclick = () => {
-  const server = preview()
-  if (get("join").disabled) return
-  act("join",{invite:get("invite").value.trim(),server})
-  get("invite").value = ""
-  preview()
-}
-get("readFamily").onclick = readFamily
-get("stop").onclick = () => {get("stop").hidden=true;get("confirm").hidden=false}
-get("cancel").onclick = () => {get("stop").hidden=false;get("confirm").hidden=true}
-get("remove").onclick = () => {get("cancel").click();act("stop",{consent:true})}
-act("status")
-setInterval(() => {if (!document.hidden) act("status")},1700)
+  const server = preview();
+  if (get("join").disabled) return;
+  act("join", { invite: get("invite").value.trim(), server });
+  get("invite").value = "";
+  preview();
+};
+get("readFamily").onclick = readFamily;
+get("syncBtn").onclick = () => act("sync");
+get("stop").onclick = () => { get("stop").hidden = true; get("confirm").hidden = false; };
+get("cancel").onclick = () => { get("stop").hidden = false; get("confirm").hidden = true; };
+get("remove").onclick = () => { get("cancel").click(); act("stop", { consent: true }); };
+act("status");
+setInterval(() => { if (!document.hidden) act("status"); }, 1700);
 </script>
 </html>

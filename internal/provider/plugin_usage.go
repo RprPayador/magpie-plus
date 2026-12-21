@@ -437,6 +437,7 @@ func quotaOfPlugin(q SubscriptionQuota, u plugin.Usage) SubscriptionQuota {
 		w.matches, w.models, w.notModels = windowMatches(x.Models, x.NotModels)
 		q.Windows = append(q.Windows, w)
 	}
+	q.Windows = stripRedundantModelPools(q.Windows)
 	return q
 }
 

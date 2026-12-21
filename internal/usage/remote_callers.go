@@ -85,10 +85,11 @@ type remotePrefix struct {
 // log is there but couldn't be read whole: unknown, never "no callers".
 // A log not written yet has none.
 //
-// A call is another computer's when another magpie passed it on (Via),
-// or a proxy said it passed on another client (ClientFwd), or it came
-// from an address that isn't loopback. A row kept before the address was
-// (no ClientIP) says nothing of where it came from and isn't counted;
+// A call is another computer's when it names a client device
+// (DeviceLabel), or another magpie passed it on (Via), or a proxy said
+// it passed on another client (ClientFwd), or it came from an address
+// that isn't loopback. A row kept before the address was (no ClientIP
+// and no Device) says nothing of where it came from and isn't counted;
 // neither is a call turned away, one magpie made itself, one a client
 // reported, a probe, or one brought here by sync, which is another
 // gateway's. This computer's own other addresses (its LAN address) are
@@ -146,7 +147,13 @@ func RemoteCallers(since time.Time) ([]RemoteCaller, bool) {
 // brought here by sync, are kept apart from the log (KeepShared) and
 // never reach it.
 func remoteRow(r Record) bool {
-	if r.IsRejected() || r.IsReported() || r.IsProbe() || r.ClientIP == "" || r.ByMagpie() {
+	if r.IsRejected() || r.IsReported() || r.IsProbe() || r.ByMagpie() {
+		return false
+	}
+	if DeviceLabel(r.Device) != "" {
+		return true
+	}
+	if r.ClientIP == "" {
 		return false
 	}
 	if r.Via != "" || r.ClientFwd != "" {
@@ -156,18 +163,46 @@ func remoteRow(r Record) bool {
 	return err == nil && !a.Unmap().IsLoopback() && !a.IsUnspecified()
 }
 
+// canonicalRemoteAgent maps historical or raw agent names recorded in
+// usage.jsonl (such as "orca_desktop" or "orca_desktop/0.130.0") to
+// their canonical magpie agent id so remote caller rows under the same
+// device and key do not split into read-only duplicates.
+func canonicalRemoteAgent(a string) string {
+	if IsAgent(a) {
+		return a
+	}
+	product, _, _ := strings.Cut(strings.TrimSpace(a), "/")
+	if strings.EqualFold(product, "orca_desktop") {
+		return "orca"
+	}
+	if id := AgentOf(a); id != "" && IsAgent(id) {
+		return id
+	}
+	return a
+}
+
 // foldRemote counts blocks' calls from other computers into m.
 func foldRemote(blocks []*rowChunk, m map[remoteKey]RemoteCaller) {
+	self := ""
 	visitBlocks(blocks, time.Time{}, func(r Record) {
 		if !remoteRow(r) {
 			return
 		}
-		rc := RemoteCaller{Via: r.Via, Addr: r.ClientIP, Fwd: r.ClientFwd, Agent: r.Agent, KeyID: r.CallerKeyID}
+		label := DeviceLabel(r.Device)
+		agent := canonicalRemoteAgent(r.Agent)
+		rc := RemoteCaller{Via: r.Via, Addr: r.ClientIP, Fwd: r.ClientFwd, Agent: agent, KeyID: r.CallerKeyID, Label: label}
 		rc.Computer = r.deviceComputer
-		if rc.Computer == "" && r.Via != "" && ValidComputer(r.ViaComputer) {
-			rc.Computer = r.clientComputer("")
+		if rc.Computer == "" {
+			if r.Via != "" && ValidComputer(r.ViaComputer) {
+				rc.Computer = r.clientComputer("")
+			} else if r.Via == "" && label != "" {
+				if self == "" {
+					self, _ = Computer()
+				}
+				rc.Computer = r.clientComputer(self)
+			}
 		}
-		k := remoteKey{rc.device(), r.Agent, r.CallerKeyID}
+		k := remoteKey{rc.device(), agent, r.CallerKeyID}
 		if was, ok := m[k]; ok {
 			rc = was
 		}
@@ -177,7 +212,9 @@ func foldRemote(blocks []*rowChunk, m map[remoteKey]RemoteCaller) {
 			rc.KeyName = r.CallerKeyName
 			// the address another magpie or a proxy calls from now
 			rc.Addr = r.ClientIP
-			rc.Via, rc.Fwd, rc.Label = r.Via, r.ClientFwd, DeviceLabel(r.Device)
+			rc.Via, rc.Fwd, rc.Label = r.Via, r.ClientFwd, label
+		} else if rc.Label == "" && label != "" {
+			rc.Label = label
 		}
 		if !r.HandedOn {
 			rc.Calls++

@@ -815,3 +815,130 @@ func TestWindowHoldsAntigravityFractionalFloor(t *testing.T) {
 		t.Fatalf("codex 2.5%% with 20 calls: %+v why %q, want HoldsLow", w.Holds, w.HoldsWhy)
 	}
 }
+
+func TestWindowHoldsReckonsPurePoolLocalAgyWindows(t *testing.T) {
+	holdsHome(t)
+	now := holdClock(t, time.Date(2026, 12, 20, 15, 45, 0, 0, time.UTC))
+	reset5h := now.Add(3*time.Hour + 52*time.Minute)
+	reset7d := now.Add(6*24*time.Hour + 17*time.Hour + 52*time.Minute)
+	five, week := 5*time.Hour, 7*24*time.Hour
+
+	// Pure pool windows emitted by local `agy usage` (zero per-model rows).
+	q := provider.SubscriptionQuota{
+		Provider: "antigravity",
+		User:     "owner@example.com",
+		ReadAt:   &now,
+		Windows: []provider.QuotaWindow{
+			{Name: "5 hours", Pool: "Gemini", Span: five, Aside: true, Used: 3.49, ResetsAt: &reset5h},
+			{Name: "7 days", Pool: "Gemini", Span: week, Aside: true, Used: 3.72, ResetsAt: &reset7d},
+			{Name: "5 hours", Pool: "Claude & GPT", Span: five, Aside: true, Used: 0},
+			{Name: "7 days", Pool: "Claude & GPT", Span: week, Aside: true, Used: 0},
+			{Name: "7 days", Pool: "All", Span: week, Aside: true, Used: 10, ResetsAt: &reset7d},
+		},
+	}
+
+	// Build native local AGY calls spanning both 5h (12 calls) and 7d (24 calls total).
+	native := []sessions.Call{
+		// Coverage anchor before the 7-day window started.
+		{Agent: "agy", Model: "gemini-4-neon", Time: now.Add(-3 * 24 * time.Hour), Tokens: sessions.Tokens{Input: 1000, Output: 1000}},
+	}
+	for i := range 12 {
+		// 12 calls inside 5h window (and also inside 7d window).
+		native = append(native, sessions.Call{
+			Agent: "agy", Model: "gemini-4-neon",
+			Time:   now.Add(-time.Duration(i+1) * 5 * time.Minute),
+			Tokens: sessions.Tokens{Input: 100_000, Output: 20_000},
+		})
+	}
+	for i := range 12 {
+		// 12 earlier calls inside 7d window but outside 5h window.
+		native = append(native, sessions.Call{
+			Agent: "antigravity", Model: "gemini-4-hydrogen",
+			Time:   now.Add(-2*time.Hour - time.Duration(i+1)*10*time.Minute),
+			Tokens: sessions.Tokens{Input: 100_000, Output: 20_000},
+		})
+	}
+	// Unrelated model and Claude call must not leak into Gemini pool.
+	native = append(native,
+		sessions.Call{Agent: "agy", Model: "claude-opus-4-7", Time: now.Add(-15 * time.Minute), Tokens: sessions.Tokens{Input: 500_000, Output: 50_000}},
+		sessions.Call{Agent: "agy", Model: "some-other-model", Time: now.Add(-15 * time.Minute), Tokens: sessions.Tokens{Input: 500_000, Output: 50_000}},
+	)
+
+	original := LogCalls
+	t.Cleanup(func() { LogCalls = original })
+	LogCalls = func(since time.Time) []sessions.Call { return native }
+
+	got := WithWindowHolds([]provider.SubscriptionQuota{q}, now)[0].Windows
+
+	h5 := got[0].Holds
+	if h5 == nil || h5.Routed.Calls != 12 || h5.Routed.Tokens != 12*120_000 {
+		t.Fatalf("Gemini 5h pure pool holds = %+v (why %q), want 12 calls / 1440000 routed tokens", h5, got[0].HoldsWhy)
+	}
+	h7 := got[1].Holds
+	if h7 == nil || h7.Routed.Calls != 24 || h7.Routed.Tokens != 24*120_000 {
+		t.Fatalf("Gemini 7d pure pool holds = %+v (why %q), want 24 calls / 2880000 routed tokens", h7, got[1].HoldsWhy)
+	}
+	if h5.Tokens <= 0 || h7.Tokens <= 0 {
+		t.Fatalf("expected positive scaled whole-window tokens: 5h=%+v 7d=%+v", h5, h7)
+	}
+	// Verify both windows also scale dollar Cost cleanly when priced (enabling 5h/7d dual-tone bar).
+	priceOf := func(Record) *catalog.Price { return &catalog.Price{Input: 3, Output: 15} }
+	var pricedRecs []Record
+	for _, c := range native[1:] {
+		pricedRecs = append(pricedRecs, Record{
+			Time: c.Time, Provider: q.Provider, ProviderAccount: q.User, Agent: c.Agent,
+			Model: c.Model, Input: c.Input, Output: c.Output, Status: 200,
+		})
+	}
+	pricedGot := windowHolds([]provider.SubscriptionQuota{q}, now, now.Add(-14*24*time.Hour), priceOf, provider.Renames{}, nil, nil, func(fn func(Record)) {
+		for _, r := range pricedRecs {
+			fn(r)
+		}
+	})[0].Windows
+	want5hCost := (12 * (100_000*3.0 + 20_000*15.0) / 1e6) * (100.0 / 3.49)
+	want7dCost := (24 * (100_000*3.0 + 20_000*15.0) / 1e6) * (100.0 / 3.72)
+	if h := pricedGot[0].Holds; h == nil || !h.Priced || !near(h.Cost, want5hCost) {
+		t.Fatalf("Gemini 5h priced pure pool = %+v why %q, want $%.2f", h, pricedGot[0].HoldsWhy, want5hCost)
+	}
+	if h := pricedGot[1].Holds; h == nil || !h.Priced || !near(h.Cost, want7dCost) {
+		t.Fatalf("Gemini 7d priced pure pool = %+v why %q, want $%.2f", h, pricedGot[1].HoldsWhy, want7dCost)
+	}
+	// Claude & GPT at 0% used reports HoldsLow.
+	if got[2].Holds != nil || got[2].HoldsWhy != provider.HoldsLow {
+		t.Errorf("Claude & GPT 5h = %+v why %q, want HoldsLow", got[2].Holds, got[2].HoldsWhy)
+	}
+	if got[3].Holds != nil || got[3].HoldsWhy != provider.HoldsLow {
+		t.Errorf("Claude & GPT 7d = %+v why %q, want HoldsLow", got[3].Holds, got[3].HoldsWhy)
+	}
+	// Unknown "All" pool is skipped (neither Holds nor HoldsWhy).
+	if got[4].Holds != nil || got[4].HoldsWhy != "" {
+		t.Errorf("unknown All pool = %+v why %q, want skipped", got[4].Holds, got[4].HoldsWhy)
+	}
+
+	// Sibling single-model pure pool ("Gemini 4 Argon") isolates Argon calls from Gemini.
+	argonCard := provider.SubscriptionQuota{
+		Provider: "antigravity",
+		User:     "argon@example.com",
+		ReadAt:   &now,
+		Windows: []provider.QuotaWindow{
+			{Name: "7 days", Pool: "Gemini", Span: week, Aside: true, Used: 10, ResetsAt: &reset7d},
+			{Name: "7 days", Pool: "Gemini 4 Argon", Span: week, Aside: true, Used: 20, ResetsAt: &reset7d},
+		},
+	}
+	argonPriceOf := func(Record) *catalog.Price { return &catalog.Price{Input: 2, Output: 10} }
+	recs := []Record{
+		{Time: now.Add(-time.Hour), Provider: "antigravity", ProviderAccount: "argon@example.com", Model: "gemini-4-neon", Input: 1_000_000, Status: 200},
+		{Time: now.Add(-time.Hour), Provider: "antigravity", ProviderAccount: "argon@example.com", Model: "gemini-4-argon-high", Input: 500_000, Status: 200},
+	}
+	argonGot := windowHolds([]provider.SubscriptionQuota{argonCard}, now, now.Add(-14*24*time.Hour), argonPriceOf, provider.Renames{}, nil, nil, func(fn func(Record)) {
+		for _, r := range recs {
+			fn(r)
+		}
+	})[0].Windows
+	if h := argonGot[0].Holds; h == nil || !h.Priced || h.Routed.Calls != 1 || !near(h.Cost, 20) {
+		t.Fatalf("Gemini family pool with sibling Argon = %+v why %q, want 1 call / $20", h, argonGot[0].HoldsWhy)
+	}
+	if h := argonGot[1].Holds; h == nil || !h.Priced || h.Routed.Calls != 1 || !near(h.Cost, 5) {
+		t.Fatalf("Gemini 4 Argon pool = %+v why %q, want 1 call / $5", h, argonGot[1].HoldsWhy)
+	}
+}

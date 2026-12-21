@@ -432,12 +432,11 @@ func (family *fakeFamily) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 				}
 			}
 			rw.Header().Set("Content-Type", reportMediaType)
-			if req.Header.Get("X-Magpie-Family-Limits") == "1" && len(report.Pools) > 0 {
+			if (req.Header.Get("X-Magpie-Family-Limits") == "1" || req.Header.Get("X-Magpie-Family-Metrics") == "1") && len(report.Pools) > 0 {
 				pool := report.Pools[0]
-				json.NewEncoder(rw).Encode(panelReport{familyReport: report, Limits: map[string]panelLimit{
+				report.Limits = map[string]memberLimit{
 					pool.Name: {Reset: pool.Reset, CapacityX: 20},
-				}})
-				return
+				}
 			}
 			json.NewEncoder(rw).Encode(report)
 			return

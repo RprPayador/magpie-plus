@@ -112,3 +112,50 @@ func TestOrcaCodexHostIsNamed(t *testing.T) {
 		}
 	}
 }
+
+func TestOrcaCodexWebSocketIsCodex(t *testing.T) {
+	fresh(t)
+	up := &respUp{}
+	sockUp(t, up)
+	_, ts := sockServer(t)
+
+	const orcaUA = "orca_desktop/0.172.0 (Mac OS 26.2.0; arm64) ghostty (orca_desktop; 0.0.0)"
+	// Case 1: turn metadata arrives inside client_metadata on the WebSocket frame
+	c1, _, err := dialSock(t, ts, "/v1/responses", http.Header{
+		"Authorization": {"Bearer " + Token},
+		"User-Agent":    {orcaUA},
+		"Originator":    {"orca_desktop"},
+	})
+	if err != nil {
+		t.Fatalf("dial case 1: %v", err)
+	}
+	c1.turn(`{"type":"response.create","model":"fake/m1","input":"hi","client_metadata":{"x-codex-turn-metadata":"{\"session_id\":\"s1\",\"turn_id\":\"t1\"}","x-codex-window-id":"s1:0"}}`)
+
+	// Case 2: Codex WebSocket handshake header (responses_websockets) without turn metadata
+	c2, _, err := dialSock(t, ts, "/v1/responses", http.Header{
+		"Authorization": {"Bearer " + Token},
+		"User-Agent":    {orcaUA},
+		"Originator":    {"orca_desktop"},
+		"Openai-Beta":   {"responses_websockets=2026-02-06"},
+	})
+	if err != nil {
+		t.Fatalf("dial case 2: %v", err)
+	}
+	c2.turn(`{"type":"response.create","model":"fake/m1","input":"hi again"}`)
+
+	var got []usage.Record
+	for range 100 {
+		if got = usage.Load(time.Time{}); len(got) >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(got) < 2 {
+		t.Fatalf("got %d usage records, want 2", len(got))
+	}
+	for i, rec := range got[:2] {
+		if rec.Agent != "codex" {
+			t.Errorf("ws turn %d recorded agent=%q, want %q", i, rec.Agent, "codex")
+		}
+	}
+}

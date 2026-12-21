@@ -4106,6 +4106,11 @@ func pricedNamesTo(dst []string, model string) []string {
 	if m, ok := antigravityRole(l); ok {
 		out = append(out, m)
 	}
+	if last := l[strings.LastIndexByte(l, '/')+1:]; last == "gemini-4-helium" || strings.HasPrefix(last, "gemini-4-helium-") {
+		if base := EffortFamily(last); base == "gemini-4-helium" || strings.TrimSuffix(base, "-trial") == "gemini-4-helium" || strings.TrimSuffix(base, "-tiered") == "gemini-4-helium" {
+			out = append(out, "gemini-helium")
+		}
+	}
 	return out
 }
 

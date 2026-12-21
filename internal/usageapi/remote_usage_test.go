@@ -103,3 +103,46 @@ func TestRemoteUsageKeepsChargesFromUnavailableRelay(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoteUsageSkipsDisabledPeerProviderFromSpendCards(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	id, _ := usage.Computer()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/magpie/usage" {
+			http.NotFound(w, r)
+			return
+		}
+		json.NewEncoder(w).Encode(struct {
+			Peer      *peerUsage `json:"peerUsage"`
+			Providers []Group    `json:"providers"`
+		}{
+			Peer: &peerUsage{
+				Computer: "2234567890abcdef",
+				Served: []servedGroup{
+					{Origin: "", Group: Group{Group: usage.Group{ID: "workbuddy", Provider: "workbuddy", Totals: usage.Totals{Calls: 5, Credits: 2, Credited: 1, Cost: 0.06}}, Name: "WorkBuddy"}},
+					{Origin: id, Group: Group{Group: usage.Group{ID: "workbuddy", Provider: "workbuddy", Totals: usage.Totals{Calls: 2, Cost: 0.005}}, Name: "WorkBuddy"}},
+					{Origin: "", Group: Group{Group: usage.Group{ID: "qwen", Provider: "qwen", Totals: usage.Totals{Calls: 3, Cost: 0.12}}, Name: "Qwen"}},
+				},
+			},
+			// Remote explicitly reports only enabled providers (workbuddy is turned off there).
+			Providers: []Group{
+				{Group: usage.Group{ID: "qwen", Provider: "qwen", Totals: usage.Totals{Calls: 3, Cost: 0.12}}, Name: "Qwen"},
+			},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	if err := provider.Save(provider.Provider{ID: "office", Name: "Office", Key: "test-key", Preset: provider.RemoteMagpiePreset, Chat: srv.URL + "/v1", Anthropic: srv.URL + "/v1"}); err != nil {
+		t.Fatal(err)
+	}
+	page := PageIn(usage.Today, time.UTC)
+	if slices.ContainsFunc(page.Providers, func(g Group) bool { return g.Provider == "office/workbuddy" }) {
+		t.Fatalf("disabled remote provider must not appear in spend-card Providers: %+v", page.Providers)
+	}
+	if !slices.ContainsFunc(page.Providers, func(g Group) bool { return g.Provider == "office/qwen" && g.Calls == 3 }) {
+		t.Fatalf("enabled remote provider should still appear in Providers: %+v", page.Providers)
+	}
+	if !slices.ContainsFunc(page.CreditSuppliers, func(g Group) bool { return g.Provider == "workbuddy" && g.Credits == 2 }) {
+		t.Fatalf("CreditSuppliers should still retain credit charges: %+v", page.CreditSuppliers)
+	}
+}

@@ -80,8 +80,16 @@ func TestPersonalPanelVerifiedCalls(test *testing.T) {
 		test.Fatal("repeating the same sync changed the totals")
 	}
 	wire, err := json.Marshal(family.uploads)
-	if err != nil || bytes.Contains(wire, []byte("buckets")) || bytes.Contains(wire, []byte("personal")) {
+	if err != nil || bytes.Contains(wire, []byte("personal")) || bytes.Contains(wire, []byte(`"requests"`)) {
 		test.Fatal("personal data reached the upload")
+	}
+	if len(family.uploads) == 0 || len(family.uploads[0].Windows) == 0 || len(family.uploads[0].Windows[0].Buckets) == 0 {
+		test.Fatal("expected 30-minute aggregated usage buckets in upload")
+	}
+	for _, b := range family.uploads[0].Windows[0].Buckets {
+		if b.At%bucketSeconds != 0 || b.total() <= 0 {
+			test.Fatalf("invalid uploaded bucket: %+v", b)
+		}
 	}
 	command, err := json.Marshal(dirs.readReport(false).commandReport)
 	if err != nil || bytes.Contains(command, []byte("personal")) {
@@ -326,8 +334,8 @@ func TestPersonalRetryAndCleanup(test *testing.T) {
 		test.Fatal("missing retry")
 	}
 	payload, err := json.Marshal(state.Pending)
-	if err != nil || bytes.Contains(payload, []byte("personal")) || bytes.Contains(payload, []byte("buckets")) {
-		test.Fatal("pending upload contained local time series")
+	if err != nil || bytes.Contains(payload, []byte("personal")) || bytes.Contains(payload, []byte(`"requests"`)) {
+		test.Fatal("pending upload contained local personal time series")
 	}
 	family.fail = false
 	if err := os.Remove(filepath.Join(cli, "conversations", "only.db")); err != nil {

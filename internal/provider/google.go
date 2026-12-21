@@ -1351,6 +1351,11 @@ func (g googleAccount) fallbackModels() []catalog.Model {
 // quota is how much of each model's allowance the account has used.
 func (g googleAccount) quota(ctx context.Context, plan string) SubscriptionQuota {
 	q := SubscriptionQuota{Provider: g.app.agent, Name: g.app.name, Icon: g.app.icon, Plan: plan, User: g.user, Windows: []QuotaWindow{}}
+	if g.app.agent == "antigravity" && g.localAgy {
+		if localQ, handled := g.localAgyUsageQuota(ctx, q); handled {
+			return localQ
+		}
+	}
 	infos, err := g.modelInfo(ctx)
 	if err != nil {
 		q.Error = err.Error()
@@ -1446,6 +1451,15 @@ func (g googleAccount) pools(ctx context.Context, ws []QuotaWindow) []QuotaWindo
 		shape = append(shape, fmt.Sprintf("%q [%s]", gr.DisplayName, strings.Join(ids, ", ")))
 	}
 	noteQuotaSummary(g.user, shape)
+	models := make(map[string]bool, len(ws)*2)
+	for _, m := range ws {
+		if n := strings.ToLower(strings.TrimSpace(m.Name)); n != "" {
+			models[n] = true
+		}
+		if id := strings.ToLower(strings.TrimSpace(m.Model)); id != "" {
+			models[id] = true
+		}
+	}
 	var out []QuotaWindow
 	var groups []group
 	for _, gr := range res.Groups {
@@ -1453,7 +1467,8 @@ func (g googleAccount) pools(ctx context.Context, ws []QuotaWindow) []QuotaWindo
 		if pool == "" {
 			continue
 		}
-		n, five, all := 0, -1, []int(nil)
+		var grOut []QuotaWindow
+		skippedModel, hasPeriodic := false, false
 		for _, b := range gr.Buckets {
 			if b.Disabled {
 				continue
@@ -1470,9 +1485,22 @@ func (g googleAccount) pools(ctx context.Context, ws []QuotaWindow) []QuotaWindo
 						w.Name = s
 					}
 				}
+				w.Span = windowSpan(w)
 			}
 			if w.Name == "" {
 				continue
+			}
+			// Skip non-periodic per-model buckets (e.g. an "All" group listing
+			// individual models with an empty window) so they do not become
+			// dozens of synthetic pool windows beside ws's own per-model rows.
+			if w.Span == 0 && (models[strings.ToLower(strings.TrimSpace(w.Name))] ||
+				models[strings.ToLower(strings.TrimSpace(b.BucketID))] ||
+				strings.EqualFold(pool, "All")) {
+				skippedModel = true
+				continue
+			}
+			if w.Span > 0 {
+				hasPeriodic = true
 			}
 			if b.RemainingFraction != nil {
 				w.Used = (1 - *b.RemainingFraction) * 100
@@ -1481,14 +1509,20 @@ func (g googleAccount) pools(ctx context.Context, ws []QuotaWindow) []QuotaWindo
 				w.ResetsAt = &t
 				w.ResetSecs = int64(max(time.Until(t), 0) / time.Second)
 			}
+			grOut = append(grOut, w)
+		}
+		if skippedModel && !hasPeriodic {
+			continue
+		}
+		five, all := -1, []int(nil)
+		for _, w := range grOut {
 			if w.Span == modelSpan && five < 0 {
 				five = len(out)
 			}
 			all = append(all, len(out))
 			out = append(out, w)
-			n++
 		}
-		if n > 0 {
+		if len(all) > 0 {
 			groups = append(groups, group{pool, strings.ToLower(gr.DisplayName + " " + gr.Description), five, all})
 		}
 	}
@@ -1634,12 +1668,79 @@ func versioned(pool string) bool { return strings.ContainsAny(pool, "0123456789"
 // Antigravity's, its 5 hours, which its window leaves without a Span.
 const modelSpan = 5 * time.Hour
 
+// stripRedundantModelPools removes non-periodic pool windows that merely
+// mirror per-model windows already present in ws (e.g. an "All" group whose
+// buckets list individual models with no cycle period). Periodic pool windows
+// (5h, 7d, etc.) and pools carrying balances or text stay untouched.
+func stripRedundantModelPools(ws []QuotaWindow) []QuotaWindow {
+	if !slices.ContainsFunc(ws, func(w QuotaWindow) bool { return w.Pool != "" && w.Family == "" && w.Model == "" }) {
+		return ws
+	}
+	models := make(map[string]bool, len(ws)*2)
+	hasModels := false
+	for _, w := range ws {
+		if w.Model != "" || w.Family != "" {
+			hasModels = true
+			if n := strings.ToLower(strings.TrimSpace(w.Name)); n != "" {
+				models[n] = true
+			}
+			if id := strings.ToLower(strings.TrimSpace(w.Model)); id != "" {
+				models[id] = true
+			}
+		}
+	}
+	type poolStats struct{ periodic, zero, mirrors int }
+	stats := map[string]*poolStats{}
+	for _, w := range ws {
+		if w.Pool == "" || w.Family != "" || w.Model != "" || w.Balance != nil || w.Text || w.Unlimited {
+			continue
+		}
+		st := stats[w.Pool]
+		if st == nil {
+			st = &poolStats{}
+			stats[w.Pool] = st
+		}
+		if windowSpan(w) > 0 {
+			st.periodic++
+		} else {
+			st.zero++
+			if models[strings.ToLower(strings.TrimSpace(w.Name))] {
+				st.mirrors++
+			}
+		}
+	}
+	drop := func(w QuotaWindow) bool {
+		if w.Pool == "" || w.Family != "" || w.Model != "" || w.Balance != nil || w.Text || w.Unlimited {
+			return false
+		}
+		if windowSpan(w) > 0 {
+			return false
+		}
+		if models[strings.ToLower(strings.TrimSpace(w.Name))] {
+			return true
+		}
+		st := stats[w.Pool]
+		return st != nil && st.periodic == 0 && (st.mirrors > 0 || (strings.EqualFold(w.Pool, "All") && st.zero > 1 && hasModels))
+	}
+	if !slices.ContainsFunc(ws, drop) {
+		return ws
+	}
+	out := make([]QuotaWindow, 0, len(ws))
+	for _, w := range ws {
+		if !drop(w) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
 // PooledWindows are ws as a page of text shows them: a pool's own windows,
 // named with their pool ("Gemini · 7 days"), in place of the per-model
 // windows drawing on it; ws as it is when it has no pool. A model's window
 // goes only for a pool window of its span: one whose pool has only its
 // 7 days stays, the 5 hours it reads being the only ones to be had (#745).
 func PooledWindows(ws []QuotaWindow) []QuotaWindow {
+	ws = stripRedundantModelPools(ws)
 	if !slices.ContainsFunc(ws, func(w QuotaWindow) bool { return w.Pool != "" && w.Model == "" }) {
 		return ws
 	}

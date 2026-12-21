@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"maps"
@@ -348,6 +349,7 @@ func (dirs paths) collect(ctx context.Context, member membership, login string, 
 	var verified bool
 	for _, pool := range pools {
 		line := window{Pool: poolID(pool.Pool), Read: pool.Read, Reset: pool.Reset, Used: pool.Used, Codes: []string{member.Permit.Code}, Recovered: pool.Recovered}
+		byBucket := map[int64]usageBucket{}
 		start := pool.Reset - week
 		line.Incomplete = start < since.UnixMilli()
 		end := start
@@ -369,7 +371,21 @@ func (dirs paths) collect(ctx context.Context, member membership, login string, 
 			}
 			if at >= start {
 				before := line.total()
-				line.add(row, prices)
+				if part, ok := line.addPart(row, prices); ok {
+					sec := row.At.Unix()
+					if sec > 0 {
+						bAt := sec - (sec % bucketSeconds)
+						b := byBucket[bAt]
+						b.At = bAt
+						b.Input += part.Input
+						b.Output += part.Output
+						b.Cache += part.Cache
+						b.InputTokens += part.InputTokens
+						b.OutputTokens += part.OutputTokens
+						b.CacheTokens += part.CacheTokens
+						byBucket[bAt] = b
+					}
+				}
 				line.Last = max(line.Last, at)
 				if at <= line.Read {
 					line.AtRead += line.total() - before
@@ -383,6 +399,18 @@ func (dirs paths) collect(ctx context.Context, member membership, login string, 
 					}
 				}
 			}
+		}
+		if len(byBucket) > 0 && len(byBucket) <= maxBuckets {
+			buckets := make([]usageBucket, 0, len(byBucket))
+			for _, b := range byBucket {
+				if b.total() > 0 || b.totalTokens() > 0 {
+					buckets = append(buckets, b)
+				}
+			}
+			slices.SortFunc(buckets, func(left, right usageBucket) int {
+				return cmp.Compare(left.At, right.At)
+			})
+			line.Buckets = buckets
 		}
 		if line.Last != 0 || slices.ContainsFunc(line.Previous, func(prior closed) bool { return prior.total() > 0 || prior.Unpriced > 0 }) {
 			report.Windows = append(report.Windows, line)

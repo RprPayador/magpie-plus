@@ -159,3 +159,61 @@ func TestRemoteCallersCountedOnIsAfresh(t *testing.T) {
 	}
 	check("over a block's edge")
 }
+
+func TestRemoteCallersDirectDeviceLabel(t *testing.T) {
+	pageHome(t)
+	now := time.Now()
+	Append(Record{
+		Time: now.Add(-2 * time.Minute), Agent: "Operit", Device: "Tablet-A",
+		ClientIP: "127.0.0.1", CallerKeyID: "k1", CallerKeyName: "main-client",
+		Provider: "deepseek", Model: "deepseek-flash", Input: 10, Output: 5, Status: 200,
+	})
+	Append(Record{
+		Time: now.Add(-1 * time.Minute), Agent: "Operit", Device: "Tablet-A",
+		ClientIP: "127.0.0.1", CallerKeyID: "k1", CallerKeyName: "main-client",
+		Provider: "deepseek", Model: "deepseek-v4.1-flash", Input: 12, Output: 6, Status: 200,
+	})
+	// Loopback calls without Device stay excluded.
+	Append(Record{
+		Time: now, Agent: "claude", ClientIP: "127.0.0.1",
+		Provider: "anthropic", Model: "claude-opus-4-5", Input: 5, Output: 2, Status: 200,
+	})
+	got, ok := RemoteCallers(time.Time{})
+	if !ok {
+		t.Fatal("RemoteCallers returned unknown")
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d callers, want 1: %+v", len(got), got)
+	}
+	wantID := DeviceComputerID("Tablet-A")
+	if got[0].Computer != wantID || got[0].Label != "Tablet-A" || got[0].Agent != "Operit" || got[0].Calls != 2 || got[0].Model != "deepseek-v4.1-flash" {
+		t.Fatalf("Tablet-A caller = %+v, want computer=%s label=Tablet-A agent=Operit calls=2", got[0], wantID)
+	}
+}
+
+func TestRemoteCallersCanonicalizesOrcaDesktop(t *testing.T) {
+	pageHome(t)
+	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	Append(Record{
+		Time: t0, Agent: "orca", Via: "laptop", ViaComputer: "aaaa1111bbbb2222",
+		ClientIP: "127.0.0.1", ClientFwd: "203.0.113.10", CallerKeyID: "k1", CallerKeyName: "main-client",
+		Provider: "codex", Model: "gpt-6.2-sol", Input: 10, Output: 5, Status: 200,
+	})
+	Append(Record{
+		Time: t0.Add(5 * time.Minute), Agent: "orca_desktop", Via: "laptop", ViaComputer: "aaaa1111bbbb2222",
+		ClientIP: "127.0.0.1", ClientFwd: "203.0.113.10", CallerKeyID: "k1", CallerKeyName: "main-client",
+		Provider: "codex", Model: "gpt-6.3-astra", Input: 10, Output: 5, Status: 200,
+	})
+	Append(Record{
+		Time: t0.Add(6 * time.Minute), Agent: "orca_desktop/0.172.0", Via: "laptop", ViaComputer: "aaaa1111bbbb2222",
+		ClientIP: "127.0.0.1", ClientFwd: "203.0.113.10", CallerKeyID: "k1", CallerKeyName: "main-client",
+		Provider: "codex", Model: "gpt-6.3-astra", Status: 500, Error: "err",
+	})
+	got, ok := RemoteCallers(time.Time{})
+	if !ok || len(got) != 1 {
+		t.Fatalf("got %d callers (ok=%v), want 1 merged orca caller: %+v", len(got), ok, got)
+	}
+	if got[0].Agent != "orca" || got[0].Calls != 3 || got[0].Model != "gpt-6.3-astra" || !got[0].Last.Equal(t0.Add(6*time.Minute)) {
+		t.Fatalf("merged orca caller = %+v", got[0])
+	}
+}

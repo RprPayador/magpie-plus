@@ -6,23 +6,50 @@ import (
 )
 
 type memberPool struct {
-	Name  string   `json:"name"`
-	Used  *float64 `json:"used,omitempty"`
-	Read  int64    `json:"read"`
-	Reset int64    `json:"reset"`
+	Name             string             `json:"name"`
+	Start            int64              `json:"start,omitempty"`
+	Used             *float64           `json:"used,omitempty"`
+	SessionUsed      *float64           `json:"sessionUsed,omitempty"`
+	SessionReset     int64              `json:"sessionReset,omitempty"`
+	Read             int64              `json:"read"`
+	Reset            int64              `json:"reset"`
+	CapacityX        float64            `json:"capacityX,omitempty"`
+	Estimate         float64            `json:"estimate,omitempty"`
+	AtRead           float64            `json:"atRead,omitempty"`
+	QuotaSource      string             `json:"quotaSource,omitempty"`
+	QuotaReadAt      int64              `json:"quotaReadAt,omitempty"`
+	LastUsageAt      int64              `json:"lastUsageAt,omitempty"`
+	QuotaBehindUsage bool               `json:"quotaBehindUsage,omitempty"`
+	QuotaLagSeconds  int64              `json:"quotaLagSeconds,omitempty"`
+	Observations     []QuotaObservation `json:"observations,omitempty"`
+	UsageTimeline    []MemberPoint      `json:"usageTimeline,omitempty"`
+	Audit            *QuotaAudit        `json:"audit,omitempty"`
 }
 
 type memberUsage struct {
-	Pool string `json:"pool"`
-	At   int64  `json:"at"`
+	Pool              string        `json:"pool"`
+	At                int64         `json:"at"`
+	TotalTokens       int64         `json:"totalTokens,omitempty"`
+	EstimatedTokens   bool          `json:"estimatedTokens,omitempty"`
+	WindowPct         *float64      `json:"windowPct,omitempty"`
+	WindowPctBasis    string        `json:"windowPctBasis,omitempty"`
+	SharePct          *float64      `json:"sharePct,omitempty"`
+	TimelineSource    string        `json:"timelineSource,omitempty"`
+	Timeline          []MemberPoint `json:"timeline,omitempty"`
+	QuotaLimitX       float64       `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct     float64       `json:"quotaLimitPct,omitempty"`
+	QuotaLimitUsedPct *float64      `json:"quotaLimitUsedPct,omitempty"`
+	OverQuotaLimit    bool          `json:"overQuotaLimit,omitempty"`
 	Amount
 }
 
 type memberRow struct {
-	Name     string        `json:"name"`
-	You      bool          `json:"you,omitempty"`
-	ViewOnly bool          `json:"viewOnly,omitempty"`
-	Usage    []memberUsage `json:"usage"`
+	Name          string        `json:"name"`
+	You           bool          `json:"you,omitempty"`
+	ViewOnly      bool          `json:"viewOnly,omitempty"`
+	QuotaLimitX   float64       `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct float64       `json:"quotaLimitPct,omitempty"`
+	Usage         []memberUsage `json:"usage"`
 }
 
 type memberReport struct {
@@ -40,10 +67,99 @@ type memberLimit struct {
 	Estimate  float64 `json:"estimate,omitempty"`
 }
 
-func (srv *Server) memberReport(access grant, now time.Time) (memberReport, error) {
+func publicQuotaAudit(source *QuotaAudit, names map[string]string) *QuotaAudit {
+	if source == nil {
+		return nil
+	}
+	copy := *source
+	copy.Members = append([]QuotaMember(nil), source.Members...)
+	for index := range copy.Members {
+		if label := names[copy.Members[index].Name]; label != "" {
+			copy.Members[index].Name = label
+		} else {
+			copy.Members[index].Name = "成员"
+		}
+	}
+	copy.Signals = append([]QuotaSignal(nil), source.Signals...)
+	for index := range copy.Signals {
+		if copy.Signals[index].Member == "" {
+			continue
+		}
+		if label := names[copy.Signals[index].Member]; label != "" {
+			copy.Signals[index].Member = label
+		} else {
+			copy.Signals[index].Member = "成员"
+		}
+	}
+	return &copy
+}
+
+func (srv *Server) memberReport(access grant, now time.Time, includeAudit bool) (memberReport, error) {
+	return srv.memberReportWithOptions(access, now, includeAudit, false)
+}
+
+func (srv *Server) memberReportWithOptions(access grant, now time.Time, includeAudit, includeMetrics bool) (memberReport, error) {
 	full, err := srv.report(access.group, now)
 	if err != nil {
 		return memberReport{}, err
+	}
+	if includeMetrics {
+		if snaps, snapErr := readQuotaSnapshots(srv.dir); snapErr == nil && len(snaps[access.group.Name]) > 0 {
+			groupBook := directory{Name: access.group.Name, Families: []string{access.group.Name}}
+			for _, person := range access.group.Members {
+				groupBook.Customers = append(groupBook.Customers, Customer{
+					Email:    person.Name,
+					Family:   access.group.Name,
+					ViewOnly: person.ViewOnly,
+				})
+			}
+			fuseQuotaSnapshots(&full, groupBook, snaps[access.group.Name])
+		}
+	}
+	specByName := make(map[string]memberSpec, len(access.group.Members))
+	for _, person := range access.group.Members {
+		specByName[person.Name] = person
+	}
+	interval := 0
+	if includeAudit || includeMetrics {
+		if policy, policyErr := srv.readPolicy(); policyErr == nil {
+			interval = policy.IntervalSeconds
+		}
+	}
+	audits := make(map[string]*QuotaAudit, len(full.Pools))
+	observations := make(map[string][]QuotaObservation, len(full.Pools))
+	if includeAudit {
+		inputs := make([]QuotaInput, 0, len(full.Pools))
+		names := make([]string, 0, len(full.Pools))
+		for index := range full.Pools {
+			pool := &full.Pools[index]
+			if pool.Reset <= full.Now || pool.Start == 0 {
+				continue
+			}
+			inputs = append(inputs, srv.quotaInput(full.Group, pool, srv.capacities[full.Group][pool.Name], interval))
+			names = append(names, pool.Name)
+		}
+		for index, audit := range analyzeQuota(inputs) {
+			audits[names[index]] = publicQuotaAudit(&audit, memberNames(access.group.Members))
+		}
+	}
+	if includeMetrics {
+		for index := range full.Pools {
+			pool := &full.Pools[index]
+			if pool.Reset <= full.Now || pool.Start == 0 {
+				continue
+			}
+			for mIdx := range pool.Members {
+				if spec, ok := specByName[pool.Members[mIdx].Name]; ok {
+					pool.Members[mIdx].QuotaLimitX = spec.QuotaLimitX
+					pool.Members[mIdx].QuotaLimitPct = spec.QuotaLimitPct
+				}
+			}
+			srv.enrichMemberMetrics(full.Group, pool)
+			if obs := quotaObservations(srv.quotaInput(full.Group, pool, srv.capacities[full.Group][pool.Name], interval)); len(obs) > 0 {
+				observations[pool.Name] = obs
+			}
+		}
 	}
 	report := memberReport{Group: full.Group, Now: full.Now, UploadAllowed: !access.viewOnly, Pools: []memberPool{}, Members: []memberRow{}}
 	members := make(map[string]int, len(access.group.Members))
@@ -53,14 +169,38 @@ func (srv *Server) memberReport(access grant, now time.Time) (memberReport, erro
 			name = "成员 " + strconv.Itoa(index+1)
 		}
 		members[person.Name] = index
-		report.Members = append(report.Members, memberRow{Name: name, You: person.Name == access.writer, ViewOnly: person.ViewOnly, Usage: []memberUsage{}})
+		row := memberRow{Name: name, You: person.Name == access.writer, ViewOnly: person.ViewOnly, Usage: []memberUsage{}}
+		if includeMetrics {
+			row.QuotaLimitX = person.QuotaLimitX
+			row.QuotaLimitPct = person.QuotaLimitPct
+		}
+		report.Members = append(report.Members, row)
 	}
 	for _, pool := range full.Pools {
 		if pool.Reset <= full.Now || pool.Start == 0 {
 			continue
 		}
-		report.Pools = append(report.Pools, memberPool{pool.Name, pool.Used, pool.Read, pool.Reset})
 		capacity := srv.capacities[full.Group][pool.Name]
+		mp := memberPool{Name: pool.Name, Used: pool.Used, Read: pool.Read, Reset: pool.Reset}
+		if includeAudit {
+			mp.Audit = audits[pool.Name]
+		}
+		if includeMetrics {
+			mp.Start = pool.Start
+			mp.SessionUsed = cloneFloat(pool.SessionUsed)
+			mp.SessionReset = pool.SessionReset
+			mp.CapacityX = capacity
+			mp.Estimate = pool.Estimate
+			mp.AtRead = pool.AtRead
+			mp.QuotaSource = pool.QuotaSource
+			mp.QuotaReadAt = pool.QuotaReadAt
+			mp.LastUsageAt = pool.LastUsageAt
+			mp.QuotaBehindUsage = pool.QuotaBehindUsage
+			mp.QuotaLagSeconds = pool.QuotaLagSeconds
+			mp.Observations = observations[pool.Name]
+			mp.UsageTimeline = pool.UsageTimeline
+		}
+		report.Pools = append(report.Pools, mp)
 		if capacity > 0 || pool.Estimate > 0 {
 			if report.Limits == nil {
 				report.Limits = make(map[string]memberLimit)
@@ -69,11 +209,53 @@ func (srv *Server) memberReport(access grant, now time.Time) (memberReport, erro
 		}
 		for _, person := range pool.Members {
 			index, found := members[person.Name]
-			if found && person.At > 0 {
-				row := &report.Members[index]
-				row.Usage = append(row.Usage, memberUsage{Pool: pool.Name, At: person.At, Amount: person.Amount})
+			if !found {
+				continue
+			}
+			row := &report.Members[index]
+			if includeMetrics && (person.QuotaLimitX > 0 || person.QuotaLimitPct > 0) {
+				if row.QuotaLimitX == 0 {
+					row.QuotaLimitX = person.QuotaLimitX
+				}
+				if row.QuotaLimitPct == 0 {
+					row.QuotaLimitPct = person.QuotaLimitPct
+				}
+			}
+			if person.At > 0 || (includeMetrics && len(person.Timeline) > 0) {
+				if includeMetrics {
+					row.Usage = append(row.Usage, memberUsage{
+						Pool:              pool.Name,
+						At:                person.At,
+						TotalTokens:       person.TotalTokens,
+						EstimatedTokens:   person.EstimatedTokens,
+						WindowPct:         cloneFloat(person.WindowPct),
+						WindowPctBasis:    person.WindowPctBasis,
+						SharePct:          cloneFloat(person.SharePct),
+						TimelineSource:    person.TimelineSource,
+						Timeline:          person.Timeline,
+						QuotaLimitX:       person.QuotaLimitX,
+						QuotaLimitPct:     person.QuotaLimitPct,
+						QuotaLimitUsedPct: cloneFloat(person.QuotaLimitUsedPct),
+						OverQuotaLimit:    person.OverQuotaLimit,
+						Amount:            person.Amount,
+					})
+				} else {
+					row.Usage = append(row.Usage, memberUsage{Pool: pool.Name, At: person.At, Amount: stripAmountTokens(person.Amount)})
+				}
 			}
 		}
 	}
 	return report, nil
+}
+
+func memberNames(people []memberSpec) map[string]string {
+	names := make(map[string]string, len(people))
+	for index, person := range people {
+		label := person.Alias
+		if label == "" {
+			label = "成员 " + strconv.Itoa(index+1)
+		}
+		names[person.Name] = label
+	}
+	return names
 }

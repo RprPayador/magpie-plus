@@ -43,10 +43,10 @@ const saved = { "7d": period("7d", 1.95, 8.25, 7), "30d": period("30d", 12.5, 63
 
 const words = {
   en: { k: "Saved by routing", pct: "80% less", fold: "Fold", unfold: "Unfold" },
-  zh: { k: "智能路由已省", pct: "少花 80%", fold: "收起", unfold: "展开" },
-  "zh-TW": { k: "智慧路由已省", pct: "少花 80%", fold: "收起", unfold: "展開" },
-  ja: { k: "ルーティングで節約", pct: "80% 削減", fold: "折りたたむ", unfold: "展開" },
-  de: { k: "Durch Routing gespart", pct: "80 % weniger", fold: "Einklappen", unfold: "Aufklappen" },
+  zh: { k: "路由节省统计", pct: "少花 80%", fold: "收起", unfold: "展开" },
+  "zh-TW": { k: "路由節省統計", pct: "少花 80%", fold: "收起", unfold: "展開" },
+  ja: { k: "ルーティング節約統計", pct: "80% 削減", fold: "折りたたむ", unfold: "展開" },
+  de: { k: "Routing-Einsparstatistik", pct: "80 % weniger", fold: "Einklappen", unfold: "Aufklappen" },
 };
 
 function serve(lang, web) {

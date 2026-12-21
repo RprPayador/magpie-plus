@@ -37,10 +37,10 @@ const saved = {
 // what the card says in each language, beside the sum, the groups and usemagpie.ai
 const words = {
   en: { k: "Saved by routing", pct: "80% less", when: "Past 30 days", spent: "Spent with routing" },
-  zh: { k: "智能路由已省", pct: "少花 80%", when: "近 30 天", spent: "用路由实际花费" },
-  "zh-TW": { k: "智慧路由已省", pct: "少花 80%", when: "近 30 天", spent: "用路由實際花費" },
-  ja: { k: "ルーティングで節約", pct: "80% 削減", when: "過去 30 日", spent: "ルーティングでの支出" },
-  de: { k: "Durch Routing gespart", pct: "80 % weniger", when: "Letzte 30 Tage", spent: "Mit Routing ausgegeben" },
+  zh: { k: "路由节省统计", pct: "少花 80%", when: "近 30 天", spent: "用路由实际花费" },
+  "zh-TW": { k: "路由節省統計", pct: "少花 80%", when: "近 30 天", spent: "用路由實際花費" },
+  ja: { k: "ルーティング節約統計", pct: "80% 削減", when: "過去 30 日", spent: "ルーティングでの支出" },
+  de: { k: "Routing-Einsparstatistik", pct: "80 % weniger", when: "Letzte 30 Tage", spent: "Mit Routing ausgegeben" },
 };
 
 function serve(lang, theme, seen) {

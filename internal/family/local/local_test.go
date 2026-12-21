@@ -103,6 +103,21 @@ func TestFamilyPoolCoverage(t *testing.T) {
 	if !total.Overlap || !total.Incomplete || total.Input != 3 {
 		t.Fatal("unattributed native usage must disclose overlap")
 	}
+
+	// Verify 30-minute bucket aggregation is sorted ascending with exact USD and token sums.
+	base := time.Unix((start.Unix()/family.BucketSeconds+1)*family.BucketSeconds, 0)
+	bCosts := []usage.AgyCost{
+		{Time: base.Add(35 * time.Minute), Pool: "Gemini", Input: 2, Output: 4, Cache: 1, InputTokens: 200, OutputTokens: 100, CacheTokens: 500},
+		{Time: base.Add(5 * time.Minute), Pool: "Gemini", Input: 1, Output: 2, Cache: 0.5, InputTokens: 100, OutputTokens: 50, CacheTokens: 250},
+		{Time: base.Add(15 * time.Minute), Pool: "Gemini", Input: 0.5, Output: 1, Cache: 0.25, InputTokens: 50, OutputTokens: 25, CacheTokens: 125},
+	}
+	_, _, _, buckets := sumWithBuckets(bCosts, "Gemini", base.UnixMilli(), base.Add(time.Hour).UnixMilli(), base.Add(time.Hour).UnixMilli(), true)
+	if len(buckets) != 2 || buckets[0].At != base.Unix() || buckets[1].At != base.Unix()+family.BucketSeconds {
+		t.Fatalf("unexpected buckets: %+v", buckets)
+	}
+	if buckets[0].Input != 1.5 || buckets[0].Output != 3 || buckets[0].InputTokens != 150 || buckets[1].Input != 2 || buckets[1].OutputTokens != 100 {
+		t.Fatalf("bucket aggregation mismatch: %+v", buckets)
+	}
 }
 
 func TestFamilyScheduler(t *testing.T) {

@@ -119,6 +119,7 @@ func (srv *Server) recordQuota(group, member string, entry sample) error {
 		}
 	}
 	entry.Previous = nil
+	entry.Buckets = nil
 	data, err := json.Marshal(entry)
 	if err != nil {
 		return err

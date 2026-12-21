@@ -1104,3 +1104,170 @@ func TestAntigravityQuotaUntrackedClaudeModelsFoldIntoGroup(t *testing.T) {
 		t.Fatalf("Claude & GPT pool does not count Claude 5.5 calls: %+v", members)
 	}
 }
+
+// Antigravity's retrieveUserQuotaSummary can return an "All" (or "All models")
+// group whose buckets list every model individually with an empty window and
+// no cycle period. Those per-model buckets must not expand into dozens of
+// synthetic pool windows, while real periodic pool summaries (5h/weekly) stay.
+func TestAntigravityQuotaSkipsAllPerModelBuckets(t *testing.T) {
+	t.Cleanup(AntigravityBuiltinForTest())
+	modelPairs := [][2]string{
+		{"claude-opus-5-5-high", "Claude Opus 5.5 (High)"},
+		{"claude-opus-5-5-low", "Claude Opus 5.5 (Low)"},
+		{"claude-opus-5-5-max", "Claude Opus 5.5 (Max)"},
+		{"claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"},
+		{"claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"},
+		{"claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"},
+		{"claude-sonnet-5-5-max", "Claude Sonnet 5.5 (Max)"},
+		{"claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"},
+		{"gemini-2.5-flash", "Gemini 2.5 Flash"},
+		{"gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite"},
+		{"gemini-3-pro-image", "Gemini 3 Pro Image"},
+		{"gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite"},
+		{"gemini-3.1-pro-high", "Gemini 3.1 Pro (High)"},
+		{"gemini-3.1-pro-low", "Gemini 3.1 Pro (Low)"},
+		{"gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"},
+		{"gemini-3.6-flash-high", "Gemini 3.6 Flash (High)"},
+		{"gemini-3.6-flash-low", "Gemini 3.6 Flash (Low)"},
+		{"gemini-3.6-flash-medium", "Gemini 3.6 Flash (Medium)"},
+		{"gemini-3.7-flash-high", "Gemini 3.7 Flash (High)"},
+		{"gemini-3.7-flash-low", "Gemini 3.7 Flash (Low)"},
+		{"gemini-3.7-flash-medium", "Gemini 3.7 Flash (Medium)"},
+		{"gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"},
+		{"gemini-3.8-flash-low", "Gemini 3.8 Flash (Low)"},
+		{"gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)"},
+		{"gemini-4-argon-high", "Gemini 4 Argon (High)"},
+		{"gemini-4-argon-low", "Gemini 4 Argon (Low)"},
+		{"gemini-4-argon-medium", "Gemini 4 Argon (Medium)"},
+		{"gemini-4-carbon-high", "Gemini 4 Carbon (High)"},
+		{"gemini-4-carbon-low", "Gemini 4 Carbon (Low)"},
+		{"gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"},
+		{"gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"},
+		{"gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"},
+		{"gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"},
+		{"gemini-4-neon-high", "Gemini 4 Neon (High)"},
+		{"gemini-4-neon-low", "Gemini 4 Neon (Low)"},
+		{"gemini-4-neon-medium", "Gemini 4 Neon (Medium)"},
+		{"gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"},
+	}
+	modelsMap := map[string]any{}
+	for _, p := range modelPairs {
+		modelsMap[p[0]] = map[string]any{
+			"displayName": p[1],
+			"quotaInfo":   map[string]any{"remainingFraction": 1.0},
+		}
+	}
+	modelsBody, _ := json.Marshal(map[string]any{"models": modelsMap})
+	// 32 per-model buckets under "All" with empty window, matching real replies.
+	var allBuckets []map[string]any
+	for _, p := range modelPairs[:32] {
+		allBuckets = append(allBuckets, map[string]any{
+			"bucketId":          p[0],
+			"displayName":       p[1],
+			"remainingFraction": 1.0,
+		})
+	}
+	allGroup, _ := json.Marshal(map[string]any{"displayName": "All", "buckets": allBuckets})
+	allModelsGroup, _ := json.Marshal(map[string]any{"displayName": "All models", "buckets": allBuckets})
+
+	f := &fakeGoogle{
+		load:    `{"allowedTiers":[{"id":"free-tier","name":"Antigravity","isDefault":true}]}`,
+		onboard: `{"done":true,"response":{"cloudaicompanionProject":"ag-proj"}}`,
+		models:  string(modelsBody),
+	}
+	googleSandbox(t, f)
+	auth := googleAuth{AccessToken: "tok", RefreshToken: "rt-ag", Expiry: time.Now().Add(time.Hour).UnixMilli()}
+	if err := addGoogleLogin("antigravity", "ag@example.com", "", auth); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Only "All" / "All models" with 32 non-periodic per-model buckets:
+	//    none become Pool=="All" rows; the 37 per-model windows stand alone.
+	for _, grp := range [][]byte{allGroup, allModelsGroup} {
+		f.mu.Lock()
+		f.summary = `{"groups":[` + string(grp) + `]}`
+		f.mu.Unlock()
+		q := googleLogins("antigravity")[0].acct.quota(context.Background(), "")
+		if len(q.Windows) != len(modelPairs) {
+			t.Fatalf("got %d windows, want %d per-model windows only", len(q.Windows), len(modelPairs))
+		}
+		for _, w := range q.Windows {
+			if w.Pool == "All" {
+				t.Fatalf("unexpected synthetic All pool window: %+v", w)
+			}
+		}
+		if pooled := PooledWindows(q.Windows); len(pooled) != len(modelPairs) {
+			t.Fatalf("PooledWindows got %d windows, want %d", len(pooled), len(modelPairs))
+		}
+	}
+
+	// 2. "All" per-model buckets alongside real periodic Gemini / Claude & GPT / Argon pools:
+	//    periodic pool windows stay intact while "All"'s 32 per-model buckets are skipped.
+	at := func(d time.Duration) string { return time.Now().Add(d).UTC().Format(time.RFC3339) }
+	five, week := at(4*time.Hour), at(6*24*time.Hour)
+	gemini := `{"displayName":"Gemini Models","description":"Models within this group: Gemini Flash, Gemini Pro","buckets":[
+		{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.8,"resetTime":"` + week + `"},
+		{"bucketId":"gemini-5h","window":"5h","remainingFraction":1,"resetTime":"` + five + `"}]}`
+	claude := `{"displayName":"Claude and GPT models","description":"Models within this group: Claude Opus, Claude Sonnet, GPT-OSS","buckets":[
+		{"bucketId":"3p-weekly","window":"weekly","remainingFraction":0.7,"resetTime":"` + week + `"},
+		{"bucketId":"3p-5h","window":"5h","remainingFraction":1,"resetTime":"` + five + `"}]}`
+	argon := `{"displayName":"Gemini 4 Argon","description":"For paid Pro plans, Argon quota is separate.","buckets":[
+		{"bucketId":"gemini-argon-wtu-weekly","window":"weekly","remainingFraction":0.6,"resetTime":"` + week + `"}]}`
+	f.mu.Lock()
+	f.summary = `{"groups":[` + string(allGroup) + `,` + gemini + `,` + claude + `,` + argon + `]}`
+	f.mu.Unlock()
+	q := googleLogins("antigravity")[0].acct.quota(context.Background(), "")
+	var poolNames []string
+	for _, w := range q.Windows {
+		if w.Pool == "All" {
+			t.Fatalf("unexpected All pool window alongside periodic pools: %+v", w)
+		}
+		if w.Model == "" && w.Pool != "" {
+			poolNames = append(poolNames, w.Pool+" · "+w.Name)
+		}
+	}
+	wantPools := "Gemini · 7 days,Gemini · 5 hours,Claude & GPT · 7 days,Claude & GPT · 5 hours,Gemini 4 Argon · 7 days"
+	if got := strings.Join(poolNames, ","); got != wantPools {
+		t.Fatalf("pool windows = %q, want %q", got, wantPools)
+	}
+
+	// 3. Real periodic 5h/weekly buckets under "All" are preserved.
+	f.mu.Lock()
+	f.summary = `{"groups":[{"displayName":"All","buckets":[
+		{"bucketId":"all-weekly","window":"weekly","remainingFraction":0.9,"resetTime":"` + week + `"},
+		{"bucketId":"all-5h","window":"5h","remainingFraction":0.95,"resetTime":"` + five + `"}]}]}`
+	f.mu.Unlock()
+	q = googleLogins("antigravity")[0].acct.quota(context.Background(), "")
+	var allPeriodic []string
+	for _, w := range q.Windows {
+		if w.Pool == "All" && w.Model == "" {
+			allPeriodic = append(allPeriodic, w.Name)
+		}
+	}
+	if got := strings.Join(allPeriodic, ","); got != "7 days,5 hours" {
+		t.Fatalf("periodic All pool windows = %q, want 7 days,5 hours", got)
+	}
+
+	// 4. Cached 69-window payload (37 family/model windows + 32 non-periodic Pool:"All" mirrors):
+	//    PooledWindows strips all 32 mirrors instead of emitting "All · <model>".
+	var cached []QuotaWindow
+	for _, p := range modelPairs {
+		fam := "Gemini"
+		if strings.HasPrefix(p[0], "claude") {
+			fam = "Claude"
+		}
+		cached = append(cached, QuotaWindow{Name: p[1], Model: p[0], Family: fam, Used: 0})
+	}
+	for _, p := range modelPairs[:32] {
+		cached = append(cached, QuotaWindow{Name: p[1], Pool: "All", Aside: true, Used: 0})
+	}
+	pooled := PooledWindows(cached)
+	if len(pooled) != len(modelPairs) {
+		t.Fatalf("PooledWindows(cached 69) = %d windows, want %d", len(pooled), len(modelPairs))
+	}
+	for _, w := range pooled {
+		if w.Pool == "All" || strings.HasPrefix(w.Name, "All · ") {
+			t.Fatalf("PooledWindows leaked All mirror: %+v", w)
+		}
+	}
+}

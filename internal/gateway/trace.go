@@ -984,6 +984,9 @@ func (t *trace) beginFor(req *http.Request, r Route) *Route {
 	// a Codex run on its own (#8590)
 	if r.Agent == "codex" {
 		r.AgentHost = codexHostOf(req.Header)
+		if r.AgentHost == "" && isCodexSocketTurn(req) {
+			r.AgentHost = codexHostName(req.Header)
+		}
 	}
 	rt := t.begin(r)
 	noteRoute(req.Context(), rt)

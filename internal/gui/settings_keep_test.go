@@ -27,6 +27,7 @@ func TestSettingsSaveKeepsCorruptFile(t *testing.T) {
 		{"/api/nav/fold", `{"group":"models","folded":true}`},
 		{"/api/providers/groups", `{"groups":[{"id":"g1","name":"Relays","members":["relay"]}]}`},
 		{"/api/providers/groups/fold", `{"id":"g1","folded":true}`},
+		{"/api/agents/remote/rename", `{"key":"via:localhost","name":"Tablet-A-Orca"}`},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			h := t.TempDir()
@@ -213,6 +214,7 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 		UsageWindowsHidden:      []string{"antigravity|Claude & GPT"},
 		ClientAgents:            map[string]string{"hermes-codex-thread-bridge": "codex"},
 		ClientLooks:             map[string]settings.ClientLook{"extension-bpoadfkc": {Name: "Translator"}},
+		RemoteDeviceNames:       map[string]string{"via:localhost": "Tablet-A-Orca"},
 		UsageBound:              map[string]string{"relay-quota": "relay"},
 		PlainNames:              true,
 		PlainOwnNames:           true,

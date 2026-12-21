@@ -138,25 +138,91 @@ function allowanceDuration(w) {
 }
 
 function allowanceLimits(q, now) {
-  const pools = new Map(), seen = new Set();
+  const eligible = [], familyNames = new Set(), poolStats = new Map();
   for (const w of q.windows || []) {
     if (w.text || w.lane || w.unlimited || w.modelsOff || w.notReadSince || !Number.isFinite(w.used) ||
         w.aside && !isPool(w) || w.balance != null) continue;
     const reset = allowanceReset(q, w, now);
     if (reset && reset <= now) continue;
+    const duration = allowanceDuration(w);
+    eligible.push({ w, duration, reset });
+    if (w.family) {
+      const name = String(w.name || "").trim().toLowerCase();
+      if (name) familyNames.add(name);
+    }
+    if (isPool(w) && !w.group) {
+      let st = poolStats.get(w.pool);
+      if (!st) poolStats.set(w.pool, st = { periodic: 0, zero: 0, mirrors: 0 });
+      if (duration > 0) st.periodic++;
+      else st.zero++;
+    }
+  }
+  for (const { w, duration } of eligible) {
+    if (isPool(w) && !w.group && duration === 0 && familyNames.has(String(w.name || "").trim().toLowerCase())) {
+      const st = poolStats.get(w.pool);
+      if (st) st.mirrors++;
+    }
+  }
+  const hasFamily = familyNames.size > 0;
+  // Drop non-periodic pool rows that merely mirror per-model family rows
+  // already on the card (e.g. Antigravity's "All" group listing every model).
+  const isRedundantPool = (w, duration) => {
+    if (!isPool(w) || duration > 0 || w.group) return false;
+    if (familyNames.has(String(w.name || "").trim().toLowerCase())) return true;
+    const st = poolStats.get(w.pool);
+    return !!st && st.periodic === 0 && (st.mirrors > 0 || (/^(all|all models)$/i.test(w.pool) && st.zero > 1 && hasFamily));
+  };
+  const pools = new Map(), seen = new Set(), collapsed = new Map();
+  for (const { w, duration, reset } of eligible) {
+    if (isRedundantPool(w, duration)) continue;
     const scope = w.pool ? "pool:" + w.pool : w.family ? "family:" + w.family : w.modelScope ? "models:" + w.modelScope : "";
     // Detail rows for pool members describe the same window; the pool's
     // own readings take precedence when both describe the same period.
-    const duration = allowanceDuration(w);
-    if (w.pool && w.family && q.windows.some((v) => isPool(v) && v.pool === w.pool && allowanceDuration(v) === duration)) continue;
+    if (w.pool && w.family && eligible.some((v) => isPool(v.w) && v.w.pool === w.pool && !isRedundantPool(v.w, v.duration) && v.duration === duration)) continue;
+    const left = allowanceLeft(w);
+    const fullCost = w.holds?.priced && allowancePositive(w.holds.cost) ? w.holds.cost : 0;
+    const cost = fullCost > 0 ? fullCost * left : null;
+    // Collapse per-model rows inside a family or non-periodic pool scope into
+    // one tightest summary row instead of expanding dozens of individual models.
+    const collapse = !w.group && (scope.startsWith("family:") || (scope.startsWith("pool:") && duration === 0));
+    if (collapse) {
+      const ck = JSON.stringify([scope, duration, w.unit || ""]);
+      const prev = collapsed.get(ck);
+      if (prev) {
+        prev.count++;
+        const worse = left < prev.left || (left === prev.left && !!w.heldBy && !prev.w.heldBy) ||
+          (left === prev.left && !!reset && (!prev.reset || reset < prev.reset));
+        if (worse) {
+          prev.w = w;
+          prev.left = left;
+        }
+        if (reset && (!prev.reset || reset < prev.reset)) prev.reset = reset;
+        if (fullCost > prev.fullCost) {
+          prev.fullCost = fullCost;
+          prev.cost = fullCost * prev.left;
+        } else if (prev.fullCost > 0) {
+          prev.cost = prev.fullCost * prev.left;
+        }
+        continue;
+      }
+      if (!pools.has(scope)) pools.set(scope, []);
+      const row = { w, left, cost, fullCost, duration, reset, count: 1 };
+      collapsed.set(ck, row);
+      pools.get(scope).push(row);
+      continue;
+    }
     const key = JSON.stringify([scope, w.modelScope, scope && duration && !w.group ? duration : w.name, w.unit, duration, reset]);
     if (seen.has(key)) continue;
     seen.add(key);
     if (!pools.has(scope)) pools.set(scope, []);
-    const left = allowanceLeft(w);
-    const fullCost = w.holds?.priced && allowancePositive(w.holds.cost) ? w.holds.cost : 0;
-    const cost = fullCost > 0 ? fullCost * left : null;
     pools.get(scope).push({ w, left, cost, fullCost, duration, reset });
+  }
+  for (const row of collapsed.values()) {
+    if (row.count > 1) {
+      const label = row.duration === 18000 ? "5 hours" : row.duration === 604800 ? "7 days" : (row.w.pool || row.w.family || row.w.name);
+      if (label && row.w.name !== label) row.w = { ...row.w, name: label };
+    }
+    delete row.count;
   }
   return pools;
 }
@@ -1139,7 +1205,9 @@ function renderAllowanceComparison() {
   const cards = overviewCards(withSpendCards(quotas));
   const byProvider = new Map();
   for (const p of providers?.providers || allowanceProviders || []) {
-    if (p.id && !p.off) byProvider.set(p.id, { name: p.name || p.id, cards: [] });
+    if (!p.id || p.off) continue;
+    if (p.preset === "remote-magpie" && cards.some((q) => q.provider?.startsWith(p.id + "/"))) continue;
+    byProvider.set(p.id, { name: p.name || p.id, cards: [] });
   }
   const disabled = new Set((providers?.providers || allowanceProviders || []).filter((p) => p.off).map((p) => p.id));
   for (const q of cards) {

@@ -414,6 +414,77 @@ func (client Client) Reports(ctx context.Context) (AdminReports, error) {
 	return result, nil
 }
 
+// AgentProxy forwards an authenticated administrator request to the managed
+// family-usage server's /v1/agent/* structured API. It validates subPath to
+// prevent traversal and never echoes local credentials.
+func (client Client) AgentProxy(ctx context.Context, method, subPath, rawQuery string, body []byte, extraHeaders http.Header) (int, []byte, http.Header, error) {
+	if !client.CanAdmin() || client.base == "" {
+		return 0, nil, nil, ErrDenied
+	}
+	switch method {
+	case http.MethodGet, http.MethodPost, http.MethodPatch, http.MethodDelete:
+	default:
+		return 0, nil, nil, ErrDenied
+	}
+	if !strings.HasPrefix(subPath, "/") || strings.ContainsAny(subPath, "\\?#\r\n") || strings.Contains(subPath, "..") {
+		return 0, nil, nil, ErrDenied
+	}
+	target := client.base + "/v1/agent" + subPath
+	if rawQuery != "" {
+		if strings.ContainsAny(rawQuery, "\r\n#") {
+			return 0, nil, nil, ErrDenied
+		}
+		target += "?" + rawQuery
+	}
+	var reader io.Reader
+	if len(body) > 0 {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, reader)
+	if err != nil {
+		return 0, nil, nil, errUnavailable
+	}
+	req.Header.Set("Authorization", "Bearer "+client.admin)
+	req.Header.Set("Accept", "application/json")
+	if len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for _, key := range []string{"Idempotency-Key", "X-Expected-Revision", "If-Match"} {
+		if val := strings.TrimSpace(extraHeaders.Get(key)); val != "" {
+			req.Header.Set(key, val)
+		}
+	}
+	sender := transport
+	if client.cert != "" {
+		cert, err := trustedMemberCert(client.base, client.cert)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		roots := x509.NewCertPool()
+		roots.AddCert(cert)
+		dedicated := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}
+		defer dedicated.CloseIdleConnections()
+		sender = &http.Client{Transport: dedicated, Timeout: transport.Timeout, CheckRedirect: transport.CheckRedirect}
+	}
+	res, err := sender.Do(req)
+	if err != nil {
+		return 0, nil, nil, errUnavailable
+	}
+	defer res.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(res.Body, (16<<20)+1))
+	if err != nil || len(data) > 16<<20 {
+		return 0, nil, nil, errUnavailable
+	}
+	headers := http.Header{}
+	if ct := res.Header.Get("Content-Type"); ct != "" {
+		headers.Set("Content-Type", ct)
+	}
+	if rep := res.Header.Get("X-Idempotency-Replayed"); rep != "" {
+		headers.Set("X-Idempotency-Replayed", rep)
+	}
+	return res.StatusCode, data, headers, nil
+}
+
 func NewSnapshot(now time.Time) Snapshot {
 	return Snapshot{Basis: Basis, At: now.UnixMilli(), Windows: []Window{}}
 }

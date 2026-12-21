@@ -1976,8 +1976,16 @@ const cardPeeked = (q) => !!usagePeek && (trayCardID(q) === usagePeek || q.provi
 // has nothing to say, as in the Models list.
 function spendCards(list) {
   const has = new Set(list.map((q) => q.provider));
-  return (usage?.providers || []).filter((g) => g.calls && !has.has(g.id))
-    .map((g) => ({ provider: g.id, name: g.name, icon: g.icon, windows: [], spend: g }));
+  const remotePrefixes = new Set(
+    list.filter((q) => q.from && !isKeyCard(q) && q.provider.includes("/")).map((q) => q.provider.split("/")[0])
+  );
+  return (usage?.providers || []).filter((g) => {
+    if (!g.calls || has.has(g.id)) return false;
+    if (remotePrefixes.has(g.id)) return false;
+    const slash = g.id.indexOf("/");
+    if (slash > 0 && remotePrefixes.has(g.id.slice(0, slash))) return false;
+    return true;
+  }).map((g) => ({ provider: g.id, name: g.name, icon: g.icon, windows: [], spend: g }));
 }
 const withSpendCards = (list) => list && [...list, ...spendCards(list)];
 // spendRow: such a card's figures, laid out as a balance's: what the calls
@@ -2003,12 +2011,24 @@ function redrawSpendCards() {
   spendDrawn = now;
   if (quotas) renderQuotas();
 }
+// redundantRemoteKeyCard: hide a remote magpie's "~keys" card on the Overview
+// when that remote already shares its provider quota cards and every gateway
+// key on the card is unlimited with no error (keeps capped or error keys shown).
+function redundantRemoteKeyCard(q, list) {
+  if (!isKeyCard(q) || !q.from || q.error || q.gatewayKey?.limited) return false;
+  const prefix = q.provider.split("/")[0] + "/";
+  if (!list.some((x) => x.from && !isKeyCard(x) && !x.spend && x.provider.startsWith(prefix))) return false;
+  const peers = list.filter((x) => x.provider === q.provider && (x.from || "") === (q.from || ""));
+  return peers.length > 0 && peers.every((k) => !k.error && !k.gatewayKey?.limited &&
+    k.windows?.length > 0 && k.windows.every((w) => w.unlimited));
+}
 // overviewCards: the cards the Overview draws (withSpendCards), a
 // provider's keys sharing one balance already one card (sharedBalances),
 // the hidden left out
 function overviewCards(list) {
   const hid = hiddenCards();
-  list = sharedBalances(list.filter((q) => !modelsAllOff(q)));
+  list = list.filter((q) => !modelsAllOff(q));
+  list = sharedBalances(list.filter((q) => !redundantRemoteKeyCard(q, list)));
   list = hid.size ? list.filter((q) => !hid.has(cardHideKey(q)) || cardPeeked(q)) : list;
   return list.map(withoutHiddenRows);
 }
@@ -2035,9 +2055,11 @@ function usageBoundTo(q) {
 // boundCards: the Overview's cards in order, each bound provider's on the
 // first card of the one it is bound to, as bound (a list a provider);
 // that one hidden, they go with it; with no card of its own, one is made
-// for it where the first of them was (made: its Hide hides theirs)
+// for it where the first of them was (made: its Hide hides theirs).
+// Remote magpie providers stay top-level cards so each renders with the same
+// allowance-card layout as the remote web UI instead of a legacy wrapper box.
 function boundCards(list, all) {
-  if (!list.some(usageBoundTo)) return remoteGroups(list);
+  if (!list.some(usageBoundTo)) return list;
   const by = new Map();
   for (const q of list) {
     const to = usageBoundTo(q);
@@ -2064,7 +2086,7 @@ function boundCards(list, all) {
     }
     out.push(host);
   }
-  return remoteGroups(out);
+  return out;
 }
 // remoteGroups: a Remote magpie's cards of several providers on one card
 // of its own, named for that computer, each provider in a box there as a
@@ -7041,8 +7063,7 @@ function renderAllowanceCards(subscriptions, shown, cards, was) {
     if (!first.user && first.balanceCard) card.dataset.balCard = first.balanceCard;
     const head = el("div", "subscription-head");
     const name = quotaName(first) || first.provider;
-    const suffix = first.from && " · " + first.from;
-    const title = suffix && name.endsWith(suffix) ? name.slice(0, -suffix.length) : name;
+    const title = first.from ? fromName(first) : name;
     head.append(groups.length > 1 ? usageHandle(first, card) : icon(first.icon), el("b", "", title));
     const duplicate = groups.some(([q]) => q.provider !== first.provider && quotaName(q) === name && q.from === first.from);
     const source = first.from ? first.from + (duplicate ? " · " + first.provider.split("/")[0] : "") : duplicate ? first.provider : "";

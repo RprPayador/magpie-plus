@@ -44,3 +44,22 @@ func TestPluginWindowsKeepPoolAndFamily(t *testing.T) {
 		t.Fatalf("span %v", p.Span)
 	}
 }
+
+func TestPluginWindowsStripRedundantAllPerModelPool(t *testing.T) {
+	week := float64(7 * 24 * 3600)
+	q := quotaOfPlugin(SubscriptionQuota{Provider: "antigravity", User: "a@gmail.com"}, plugin.Usage{Windows: []plugin.UsageWindow{
+		{Name: "Claude Opus 5.5 (High)", Model: "claude-opus-5-5-high", Family: "Claude", Used: fptr(0)},
+		{Name: "Gemini 4 Carbon (Medium)", Model: "gemini-4-carbon-medium", Family: "Gemini", Used: fptr(0)},
+		{Name: "Claude Opus 5.5 (High)", Pool: "All", Used: fptr(0), Aside: true},
+		{Name: "Gemini 4 Carbon (Medium)", Pool: "All", Used: fptr(0), Aside: true},
+		{Name: "7 days", Pool: "Gemini", Used: fptr(15), Span: week, Aside: true},
+	}})
+	if len(q.Windows) != 3 {
+		t.Fatalf("windows = %+v, want 3 (2 models + 1 periodic Gemini pool)", q.Windows)
+	}
+	for _, w := range q.Windows {
+		if w.Pool == "All" {
+			t.Fatalf("unexpected redundant All pool window: %+v", w)
+		}
+	}
+}

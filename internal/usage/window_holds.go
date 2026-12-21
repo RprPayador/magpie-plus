@@ -249,9 +249,10 @@ func holdsBounds(q provider.SubscriptionQuota, w provider.QuotaWindow, at time.T
 		return time.Time{}, time.Time{}, "-"
 	}
 	// An Antigravity pool's window is told, by its models' calls (max2020 on
-	// Discord); the models' own windows drawing on it, and a pool whose
-	// models aren't known, aren't.
-	pool := w.PoolWindow() && len(provider.PoolMembers(q.Windows, w)) > 0
+	// Discord), whether its members are listed in q.Windows or inferred from
+	// a pure pool window name (e.g. local `agy usage`); per-model windows
+	// drawing on it, and unknown pools, aren't.
+	pool := provider.PoolValuable(q.Windows, w)
 	// a wallet (Balance) has no whole: its Used, on a capped account, is
 	// what it spent in the cap's period (provider's wallet_spend.go)
 	if w.Unlimited || w.Aside && !pool || w.Family != "" || w.Pool != "" && !pool || w.Balance != nil || math.IsNaN(w.Used) {

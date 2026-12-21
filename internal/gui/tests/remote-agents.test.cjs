@@ -146,15 +146,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             assert.deepEqual(got.devices.map((d) => d.name), ["192.168.1.11", "studio", via]);
             assert.equal(got.devices[1].title, "192.168.1.10", "a named device says its address on hover");
             const [b, a] = got.devices;
-            // two Claude Codes on two computers: two rows, each its own model
-            assert.deepEqual(b.rows.map((r) => r.agent), ["python-httpx", "claude"]);
-            assert.equal(b.rows[1].sub, "team · deepseek-chat");
+            // two Claude Codes on two computers: two rows, each its own model;
+            // primary agent rows appear first and utility callers fold into .ra-aux-list
+            assert.deepEqual(b.rows.map((r) => r.agent), ["claude", "python-httpx"]);
+            assert.equal(b.rows[0].sub, "team · deepseek-chat");
             assert.deepEqual(a.rows.map((r) => [r.agent, r.sub]), [["claude", "team · claude-opus-4-5"]]);
             assert.equal(a.rows[0].name, "Claude Code");
             assert.ok(!a.rows[0].generic && !a.rows[0].readOnly);
-            // the service: read-only, no agent's icon
-            assert.ok(b.rows[0].readOnly && b.rows[0].generic, "the service is a read-only caller");
-            assert.equal(b.rows[0].sub, `${ro} · memory-svc · gpt-5-mini`);
+            // the service: read-only, no agent's icon, folded behind the auxiliary toggle
+            assert.equal(await page.locator("#agents + .remote-agents .ra-device").first().locator(".ra-aux-toggle").getAttribute("aria-expanded"), "false");
+            assert.ok(b.rows[1].readOnly && b.rows[1].generic, "the service is a read-only caller");
+            assert.equal(b.rows[1].sub, `${ro} · memory-svc · gpt-5-mini`);
             for (const d of got.devices) for (const r of d.rows) {
               assert.ok(r.seen && r.stamp, `${r.agent} says when it was last seen`);
               assert.equal(r.leftBorder, 0, "no left border");
@@ -184,6 +186,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const agents = devices.map((computer, index) => ({
         ...REMOTE.agents[index], computer, label: "Tablet", via: index === 2 ? "office" : "studio",
       }));
+      agents.push({ ...agents[0], last: ago(1) });
       const { handler } = server("zh", { agents });
       const { page, errors, ctx } = await opened(browser, 420, handler, "agents");
       try {
@@ -192,6 +195,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.deepEqual(await cards.locator(".ra-device-name").allTextContents(), ["Tablet · aaaaaaaa", "Tablet · bbbbbbbb"]);
         assert.equal(await cards.first().locator(".ra-row").count(), 2);
         assert.equal(await cards.last().locator(".ra-row").count(), 1);
+        await cards.first().locator(".ra-device-name").click();
+        assert.equal(await cards.first().locator(".list").getAttribute("hidden"), "", "device rows fold");
+        assert.equal(await cards.first().locator(".ra-device-name").getAttribute("aria-expanded"), "false");
         assert.deepEqual(errors, []);
       } finally { await ctx.close(); }
     });

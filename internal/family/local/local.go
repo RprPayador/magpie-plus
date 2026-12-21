@@ -1,6 +1,7 @@
 package local
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -50,8 +51,17 @@ func poolID(name string) string {
 }
 
 func sum(costs []usage.AgyCost, pool string, start, end, read int64) (family.Amount, float64, int64) {
+	total, cut, last, _ := sumWithBuckets(costs, pool, start, end, read, false)
+	return total, cut, last
+}
+
+func sumWithBuckets(costs []usage.AgyCost, pool string, start, end, read int64, withBuckets bool) (family.Amount, float64, int64, []family.UsageBucket) {
 	var total, cut family.Amount
 	var last int64
+	var byBucket map[int64]family.UsageBucket
+	if withBuckets {
+		byBucket = map[int64]family.UsageBucket{}
+	}
 	for _, cost := range costs {
 		at := cost.Time.UnixMilli()
 		if at < start || at >= end {
@@ -71,7 +81,33 @@ func sum(costs []usage.AgyCost, pool string, start, end, read int64) (family.Amo
 		total.Input += cost.Input
 		total.Output += cost.Output
 		total.Cache += cost.Cache
-		part := family.Amount{Input: cost.Input, Output: cost.Output, Cache: cost.Cache, Unpriced: boolInt(cost.Unpriced)}
+		total.InputTokens += cost.InputTokens
+		total.OutputTokens += cost.OutputTokens
+		total.CacheTokens += cost.CacheTokens
+		if withBuckets {
+			sec := cost.Time.Unix()
+			if sec > 0 {
+				bAt := sec - (sec % family.BucketSeconds)
+				b := byBucket[bAt]
+				b.At = bAt
+				b.Input += cost.Input
+				b.Output += cost.Output
+				b.Cache += cost.Cache
+				b.InputTokens += cost.InputTokens
+				b.OutputTokens += cost.OutputTokens
+				b.CacheTokens += cost.CacheTokens
+				byBucket[bAt] = b
+			}
+		}
+		part := family.Amount{
+			Input:        cost.Input,
+			Output:       cost.Output,
+			Cache:        cost.Cache,
+			InputTokens:  cost.InputTokens,
+			OutputTokens: cost.OutputTokens,
+			CacheTokens:  cost.CacheTokens,
+			Unpriced:     boolInt(cost.Unpriced),
+		}
 		part.Incomplete = cost.Uncertain || cost.Overlap
 		if !cost.Unpriced {
 			total.Models = appendModel(total.Models, cost.Model, part)
@@ -80,13 +116,28 @@ func sum(costs []usage.AgyCost, pool string, start, end, read int64) (family.Amo
 			cut.Input += cost.Input
 			cut.Output += cost.Output
 			cut.Cache += cost.Cache
+			cut.InputTokens += cost.InputTokens
+			cut.OutputTokens += cost.OutputTokens
+			cut.CacheTokens += cost.CacheTokens
 			if !cost.Unpriced {
 				cut.Models = appendModel(cut.Models, cost.Model, part)
 			}
 		}
 	}
 	total.Incomplete = total.Overlap
-	return total, cut.USD(), last
+	var buckets []family.UsageBucket
+	if len(byBucket) > 0 {
+		buckets = make([]family.UsageBucket, 0, len(byBucket))
+		for _, b := range byBucket {
+			if b.USD() > 0 || b.TotalTokens() > 0 {
+				buckets = append(buckets, b)
+			}
+		}
+		slices.SortFunc(buckets, func(left, right family.UsageBucket) int {
+			return cmp.Compare(left.At, right.At)
+		})
+	}
+	return total, cut.USD(), last, buckets
 }
 
 func boolInt(value bool) int {
@@ -97,7 +148,7 @@ func boolInt(value bool) int {
 }
 
 func appendModel(models []family.ModelAmount, name string, part family.Amount) []family.ModelAmount {
-	if name == "" || part.USD() == 0 && part.Unpriced == 0 {
+	if name == "" || part.USD() == 0 && part.TotalTokens() == 0 && part.Unpriced == 0 {
 		return models
 	}
 	for index := range models {
@@ -105,6 +156,9 @@ func appendModel(models []family.ModelAmount, name string, part family.Amount) [
 			models[index].Input += part.Input
 			models[index].Output += part.Output
 			models[index].Cache += part.Cache
+			models[index].InputTokens += part.InputTokens
+			models[index].OutputTokens += part.OutputTokens
+			models[index].CacheTokens += part.CacheTokens
 			models[index].Unpriced += part.Unpriced
 			models[index].Incomplete = models[index].Incomplete || part.Incomplete
 			models[index].Overlap = models[index].Overlap || part.Overlap
@@ -197,7 +251,7 @@ func Collect(permit family.Permit, login string, now time.Time, cards []provider
 			if read > entry.Read {
 				entry.Pool, entry.Read, entry.Reset, entry.Used = poolID(name), read, reset.UnixMilli(), &quota.Used
 				entry.Recovered = recovered(histories, card, quota, reset, since)
-				entry.Amount, entry.AtRead, entry.Last = sum(costs, name, start.UnixMilli(), snap.At+1, read)
+				entry.Amount, entry.AtRead, entry.Last, entry.Buckets = sumWithBuckets(costs, name, start.UnixMilli(), snap.At+1, read, true)
 				entry.Incomplete = entry.Incomplete || start.Before(since)
 				entry.Previous = nil
 				for end := start; len(entry.Previous) < 4; {

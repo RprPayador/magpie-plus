@@ -26,10 +26,12 @@ type group struct {
 }
 
 type memberSpec struct {
-	Name       string `json:"name"`
-	Alias      string `json:"alias,omitempty"`
-	ViewOnly   bool   `json:"viewOnly,omitempty"`
-	Membership string `json:"membership,omitempty"`
+	Name          string  `json:"name"`
+	Alias         string  `json:"alias,omitempty"`
+	ViewOnly      bool    `json:"viewOnly,omitempty"`
+	Membership    string  `json:"membership,omitempty"`
+	QuotaLimitX   float64 `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct float64 `json:"quotaLimitPct,omitempty"`
 }
 
 func (person memberSpec) id(family string) string {
@@ -46,13 +48,15 @@ type grant struct {
 }
 
 type Server struct {
-	dir        string
-	capacities map[string]map[string]float64
-	grants     map[string]grant
-	people     map[string]grant
-	groups     map[string]*group
-	Now        func() time.Time
-	mu         sync.RWMutex
+	dir          string
+	capacities   map[string]map[string]float64
+	grants       map[string]grant
+	people       map[string]grant
+	groups       map[string]*group
+	Now          func() time.Time
+	onUsageSaved func(familyName string, deltaUSD float64, lastUsageMS int64)
+	agentHandler http.HandlerFunc
+	mu           sync.RWMutex
 }
 
 func digest(text string) string {
@@ -132,6 +136,14 @@ func readPolicyRequest(rw http.ResponseWriter, req *http.Request) []byte {
 }
 
 func (srv *Server) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
+	if req.URL.Path == "/v1/agent" || strings.HasPrefix(req.URL.Path, "/v1/agent/") {
+		if srv.agentHandler != nil {
+			srv.agentHandler(rw, req)
+			return
+		}
+		writeAgentError(rw, http.StatusUnauthorized, 0, "unauthorized", "agent API requires managed family service", nil)
+		return
+	}
 	if req.URL.Path == "/v1/update" && req.Method == http.MethodGet {
 		rw.Header().Set("Cache-Control", "no-store")
 		rw.Header().Set("X-Content-Type-Options", "nosniff")
@@ -202,12 +214,14 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 	}
 	if req.URL.Path == "/v1/check" && req.Method == http.MethodPost && req.ContentLength == 0 &&
 		access.writer != "" && req.Header.Get("Accept") == "application/vnd.magpie.family-report+json" {
-		report, err := srv.memberReport(access, now)
+		includeMetrics := req.Header.Get("X-Magpie-Family-Metrics") == "1"
+		includeLimits := req.Header.Get("X-Magpie-Family-Limits") == "1"
+		report, err := srv.memberReportWithOptions(access, now, includeLimits && !includeMetrics, includeMetrics)
 		if err != nil {
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		if req.Header.Get("X-Magpie-Family-Limits") != "1" {
+		if !includeLimits && !includeMetrics {
 			report.Limits = nil
 		}
 		rw.Header().Set("Content-Type", "application/vnd.magpie.family-report+json")
@@ -249,6 +263,9 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+		for index := range report.Pools {
+			srv.enrichMemberMetrics(report.Group, &report.Pools[index])
+		}
 		rw.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(rw).Encode(report)
 	default:
@@ -278,48 +295,73 @@ func (srv *Server) read(path string) (map[string]*ledger, error) {
 }
 
 func (srv *Server) save(access grant, snap Snapshot, coverageFrom int64) error {
-	srv.mu.Lock()
-	defer srv.mu.Unlock()
-	path := srv.path(access.group.Name)
-	pools, err := srv.read(path)
-	if err != nil {
-		return err
-	}
-	for _, window := range snap.Windows {
-		window.CoverageFrom = coverageFrom
-		window.Incomplete = window.Reset-weekMS < coverageFrom || window.Overlap || window.Retained
-		for index := range window.Previous {
-			previous := &window.Previous[index]
-			previous.Incomplete = previous.Start < coverageFrom || previous.Overlap || previous.Retained
+	var deltaUSD float64
+	var maxLastMS int64
+	err := func() error {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		path := srv.path(access.group.Name)
+		pools, err := srv.read(path)
+		if err != nil {
+			return err
 		}
-		book := pools[window.Pool]
-		if book == nil {
-			if len(pools) >= 32 {
+		memberKey := digest(access.writer)
+		for _, window := range snap.Windows {
+			window.CoverageFrom = coverageFrom
+			window.Incomplete = window.Reset-weekMS < coverageFrom || window.Overlap || window.Retained
+			for index := range window.Previous {
+				previous := &window.Previous[index]
+				previous.Incomplete = previous.Start < coverageFrom || previous.Overlap || previous.Retained
+			}
+			book := pools[window.Pool]
+			if book == nil {
+				if len(pools) >= 32 {
+					continue
+				}
+				book = &ledger{Current: newPeriod(window.Reset)}
+				pools[window.Pool] = book
+			}
+			prevReset := book.Current.Reset
+			prevUSD := book.Current.Entries[memberKey].USD()
+			book.accept(memberKey, snap.At, window)
+			nextEntry := book.Current.Entries[memberKey]
+			if book.Current.Reset == prevReset {
+				if diff := nextEntry.USD() - prevUSD; diff > 1e-7 {
+					deltaUSD += diff
+				}
+			} else if nextEntry.USD() > 1e-7 {
+				deltaUSD += nextEntry.USD()
+			}
+			if window.Last > maxLastMS {
+				maxLastMS = window.Last
+			}
+		}
+		data, err := json.Marshal(pools)
+		if err != nil {
+			return err
+		}
+		if err := steady.WriteFile(path, data, 0600); err != nil {
+			return err
+		}
+		for _, window := range snap.Windows {
+			book := pools[window.Pool]
+			if book == nil || book.Current.Reset != window.Reset {
 				continue
 			}
-			book = &ledger{Current: newPeriod(window.Reset)}
-			pools[window.Pool] = book
+			entry := book.Current.Entries[memberKey]
+			if entry.At == snap.At {
+				if err := srv.recordQuota(access.group.Name, access.writer, entry); err != nil {
+					return err
+				}
+			}
 		}
-		book.accept(digest(access.writer), snap.At, window)
-	}
-	data, err := json.Marshal(pools)
+		return nil
+	}()
 	if err != nil {
 		return err
 	}
-	if err := steady.WriteFile(path, data, 0600); err != nil {
-		return err
-	}
-	for _, window := range snap.Windows {
-		book := pools[window.Pool]
-		if book == nil || book.Current.Reset != window.Reset {
-			continue
-		}
-		entry := book.Current.Entries[digest(access.writer)]
-		if entry.At == snap.At {
-			if err := srv.recordQuota(access.group.Name, access.writer, entry); err != nil {
-				return err
-			}
-		}
+	if deltaUSD > 0 && srv.onUsageSaved != nil {
+		srv.onUsageSaved(access.group.Name, deltaUSD, maxLastMS)
 	}
 	return nil
 }

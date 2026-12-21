@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -20,54 +21,73 @@ import (
 )
 
 type Term struct {
-	Start   string `json:"start"`
-	End     string `json:"end"`
-	Fen     int64  `json:"fen"`
-	Product string `json:"product,omitempty"`
+	Start    string `json:"start"`
+	End      string `json:"end"`
+	Fen      int64  `json:"fen"`
+	Product  string `json:"product,omitempty"`
+	CostFen  int64  `json:"costFen,omitempty"`
+	Currency string `json:"currency,omitempty"`
+	PaidAt   string `json:"paidAt,omitempty"`
+	Status   string `json:"status,omitempty"`
+	Note     string `json:"note,omitempty"`
 }
 
 type Customer struct {
-	Email      string `json:"email"`
-	Salutation string `json:"salutation,omitempty"`
-	Contact    string `json:"contact,omitempty"`
-	Source     string `json:"source"`
-	Intent     string `json:"intent"`
-	Note       string `json:"note"`
-	Terms      []Term `json:"terms"`
-	Family     string `json:"family,omitempty"`
-	Alias      string `json:"alias,omitempty"`
-	ViewOnly   bool   `json:"viewOnly,omitempty"`
-	Membership string `json:"membership,omitempty"`
+	Email         string  `json:"email"`
+	Salutation    string  `json:"salutation,omitempty"`
+	Contact       string  `json:"contact,omitempty"`
+	Source        string  `json:"source"`
+	Intent        string  `json:"intent"`
+	Note          string  `json:"note"`
+	Terms         []Term  `json:"terms"`
+	Family        string  `json:"family,omitempty"`
+	Alias         string  `json:"alias,omitempty"`
+	ViewOnly      bool    `json:"viewOnly,omitempty"`
+	Membership    string  `json:"membership,omitempty"`
+	QuotaLimitX   float64 `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct float64 `json:"quotaLimitPct,omitempty"`
 }
 
 func (customer Customer) person() memberSpec {
-	return memberSpec{Name: customer.Email, Alias: customer.Alias, ViewOnly: customer.ViewOnly, Membership: customer.Membership}
+	return memberSpec{
+		Name:          customer.Email,
+		Alias:         customer.Alias,
+		ViewOnly:      customer.ViewOnly,
+		Membership:    customer.Membership,
+		QuotaLimitX:   customer.QuotaLimitX,
+		QuotaLimitPct: customer.QuotaLimitPct,
+	}
 }
 
 type AdminRequest struct {
-	Action          string            `json:"action"`
-	Name            string            `json:"name,omitempty"`
-	Revision        int               `json:"revision"`
-	Email           string            `json:"email,omitempty"`
-	Salutation      *string           `json:"salutation,omitempty"`
-	Contact         *string           `json:"contact,omitempty"`
-	OrderStart      string            `json:"orderStart,omitempty"`
-	LedgerOnly      bool              `json:"ledgerOnly,omitempty"`
-	Source          string            `json:"source,omitempty"`
-	Intent          string            `json:"intent,omitempty"`
-	Note            string            `json:"note,omitempty"`
-	Term            Term              `json:"term"`
-	Family          *string           `json:"family,omitempty"`
-	Alias           *string           `json:"alias,omitempty"`
-	ViewOnly        *bool             `json:"viewOnly,omitempty"`
-	History         bool              `json:"history,omitempty"`
-	IntervalSeconds int               `json:"intervalSeconds,omitempty"`
-	AutoUpgrade     *bool             `json:"autoUpgrade,omitempty"`
-	Client          string            `json:"client,omitempty"`
-	Version         string            `json:"version,omitempty"`
-	Selections      map[string]string `json:"selections,omitempty"`
-	Pool            string            `json:"pool,omitempty"`
-	CapacityX       *float64          `json:"capacityX,omitempty"`
+	Action          string                         `json:"action"`
+	Name            string                         `json:"name,omitempty"`
+	Revision        int                            `json:"revision"`
+	Email           string                         `json:"email,omitempty"`
+	Salutation      *string                        `json:"salutation,omitempty"`
+	Contact         *string                        `json:"contact,omitempty"`
+	OrderStart      string                         `json:"orderStart,omitempty"`
+	LedgerOnly      bool                           `json:"ledgerOnly,omitempty"`
+	Source          string                         `json:"source,omitempty"`
+	Intent          string                         `json:"intent,omitempty"`
+	Note            string                         `json:"note,omitempty"`
+	Term            Term                           `json:"term"`
+	Family          *string                        `json:"family,omitempty"`
+	Alias           *string                        `json:"alias,omitempty"`
+	ViewOnly        *bool                          `json:"viewOnly,omitempty"`
+	History         bool                           `json:"history,omitempty"`
+	IntervalSeconds int                            `json:"intervalSeconds,omitempty"`
+	AutoUpgrade     *bool                          `json:"autoUpgrade,omitempty"`
+	Client          string                         `json:"client,omitempty"`
+	Version         string                         `json:"version,omitempty"`
+	Selections      map[string]string              `json:"selections,omitempty"`
+	Pool            string                         `json:"pool,omitempty"`
+	CapacityX       *float64                       `json:"capacityX,omitempty"`
+	QuotaLimitX     *float64                       `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct   *float64                       `json:"quotaLimitPct,omitempty"`
+	OwnerEmail      *string                        `json:"ownerEmail,omitempty"`
+	QuotaSnapshots  []QuotaSnapshot                `json:"quotaSnapshots,omitempty"`
+	RefreshStatuses map[string]FamilyRefreshStatus `json:"refreshStatuses,omitempty"`
 }
 
 type directory struct {
@@ -75,28 +95,38 @@ type directory struct {
 	Revision   int                           `json:"revision"`
 	Customers  []Customer                    `json:"customers"`
 	Families   []string                      `json:"families"`
+	Owners     map[string]string             `json:"owners,omitempty"`
 	Capacities map[string]map[string]float64 `json:"capacities,omitempty"`
 }
 
 type AdminResult struct {
 	directory
-	Invite  string                  `json:"invite,omitempty"`
-	Access  map[string]string       `json:"access"`
-	Until   map[string]int64        `json:"until"`
-	Policy  PolicyStatus            `json:"policy"`
-	Clients map[string]ClientStatus `json:"clients"`
+	Invite             string                         `json:"invite,omitempty"`
+	Access             map[string]string              `json:"access"`
+	Until              map[string]int64               `json:"until"`
+	Policy             PolicyStatus                   `json:"policy"`
+	Clients            map[string]ClientStatus        `json:"clients"`
+	RefreshRequestedAt int64                          `json:"refreshRequestedAt,omitempty"`
+	RefreshCompletedAt int64                          `json:"refreshCompletedAt,omitempty"`
+	RefreshStatuses    map[string]FamilyRefreshStatus `json:"refreshStatuses,omitempty"`
 }
 
 type AdminReports struct {
-	Reports  []Report `json:"reports"`
-	Revision int      `json:"revision,omitempty"`
+	Reports            []Report                       `json:"reports"`
+	Revision           int                            `json:"revision,omitempty"`
+	RefreshRequestedAt int64                          `json:"refreshRequestedAt,omitempty"`
+	RefreshCompletedAt int64                          `json:"refreshCompletedAt,omitempty"`
+	RefreshStatuses    map[string]FamilyRefreshStatus `json:"refreshStatuses,omitempty"`
 }
 
 type Managed struct {
-	mu       sync.RWMutex
-	dir, key string
-	book     directory
-	service  *Server
+	mu          sync.RWMutex
+	dir, key    string
+	book        directory
+	service     *Server
+	refresher   *VPSRefresher
+	idempotency map[string]agentIdempotencyRecord
+	idempLoaded bool
 }
 
 const adminMediaType = "application/vnd.magpie.family-admin+json"
@@ -122,6 +152,7 @@ func NewManaged(dir string) (*Managed, error) {
 		return nil, err
 	}
 	manager := &Managed{dir: dir, key: strings.TrimSpace(string(key)), book: directory{Families: []string{}}}
+	manager.refresher = NewVPSRefresherFromEnv(manager.onVPSRefreshDone)
 	if !validHex(manager.key, 64) {
 		return nil, ErrDenied
 	}
@@ -197,7 +228,100 @@ func (manager *Managed) build(book directory) (*Server, error) {
 		return nil, err
 	}
 	service.capacities = book.Capacities
+	service.onUsageSaved = manager.onUsageSaved
+	service.agentHandler = manager.serveAgent
 	return service, nil
+}
+
+// SetVPSRefresher attaches or replaces the server-side VPS isolated AGY
+// refresher (primarily used by unit tests to inject deterministic configs).
+func (manager *Managed) SetVPSRefresher(refresher *VPSRefresher) {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if refresher != nil && refresher.onDone == nil {
+		refresher.onDone = manager.onVPSRefreshDone
+	}
+	manager.refresher = refresher
+}
+
+func (manager *Managed) now() time.Time {
+	if manager.service != nil {
+		return manager.service.Now()
+	}
+	return time.Now()
+}
+
+func (manager *Managed) onVPSRefreshDone(familyName string, snaps []QuotaSnapshot, status FamilyRefreshStatus) {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if !slices.Contains(manager.book.Families, familyName) {
+		return
+	}
+	if len(snaps) > 0 {
+		normalized := make([]QuotaSnapshot, 0, len(snaps))
+		for _, rawSnap := range snaps {
+			if norm, ok := rawSnap.normalize(); ok {
+				normalized = append(normalized, norm)
+			}
+		}
+		if len(normalized) > 0 {
+			if store, err := readQuotaSnapshots(manager.dir); err == nil {
+				store = mergeQuotaSnapshots(store, normalized)
+				_ = writeQuotaSnapshots(manager.dir, store)
+			}
+		}
+	}
+	nowMS := manager.now().UnixMilli()
+	state, err := readQuotaRefreshState(manager.dir)
+	if err != nil {
+		state = quotaRefreshState{}
+	}
+	if state.Families == nil {
+		state.Families = map[string]FamilyRefreshStatus{}
+	}
+	if norm, ok := normalizeRefreshStatus(status); ok {
+		if norm.UpdatedAt == 0 {
+			norm.UpdatedAt = nowMS
+		}
+		state.Families[familyName] = norm
+	}
+	state.CompletedAt = nowMS
+	_ = writeQuotaRefreshState(manager.dir, state)
+}
+
+func (manager *Managed) onUsageSaved(familyName string, deltaUSD float64, lastUsageMS int64) {
+	if deltaUSD <= 0 {
+		return
+	}
+	manager.mu.RLock()
+	refresher := manager.refresher
+	owner := strings.ToLower(strings.TrimSpace(manager.book.Owners[familyName]))
+	snaps, snapErr := readQuotaSnapshots(manager.dir)
+	rState, rErr := readQuotaRefreshState(manager.dir)
+	manager.mu.RUnlock()
+
+	if refresher == nil || owner == "" || !refresher.HasCredentials(owner) {
+		return
+	}
+	var latestQuotaReadMS int64
+	if snapErr == nil {
+		for _, s := range snaps[familyName] {
+			if s.Read > latestQuotaReadMS {
+				latestQuotaReadMS = s.Read
+			}
+		}
+	}
+	if lastUsageMS > 0 && latestQuotaReadMS > 0 && lastUsageMS <= latestQuotaReadMS {
+		return
+	}
+	var existing *FamilyRefreshStatus
+	if rErr == nil {
+		if st, ok := rState.Families[familyName]; ok {
+			copied := st
+			existing = &copied
+		}
+	}
+	_, _ = refresher.Enqueue(familyName, owner, "usage_event", existing)
 }
 
 func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) {
@@ -210,7 +334,15 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 	}
 	manager.mu.RLock()
 	book, service := manager.book, manager.service
+	snapshots, snapErr := readQuotaSnapshots(manager.dir)
+	refreshState, refreshErr := readQuotaRefreshState(manager.dir)
 	manager.mu.RUnlock()
+	if snapErr != nil {
+		snapshots = quotaSnapshotStore{}
+	}
+	if refreshErr != nil {
+		refreshState = quotaRefreshState{}
+	}
 	now := time.Now()
 	if service != nil {
 		now = service.Now()
@@ -220,16 +352,34 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 	var inputs []QuotaInput
 	var targets []*Pool
 	var interval int
+	var policy storedPolicy
+	var hasPolicy bool
+	var records map[string]authorization
 	if withAudit {
 		result.Revision = book.Revision
+		result.RefreshRequestedAt = refreshState.RequestedAt
+		result.RefreshCompletedAt = refreshState.CompletedAt
+		policySrv := service
+		if policySrv == nil {
+			policySrv = &Server{dir: manager.dir}
+		}
+		if p, err := policySrv.readPolicy(); err == nil {
+			policy = p
+			interval = p.IntervalSeconds
+			hasPolicy = true
+		}
 		if service != nil {
-			if policy, err := service.readPolicy(); err == nil {
-				interval = policy.IntervalSeconds
+			if loaded, unlock, err := service.lockAccess(); err == nil {
+				records = make(map[string]authorization, len(loaded))
+				for k, v := range loaded {
+					records[k] = v
+				}
+				unlock()
 			}
 		}
 	}
 	for _, name := range book.Families {
-		report := Report{Basis: Basis, Group: name, Now: now.UnixMilli(), Pools: []Pool{}, Setup: "members"}
+		report := Report{Basis: Basis, Group: name, Owner: book.Owners[name], Now: now.UnixMilli(), Pools: []Pool{}, Setup: "members"}
 		if service != nil && service.groups[name] != nil {
 			var err error
 			report, err = service.report(service.groups[name], now)
@@ -237,21 +387,92 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 				rw.WriteHeader(http.StatusInternalServerError)
 				return
 			}
-			if withAudit {
-				for index := range report.Pools {
-					pool := &report.Pools[index]
-					inputs = append(inputs, service.quotaInput(name, pool, book.Capacities[name][pool.Name], interval))
+			report.Owner = book.Owners[name]
+		}
+		fuseQuotaSnapshots(&report, book, snapshots[name])
+		if withAudit {
+			enrichAdminReport(&report, book, records, policy, hasPolicy, refreshState, now)
+		}
+		result.Reports = append(result.Reports, report)
+	}
+	if withAudit {
+		for rIdx := range result.Reports {
+			report := &result.Reports[rIdx]
+			for index := range report.Pools {
+				pool := &report.Pools[index]
+				if pool.QuotaOnly {
+					if capVal := book.Capacities[report.Group][pool.Name]; capVal > 0 {
+						c := capVal
+						pool.Audit = &QuotaAudit{CapacityX: &c, Status: "limited"}
+					}
+					continue
+				}
+				if service != nil && service.groups[report.Group] != nil {
+					inputs = append(inputs, service.quotaInput(report.Group, pool, book.Capacities[report.Group][pool.Name], interval))
 					targets = append(targets, pool)
 				}
 			}
 		}
-		result.Reports = append(result.Reports, report)
 	}
 	if len(inputs) > 0 {
 		audits := analyzeQuota(inputs)
 		for index, pool := range targets {
 			pool.Audit = &audits[index]
 			pool.Observations = quotaObservations(inputs[index])
+		}
+	}
+	if withAudit {
+		result.RefreshStatuses = map[string]FamilyRefreshStatus{}
+		manager.mu.RLock()
+		refresher := manager.refresher
+		manager.mu.RUnlock()
+		for rIdx := range result.Reports {
+			report := &result.Reports[rIdx]
+			for index := range report.Pools {
+				if service != nil {
+					service.enrichMemberMetrics(report.Group, &report.Pools[index])
+				} else {
+					(*Server)(nil).enrichMemberMetrics(report.Group, &report.Pools[index])
+				}
+			}
+			if refresher != nil {
+				owner := strings.ToLower(strings.TrimSpace(book.Owners[report.Group]))
+				if owner != "" {
+					if !refresher.HasCredentials(owner) {
+						st := refresher.UnauthenticatedStatus(owner, report.RefreshStatus, now)
+						report.RefreshStatus = &st
+					} else {
+						var behind bool
+						var newestReadAt int64
+						for _, p := range report.Pools {
+							if p.QuotaBehindUsage {
+								behind = true
+							}
+							if p.QuotaReadAt > newestReadAt {
+								newestReadAt = p.QuotaReadAt
+							}
+						}
+						triggerReason := ""
+						if behind {
+							triggerReason = "behind_usage"
+						} else if newestReadAt == 0 || now.Unix()-newestReadAt > int64(refresher.cfg.StaleAfter/time.Second) {
+							triggerReason = "stale"
+						}
+						if triggerReason != "" {
+							st, _ := refresher.Enqueue(report.Group, owner, triggerReason, report.RefreshStatus)
+							report.RefreshStatus = &st
+						} else if overlay, ok := refresher.StatusOverlay(report.Group, owner, report.RefreshStatus, now); ok {
+							report.RefreshStatus = &overlay
+						}
+					}
+				}
+			}
+			if report.RefreshStatus != nil {
+				result.RefreshStatuses[report.Group] = *report.RefreshStatus
+			}
+		}
+		if len(result.RefreshStatuses) == 0 {
+			result.RefreshStatuses = nil
 		}
 	}
 	rw.Header().Set("Content-Type", "application/json")
@@ -261,6 +482,10 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 func (manager *Managed) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	if req.URL.Path == "/v1/admin/reports" {
 		manager.serveReports(rw, req)
+		return
+	}
+	if req.URL.Path == "/v1/agent" || strings.HasPrefix(req.URL.Path, "/v1/agent/") {
+		manager.serveAgent(rw, req)
 		return
 	}
 	rw.Header().Set("Cache-Control", "no-store")
@@ -284,8 +509,9 @@ func (manager *Managed) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			upload = readPolicyRequest(rw, req)
 		}
 		manager.mu.RLock()
-		defer manager.mu.RUnlock()
-		if manager.service == nil || req.URL.Path == "/v1/report" && manager.service.groups[manager.book.Name] == nil {
+		service, bookName := manager.service, manager.book.Name
+		manager.mu.RUnlock()
+		if service == nil || req.URL.Path == "/v1/report" && service.groups[bookName] == nil {
 			if req.Method != http.MethodGet || req.URL.Path != "/v1/report" || req.URL.RawQuery != "" || req.URL.ForceQuery ||
 				len(req.Header.Values("Origin")) != 0 || len(req.Header.Values("Authorization")) != 1 ||
 				!hmac.Equal([]byte(req.Header.Get("Authorization")), []byte("Bearer "+viewerKey(manager.key))) {
@@ -293,14 +519,14 @@ func (manager *Managed) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 				return
 			}
 			setup := "members"
-			if manager.book.Name == "" {
+			if bookName == "" {
 				setup = "group"
 			}
 			rw.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(rw).Encode(Report{Basis: Basis, Now: time.Now().UnixMilli(), Group: manager.book.Name, Pools: []Pool{}, Setup: setup})
+			json.NewEncoder(rw).Encode(Report{Basis: Basis, Now: time.Now().UnixMilli(), Group: bookName, Pools: []Pool{}, Setup: setup})
 			return
 		}
-		manager.service.serve(rw, req, upload)
+		service.serve(rw, req, upload)
 		return
 	}
 	if req.Method != "POST" || req.URL.RawQuery != "" || req.URL.ForceQuery || len(req.Header.Values("Origin")) != 0 || req.Header.Get("Content-Type") != "application/json" ||
@@ -309,7 +535,7 @@ func (manager *Managed) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var input AdminRequest
-	body, err := io.ReadAll(http.MaxBytesReader(rw, req.Body, 8192))
+	body, err := io.ReadAll(http.MaxBytesReader(rw, req.Body, 65536))
 	if err != nil || decode(body, &input) != nil {
 		rw.WriteHeader(400)
 		return
@@ -340,7 +566,9 @@ func (manager *Managed) legacyRequest(input *AdminRequest) bool {
 		return false
 	}
 	if input.Family != nil || input.Alias != nil || input.ViewOnly != nil || input.History || input.Term.Product != "" ||
-		input.IntervalSeconds != 0 || input.AutoUpgrade != nil || input.Client != "" || input.Version != "" || len(input.Selections) != 0 {
+		input.IntervalSeconds != 0 || input.AutoUpgrade != nil || input.Client != "" || input.Version != "" || len(input.Selections) != 0 ||
+		input.OwnerEmail != nil || len(input.QuotaSnapshots) != 0 || len(input.RefreshStatuses) != 0 ||
+		input.QuotaLimitX != nil || input.QuotaLimitPct != nil {
 		return false
 	}
 	switch input.Action {
@@ -412,11 +640,133 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			index = pos
 		}
 	}
-	if input.Action != "list" && input.Revision != book.Revision {
+	if input.Action != "list" && input.Action != "quota-snapshot" && input.Action != "request-refresh" && input.Revision != book.Revision {
 		return result, ErrDenied
 	}
 	switch input.Action {
 	case "list":
+	case "request-refresh":
+		now := manager.now()
+		nowMS := now.UnixMilli()
+		state, err := readQuotaRefreshState(manager.dir)
+		if err != nil {
+			return result, err
+		}
+		state.RequestedAt = nowMS
+		if manager.refresher != nil {
+			if state.Families == nil {
+				state.Families = map[string]FamilyRefreshStatus{}
+			}
+			queuedCount, unauthCount := 0, 0
+			for _, fam := range book.Families {
+				owner := strings.ToLower(strings.TrimSpace(book.Owners[fam]))
+				if owner == "" {
+					continue
+				}
+				var existingPtr *FamilyRefreshStatus
+				if prev, ok := state.Families[fam]; ok {
+					copied := prev
+					existingPtr = &copied
+				}
+				st, queued := manager.refresher.Enqueue(fam, owner, "manual", existingPtr)
+				state.Families[fam] = st
+				if queued || st.Refreshing {
+					queuedCount++
+				}
+				if st.Mode == "unauthenticated" {
+					unauthCount++
+				}
+			}
+			if queuedCount == 0 && unauthCount == 0 {
+				state.CompletedAt = nowMS
+			}
+		}
+		if err := writeQuotaRefreshState(manager.dir, state); err != nil {
+			return result, err
+		}
+	case "quota-snapshot":
+		if (len(input.QuotaSnapshots) == 0 && len(input.RefreshStatuses) == 0) || len(input.QuotaSnapshots) > 256 || len(input.RefreshStatuses) > 64 {
+			return result, ErrDenied
+		}
+		normalized := make([]QuotaSnapshot, 0, len(input.QuotaSnapshots))
+		for _, rawSnap := range input.QuotaSnapshots {
+			snap, ok := rawSnap.normalize()
+			if !ok || !slices.Contains(book.Families, snap.Family) {
+				return result, ErrDenied
+			}
+			normalized = append(normalized, snap)
+		}
+		if len(normalized) > 0 {
+			store, err := readQuotaSnapshots(manager.dir)
+			if err != nil {
+				return result, err
+			}
+			store = mergeQuotaSnapshots(store, normalized)
+			if err := writeQuotaSnapshots(manager.dir, store); err != nil {
+				return result, err
+			}
+		}
+		nowMS := time.Now().UnixMilli()
+		if manager.service != nil {
+			nowMS = manager.service.Now().UnixMilli()
+		}
+		refreshState, err := readQuotaRefreshState(manager.dir)
+		if err != nil {
+			return result, err
+		}
+		if refreshState.Families == nil {
+			refreshState.Families = map[string]FamilyRefreshStatus{}
+		}
+		for _, snap := range normalized {
+			if _, explicit := input.RefreshStatuses[snap.Family]; explicit {
+				continue
+			}
+			mode := "orca-cache"
+			if snap.Source == "agy-live" || snap.Source == vpsQuotaSource {
+				mode = "live-agy"
+			}
+			st := FamilyRefreshStatus{
+				Mode:      mode,
+				Source:    snap.Source,
+				UpdatedAt: snap.Read,
+			}
+			if manager.refresher != nil {
+				if owner := strings.ToLower(strings.TrimSpace(book.Owners[snap.Family])); owner != "" {
+					if !manager.refresher.HasCredentials(owner) && snap.Source != vpsQuotaSource {
+						st = manager.refresher.UnauthenticatedStatus(owner, &st, time.UnixMilli(nowMS))
+					} else if prev, hasPrev := refreshState.Families[snap.Family]; hasPrev && prev.Source == vpsQuotaSource && prev.Mode == "live-agy" && snap.Source != vpsQuotaSource {
+						continue
+					}
+				}
+			}
+			refreshState.Families[snap.Family] = st
+		}
+		for fam, rawStatus := range input.RefreshStatuses {
+			if !slices.Contains(book.Families, fam) {
+				return result, ErrDenied
+			}
+			norm, ok := normalizeRefreshStatus(rawStatus)
+			if !ok {
+				return result, ErrDenied
+			}
+			if norm.UpdatedAt == 0 {
+				norm.UpdatedAt = nowMS
+			}
+			if manager.refresher != nil {
+				if owner := strings.ToLower(strings.TrimSpace(book.Owners[fam])); owner != "" {
+					if !manager.refresher.HasCredentials(owner) && norm.Source != vpsQuotaSource {
+						norm = manager.refresher.UnauthenticatedStatus(owner, &norm, time.UnixMilli(nowMS))
+					} else if prev, hasPrev := refreshState.Families[fam]; hasPrev && prev.Source == vpsQuotaSource && prev.Mode == "live-agy" && norm.Source != vpsQuotaSource {
+						continue
+					}
+				}
+			}
+			refreshState.Families[fam] = norm
+		}
+		refreshState.CompletedAt = nowMS
+		if err := writeQuotaRefreshState(manager.dir, refreshState); err != nil {
+			return result, err
+		}
 	case "policy":
 		service := &Server{dir: manager.dir}
 		policy, err := service.readPolicy()
@@ -472,13 +822,99 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 		if manager.service.writePolicy(policy) != nil {
 			return result, errUnavailable
 		}
-	case "create", "add", "edit", "renew", "profile", "capacity":
-		if input.Action == "capacity" {
+	case "create", "add", "edit", "renew", "profile", "capacity", "delete-family", "family-owner", "set-member-limit":
+		var deletedFamily string
+		if input.Action == "set-member-limit" {
+			if index < 0 || (input.QuotaLimitX == nil && input.QuotaLimitPct == nil) {
+				return result, ErrDenied
+			}
+			if input.QuotaLimitX != nil && (math.IsNaN(*input.QuotaLimitX) || math.IsInf(*input.QuotaLimitX, 0) || *input.QuotaLimitX < 0 || *input.QuotaLimitX > 10000) {
+				return result, ErrDenied
+			}
+			if input.QuotaLimitPct != nil && (math.IsNaN(*input.QuotaLimitPct) || math.IsInf(*input.QuotaLimitPct, 0) || *input.QuotaLimitPct < 0 || *input.QuotaLimitPct > 100) {
+				return result, ErrDenied
+			}
+			book.Customers = append([]Customer(nil), book.Customers...)
+			customer := &book.Customers[index]
+			if input.QuotaLimitX != nil {
+				customer.QuotaLimitX = math.Round(*input.QuotaLimitX*1000) / 1000
+			}
+			if input.QuotaLimitPct != nil {
+				customer.QuotaLimitPct = math.Round(*input.QuotaLimitPct*100) / 100
+			}
+		} else if input.Action == "capacity" {
 			if !slices.Contains(book.Families, input.Name) || !validPool(input.Pool) || input.CapacityX == nil ||
 				!(*input.CapacityX >= 0 && *input.CapacityX <= 10000) {
 				return result, ErrDenied
 			}
 			book.Capacities = updatedCapacities(book.Capacities, input.Name, input.Pool, *input.CapacityX)
+		} else if input.Action == "delete-family" {
+			pos := slices.Index(book.Families, input.Name)
+			if pos < 0 {
+				return result, ErrDenied
+			}
+			for _, customer := range book.Customers {
+				if customer.Family == input.Name {
+					return result, ErrDenied
+				}
+			}
+			book.Families = slices.Delete(slices.Clone(book.Families), pos, pos+1)
+			if book.Name == input.Name {
+				if len(book.Families) > 0 {
+					book.Name = book.Families[0]
+				} else {
+					book.Name = ""
+				}
+			}
+			if len(book.Owners) > 0 {
+				nextOwners := make(map[string]string, len(book.Owners))
+				for k, v := range book.Owners {
+					if k != input.Name {
+						nextOwners[k] = v
+					}
+				}
+				if len(nextOwners) == 0 {
+					book.Owners = nil
+				} else {
+					book.Owners = nextOwners
+				}
+			}
+			if len(book.Capacities) > 0 {
+				nextCaps := make(map[string]map[string]float64, len(book.Capacities))
+				for k, v := range book.Capacities {
+					if k != input.Name {
+						nextCaps[k] = v
+					}
+				}
+				if len(nextCaps) == 0 {
+					book.Capacities = nil
+				} else {
+					book.Capacities = nextCaps
+				}
+			}
+			deletedFamily = input.Name
+		} else if input.Action == "family-owner" {
+			if !slices.Contains(book.Families, input.Name) || input.OwnerEmail == nil {
+				return result, ErrDenied
+			}
+			owner := strings.ToLower(strings.TrimSpace(*input.OwnerEmail))
+			if owner != "" && (!validName(owner) || identityTag("validate", owner) == "") {
+				return result, ErrDenied
+			}
+			nextOwners := make(map[string]string, len(book.Owners)+1)
+			for k, v := range book.Owners {
+				nextOwners[k] = v
+			}
+			if owner == "" {
+				delete(nextOwners, input.Name)
+			} else {
+				nextOwners[input.Name] = owner
+			}
+			if len(nextOwners) == 0 {
+				book.Owners = nil
+			} else {
+				book.Owners = nextOwners
+			}
 		} else if input.Action == "create" {
 			if !validName(input.Name) || slices.Contains(book.Families, input.Name) {
 				return result, ErrDenied
@@ -486,6 +922,20 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			book.Families = append(slices.Clone(book.Families), input.Name)
 			if book.Name == "" {
 				book.Name = input.Name
+			}
+			if input.OwnerEmail != nil {
+				owner := strings.ToLower(strings.TrimSpace(*input.OwnerEmail))
+				if owner != "" {
+					if !validName(owner) || identityTag("validate", owner) == "" {
+						return result, ErrDenied
+					}
+					nextOwners := make(map[string]string, len(book.Owners)+1)
+					for k, v := range book.Owners {
+						nextOwners[k] = v
+					}
+					nextOwners[input.Name] = owner
+					book.Owners = nextOwners
+				}
 			}
 		} else {
 			term := input.Term
@@ -524,6 +974,18 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			if input.ViewOnly != nil {
 				customer.ViewOnly = *input.ViewOnly
 			}
+			if input.QuotaLimitX != nil {
+				if math.IsNaN(*input.QuotaLimitX) || math.IsInf(*input.QuotaLimitX, 0) || *input.QuotaLimitX < 0 || *input.QuotaLimitX > 10000 {
+					return result, ErrDenied
+				}
+				customer.QuotaLimitX = math.Round(*input.QuotaLimitX*1000) / 1000
+			}
+			if input.QuotaLimitPct != nil {
+				if math.IsNaN(*input.QuotaLimitPct) || math.IsInf(*input.QuotaLimitPct, 0) || *input.QuotaLimitPct < 0 || *input.QuotaLimitPct > 100 {
+					return result, ErrDenied
+				}
+				customer.QuotaLimitPct = math.Round(*input.QuotaLimitPct*100) / 100
+			}
 			if input.Action != "profile" {
 				terms := slices.Clone(customer.Terms)
 				position := len(terms)
@@ -534,6 +996,22 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 					}
 					if position < 0 {
 						return result, ErrDenied
+					}
+					prev := terms[position]
+					if term.CostFen == 0 {
+						term.CostFen = prev.CostFen
+					}
+					if term.Currency == "" {
+						term.Currency = prev.Currency
+					}
+					if term.PaidAt == "" {
+						term.PaidAt = prev.PaidAt
+					}
+					if term.Status == "" {
+						term.Status = prev.Status
+					}
+					if term.Note == "" {
+						term.Note = prev.Note
 					}
 					terms = slices.Delete(terms, position, position+1)
 				}
@@ -554,6 +1032,18 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			return result, errUnavailable
 		}
 		manager.book, manager.service = book, service
+		if deletedFamily != "" {
+			if store, snapErr := readQuotaSnapshots(manager.dir); snapErr == nil && len(store[deletedFamily]) > 0 {
+				delete(store, deletedFamily)
+				_ = writeQuotaSnapshots(manager.dir, store)
+			}
+			if rState, rErr := readQuotaRefreshState(manager.dir); rErr == nil && len(rState.Families) > 0 {
+				if _, ok := rState.Families[deletedFamily]; ok {
+					delete(rState.Families, deletedFamily)
+					_ = writeQuotaRefreshState(manager.dir, rState)
+				}
+			}
+		}
 	case "invite", "revoke":
 		if index < 0 || manager.service == nil || book.Customers[index].Family == "" {
 			return result, ErrDenied
@@ -574,6 +1064,36 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 	}
 	result.directory = manager.book
 	result.Capacities = nil
+	if rState, rErr := readQuotaRefreshState(manager.dir); rErr == nil {
+		result.RefreshRequestedAt = rState.RequestedAt
+		result.RefreshCompletedAt = rState.CompletedAt
+		statuses := make(map[string]FamilyRefreshStatus, len(book.Families))
+		for fam, st := range rState.Families {
+			statuses[fam] = st
+		}
+		if manager.refresher != nil {
+			now := manager.now()
+			for _, fam := range book.Families {
+				owner := strings.ToLower(strings.TrimSpace(book.Owners[fam]))
+				if owner == "" {
+					continue
+				}
+				var existingPtr *FamilyRefreshStatus
+				if prev, ok := statuses[fam]; ok {
+					copied := prev
+					existingPtr = &copied
+				}
+				if !manager.refresher.HasCredentials(owner) {
+					statuses[fam] = manager.refresher.UnauthenticatedStatus(owner, existingPtr, now)
+				} else if overlay, ok := manager.refresher.StatusOverlay(fam, owner, existingPtr, now); ok {
+					statuses[fam] = overlay
+				}
+			}
+		}
+		if len(statuses) > 0 {
+			result.RefreshStatuses = statuses
+		}
+	}
 	service := &Server{dir: manager.dir}
 	policy, err := service.readPolicy()
 	if err != nil {

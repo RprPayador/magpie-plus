@@ -14165,15 +14165,32 @@ const poolOfModel = (p) => /\d/.test(p || "");
 // version after it ("Gemini 4" for Gemini 4 Argon, beside Gemini's own).
 const poolWord = (p) => { const [a, b] = p.split(/[ &]+/); return /^\d/.test(b || "") ? a + " " + b : a; };
 function poolWindows(ws) {
+  const names = new Set(ws.filter((w) => w.family).map((w) => String(w.name || "").trim().toLowerCase()));
   const pools = new Map();
-  for (const w of ws.filter(isPool)) {
-    if (!pools.has(w.pool)) pools.set(w.pool, []);
-    pools.get(w.pool).push(w);
-  }
   const hours = (w) => {
     const m = /^(\d+)\s*(hour|day|week)s?$/i.exec(w.name || "");
     return m ? m[1] * { hour: 1, day: 24, week: 168 }[m[2].toLowerCase()] : Infinity;
   };
+  for (const w of ws.filter(isPool)) {
+    if (!pools.has(w.pool)) pools.set(w.pool, []);
+    pools.get(w.pool).push(w);
+  }
+  // Drop non-periodic per-model pool mirrors (e.g. Antigravity's "All" group
+  // listing each model with no cycle period) so classic cards, tables and tray
+  // rings stay compact even when reading older cached quotas.json files.
+  for (const [pool, own] of pools) {
+    const timed = (w) => hours(w) < Infinity || w.period > 0;
+    const kept = own.filter((w) => timed(w) || !names.has(String(w.name || "").trim().toLowerCase()));
+    if (!kept.length || (kept.length < own.length && !kept.some(timed)) ||
+        (/^(all|all models)$/i.test(pool) && !own.some(timed) && names.size)) {
+      pools.delete(pool);
+    } else if (kept.length !== own.length) {
+      pools.set(pool, kept);
+    } else if (own.length > 1 && !own.some(timed) && /^(all|all models)$/i.test(pool)) {
+      const top = own.reduce((a, b) => (b.used > a.used ? b : a));
+      pools.set(pool, [{ ...top, name: pool }]);
+    }
+  }
   // a family's pools first (Gemini, then Claude & GPT), then the rest, and
   // a model's own pool ("Gemini 4 Argon", one with a version) after them
   // all, as agy's /usage lists it (01huadalang on Discord)
@@ -14195,7 +14212,7 @@ function poolWindows(ws) {
       out.push(...fam.filter(mine));
       fam = fam.filter((w) => !mine(w));
     }
-    for (const w of own) out.push({ ...w, name: pool + " · " + winName(w), window: w.name, members });
+    for (const w of own) out.push({ ...w, name: w.name === pool ? pool : pool + " · " + winName(w), window: w.name === pool ? "" : w.name, members });
   }
   return out.concat(fam);
 }
@@ -17667,7 +17684,7 @@ function pluginCheckinOn(id) {
   return !!(inherits && prefs?.[inherits]);
 }
 function checkinRow(q, first, subs) {
-  const by = q.checkinBy || "";
+  const by = q.checkinBy || (q.from && q.checkin?.by) || "";
   const vendor = by.startsWith("plugin:") ? pluginCheckin(by.slice(7), q.name || by.slice(7)) : by.startsWith("relay:") ? relayCheckin(by.slice(6), q.name) : CHECKINS[by] || CHECKINS[""];
   const s = state.settings, on = q.from ? q.checkins && !q.checkinOff : vendor.relay ? !!s?.relayCheckins?.[vendor.plugin] : vendor.plugin ? pluginCheckinOn(vendor.plugin) : !!s?.[vendor.pref];
   const r = q.checkin;
@@ -21735,6 +21752,7 @@ async function show(v) {
   if (v === "settings") (settingsLoad = loadSettings()).then(back, settingsUnread);
   if (v === "plugins") window.loadPlugins?.()?.then(back);
   if (v === "agents") remoteAgentsAt($("#agents"));
+  if (v === "gateway") remoteAgentsAt($("#gatewayKeysBlock"));
   // Agents opened from another page reads them again when the last read is
   // over 15 s old, or a plugin was added or removed since (agentsStale): the
   // same read the window's focus makes, never a rescan

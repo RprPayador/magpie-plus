@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"maps"
 	"math"
@@ -279,6 +280,7 @@ func (dirs paths) collect(member membership, login string, pools []reading, call
 	for _, pool := range pools {
 		line := window{Pool: poolID(pool.Pool), Read: pool.Read, Reset: pool.Reset, Used: pool.Used, Codes: []string{member.Permit.Code}, Recovered: pool.Recovered}
 		bins := personalBins{}
+		byBucket := map[int64]usageBucket{}
 		start := pool.Reset - week
 		line.Incomplete = start < member.Permit.usageFrom()
 		current := start
@@ -305,7 +307,24 @@ func (dirs paths) collect(member membership, login string, pools []reading, call
 			}
 			if at >= start {
 				before := line.total()
-				usd := line.add(row, prices)
+				part, ok := line.addPart(row, prices)
+				usd := 0.0
+				if ok {
+					usd = part.total()
+					sec := row.At.Unix()
+					if sec > 0 {
+						bAt := sec - (sec % bucketSeconds)
+						b := byBucket[bAt]
+						b.At = bAt
+						b.Input += part.Input
+						b.Output += part.Output
+						b.Cache += part.Cache
+						b.InputTokens += part.InputTokens
+						b.OutputTokens += part.OutputTokens
+						b.CacheTokens += part.CacheTokens
+						byBucket[bAt] = b
+					}
+				}
 				if len(bins) <= remaining {
 					bins.add(row, model, max(start, member.Permit.usageFrom()), usd)
 				}
@@ -322,6 +341,18 @@ func (dirs paths) collect(member membership, login string, pools []reading, call
 					}
 				}
 			}
+		}
+		if len(byBucket) > 0 && len(byBucket) <= maxBuckets {
+			buckets := make([]usageBucket, 0, len(byBucket))
+			for _, b := range byBucket {
+				if b.total() > 0 || b.totalTokens() > 0 {
+					buckets = append(buckets, b)
+				}
+			}
+			slices.SortFunc(buckets, func(left, right usageBucket) int {
+				return cmp.Compare(left.At, right.At)
+			})
+			line.Buckets = buckets
 		}
 		if len(bins) > remaining {
 			bins = nil

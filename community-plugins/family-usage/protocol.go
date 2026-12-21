@@ -23,7 +23,11 @@ import (
 	familyupdate "github.com/RprPayador/magpie-plus/community-plugins/family-update"
 )
 
-const week = int64(7 * 24 * time.Hour / time.Millisecond)
+const (
+	week          = int64(7 * 24 * time.Hour / time.Millisecond)
+	bucketSeconds = 1800
+	maxBuckets    = 400
+)
 
 var (
 	denied            = errors.New("denied")
@@ -69,13 +73,16 @@ type membership struct {
 }
 
 type amount struct {
-	Input      float64       `json:"input"`
-	Output     float64       `json:"output"`
-	Cache      float64       `json:"cache"`
-	Unpriced   int           `json:"unpriced"`
-	Incomplete bool          `json:"incomplete"`
-	Overlap    bool          `json:"overlap,omitempty"`
-	Models     []modelAmount `json:"models,omitempty"`
+	Input        float64       `json:"input"`
+	Output       float64       `json:"output"`
+	Cache        float64       `json:"cache"`
+	InputTokens  int64         `json:"inputTokens,omitempty"`
+	OutputTokens int64         `json:"outputTokens,omitempty"`
+	CacheTokens  int64         `json:"cacheTokens,omitempty"`
+	Unpriced     int           `json:"unpriced"`
+	Incomplete   bool          `json:"incomplete"`
+	Overlap      bool          `json:"overlap,omitempty"`
+	Models       []modelAmount `json:"models,omitempty"`
 }
 
 type modelAmount struct {
@@ -85,8 +92,12 @@ type modelAmount struct {
 
 func (bill amount) total() float64 { return bill.Input + bill.Output + bill.Cache }
 
+func (bill amount) totalTokens() int64 {
+	return bill.InputTokens + bill.OutputTokens + bill.CacheTokens
+}
+
 func (bill *amount) addModel(model string, part amount) {
-	if model == "" || part.total() == 0 && part.Unpriced == 0 {
+	if model == "" || part.total() == 0 && part.totalTokens() == 0 && part.Unpriced == 0 {
 		return
 	}
 	for index := range bill.Models {
@@ -94,6 +105,9 @@ func (bill *amount) addModel(model string, part amount) {
 			bill.Models[index].Input += part.Input
 			bill.Models[index].Output += part.Output
 			bill.Models[index].Cache += part.Cache
+			bill.Models[index].InputTokens += part.InputTokens
+			bill.Models[index].OutputTokens += part.OutputTokens
+			bill.Models[index].CacheTokens += part.CacheTokens
 			bill.Models[index].Unpriced += part.Unpriced
 			bill.Models[index].Incomplete = bill.Models[index].Incomplete || part.Incomplete
 			bill.Models[index].Overlap = bill.Models[index].Overlap || part.Overlap
@@ -110,16 +124,31 @@ type closed struct {
 	amount
 }
 
+type usageBucket struct {
+	At           int64   `json:"at"`
+	Input        float64 `json:"input,omitempty"`
+	Output       float64 `json:"output,omitempty"`
+	Cache        float64 `json:"cache,omitempty"`
+	InputTokens  int64   `json:"inputTokens,omitempty"`
+	OutputTokens int64   `json:"outputTokens,omitempty"`
+	CacheTokens  int64   `json:"cacheTokens,omitempty"`
+}
+
+func (b usageBucket) total() float64 { return b.Input + b.Output + b.Cache }
+
+func (b usageBucket) totalTokens() int64 { return b.InputTokens + b.OutputTokens + b.CacheTokens }
+
 type window struct {
-	Pool      string   `json:"pool"`
-	Codes     []string `json:"codes"`
-	Read      int64    `json:"read"`
-	Reset     int64    `json:"reset"`
-	Used      float64  `json:"used"`
-	Recovered bool     `json:"recovered,omitempty"`
-	Last      int64    `json:"last"`
-	AtRead    float64  `json:"atRead"`
-	Previous  []closed `json:"previous,omitempty"`
+	Pool      string        `json:"pool"`
+	Codes     []string      `json:"codes"`
+	Read      int64         `json:"read"`
+	Reset     int64         `json:"reset"`
+	Used      float64       `json:"used"`
+	Recovered bool          `json:"recovered,omitempty"`
+	Last      int64         `json:"last"`
+	AtRead    float64       `json:"atRead"`
+	Previous  []closed      `json:"previous,omitempty"`
+	Buckets   []usageBucket `json:"buckets,omitempty"`
 	amount
 }
 
@@ -129,33 +158,127 @@ type snapshot struct {
 	Windows []window `json:"windows"`
 }
 
+type memberPoint struct {
+	At              int64    `json:"at"`
+	USD             float64  `json:"usd"`
+	DeltaUSD        float64  `json:"deltaUsd,omitempty"`
+	InputTokens     int64    `json:"inputTokens,omitempty"`
+	OutputTokens    int64    `json:"outputTokens,omitempty"`
+	CacheTokens     int64    `json:"cacheTokens,omitempty"`
+	TotalTokens     int64    `json:"totalTokens,omitempty"`
+	EstimatedTokens bool     `json:"estimatedTokens,omitempty"`
+	PoolUsed        *float64 `json:"poolUsed,omitempty"`
+	WindowPct       *float64 `json:"windowPct,omitempty"`
+}
+
+type quotaObservation struct {
+	At   int64    `json:"at"`
+	Used float64  `json:"used"`
+	USD  *float64 `json:"usd"`
+}
+
+type memberLimit struct {
+	Reset     int64   `json:"reset"`
+	CapacityX float64 `json:"capacityX,omitempty"`
+	Estimate  float64 `json:"estimate,omitempty"`
+}
+
 type memberPool struct {
-	Name  string   `json:"name"`
-	Used  *float64 `json:"used,omitempty"`
-	Read  int64    `json:"read"`
-	Reset int64    `json:"reset"`
+	Name             string             `json:"name"`
+	Start            int64              `json:"start,omitempty"`
+	Used             *float64           `json:"used,omitempty"`
+	SessionUsed      *float64           `json:"sessionUsed,omitempty"`
+	SessionReset     int64              `json:"sessionReset,omitempty"`
+	Read             int64              `json:"read"`
+	Reset            int64              `json:"reset"`
+	CapacityX        float64            `json:"capacityX,omitempty"`
+	Estimate         float64            `json:"estimate,omitempty"`
+	AtRead           float64            `json:"atRead,omitempty"`
+	QuotaSource      string             `json:"quotaSource,omitempty"`
+	QuotaReadAt      int64              `json:"quotaReadAt,omitempty"`
+	LastUsageAt      int64              `json:"lastUsageAt,omitempty"`
+	QuotaBehindUsage bool               `json:"quotaBehindUsage,omitempty"`
+	QuotaLagSeconds  int64              `json:"quotaLagSeconds,omitempty"`
+	Observations     []quotaObservation `json:"observations,omitempty"`
+	UsageTimeline    []memberPoint      `json:"usageTimeline,omitempty"`
+	Audit            *quotaAudit        `json:"audit,omitempty"`
+}
+
+type quotaAudit struct {
+	CapacityX  *float64        `json:"capacityX"`
+	ObservedX  *float64        `json:"observedX"`
+	ExplainedX *float64        `json:"explainedX"`
+	UnknownX   *float64        `json:"unknownX"`
+	Status     string          `json:"status"`
+	Samples    int             `json:"samples"`
+	Rates      []quotaRate     `json:"rates"`
+	Members    []quotaMember   `json:"members"`
+	Intervals  []quotaInterval `json:"intervals"`
+	Signals    []quotaSignal   `json:"signals"`
+}
+
+type quotaRate struct {
+	Model   string  `json:"model"`
+	USDPerX float64 `json:"usdPerX"`
+	Samples int     `json:"samples"`
+}
+
+type quotaMember struct {
+	Name       string   `json:"name"`
+	EstimatedX *float64 `json:"estimatedX"`
+}
+
+type quotaInterval struct {
+	Start      int64    `json:"start"`
+	End        int64    `json:"end"`
+	ObservedX  *float64 `json:"observedX"`
+	ExplainedX *float64 `json:"explainedX"`
+	UnknownX   *float64 `json:"unknownX"`
+	Status     string   `json:"status"`
+	USD        *float64 `json:"usd"`
+}
+
+type quotaSignal struct {
+	Kind   string `json:"kind"`
+	Model  string `json:"model"`
+	Member string `json:"member"`
+	Detail string `json:"detail"`
 }
 
 type memberUse struct {
-	Pool     string `json:"pool"`
-	At       int64  `json:"at"`
-	Retained bool   `json:"retained,omitempty"`
+	Pool              string        `json:"pool"`
+	At                int64         `json:"at"`
+	Retained          bool          `json:"retained,omitempty"`
+	TotalTokens       int64         `json:"totalTokens,omitempty"`
+	EstimatedTokens   bool          `json:"estimatedTokens,omitempty"`
+	WindowPct         *float64      `json:"windowPct,omitempty"`
+	WindowPctBasis    string        `json:"windowPctBasis,omitempty"`
+	SharePct          *float64      `json:"sharePct,omitempty"`
+	TimelineSource    string        `json:"timelineSource,omitempty"`
+	Timeline          []memberPoint `json:"timeline,omitempty"`
+	QuotaLimitX       float64       `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct     float64       `json:"quotaLimitPct,omitempty"`
+	QuotaLimitUsedPct *float64      `json:"quotaLimitUsedPct,omitempty"`
+	OverQuotaLimit    bool          `json:"overQuotaLimit,omitempty"`
 	amount
 }
 
 type memberRow struct {
-	Name     string      `json:"name"`
-	You      bool        `json:"you,omitempty"`
-	ViewOnly bool        `json:"viewOnly,omitempty"`
-	Usage    []memberUse `json:"usage"`
+	Name          string      `json:"name"`
+	You           bool        `json:"you,omitempty"`
+	ViewOnly      bool        `json:"viewOnly,omitempty"`
+	QuotaLimitX   float64     `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct float64     `json:"quotaLimitPct,omitempty"`
+	Usage         []memberUse `json:"usage"`
 }
 
 type familyReport struct {
-	Group         string       `json:"group"`
-	Now           int64        `json:"now"`
-	UploadAllowed bool         `json:"uploadAllowed"`
-	Pools         []memberPool `json:"pools"`
-	Members       []memberRow  `json:"members"`
+	Group         string                 `json:"group"`
+	Now           int64                  `json:"now"`
+	UploadAllowed bool                   `json:"uploadAllowed"`
+	Pools         []memberPool           `json:"pools"`
+	Members       []memberRow            `json:"members"`
+	Limits        map[string]memberLimit `json:"limits,omitempty"`
 }
 
 type clientPolicy struct {
@@ -269,6 +392,7 @@ func (member membership) request(ctx context.Context, path, token string, report
 	}
 	if view {
 		headers["Accept"] = reportMediaType
+		headers["X-Magpie-Family-Metrics"] = "1"
 	}
 	if report != nil {
 		headers["Content-Type"] = "application/json"

@@ -86,6 +86,7 @@ func appendRemoteUsage(ctx context.Context, out *Usage, period usage.Period, zon
 	served := map[relayUsage]map[string]Group{}
 	shown := map[string]map[string]Group{}
 	names := map[string]map[string]Group{}
+	active := map[string]map[string]bool{}
 	replaced := map[string]bool{}
 
 	add := func(relay string, g Group) {
@@ -129,6 +130,14 @@ func appendRemoteUsage(ctx context.Context, out *Usage, period usage.Period, zon
 			continue
 		}
 		names[name] = map[string]Group{}
+		if remote.Providers != nil {
+			active[name] = map[string]bool{}
+			for _, g := range remote.Providers {
+				if g.Provider != "" {
+					active[name][g.Provider] = true
+				}
+			}
+		}
 		for _, list := range [][]Group{remote.Providers, remote.CreditSuppliers} {
 			for _, g := range list {
 				if g.Provider != "" {
@@ -224,6 +233,9 @@ func appendRemoteUsage(ctx context.Context, out *Usage, period usage.Period, zon
 	})
 	for _, name := range slices.Sorted(maps.Keys(shown)) {
 		for _, supplier := range slices.Sorted(maps.Keys(shown[name])) {
+			if on := active[name]; on != nil && !on[supplier] {
+				continue
+			}
 			g := shown[name][supplier]
 			key := name + "/" + supplier
 			if g.Calls == 0 || seen[key] {

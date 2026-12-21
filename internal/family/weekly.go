@@ -57,17 +57,25 @@ func (window *Window) retain(before Window) {
 		window.Amount = before.Amount
 		window.Overlap = window.Overlap || overlap
 		window.Last, window.AtRead, window.Codes = before.Last, before.AtRead, before.Codes
+		if len(before.Buckets) > 0 {
+			window.Buckets = slices.Clone(before.Buckets)
+		}
 		if window.Last <= window.Read {
 			window.AtRead = window.USD()
 		}
 		window.Retained = true
-	} else if before.Retained {
-		matches := before.Last > 0 && window.Last == before.Last && window.CoverageFrom == before.CoverageFrom &&
-			slices.Equal(window.Codes, before.Codes) && math.Abs(window.Input-before.Input) <= tolerance &&
-			math.Abs(window.Output-before.Output) <= tolerance && math.Abs(window.Cache-before.Cache) <= tolerance &&
-			sameModels(window.Models, before.Models)
-		complete := !window.Incomplete && !window.Overlap && !window.Conflict && !window.Recovered && window.Unpriced == 0
-		window.Retained = window.Retained || !matches || !complete
+	} else {
+		if len(window.Buckets) == 0 && len(before.Buckets) > 0 {
+			window.Buckets = slices.Clone(before.Buckets)
+		}
+		if before.Retained {
+			matches := before.Last > 0 && window.Last == before.Last && window.CoverageFrom == before.CoverageFrom &&
+				slices.Equal(window.Codes, before.Codes) && math.Abs(window.Input-before.Input) <= tolerance &&
+				math.Abs(window.Output-before.Output) <= tolerance && math.Abs(window.Cache-before.Cache) <= tolerance &&
+				sameModels(window.Models, before.Models)
+			complete := !window.Incomplete && !window.Overlap && !window.Conflict && !window.Recovered && window.Unpriced == 0
+			window.Retained = window.Retained || !matches || !complete
+		}
 	}
 	window.Incomplete = window.Incomplete || window.Retained
 }
@@ -256,6 +264,7 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		return pool
 	}
 	var entries []sample
+	var maxLastMS int64
 	for _, person := range group.Members {
 		entry, found := cycle.Entries[digest(person.Name)]
 		member := Member{Name: person.Name}
@@ -265,11 +274,20 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 			continue
 		}
 		member.At, member.Codes, member.Amount = entry.At, entry.Codes, entry.Amount
+		if len(entry.Buckets) > 0 {
+			member.buckets = slices.Clone(entry.Buckets)
+		}
 		member.Coverage, member.Reasons = memberCoverage(entry, found, cycle, now, fresh)
 		member.Incomplete = member.Coverage != "complete" && member.Coverage != "exempt"
 		pool.Total.add(member.Amount)
 		pool.Members = append(pool.Members, member)
 		entries = append(entries, entry)
+		if entry.Last > maxLastMS {
+			maxLastMS = entry.Last
+		}
+	}
+	if maxLastMS > 0 {
+		pool.LastUsageAt = maxLastMS / 1000
 	}
 	pool.Coverage, pool.Issues = poolCoverage(pool.Members)
 	slices.SortFunc(entries, func(left, right sample) int { return cmp.Compare(right.Read, left.Read) })
@@ -285,6 +303,12 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		pool.Reason = "stale"
 	default:
 		pool.Used = &cycle.Used
+		if pool.Read > 0 {
+			pool.QuotaReadAt = pool.Read / 1000
+			if pool.QuotaSource == "" {
+				pool.QuotaSource = "member"
+			}
+		}
 		switch {
 		case cycle.Recovered:
 			pool.Reason = "recovered"
@@ -296,6 +320,23 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 			pool.Reason = "low"
 		default:
 			pool.estimate(entries, now, fresh)
+		}
+		if pool.AtRead == 0 && pool.Read > 0 {
+			var atRead float64
+			aligned := true
+			for _, entry := range entries {
+				switch {
+				case entry.Read == pool.Read:
+					atRead += entry.AtRead
+				case entry.Last <= pool.Read:
+					atRead += entry.USD()
+				default:
+					aligned = false
+				}
+			}
+			if aligned && atRead > 0 {
+				pool.AtRead = atRead
+			}
 		}
 	}
 	return pool

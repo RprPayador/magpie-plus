@@ -44,10 +44,10 @@ const none = { period: "30d", cost: 0, alone: 0, calls: 0, groups: [], days: day
 
 const words = {
   en: { k: "Saved by routing", sub: "80% less · Past 30 days", week: "Past 7 days" },
-  zh: { k: "智能路由已省", sub: "少花 80% · 近 30 天", week: "近 7 天" },
-  "zh-TW": { k: "智慧路由已省", sub: "少花 80% · 近 30 天", week: "近 7 天" },
-  ja: { k: "ルーティングで節約", sub: "80% 削減 · 過去 30 日", week: "過去 7 日" },
-  de: { k: "Durch Routing gespart", sub: "80 % weniger · Letzte 30 Tage", week: "Letzte 7 Tage" },
+  zh: { k: "路由节省统计", sub: "少花 80% · 近 30 天", week: "近 7 天" },
+  "zh-TW": { k: "路由節省統計", sub: "少花 80% · 近 30 天", week: "近 7 天" },
+  ja: { k: "ルーティング節約統計", sub: "80% 削減 · 過去 30 日", week: "過去 7 日" },
+  de: { k: "Routing-Einsparstatistik", sub: "80 % weniger · Letzte 30 Tage", week: "Letzte 7 Tage" },
 };
 
 function serve(lang, web, answer, seen) {

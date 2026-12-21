@@ -531,6 +531,8 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.ClientAgents = cur.ClientAgents
 	// and the names and icons given to clients on the Requests page
 	in.ClientLooks = cur.ClientLooks
+	// and the custom display names given to other computers on the Agents page
+	in.RemoteDeviceNames = cur.RemoteDeviceNames
 	// and the providers its Overview shows inside another's card, set there
 	in.UsageBound = cur.UsageBound
 	// how agents' lists name models, set on its own for the agents to be told

@@ -129,7 +129,7 @@ func agentOf(r *http.Request) string {
 		// one on the plain key, an older magpie's, stays Cursor's here
 		return "cursor-local"
 	}
-	if codexForHost(r.Header) {
+	if codexForHost(r.Header) || (isCodexSocketTurn(r) && codexHostName(r.Header) != "") {
 		return "codex"
 	}
 	if a := cloneOf(r); a != "" {
@@ -234,6 +234,10 @@ func codexHostOf(h http.Header) string {
 	if !codexTurnHeaders(h) {
 		return ""
 	}
+	return codexHostName(h)
+}
+
+func codexHostName(h http.Header) string {
 	for _, v := range []string{h.Get("User-Agent"), h.Get("Originator")} {
 		v = strings.ToLower(strings.TrimSpace(v))
 		for _, host := range codexHosts {

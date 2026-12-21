@@ -1635,6 +1635,12 @@ type Settings struct {
 	// (KeepOwn): an extension's id and a page's port are this computer's,
 	// and so is the picture an icon points at.
 	ClientLooks map[string]ClientLook `json:"clientLooks,omitempty"`
+	// RemoteDeviceNames are custom display names for other computers shown
+	// on the Agents page ("Other computers"), keyed by device identifier
+	// such as "via:localhost", "id:<computer>", "computer:<id>", or
+	// "label:<label>". Kept on this computer (KeepOwn): each gateway sees
+	// its own remote callers.
+	RemoteDeviceNames map[string]string `json:"remoteDeviceNames,omitempty"`
 	// UsageCleared are the user's clears of the Usage page's figures
 	// (CrazyMouse_TT on X: a local model benchmarked again from nothing),
 	// each the calls up to its time, of one provider's model or of
@@ -2617,6 +2623,7 @@ func (s *Settings) KeepOwn(cur Settings) {
 	s.RequestArchiveLocal, s.RequestArchiveLocalMB = cur.RequestArchiveLocal, cur.RequestArchiveLocalMB
 	s.AgentsHere = cur.AgentsHere
 	s.ClientLooks = cur.ClientLooks // the clients' words and icons are this computer's
+	s.RemoteDeviceNames = cur.RemoteDeviceNames
 	// the agents' telemetry is in this computer's files, turned off by
 	// this computer's switch
 	s.AgentTelemetryOff = cur.AgentTelemetryOff
@@ -3389,6 +3396,87 @@ func EditUsageAliases(edit func(map[string]string) (map[string]string, error)) e
 	return save(s, false)
 }
 
+// EditRemoteDeviceNames changes RemoteDeviceNames alone from what the file
+// holds now. A settings file that can't be read is left as it is, with the
+// error: what it holds is unknown, not "no names".
+func EditRemoteDeviceNames(edit func(map[string]string) (map[string]string, error)) error {
+	defer lockFile()()
+	s, err := loadChecked()
+	if err != nil {
+		return err
+	}
+	m, err := edit(maps.Clone(s.RemoteDeviceNames))
+	if err != nil {
+		return err
+	}
+	s.RemoteDeviceNames = remoteDeviceNames(m)
+	return save(s, false)
+}
+
+const (
+	remoteDeviceKeyMax  = 128
+	remoteDeviceNameMax = 64
+)
+
+func validRemoteDeviceKey(k string) (string, error) {
+	k = strings.TrimSpace(k)
+	if k == "" {
+		return "", fmt.Errorf("remote device key is required")
+	}
+	if len([]rune(k)) > remoteDeviceKeyMax {
+		return "", fmt.Errorf("remote device key is too long")
+	}
+	for _, r := range k {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid remote device key")
+		}
+	}
+	return k, nil
+}
+
+func cleanRemoteDeviceName(name string) string {
+	name = strings.Join(strings.Fields(name), " ")
+	if r := []rune(name); len(r) > remoteDeviceNameMax {
+		name = strings.TrimSpace(string(r[:remoteDeviceNameMax]))
+	}
+	return name
+}
+
+// SetRemoteDeviceName saves a custom display name for a remote device key
+// in settings.json, or removes the alias when name is blank. Optional
+// clearKeys are removed alongside key when clearing (or when replacing an
+// alternate alias key for the same device). Returns the normalized key,
+// normalized name, and a copy of the saved alias map.
+func SetRemoteDeviceName(key, name string, clearKeys ...string) (string, string, map[string]string, error) {
+	k, err := validRemoteDeviceKey(key)
+	if err != nil {
+		return "", "", nil, err
+	}
+	n := cleanRemoteDeviceName(name)
+	var saved map[string]string
+	err = EditRemoteDeviceNames(func(m map[string]string) (map[string]string, error) {
+		if m == nil {
+			m = map[string]string{}
+		}
+		for _, ck := range clearKeys {
+			if ck = strings.TrimSpace(ck); ck != "" && ck != k {
+				delete(m, ck)
+			}
+		}
+		if n == "" {
+			delete(m, k)
+		} else {
+			m[k] = n
+		}
+		saved = remoteDeviceNames(m)
+		return saved, nil
+	})
+	if err != nil {
+		return "", "", nil, err
+	}
+	return k, n, maps.Clone(saved), nil
+}
+
 // EditPluginOptions changes PluginOptions alone, as edit returns them from
 // what the file holds now (provider id → option key → on), as
 // EditUsageAliases does. edit is given a deep copy; an error from it, or a
@@ -3888,6 +3976,7 @@ func saveOwn(s Settings, recording, reads bool) error {
 	s.UsageWindowsHidden = ids(s.UsageWindowsHidden)
 	s.ClientAgents = clientAgents(s.ClientAgents)
 	s.ClientLooks = clientLooks(s.ClientLooks)
+	s.RemoteDeviceNames = remoteDeviceNames(s.RemoteDeviceNames)
 	s.UsageBound = usageBound(s.UsageBound)
 	s.UsageCleared = usageCleared(s.UsageCleared)
 	s.TrayUsages = ids(s.TrayUsages)
@@ -4249,6 +4338,28 @@ func clientLooks(m map[string]ClientLook) map[string]ClientLook {
 	return out
 }
 
+// remoteDeviceNames is RemoteDeviceNames as kept: each key and display name
+// normalized, with empty keys or names dropped.
+func remoteDeviceNames(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		k, err := validRemoteDeviceKey(k)
+		if err != nil {
+			continue
+		}
+		if v = cleanRemoteDeviceName(v); v != "" {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // clientAgents is ClientAgents as kept: the clients' names lower-cased and
 // trimmed, an empty name or agent left out.
 func clientAgents(m map[string]string) map[string]string {
@@ -4435,6 +4546,32 @@ func ClientLooksNow() map[string]ClientLook {
 		return clientLooks(load().ClientLooks)
 	}
 	return m
+}
+
+// RemoteDeviceNamesNow is Load().RemoteDeviceNames, parsed again only once
+// the file changed. Returns a copy so callers may marshal or inspect safely.
+func RemoteDeviceNamesNow() map[string]string {
+	fileMu.RLock()
+	defer fileMu.RUnlock()
+	m, err := filememo.Read("settings.remoteDeviceNames", Path(), func(b []byte) (map[string]string, error) {
+		if len(bytes.TrimSpace(b)) == 0 {
+			return nil, nil
+		}
+		var s struct {
+			RemoteDeviceNames map[string]string `json:"remoteDeviceNames"`
+		}
+		if err := json.Unmarshal(b, &s); err != nil {
+			return nil, err
+		}
+		return remoteDeviceNames(s.RemoteDeviceNames), nil
+	})
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return remoteDeviceNames(load().RemoteDeviceNames)
+	}
+	return maps.Clone(m)
 }
 
 // WayOut says whether w is a way out ClaudeWaysOut can hold: a region's

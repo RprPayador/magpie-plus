@@ -190,6 +190,12 @@ func TestFamilyExistingWeb(t *testing.T) {
 	if res := request("/family/admin", list, ""); res.Code != 200 || !strings.Contains(res.Body.String(), `"revision":0`) {
 		t.Fatalf("owner desk: %d", res.Code)
 	}
+	if res := request("/family/agent/overview", "", ""); res.Code != 200 || !strings.Contains(res.Body.String(), `"apiVersion":"v1"`) {
+		t.Fatalf("owner agent overview proxy: %d %s", res.Code, res.Body.String())
+	}
+	if res := request("/family/agent/overview?token=bad", "", ""); res.Code != 401 {
+		t.Fatalf("agent proxy accepted secret in query: %d", res.Code)
+	}
 	if res := request("/family", "", "missing"); res.Code != 200 || !strings.Contains(res.Body.String(), "创建家庭组") {
 		t.Fatalf("owner setup: %d", res.Code)
 	}
@@ -197,13 +203,17 @@ func TestFamilyExistingWeb(t *testing.T) {
 		if res := request("/family/admin", list, fault); res.Code != 401 && res.Code != 403 {
 			t.Fatalf("desk accepted %s: %d", fault, res.Code)
 		}
+		if fault != "missing" && request("/family/agent/overview", "", fault).Code == 200 {
+			t.Fatalf("agent proxy accepted %s", fault)
+		}
 		if fault != "missing" && request("/family", "", fault).Code == 200 {
 			t.Fatalf("report accepted %s", fault)
 		}
 	}
 	for path, body := range map[string]string{
 		"/family/manage": `{"action":"stop"}`, "/family/join": `{}`,
-		"/family/admin?extra=1": list, "/family/admin": `{"server":"https://evil.invalid","key":"another","request":{"action":"list"}}`,
+		"/family/sync-orca-quotas": `{}`,
+		"/family/admin?extra=1":    list, "/family/admin": `{"server":"https://evil.invalid","key":"another","request":{"action":"list"}}`,
 	} {
 		if res := request(path, body, ""); res.Code != 403 {
 			t.Fatalf("proxy accepted %s: %d", path, res.Code)
@@ -211,8 +221,151 @@ func TestFamilyExistingWeb(t *testing.T) {
 	}
 	delete(config, "admin")
 	save()
-	if request("/family/admin", list, "").Code != 403 || strings.Contains(request("", "", "").Body.String(), `"familyAdmin":true`) {
+	if request("/family/admin", list, "").Code != 403 || request("/family/agent/overview", "", "").Code != 403 || request("/family/refresh-all-quotas", "{}", "").Code != 403 || strings.Contains(request("", "", "").Body.String(), `"familyAdmin":true`) {
 		t.Fatal("viewer gained administration")
+	}
+}
+
+func TestFamilyRefreshAllQuotasUsesVPSOnly(t *testing.T) {
+	home := t.TempDir()
+	testenv.SetHome(t, home)
+	dir := t.TempDir()
+	homesDir := t.TempDir()
+	manager, err := family.NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var vpsCalls atomic.Int32
+	owner := "owner1@example.invalid"
+	refresher := family.NewVPSRefresher(family.VPSRefresherConfig{
+		AgyBin:         "agy",
+		HomesDir:       homesDir,
+		ManualCooldown: 3 * time.Minute,
+		UsageCooldown:  15 * time.Minute,
+		MinJitter:      time.Millisecond,
+		MaxJitter:      time.Millisecond,
+		RunAgy: func(ctx context.Context, bin, homeDir, httpProxy, socksProxy string) ([]byte, error) {
+			vpsCalls.Add(1)
+			return []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.62,"reset_time":"2026-12-28T08:00:00Z"}]}]}}}`), nil
+		},
+	}, nil)
+	manager.SetVPSRefresher(refresher)
+
+	srv := httptest.NewServer(manager)
+	defer srv.Close()
+
+	keyBytes, err := os.ReadFile(filepath.Join(dir, "admin.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminKey := string(keyBytes)
+	viewHash := sha256.Sum256([]byte("family-view:" + adminKey))
+	writeConfig := func(serverURL string) {
+		t.Helper()
+		cfg, _ := json.Marshal(map[string]string{
+			"server": serverURL,
+			"admin":  adminKey,
+			"view":   hex.EncodeToString(viewHash[:]),
+		})
+		if err := os.WriteFile(filepath.Join(home, ".magpie-family.json"), cfg, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeConfig(srv.URL)
+
+	ownerCopy := owner
+	if _, err := family.Admin(t.Context(), "", "", family.AdminRequest{
+		Action:     "create",
+		Name:       "Family-A",
+		OwnerEmail: &ownerCopy,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	prevHasLocal := familylocal.HasLocalQuotaSources
+	prevWait := familyRefreshWaitWindow
+	prevPoll := familyRefreshPollInterval
+	t.Cleanup(func() {
+		familylocal.HasLocalQuotaSources = prevHasLocal
+		familyRefreshWaitWindow = prevWait
+		familyRefreshPollInterval = prevPoll
+	})
+	var localSourceCalls atomic.Int32
+	familylocal.HasLocalQuotaSources = func() bool {
+		localSourceCalls.Add(1)
+		return true
+	}
+	familyRefreshWaitWindow = 2 * time.Second
+	familyRefreshPollInterval = 20 * time.Millisecond
+
+	mux := http.NewServeMux()
+	familyArtifact(mux, false)
+	window := ownWindow(noFramedAPI(mux))
+	postLocal := func(path string) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://wails.localhost/api/artifacts/family/"+path, strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://wails.localhost")
+		rw := httptest.NewRecorder()
+		window.ServeHTTP(rw, req)
+		if rw.Code != http.StatusOK {
+			t.Fatalf("%s returned status %d: %s", path, rw.Code, rw.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rw.Body.Bytes(), &out); err != nil {
+			t.Fatalf("%s invalid json %q: %v", path, rw.Body.String(), err)
+		}
+		return out
+	}
+
+	// 1. Unauthenticated on VPS: must return unauthenticated guidance immediately
+	// without falling back to local WSL/Orca RefreshAllQuotas.
+	unauthRes := postLocal("refresh-all-quotas")
+	if unauthRes["ok"] != true || unauthRes["vps"] != true || unauthRes["unauthenticated"] != true {
+		t.Fatalf("expected VPS unauthenticated response, got %+v", unauthRes)
+	}
+	if localSourceCalls.Load() != 0 || vpsCalls.Load() != 0 {
+		t.Fatalf("expected zero local/vps calls when unauthenticated, got local=%d vps=%d", localSourceCalls.Load(), vpsCalls.Load())
+	}
+
+	// 2. Provision owner credential on VPS: refresh-all-quotas executes through
+	// server-side VPSRefresher and completes without touching local sources.
+	credDir := filepath.Join(homesDir, family.OwnerHomeKey(owner), ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(credDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(credDir, "antigravity-oauth-token"), []byte(`{"token":"ok"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	liveRes := postLocal("refresh-all-quotas")
+	if err := refresher.WaitIdle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if liveRes["ok"] != true || liveRes["vps"] != true || liveRes["completed"] != true {
+		t.Fatalf("expected completed VPS refresh response, got %+v", liveRes)
+	}
+	if vpsCalls.Load() != 1 || localSourceCalls.Load() != 0 {
+		t.Fatalf("expected 1 VPS call and 0 local calls, got vps=%d local=%d", vpsCalls.Load(), localSourceCalls.Load())
+	}
+
+	// 3. Immediate second click hits VPS anti-risk cooldown with zero local fallback.
+	coolRes := postLocal("refresh-all-quotas")
+	if coolRes["ok"] != true || coolRes["vps"] != true || coolRes["cooldown"] != true {
+		t.Fatalf("expected VPS cooldown response, got %+v", coolRes)
+	}
+	if vpsCalls.Load() != 1 || localSourceCalls.Load() != 0 {
+		t.Fatalf("expected cooldown to avoid extra calls, got vps=%d local=%d", vpsCalls.Load(), localSourceCalls.Load())
+	}
+
+	// 4. Upstream server failure returns clean VPS error without local WSL/Orca fallback.
+	srv.Close()
+	failRes := postLocal("refresh-all-quotas")
+	if failRes["ok"] != false || failRes["failed"] != true || failRes["vps"] != true {
+		t.Fatalf("expected clean VPS failure without local fallback, got %+v", failRes)
+	}
+	if localSourceCalls.Load() != 0 {
+		t.Fatalf("upstream failure must not fall back to local RefreshAllQuotas, localCalls=%d", localSourceCalls.Load())
 	}
 }
 

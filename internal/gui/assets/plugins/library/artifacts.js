@@ -93,11 +93,92 @@ function artifactsPage() {
     draw();
   }
 
+  let refreshingQuotas = false;
+
   async function saveCapacity(event) {
-    if (event.data?.type !== "family:capacity" || !canAdmin || activeItem() !== family ||
-        !main?.isConnected || main.hidden || event.origin !== "null") return;
+    if (!main?.isConnected || main.hidden || event.origin !== "null" || activeItem() !== family) return;
     const frame = main.querySelector("#artStage > #artFrame[sandbox][srcdoc]");
     if (!frame || frame.contentWindow !== event.source) return;
+    if (event.data?.type === "family:refresh") {
+      mountFrame(family, true);
+      return;
+    }
+    if (event.data?.type === "family:poll-report") {
+      try {
+        const page = await api("artifacts/family");
+        if (page?.report && frame.isConnected && activeItem() === family) {
+          frame.contentWindow?.postMessage({ type: "family:report-update", payload: page.report }, "*");
+        }
+      } catch {}
+      return;
+    }
+    if (event.data?.type === "family:refresh-quotas" && canAdmin) {
+      if (refreshingQuotas) return;
+      refreshingQuotas = true;
+      frame.contentWindow?.postMessage({
+        type: "family:refresh-quotas-status",
+        state: "running",
+        message: "正在触发 VPS 美区官方 AGY 额度刷新…",
+      }, "*");
+      try {
+        const result = await api("artifacts/family/refresh-all-quotas", {});
+        frame.contentWindow?.postMessage({ type: "family:refresh-quotas-result", ...(result || { ok: false }) }, "*");
+        if (result?.ok && (result.completed || (!result.remote && !result.cooldown && !result.refreshing)) && frame.isConnected && activeItem() === family) {
+          setTimeout(async () => {
+            if (!frame.isConnected || activeItem() !== family) return;
+            try {
+              const page = await api("artifacts/family");
+              if (page?.report && frame.isConnected && activeItem() === family) {
+                frame.contentWindow?.postMessage({ type: "family:report-update", payload: page.report }, "*");
+                return;
+              }
+            } catch {}
+            if (frame.isConnected && activeItem() === family) mountFrame(family, true);
+          }, 350);
+        }
+      } catch {
+        frame.contentWindow?.postMessage({
+          type: "family:refresh-quotas-result",
+          ok: false,
+          message: "刷新失败，请检查服务连接后重试",
+        }, "*");
+      } finally {
+        refreshingQuotas = false;
+      }
+      return;
+    }
+    if (event.data?.type === "family:member-limit" && canAdmin) {
+      const {email, quotaLimitX, quotaLimitPct, revision} = event.data;
+      const reject = () => frame.contentWindow?.postMessage({type: "family:member-limit-result", ok: false, email}, "*");
+      const validX = quotaLimitX === undefined || (Number.isFinite(quotaLimitX) && quotaLimitX >= 0 && quotaLimitX <= 10000);
+      const validPct = quotaLimitPct === undefined || (Number.isFinite(quotaLimitPct) && quotaLimitPct >= 0 && quotaLimitPct <= 100);
+      if (savingCapacity || typeof email !== "string" || !email || email.length > 80 ||
+          !validX || !validPct || (quotaLimitX === undefined && quotaLimitPct === undefined) ||
+          !Number.isSafeInteger(revision) || revision < 1) return reject();
+      savingCapacity = true;
+      try {
+        const reqBody = {action: "set-member-limit", ledgerOnly: true, email, revision};
+        if (quotaLimitX !== undefined) reqBody.quotaLimitX = quotaLimitX;
+        if (quotaLimitPct !== undefined) reqBody.quotaLimitPct = quotaLimitPct;
+        const result = await api("artifacts/family/admin", {request: reqBody});
+        if (result?.revision !== revision + 1) return reject();
+        try {
+          const page = await api("artifacts/family");
+          if (page?.report && frame.isConnected && activeItem() === family) {
+            frame.contentWindow?.postMessage({type: "family:member-limit-result", ok: true, email}, "*");
+            frame.contentWindow?.postMessage({type: "family:report-update", payload: page.report}, "*");
+            return;
+          }
+        } catch {}
+        if (frame.isConnected && activeItem() === family) mountFrame(family, true);
+      } catch {
+        reject();
+      } finally {
+        savingCapacity = false;
+      }
+      return;
+    }
+    if (event.data?.type !== "family:capacity" || !canAdmin) return;
     const {name, pool, capacityX, revision} = event.data;
     const reject = () => frame.contentWindow?.postMessage({type: "family:capacity-result", ok: false}, "*");
     if (savingCapacity || typeof name !== "string" || !name || name.length > 80 ||
@@ -139,7 +220,10 @@ function artifactsPage() {
       api("artifacts/family").then((page) => {
         if (f.parentNode !== stage) return;
         if (!page?.html) throw new Error();
-        f.srcdoc = page.html;
+        const theme = document.documentElement.dataset.theme;
+        f.srcdoc = (theme === "dark" || theme === "light")
+          ? page.html.replace('<html lang="zh-CN">', `<html lang="zh-CN" data-theme="${theme}">`)
+          : page.html;
       }).catch(() => {
         if (f.parentNode === stage) stage.replaceChildren(el("div", "empty-state", t("Family report unavailable. Check viewing access and refresh.")));
       }).finally(() => {
@@ -378,6 +462,8 @@ function artifactsPage() {
     join.hidden = previewing || !canJoin;
     main.querySelector(".family-toolbar").hidden = !canAdmin || (previewing && cur !== family);
     main.querySelector("#familyMemberSettings").hidden = !canAdmin || cur !== family;
+    const syncBtn = main.querySelector("#familySyncOrca");
+    if (syncBtn) syncBtn.hidden = !(canJoin && canAdmin && cur === family);
     main.querySelector("#familyLocked").hidden = !locked || previewing;
     if (join.hidden) {
       join.open = false;
@@ -586,6 +672,18 @@ function artifactsPage() {
       fields.contact.value = customer?.contact || "";
       fields.alias.value = customer?.alias || "";
       fields.viewOnly.checked = customer?.viewOnly ?? false;
+      if (fields.quotaLimitVal && fields.quotaLimitUnit) {
+        if (customer?.quotaLimitX > 0) {
+          fields.quotaLimitUnit.value = "x";
+          fields.quotaLimitVal.value = String(customer.quotaLimitX);
+        } else if (customer?.quotaLimitPct > 0) {
+          fields.quotaLimitUnit.value = "pct";
+          fields.quotaLimitVal.value = String(customer.quotaLimitPct);
+        } else {
+          fields.quotaLimitUnit.value = "x";
+          fields.quotaLimitVal.value = "";
+        }
+      }
       fields.product.value = term?.product || "";
       fields.product.required = true;
       find(".fd-move").hidden = true;
@@ -638,6 +736,7 @@ function artifactsPage() {
       ).sort((left,right) => (latest(left)?.end || "").localeCompare(latest(right)?.end || ""));
       const table = find("tbody");
       const totals = find(".fd-totals");
+      const familyBar = find(".fd-families");
       const pluginMode = mode === "plugins";
       filters.hidden = mode !== "orders";
       customerGroup.closest("label").hidden = mode !== "customers";
@@ -650,6 +749,42 @@ function artifactsPage() {
       find(".fd-name").textContent = pluginMode ? "成员与同步设置" : "客户台账";
       totals.replaceChildren();
       table.replaceChildren();
+      familyBar.replaceChildren();
+      familyBar.hidden = mode !== "customers" || !(book.families?.length);
+      if (!familyBar.hidden) {
+        const counts = new Map();
+        for (const c of book.customers || []) if (c.family) counts.set(c.family, (counts.get(c.family) || 0) + 1);
+        for (const fam of book.families) {
+          const count = counts.get(fam) || 0;
+          const owner = book.owners?.[fam] || "";
+          const chip = el("div", "fd-fam-chip");
+          const info = el("div", "fd-fam-info");
+          info.append(el("b", "", fam), el("small", "", `${count} 位 · ${owner ? "主号 " + owner : "未绑主号"}`));
+          const acts = el("div", "fd-fam-acts");
+          acts.append(button(owner ? "改主号" : "绑主号", () => {
+            const ownerForm = find(".fd-owner-editor");
+            ownerForm.hidden = false;
+            ownerForm.dataset.family = fam;
+            ownerForm.querySelector(".fd-owner-title").textContent = `绑定「${fam}」主号邮箱`;
+            ownerForm.elements.ownerEmail.value = owner;
+            editor.hidden = confirmation.hidden = ticket.hidden = true;
+            ownerForm.elements.ownerEmail.focus();
+          }, "fd-mini"));
+          if (count === 0) {
+            acts.append(button("删除空组", () => {
+              pending = {action: "delete-family", name: fam};
+              editor.hidden = ticket.hidden = find(".fd-owner-editor").hidden = true;
+              confirmation.hidden = false;
+              find(".fd-history-opt").hidden = true;
+              find(".fd-warning").textContent = `确认删除空家庭组「${fam}」？此操作不可撤销。`;
+              find(".fd-yes").textContent = "确认删除";
+              confirmation.scrollIntoView({block: "nearest"});
+            }, "fd-mini fd-danger"));
+          }
+          chip.append(info, acts);
+          familyBar.append(chip);
+        }
+      }
       const headings = mode === "orders" ? ["客户","家庭","购买产品","开始日期","到期日","金额","状态","操作"] :
         pluginMode ? ["成员","家庭","授权 / 插件","操作"] : ["客户","家庭","联系方式","来源","续费意向","现有订单","操作"];
       find("thead tr").replaceChildren(...headings.map(label => el("th","",label)));
@@ -703,6 +838,14 @@ function artifactsPage() {
         const customerCell = cell("", "", "fd-customer");
         customerCell.append(el("b", "", name(customer)));
         if (name(customer) !== email) customerCell.append(el("small", "", email));
+        if (customer.quotaLimitX > 0 || customer.quotaLimitPct > 0) {
+          const limLabel = customer.quotaLimitX > 0
+            ? `上限 ${+customer.quotaLimitX.toFixed(2)}×`
+            : `上限 ${+customer.quotaLimitPct.toFixed(1)}%`;
+          const limWrap = el("div", "fd-tags");
+          limWrap.append(el("span", "fd-tag fd-limit-tag", limLabel));
+          customerCell.append(limWrap);
+        }
         cell("").append(badge(groupName(customer), customer.family ? "fd-family" : "fd-muted"));
         if (mode === "orders") {
           cell(productName(term));
@@ -802,7 +945,7 @@ function artifactsPage() {
         orderProduct.replaceChildren(new Option("所有产品",""), ...products.map(product => new Option(product,product)));
         if (products.includes(selectedProduct)) orderProduct.value = selectedProduct;
         connection.hidden = true;
-        editor.hidden = confirmation.hidden = ticket.hidden = true;
+        editor.hidden = confirmation.hidden = ticket.hidden = find(".fd-owner-editor").hidden = true;
         familyPicker(familyFilter, [["","所有家庭"],[unassigned,"未分组"], ...book.families.map(name => [name,name])],
           request.action === "create" ? request.name : familyFilter.dataset.value, render);
         find(".fd-create").hidden = true;
@@ -820,7 +963,7 @@ function artifactsPage() {
         } else find(".fd-code").value = "";
         render();
         if (auth.key) load();
-        if (activeItem() === family && (request.action === "create" || request.action === "add")) mountFrame(family, true);
+        if (activeItem() === family && ["create","add","delete-family","family-owner","profile","set-member-limit"].includes(request.action)) mountFrame(family, true);
       } catch {
         if (!book && canJoin) connection.hidden = false;
         notice.textContent = book ? "操作失败。请检查重复名称、邮箱、周期重叠或连接状态，刷新后重试。" : !canJoin ? "家庭统计服务暂不可用，请稍后刷新。" : auth.key ? "连接失败，请检查服务地址和管理密钥。" : "首次使用请连接家庭统计服务。管理密钥仅限管理员。";
@@ -838,6 +981,22 @@ function artifactsPage() {
     }
     main.querySelector("#familyOffice").onclick = () => open("orders");
     main.querySelector("#familyMemberSettings").onclick = () => open("plugins");
+    const syncOrcaBtn = main.querySelector("#familySyncOrca");
+    if (syncOrcaBtn) syncOrcaBtn.onclick = async () => {
+      syncOrcaBtn.disabled = true;
+      const orig = syncOrcaBtn.textContent;
+      syncOrcaBtn.textContent = "同步中…";
+      try {
+        const res = await api("artifacts/family/sync-orca-quotas", {});
+        if (res?.ok) {
+          status(`已同步 ${res.synced || 0} 条本机 Orca 额度快照`, "ok");
+          if (activeItem() === family) mountFrame(family, true);
+        } else {
+          status("同步本机 Orca 额度失败，请检查管理隧道连接", "err");
+        }
+      } catch (e) { statusErr(e); }
+      finally { syncOrcaBtn.disabled = false; syncOrcaBtn.textContent = orig; }
+    };
     find(".fd-tabs").onclick = event => {
       const tab = event.target.closest("button[data-mode]");
       if (!tab) return;
@@ -850,8 +1009,8 @@ function artifactsPage() {
     dialog.onclose = () => {
       book = pending = null;
       dialog.querySelectorAll("form").forEach(form => form.reset());
-      for (const node of [sheet,editor,connection,ticket,confirmation,find(".fd-create")]) node.hidden = true;
-      for (const selector of ["tbody",".fd-history",".fd-totals",".fd-name",".fd-warning",".fd-release-pickers","[role=status]"]) find(selector).replaceChildren();
+      for (const node of [sheet,editor,connection,ticket,confirmation,find(".fd-create"),find(".fd-owner-editor")]) node.hidden = true;
+      for (const selector of ["tbody",".fd-history",".fd-totals",".fd-families",".fd-name",".fd-warning",".fd-release-pickers","[role=status]"]) find(selector).replaceChildren();
       search.value = familyFilter.dataset.value = find(".fd-code").value = "";
       familyFilter.open = editorFamily.open = false;
       find(".fd-add").disabled = true;
@@ -865,8 +1024,14 @@ function artifactsPage() {
     };
     find(".fd-create").onsubmit = event => {
       event.preventDefault();
-      send({action:"create",name:event.target.elements.group.value.trim()});
+      const ownerEmail = event.target.elements.ownerEmail?.value.trim();
+      send({action:"create",name:event.target.elements.group.value.trim(),...(ownerEmail ? {ownerEmail} : {})});
     };
+    find(".fd-owner-editor").onsubmit = event => {
+      event.preventDefault();
+      send({action:"family-owner",name:event.target.dataset.family,ownerEmail:event.target.elements.ownerEmail.value.trim()});
+    };
+    find(".fd-owner-cancel").onclick = () => { find(".fd-owner-editor").hidden = true; };
     find(".fd-new-family").onclick = () => {
       const create = find(".fd-create");
       create.hidden = !create.hidden;
@@ -906,8 +1071,14 @@ function artifactsPage() {
     };
     editor.onsubmit = event => {
       event.preventDefault();
+      const rawLim = fields.quotaLimitVal ? fields.quotaLimitVal.value.trim() : "";
+      const limNum = rawLim === "" ? 0 : Number(rawLim);
+      const limUnit = fields.quotaLimitUnit ? fields.quotaLimitUnit.value : "x";
+      const quotaLimitX = limNum > 0 && limUnit === "x" ? limNum : 0;
+      const quotaLimitPct = limNum > 0 && limUnit === "pct" ? Math.min(100, limNum) : 0;
       send({action:editor.dataset.action,email:fields.email.value.trim(),source:fields.source.value.trim(),intent:fields.intent.value,
         family:editorFamily.dataset.value,alias:fields.alias.value.trim(),viewOnly:fields.viewOnly.checked,
+        quotaLimitX, quotaLimitPct,
         salutation:fields.salutation.value.trim(),contact:fields.contact.value.trim(),orderStart:editor.dataset.orderStart,
         note:fields.note.value.trim(),term:{start:fields.start.value,end:fields.end.value,fen:Math.round(Number(fields.price.value)*100),product:fields.product.value.trim()}});
     };
@@ -920,6 +1091,7 @@ function artifactsPage() {
   <div class="family-toolbar" hidden>
     <button class="art-ask" id="familyOffice" type="button">客户台账</button>
     <button class="art-ask" id="familyMemberSettings" type="button" hidden>成员与同步设置</button>
+    <button class="art-ask" id="familySyncOrca" type="button" hidden>同步本机 Orca 额度</button>
   </div>
   <div id="familyLocked" hidden>家庭组用量和客户台账仅限管理员通过已配置的加密线路访问。请检查本机网络后刷新此页。</div>
   <dialog id="familyDesk">
@@ -939,7 +1111,15 @@ function artifactsPage() {
       <form class="fd-create" autocomplete="off" hidden>
         <div class="fd-create-row">
           <label>家庭名称<input name="group" required maxlength="24" placeholder="例如：晴空家庭"></label>
+          <label>主号邮箱（可选）<input name="ownerEmail" type="email" maxlength="80" placeholder="用于自动同步本机 Orca 剩余额度"></label>
           <button class="primary" type="submit">创建家庭组</button>
+        </div>
+      </form>
+      <form class="fd-owner-editor fd-create" autocomplete="off" hidden>
+        <div class="fd-create-row">
+          <label><span class="fd-owner-title">绑定主号邮箱</span><input name="ownerEmail" type="email" maxlength="80" placeholder="留空保存可解除绑定"></label>
+          <button type="button" class="fd-owner-cancel">取消</button>
+          <button class="primary" type="submit">保存主号</button>
         </div>
       </form>
       <section class="fd-ticket" hidden>
@@ -960,6 +1140,16 @@ function artifactsPage() {
           <label class="fd-profile-field fd-private-field">客户称呼<input name="salutation" maxlength="40"></label>
           <label class="fd-profile-field fd-private-field">联系方式<input name="contact" maxlength="120" placeholder="微信、电话或其他联系方式"></label>
           <label class="fd-profile-field">组内显示名<input name="alias" maxlength="24" placeholder="留空则显示成员编号"></label>
+          <div class="fd-profile-field fd-limit-field">
+            <span class="fd-limit-label">软上限标记（仅提示不拦截）</span>
+            <div class="fd-limit-row">
+              <input type="number" name="quotaLimitVal" min="0" max="10000" step="any" placeholder="留空不限">
+              <div class="fd-limit-units" role="radiogroup" aria-label="上限单位">
+                <label><input type="radio" name="quotaLimitUnit" value="x" checked>× 倍数</label>
+                <label><input type="radio" name="quotaLimitUnit" value="pct">% 整窗</label>
+              </div>
+            </div>
+          </div>
           <label class="fd-term-field">购买产品<input name="product" maxlength="26" required list="fdProducts" placeholder="例如：AGY 家庭组"></label>
           <datalist id="fdProducts"><option>AGY 独享</option><option>AGY 家庭组</option><option>仅网页</option><option>自用</option></datalist>
           <label class="fd-waive fd-profile-field" hidden><input type="checkbox" name="viewOnly"><span>无需上报用量</span></label>
@@ -988,6 +1178,7 @@ function artifactsPage() {
           <button type="button" data-mode="customers" aria-pressed="false">客户视图</button>
         </nav>
         <div class="fd-totals"></div>
+        <div class="fd-families" hidden></div>
         <form class="fd-policy">
           <div class="fd-policy-head"><strong>自动同步与插件升级</strong><small>成员插件会按这里的间隔自动上报用量汇总，聊天和项目文件不会上传。默认自动升级，也可以为单个成员手动下发升级。</small></div>
           <div class="fd-policy-controls">

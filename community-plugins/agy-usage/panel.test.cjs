@@ -147,6 +147,10 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.match(await find("#pools").innerText(), /62.75%/);
     assert.match(await find("#pools").innerText(), /17.5%/);
     assert.match(await find("#members").innerText(), /\$43.84/);
+    assert.equal(await find("#familyDashboard").isVisible(), true);
+    assert.equal(await find("#memberChart .member-bar").count(), 4);
+    assert.match(await find("#memberAudit").innerText(), /可核验|已核验/);
+    assert.match(await find("#pools").innerText(), /本期成员合计/);
     assert.match(await find("#members").innerText(), /无需上报/);
     assert.match(await find("header").innerText(), /每 5 分钟自动同步/);
     await capture("desktop", 1080, "light");
@@ -181,12 +185,52 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     assert.match(await find("#pools").innerText(), /\$62\.75/);
     await refresh({local, report, limits:{Gemini:{reset, capacityX:20}}});
     assert.match(await find("#pools").innerText(), /本地估算/);
-    assert.match(await find("#pools").innerText(), /\$80\.13/);
-    assert.match(await find("#pools").innerText(), /\$50\.28/);
+    assert.match(await find("#pools").innerText(), /\$139\.62/);
+    assert.match(await find("#pools").innerText(), /\$87\.61/);
     await refresh({local, report});
     assert.match(await find("#pools").innerText(), /本地估算/);
     await refresh({local, report, limits:{Gemini:{reset:reset-1, estimate:100, capacityX:20}}});
     assert.doesNotMatch(await find(".pool").first().innerText(), /整窗|约余/);
+  });
+
+  test(`${engine} estimates complete, partial and model-priced evidence without zero defaults`, async context => {
+    const {find, refresh} = await openPanel(context, engine, {local, report});
+    const partialReport = {
+      ...report,
+      pools:[{...report.pools[0], used:50, estimate:0}],
+      members:[
+        {name:"已计价", usage:[{pool:"Gemini", input:4, output:6, cache:0}]},
+        {name:"缺失成员", usage:[]}
+      ]
+    };
+    await refresh({local, report:partialReport});
+    assert.match(await find(".pool").first().innerText(), /本地估算/);
+    assert.match(await find(".pool").first().innerText(), /部分证据/);
+    assert.match(await find(".pool").first().innerText(), /至少 \$20\.00/);
+
+    const modelReport = {
+      ...report,
+      pools:[{...report.pools[0], used:55, estimate:0}],
+      members:[{name:"按模型计价", usage:[{pool:"Gemini", models:[
+        {model:"gemini-4-carbon", input:2, output:0, cache:0},
+        {model:"gemini-4-neon", input:0, output:9, cache:0}
+      ]}]}]
+    };
+    await refresh({local, report:modelReport});
+    assert.match(await find(".pool").first().innerText(), /至少 \$20\.00/);
+
+    const noEvidence = {
+      ...report,
+      pools:[{...report.pools[0], used:40, estimate:0}],
+      members:[{name:"只有百分比", usage:[]}]
+    };
+    await refresh({local, report:noEvidence, personal:[cycle([])]});
+    assert.match(await find(".pool").first().innerText(), /缺少证据/);
+    assert.doesNotMatch(await find(".pool").first().innerText(), /\$0\.00|至少/);
+
+    await refresh({local, report:partialReport, limits:{Gemini:{reset, estimate:0, capacityX:0}}});
+    assert.match(await find(".pool").first().innerText(), /本地估算/);
+    assert.doesNotMatch(await find(".pool").first().innerText(), /整窗 0×|\$0\.00/);
   });
 
   test(`${engine} pools start independently and honor host theme and read-only membership`, async context => {
@@ -270,5 +314,81 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
     const actions = await page.evaluate(() => window.actions);
     assert.ok(actions.every(action => action.name === "family_panel_action"));
     assert.deepEqual(actions.map(action => action.arguments), [{op:"status"}, {op:"join",invite}, {op:"status"}, {op:"leave",consent:true}, {op:"join",invite:"invalid"}]);
+  });
+
+  test(`${engine} renders stacked member area, colored heartbeat, soft limits and 30m timelines cleanly at 380px and wide`, async context => {
+    const t0 = start;
+    const obs = [0, 8, 16, 28, 36, 42, 42, 48, 55, 62].map((used, i) => ({
+      at: t0 + (i < 6 ? i * 3 : (18 + (i - 6) * 3)) * hour,
+      used,
+      usd: Number((used * 1.45).toFixed(2))
+    }));
+    const mkTl = (scale) => obs.map((o, i) => ({
+      at: o.at,
+      usd: Number((o.usd * scale).toFixed(2)),
+      deltaUsd: i === 0 ? 0 : Number(((o.usd - obs[i - 1].usd) * scale).toFixed(2)),
+      totalTokens: Math.round(o.usd * scale * 1_600_000),
+      windowPct: Number((o.used * scale).toFixed(1))
+    }));
+    const richReport = {
+      group: "Ultra 旗舰家庭",
+      now,
+      uploadAllowed: true,
+      pools: [{
+        name: "Gemini",
+        start: t0,
+        reset,
+        read: now - 5 * minute,
+        used: 62,
+        capacityX: 20,
+        estimate: 145.0,
+        quotaSource: "vps-gcp-agy",
+        observations: obs
+      }],
+      members: [
+        {
+          name: "林尘", you: true, quotaLimitX: 5, quotaLimitPct: 25,
+          usage: [{
+            pool: "Gemini", at: now - 2 * minute, input: 16, output: 24, cache: 5,
+            totalTokens: 72_000_000, windowPct: 31.0, sharePct: 50.0,
+            timelineSource: "buckets", timeline: mkTl(0.5),
+            quotaLimitX: 5, quotaLimitPct: 25, quotaLimitUsedPct: 124, overQuotaLimit: true,
+            unpriced: 0, incomplete: false
+          }]
+        },
+        {
+          name: "苏砚", quotaLimitX: 6, quotaLimitPct: 30,
+          usage: [{
+            pool: "Gemini", at: now - 2 * minute, input: 10, output: 14, cache: 3,
+            totalTokens: 43_000_000, windowPct: 18.6, sharePct: 30.0,
+            timelineSource: "buckets", timeline: mkTl(0.3),
+            quotaLimitX: 6, quotaLimitPct: 30, quotaLimitUsedPct: 62, overQuotaLimit: false,
+            unpriced: 0, incomplete: false
+          }]
+        },
+        {
+          name: "周凯",
+          usage: [{
+            pool: "Gemini", at: now - 2 * minute, input: 6, output: 9, cache: 3,
+            totalTokens: 28_000_000, windowPct: 12.4, sharePct: 20.0,
+            timelineSource: "buckets", timeline: mkTl(0.2),
+            unpriced: 0, incomplete: false
+          }]
+        }
+      ],
+      limits: { Gemini: { reset, capacityX: 20, estimate: 145.0 } }
+    };
+    const {find, capture} = await openPanel(context, engine, {local: {...local, version: "0.4.3"}, report: richReport, personal: sample().personal});
+    assert.match(await find("#pools").innerText(), /20× Ultra/);
+    assert.match(await find("#pools").innerText(), /\$145\.00/);
+    assert.match(await find("#familyTrend").innerText(), /3 人堆叠/);
+    assert.match(await find("#familyTrend").innerText(), /成员采样心跳/);
+    assert.ok(await find("#familyTrend svg path").count() >= 4);
+    assert.ok(await find("#familyTrend .heartbeat-svg rect").count() >= 3);
+    assert.match(await find("#members").innerText(), /超限 · 上限 5×/);
+    assert.ok(await find("#members .mem-win-limit-mark.over").count() >= 1);
+    assert.ok(await find("#members .mem-tl svg path").count() >= 2);
+    await capture("v6-sidebar-380-dark", 380, "dark");
+    await capture("v6-wide-light", 1040, "light");
   });
 }

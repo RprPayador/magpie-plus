@@ -2893,7 +2893,30 @@ body.panel .foot { min-height: 0; padding: 5px 8px 7px 14px; border-top: 1px sol
 .remote-agents > .row-head { padding: 0 2px; }
 .ra-device { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .ra-device + .ra-device { margin-top: 6px; }
-.ra-device-name { padding: 0 2px; font-size: 12px; color: var(--fg-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ra-device-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.ra-device-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; padding: 2px; border: 0; background: none; color: var(--fg-2); font: inherit; font-size: 12px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.ra-device-name::after { content: ""; width: 0; height: 0; flex: none; border: 4px solid transparent; border-top-color: currentColor; transform: translateY(2px); transition: transform .16s ease; opacity: .7; }
+.ra-device-name[aria-expanded="false"]::after { transform: translateY(0) rotate(-90deg); }
+.ra-device-name:hover { color: var(--fg); }
+.ra-device-name:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.ra-device-origin { flex: 0 1 auto; min-width: 0; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ra-device-rename { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--muted); cursor: pointer; opacity: .55; transition: opacity .14s ease, color .14s ease, background .14s ease; }
+.ra-device-rename svg { width: 12px; height: 12px; display: block; }
+.ra-device-head:hover .ra-device-rename, .ra-device-rename:hover, .ra-device-rename:focus-visible { opacity: 1; color: var(--fg); background: var(--pill); }
+.ra-device-rename:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ra-device-edit { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; padding: 0 2px; }
+.ra-device-input { flex: 0 1 220px; width: 100%; min-width: 0; height: 24px; padding: 0 7px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--fg); font: inherit; font-size: 12px; outline: none; }
+.ra-device-input:focus { border-color: var(--accent); }
+.ra-device-edit .text.action { height: 24px; padding: 0 8px; font-size: 11.5px; }
+.ra-device .list[hidden] { display: none; }
+.ra-aux-toggle { display: flex; align-items: center; gap: 6px; width: 100%; padding: 7px 11px; border: 0; border-top: 1px solid var(--line); background: none; color: var(--muted); font: inherit; font-size: 12px; text-align: left; cursor: pointer; transition: color .14s ease, background .14s ease; }
+.ra-aux-toggle::before { content: ""; width: 0; height: 0; flex: none; border: 3.5px solid transparent; border-left-color: currentColor; transform: translateX(1.5px); transition: transform .16s ease; opacity: .75; }
+.ra-aux-toggle[aria-expanded="true"]::before { transform: translateY(1.5px) rotate(90deg); }
+.ra-aux-toggle:hover { color: var(--fg); background: var(--pill); }
+.ra-aux-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ra-aux-list { border-top: 1px solid var(--line); }
+.ra-aux-list[hidden] { display: none; }
+.ra-aux-list .ra-row { opacity: .88; }
 .ra-row .ra-seen { flex: none; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .ra-row[data-readonly] .name { color: var(--fg-2); }
 .row-head { display: flex; align-items: center; height: 26px; }

@@ -51,6 +51,15 @@ import (
 // socketOriginKey holds the request a socket was opened with.
 type socketOriginKey struct{}
 
+// codexSocketTurnKey marks a synthetic HTTP turn replayed from a Responses
+// WebSocket opened with Codex's responses_websockets OpenAI-Beta header.
+type codexSocketTurnKey struct{}
+
+func isCodexSocketTurn(r *http.Request) bool {
+	ok, _ := r.Context().Value(codexSocketTurnKey{}).(bool)
+	return ok
+}
+
 type socketOrigin struct {
 	ctx context.Context // the request's own, before any guard's
 	req *http.Request   // as it arrived: URL, Host, RemoteAddr, headers
@@ -679,6 +688,7 @@ func (rs *responsesSocket) request(ctx context.Context, body []byte) *http.Reque
 	req := o.Clone(ctx)
 	req.Method = http.MethodPost
 	req.Header = http.Header{}
+	codexWS := false
 	for k, vs := range o.Header {
 		ck := http.CanonicalHeaderKey(k)
 		if hopHeader(ck) || strings.HasPrefix(ck, "Sec-Websocket-") {
@@ -691,7 +701,9 @@ func (rs *responsesSocket) request(ctx context.Context, body []byte) *http.Reque
 			// the socket's own beta (responses_websockets=…) isn't the turn's
 			var keep []string
 			for _, v := range vs {
-				if !strings.Contains(v, "responses_websockets") {
+				if strings.Contains(v, "responses_websockets") {
+					codexWS = true
+				} else {
 					keep = append(keep, v)
 				}
 			}
@@ -701,6 +713,9 @@ func (rs *responsesSocket) request(ctx context.Context, body []byte) *http.Reque
 			continue
 		}
 		req.Header[ck] = append([]string(nil), vs...)
+	}
+	if codexWS {
+		req = req.WithContext(context.WithValue(req.Context(), codexSocketTurnKey{}, true))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -714,6 +729,20 @@ func (rs *responsesSocket) request(ctx context.Context, body []byte) *http.Reque
 	}
 	if strings.EqualFold(gjson.GetBytes(body, `client_metadata.ws_request_header_x_openai_internal_codex_responses_lite`).String(), "true") {
 		req.Header.Set("X-OpenAI-Internal-Codex-Responses-Lite", "true")
+	}
+	if req.Header.Get("X-Codex-Window-Id") == "" {
+		if v := gjson.GetBytes(body, `client_metadata.x-codex-window-id`).String(); v != "" {
+			req.Header.Set("X-Codex-Window-Id", v)
+		}
+	}
+	if m := gjson.GetBytes(body, `client_metadata.x-codex-turn-metadata`); m.Exists() {
+		v := m.String()
+		if m.IsObject() {
+			v = m.Raw
+		}
+		if v != "" {
+			req.Header.Set("X-Codex-Turn-Metadata", v)
+		}
 	}
 	// A small turn may be retained for the prompt card. Give that cache
 	// its own HTTP body so it cannot pin the socket's backing array.

@@ -20,6 +20,7 @@ These pages describe current responsibilities, runtime paths, state, and contrac
 | Memory shared by every agent: the memory MCP server, the digest in instructions, the Memory tab | [Memory](memory.md) |
 | Pages agents make for the user: the artifacts MCP server, the sandboxed pages, Work › Artifacts, Claude Code's own Artifact tool left out | [Artifacts](artifacts.md) |
 | Opt-in one-way family usage reports and the private dashboard | [家庭组用量](family-usage.md) |
+| Structured Agent API for family usage, quotas, and customer ledger | [家庭组 Agent API](family-agent-api.md) |
 | Antigravity's fast-tools plugin: batched search, reads, edits and checks (MCP), the workspace snapshot hook, the rules | [Fast tools](fast-tools.md) |
 | One skill, magpie-skills (or a name the user gives it), listing the Library's skills in place of each agent's own | [Skill router](skill-router.md) |
 | Tray, panel, window, `magpie web` and the page's JSON API | [GUI app shell](gui-shell.md) |

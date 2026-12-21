@@ -12,17 +12,24 @@ import (
 )
 
 type AgyCost struct {
-	Time                 time.Time
-	Model                string
-	Input, Output, Cache float64
-	Unpriced             bool
-	Pool                 string
-	Uncertain            bool
-	Overlap              bool
+	Time                                   time.Time
+	Model                                  string
+	Input, Output, Cache                   float64
+	InputTokens, OutputTokens, CacheTokens int64
+	Unpriced                               bool
+	Pool                                   string
+	Uncertain                              bool
+	Overlap                                bool
 }
 
 func agyCost(call Record, price *catalog.Price) AgyCost {
-	cost := AgyCost{Time: call.Time, Unpriced: true}
+	cost := AgyCost{
+		Time:         call.Time,
+		InputTokens:  max(int64(0), int64(call.Input)),
+		OutputTokens: max(int64(0), int64(call.Output)),
+		CacheTokens:  max(int64(0), int64(call.CacheRead)+int64(call.CacheWrite)),
+		Unpriced:     true,
+	}
 	if price == nil {
 		return cost
 	}
@@ -37,6 +44,9 @@ func agyCost(call Record, price *catalog.Price) AgyCost {
 	cost.Input = flat.Cost(input, 0, 0, 0)
 	cost.Output = flat.Cost(0, call.Output, 0, 0)
 	cost.Cache = flat.CostSplit(0, 0, read, call.CacheWrite, call.CacheWrite1h)
+	cost.InputTokens = max(int64(0), int64(input))
+	cost.OutputTokens = max(int64(0), int64(call.Output))
+	cost.CacheTokens = max(int64(0), int64(read)+int64(call.CacheWrite))
 	return cost
 }
 

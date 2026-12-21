@@ -4,7 +4,9 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,6 +26,8 @@ var familyPage string
 var familyLogin = provider.ActiveAgyLogin
 var familyTray func() (bool, bool)
 var setFamilyTray = autostart.Set
+var familyRefreshWaitWindow = 16 * time.Second
+var familyRefreshPollInterval = 1200 * time.Millisecond
 
 type familyOptions struct {
 	Desktop bool  `json:"desktop"`
@@ -100,7 +104,7 @@ func familyWeb(req *http.Request, client family.Client) (configured, trusted boo
 		return false, false
 	}
 	if len(req.Header.Values("Origin")) > 1 || req.Header.Get("Origin") != "" && req.Header.Get("Origin") != origin ||
-		req.Method == http.MethodPost && req.Header.Get("Origin") != origin ||
+		(req.Method != http.MethodGet && req.Method != http.MethodHead) && req.Header.Get("Origin") != origin ||
 		req.Header.Get("Forwarded") != "" || req.Header.Get("X-Forwarded-Host") != "" {
 		return false, false
 	}
@@ -145,7 +149,98 @@ func familyEntries(out map[string]any, req *http.Request, web bool) {
 	}
 }
 
+func familyAdminGuard(req *http.Request, web bool) (family.Client, bool) {
+	client, err := family.Load()
+	if err != nil || !client.CanAdmin() {
+		return family.Client{}, false
+	}
+	if familyLocal(req, web) {
+		return client, true
+	}
+	_, trusted := familyWeb(req, client)
+	if !web || !trusted {
+		return family.Client{}, false
+	}
+	return client, true
+}
+
 func familyArtifact(mux *http.ServeMux, web bool) {
+	proxyAgent := func(rw http.ResponseWriter, req *http.Request) {
+		rw.Header().Set("Cache-Control", "no-store")
+		rw.Header().Set("X-Content-Type-Options", "nosniff")
+		client, ok := familyAdminGuard(req, web)
+		if !ok {
+			rw.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if req.URL.RawQuery != "" {
+			if parsed, err := url.ParseQuery(req.URL.RawQuery); err != nil {
+				rw.WriteHeader(http.StatusBadRequest)
+				return
+			} else {
+				for k := range parsed {
+					switch strings.ToLower(strings.TrimSpace(k)) {
+					case "key", "token", "admin", "secret", "auth", "authorization", "api_key", "apikey", "bearer", "password":
+						rw.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+				}
+			}
+		}
+		subPath := strings.TrimPrefix(req.URL.EscapedPath(), "/api/artifacts/family/agent")
+		if subPath == "" || !strings.HasPrefix(subPath, "/") {
+			rw.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var body []byte
+		if req.Method != http.MethodGet {
+			if req.ContentLength > 128<<10 {
+				rw.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			}
+			ct := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Type")))
+			if ct != "" && !strings.HasPrefix(ct, "application/json") {
+				rw.WriteHeader(http.StatusForbidden)
+				return
+			}
+			var err error
+			body, err = io.ReadAll(http.MaxBytesReader(rw, req.Body, 128<<10))
+			if err != nil {
+				rw.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if len(strings.TrimSpace(string(body))) > 0 && ct == "" {
+				rw.WriteHeader(http.StatusForbidden)
+				return
+			}
+		}
+		status, data, headers, err := client.AgentProxy(req.Context(), req.Method, subPath, req.URL.RawQuery, body, req.Header)
+		if err != nil {
+			rw.Header().Set("Content-Type", "application/json; charset=utf-8")
+			if errors.Is(err, family.ErrDenied) {
+				rw.WriteHeader(http.StatusForbidden)
+				_, _ = rw.Write([]byte(`{"ok":false,"apiVersion":"v1","revision":0,"error":{"code":"unauthorized","message":"family admin access denied"}}`))
+				return
+			}
+			rw.WriteHeader(http.StatusBadGateway)
+			_, _ = rw.Write([]byte(`{"ok":false,"apiVersion":"v1","revision":0,"error":{"code":"internal_error","message":"family agent service unavailable"}}`))
+			return
+		}
+		for k, vals := range headers {
+			for _, v := range vals {
+				rw.Header().Add(k, v)
+			}
+		}
+		if rw.Header().Get("Content-Type") == "" {
+			rw.Header().Set("Content-Type", "application/json; charset=utf-8")
+		}
+		rw.WriteHeader(status)
+		_, _ = rw.Write(data)
+	}
+	mux.HandleFunc("GET /api/artifacts/family/agent/{rest...}", proxyAgent)
+	mux.HandleFunc("POST /api/artifacts/family/agent/{rest...}", proxyAgent)
+	mux.HandleFunc("PATCH /api/artifacts/family/agent/{rest...}", proxyAgent)
+	mux.HandleFunc("DELETE /api/artifacts/family/agent/{rest...}", proxyAgent)
 	mux.HandleFunc("POST /api/artifacts/family/admin", func(rw http.ResponseWriter, req *http.Request) {
 		rw.Header().Set("Cache-Control", "no-store")
 		if req.URL.RawQuery != "" || req.URL.ForceQuery || req.Header.Get("Content-Type") != "application/json" {
@@ -166,7 +261,7 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 			Key     string              `json:"key"`
 			Request family.AdminRequest `json:"request"`
 		}
-		decoder := json.NewDecoder(http.MaxBytesReader(rw, req.Body, 12288))
+		decoder := json.NewDecoder(http.MaxBytesReader(rw, req.Body, 65536))
 		decoder.DisallowUnknownFields()
 		if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
 			rw.WriteHeader(400)
@@ -182,6 +277,196 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 			return
 		}
 		writeJSON(rw, result)
+	})
+	mux.HandleFunc("POST /api/artifacts/family/sync-orca-quotas", func(rw http.ResponseWriter, req *http.Request) {
+		rw.Header().Set("Cache-Control", "no-store")
+		if !familyLocal(req, web) || req.URL.RawQuery != "" || req.URL.ForceQuery || req.Header.Get("Content-Type") != "application/json" {
+			rw.WriteHeader(http.StatusForbidden)
+			return
+		}
+		client, err := family.Load()
+		if err != nil || !client.CanAdmin() {
+			rw.WriteHeader(http.StatusForbidden)
+			return
+		}
+		result, err := familylocal.SyncOrcaQuotas(req.Context())
+		if err != nil {
+			writeJSON(rw, map[string]any{"ok": false, "failed": true})
+			return
+		}
+		writeJSON(rw, result)
+	})
+	mux.HandleFunc("POST /api/artifacts/family/refresh-all-quotas", func(rw http.ResponseWriter, req *http.Request) {
+		rw.Header().Set("Cache-Control", "no-store")
+		if req.URL.RawQuery != "" || req.URL.ForceQuery || req.Header.Get("Content-Type") != "application/json" {
+			rw.WriteHeader(http.StatusForbidden)
+			return
+		}
+		client, err := family.Load()
+		if err != nil || !client.CanAdmin() {
+			rw.WriteHeader(http.StatusForbidden)
+			return
+		}
+		local := familyLocal(req, web)
+		if !local {
+			_, trusted := familyWeb(req, client)
+			if !web || !trusted {
+				rw.WriteHeader(http.StatusForbidden)
+				return
+			}
+		}
+		// Always trigger server-side VPS isolated AGY refresh via request-refresh.
+		// Never spawn local wsl.exe / orca_quotas from this route; manual local
+		// Orca sync remains available via POST /api/artifacts/family/sync-orca-quotas.
+		sig, err := family.Admin(req.Context(), "", "", family.AdminRequest{Action: "request-refresh", LedgerOnly: true})
+		if err != nil {
+			writeJSON(rw, map[string]any{
+				"ok":      false,
+				"failed":  true,
+				"vps":     true,
+				"remote":  !local,
+				"message": "发送 VPS 刷新信号失败，请检查服务连接",
+			})
+			return
+		}
+		requestedAt := sig.RefreshRequestedAt
+		var refreshingCount, cooldownCount, unauthCount, boundCount int
+		var maxCooldownUntil int64
+		for _, fam := range sig.Families {
+			if strings.TrimSpace(sig.Owners[fam]) == "" {
+				continue
+			}
+			boundCount++
+			st, ok := sig.RefreshStatuses[fam]
+			if !ok {
+				continue
+			}
+			if st.Refreshing || st.Mode == "refreshing" {
+				refreshingCount++
+			} else if st.Cooldown || st.Mode == "cooldown" {
+				cooldownCount++
+				if st.CooldownUntil > maxCooldownUntil {
+					maxCooldownUntil = st.CooldownUntil
+				}
+			} else if st.Mode == "unauthenticated" {
+				unauthCount++
+			}
+		}
+		if boundCount == 0 {
+			writeJSON(rw, map[string]any{
+				"ok":        true,
+				"vps":       true,
+				"remote":    !local,
+				"completed": true,
+				"message":   "暂无绑定主号的家庭组",
+			})
+			return
+		}
+		// All bound owners are in anti-risk cooldown: return cached immediately.
+		if refreshingCount == 0 && unauthCount == 0 && cooldownCount > 0 {
+			remSec := int64(math.Ceil(float64(maxCooldownUntil-time.Now().UnixMilli()) / 1000))
+			if remSec < 1 {
+				remSec = 1
+			}
+			writeJSON(rw, map[string]any{
+				"ok":              true,
+				"vps":             true,
+				"remote":          !local,
+				"completed":       false,
+				"cooldown":        true,
+				"cooldownUntil":   maxCooldownUntil,
+				"cooldownSeconds": remSec,
+				"message":         fmt.Sprintf("防风控冷却中（剩余 %ds），已展示最新读数", remSec),
+			})
+			return
+		}
+		// VPS refresher queued >=1 owners: poll briefly for completion; if still
+		// running (e.g. multi-owner 8-12s stagger), return refreshing so the UI
+		// finishes via lightweight auto-poll without blocking.
+		if refreshingCount > 0 {
+			deadline := time.NewTimer(familyRefreshWaitWindow)
+			defer deadline.Stop()
+			tick := time.NewTicker(familyRefreshPollInterval)
+			defer tick.Stop()
+			for {
+				select {
+				case <-req.Context().Done():
+					return
+				case <-deadline.C:
+					writeJSON(rw, map[string]any{
+						"ok":          true,
+						"vps":         true,
+						"remote":      !local,
+						"completed":   false,
+						"refreshing":  true,
+						"requestedAt": requestedAt,
+						"message":     "VPS 美区出口正在后台串行刷新，页面将自动更新",
+					})
+					return
+				case <-tick.C:
+					reps, repErr := client.Reports(req.Context())
+					if repErr != nil {
+						continue
+					}
+					stillRefreshing := false
+					liveCount, cachedCount := 0, 0
+					for _, r := range reps.Reports {
+						if r.RefreshStatus == nil {
+							continue
+						}
+						if r.RefreshStatus.Refreshing || r.RefreshStatus.Mode == "refreshing" {
+							stillRefreshing = true
+						} else if r.RefreshStatus.Mode == "live-agy" {
+							liveCount++
+						} else if r.RefreshStatus.Mode == "orca-cache" || r.RefreshStatus.Mode == "unauthenticated" {
+							cachedCount++
+						}
+					}
+					if !stillRefreshing {
+						writeJSON(rw, map[string]any{
+							"ok":          true,
+							"vps":         true,
+							"remote":      !local,
+							"completed":   true,
+							"completedAt": reps.RefreshCompletedAt,
+							"liveCount":   liveCount,
+							"cachedCount": cachedCount,
+							"total":       len(reps.Reports),
+							"message":     "VPS 美区出口已完成官方 AGY 刷新",
+						})
+						return
+					}
+				}
+			}
+		}
+		if unauthCount > 0 {
+			writeJSON(rw, map[string]any{
+				"ok":              true,
+				"vps":             true,
+				"remote":          !local,
+				"completed":       false,
+				"unauthenticated": true,
+				"cooldown":        cooldownCount > 0,
+				"cooldownUntil":   maxCooldownUntil,
+				"requestedAt":     requestedAt,
+				"message":         "主号尚未在 VPS 授权，请运行 .\\scripts\\family-owner-login 完成登录（当前展示已有读数）",
+			})
+			return
+		}
+		completed := sig.RefreshCompletedAt >= requestedAt && requestedAt > 0
+		msg := "已向 VPS 发送刷新信号，当前展示最新服务端读数"
+		if completed {
+			msg = "VPS 美区出口已完成官方 AGY 刷新"
+		}
+		writeJSON(rw, map[string]any{
+			"ok":          true,
+			"vps":         true,
+			"remote":      !local,
+			"completed":   completed,
+			"completedAt": sig.RefreshCompletedAt,
+			"requestedAt": requestedAt,
+			"message":     msg,
+		})
 	})
 	mux.HandleFunc("POST /api/artifacts/family/manage", func(rw http.ResponseWriter, req *http.Request) {
 		rw.Header().Set("Cache-Control", "no-store")
@@ -299,6 +584,9 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 				return
 			}
 		}
-		writeJSON(rw, map[string]string{"html": strings.Replace(familyPage, "__REPORT__", string(data), 1)})
+		writeJSON(rw, map[string]any{
+			"html":   strings.Replace(familyPage, "__REPORT__", string(data), 1),
+			"report": json.RawMessage(data),
+		})
 	})
 }

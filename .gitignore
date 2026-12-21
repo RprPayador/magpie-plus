@@ -20,3 +20,6 @@
 /plugins-local/
 /.worktrees/
 /build/family/rc[0-9]*/
+/docs/images/
+/docs/magpie-plus-optimization-summary.md
+/docs/family-gcp-agy-egress.md
