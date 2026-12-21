@@ -193,9 +193,14 @@ func (srv *Server) evaluateClientIntegrity(req *http.Request, hello *clientHello
 		}
 	} else {
 		// Non-hello routes (/v1/check, /v1/usage): exempt magpie-plus and magpie
-		// slots unless they explicitly supply agy integrity headers.
+		// slots unless they explicitly supply agy integrity headers. Direct
+		// loopback headerless requests come from the trusted local/admin
+		// Magpie Plus uploader (never through the :3497 member reverse proxy,
+		// which stamps X-Magpie-Edge, X-Real-IP, and X-Forwarded-For), so they
+		// stay allowed even when the same slot also runs agy-usage view-only,
+		// without mutating that slot's agy integrity state.
 		if hdrVer == "" && hdrHash == "" && hdrManifestHash == "" && hdrManifestSig == "" {
-			if slot.Client == "magpie" || (slot.Client == "" && slot.PlusVersion != "") {
+			if slot.Client == "magpie" || (slot.Client == "" && slot.PlusVersion != "") || requireDirectLoopback(req) {
 				return integrityVerdict{Allowed: true}
 			}
 		}
