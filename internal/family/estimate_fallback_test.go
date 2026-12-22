@@ -394,7 +394,8 @@ func TestMemberEstimateMetaHeaderGateAndLegacyDisallowUnknownFields(t *testing.T
 		}
 	}
 
-	// 2. New client WITH X-Magpie-Family-Estimate-Meta: 1 receives basis/bias/note on BOTH pools and limits!
+	// 2. New client WITH X-Magpie-Family-Estimate-Meta: 1 receives basis/bias/note on pools[i],
+	// while limits[pool] keeps only reset/capacityX/estimate for strict agy-usage 0.4.12 compatibility.
 	for _, tc := range []struct {
 		name      string
 		token     string
@@ -425,8 +426,8 @@ func TestMemberEstimateMetaHeaderGateAndLegacyDisallowUnknownFields(t *testing.T
 		if p.Estimate != 41.49 || p.EstimateBasis != tc.wantBasis || p.EstimateBias != tc.wantBias || p.EstimateNote != tc.wantNote {
 			t.Fatalf("%s pool meta mismatch: %+v", tc.name, p)
 		}
-		if lim.Estimate != 41.49 || lim.EstimateBasis != tc.wantBasis || lim.EstimateBias != tc.wantBias || lim.EstimateNote != tc.wantNote {
-			t.Fatalf("%s limit meta mismatch: %+v", tc.name, lim)
+		if lim.Estimate != 41.49 {
+			t.Fatalf("%s limit estimate mismatch: %+v", tc.name, lim)
 		}
 	}
 

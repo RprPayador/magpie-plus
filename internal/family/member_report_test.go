@@ -667,3 +667,207 @@ func TestMemberReportRecoveredReferenceEstimateWhenAtReadZero(t *testing.T) {
 		t.Fatalf("expected 0 estimate when recovered and used < 1%%, got %v", fw)
 	}
 }
+
+func TestMemberReportAgyUsage0412StrictDecode(t *testing.T) {
+	dir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := func(req AdminRequest) AdminResult {
+		t.Helper()
+		if req.Action != "list" {
+			req.Revision = manager.book.Revision
+		}
+		res, err := manager.handle(req)
+		if err != nil {
+			t.Fatalf("admin %s: %v", req.Action, err)
+		}
+		return res
+	}
+
+	const groupName = "Ultra-Compat"
+	const reportType = "application/vnd.magpie.family-report+json"
+	fam := groupName
+	aliasA, aliasB := "成员甲", "成员乙"
+	term := Term{Start: "2026-12-01", End: "2027-01-01", Fen: 9900, Product: "20x-Ultra"}
+	admin(AdminRequest{Action: "create", Name: groupName})
+	admin(AdminRequest{Action: "add", Email: "alpha@example.invalid", Source: "self", Intent: "active", Family: &fam, Alias: &aliasA, Term: term})
+	admin(AdminRequest{Action: "add", Email: "beta@example.invalid", Source: "self", Intent: "active", Family: &fam, Alias: &aliasB, Term: term})
+	admin(AdminRequest{Action: "capacity", Name: groupName, Pool: "Gemini", CapacityX: new(20.0)})
+	admin(AdminRequest{Action: "set-member-limit", Email: "alpha@example.invalid", QuotaLimitX: new(4.0)})
+
+	srv := httptest.NewServer(manager)
+	defer srv.Close()
+
+	inv := admin(AdminRequest{Action: "invite", Email: "alpha@example.invalid", History: true}).Invite
+	redeemReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/v1/redeem", nil)
+	redeemReq.Header.Set("Authorization", "Bearer "+identityTag(inv[:64], "alpha@example.invalid"))
+	redeemReq.Header.Set("X-Magpie-Family-History", "allow")
+	redeemRes, err := http.DefaultClient.Do(redeemReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cred redemption
+	if redeemRes.StatusCode != http.StatusOK || json.NewDecoder(redeemRes.Body).Decode(&cred) != nil {
+		redeemRes.Body.Close()
+		t.Fatalf("redeem failed: %d", redeemRes.StatusCode)
+	}
+	redeemRes.Body.Close()
+
+	base := time.UnixMilli(cred.Permit.From).Add(10 * time.Minute).Truncate(time.Second)
+	manager.service.Now = func() time.Time { return base }
+	reset := base.Add(72 * time.Hour)
+
+	// Upload a recovered snapshot so estimate > 0 and estimateBasis/estimateBias/estimateNote are all populated.
+	snap := weekly(base, reset, 20, 380)
+	snap.Windows[0].Codes = []string{cred.Permit.Code}
+	snap.Windows[0].Recovered = true
+	rawSnap, _ := json.Marshal(snap)
+	upReq := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(rawSnap))
+	upReq.Header.Set("Authorization", "Bearer "+cred.Upload)
+	upReq.Header.Set("Content-Type", "application/json")
+	upRec := httptest.NewRecorder()
+	manager.ServeHTTP(upRec, upReq)
+	if upRec.Code != http.StatusNoContent {
+		t.Fatalf("upload failed: %d", upRec.Code)
+	}
+
+	// Exact agy-usage 0.4.12 protocol.go wire types: memberPool includes estimateBasis/estimateBias/estimateNote,
+	// whereas memberLimit ONLY defines reset, capacityX, estimate.
+	type agy0412Amount struct {
+		Input        float64 `json:"input"`
+		Output       float64 `json:"output"`
+		Cache        float64 `json:"cache"`
+		InputTokens  int64   `json:"inputTokens,omitempty"`
+		OutputTokens int64   `json:"outputTokens,omitempty"`
+		CacheTokens  int64   `json:"cacheTokens,omitempty"`
+		Unpriced     int     `json:"unpriced"`
+		Incomplete   bool    `json:"incomplete"`
+		Overlap      bool    `json:"overlap,omitempty"`
+		Models       []struct {
+			Model        string  `json:"model"`
+			Input        float64 `json:"input"`
+			Output       float64 `json:"output"`
+			Cache        float64 `json:"cache"`
+			InputTokens  int64   `json:"inputTokens,omitempty"`
+			OutputTokens int64   `json:"outputTokens,omitempty"`
+			CacheTokens  int64   `json:"cacheTokens,omitempty"`
+			Unpriced     int     `json:"unpriced"`
+			Incomplete   bool    `json:"incomplete"`
+			Overlap      bool    `json:"overlap,omitempty"`
+		} `json:"models,omitempty"`
+	}
+	type agy0412MemberLimit struct {
+		Reset     int64   `json:"reset"`
+		CapacityX float64 `json:"capacityX,omitempty"`
+		Estimate  float64 `json:"estimate,omitempty"`
+	}
+	type agy0412MemberPool struct {
+		Name             string             `json:"name"`
+		Start            int64              `json:"start,omitempty"`
+		Used             *float64           `json:"used,omitempty"`
+		SessionUsed      *float64           `json:"sessionUsed,omitempty"`
+		SessionReset     int64              `json:"sessionReset,omitempty"`
+		Read             int64              `json:"read"`
+		Reset            int64              `json:"reset"`
+		CapacityX        float64            `json:"capacityX,omitempty"`
+		Estimate         float64            `json:"estimate,omitempty"`
+		EstimateBasis    string             `json:"estimateBasis,omitempty"`
+		EstimateBias     string             `json:"estimateBias,omitempty"`
+		EstimateNote     string             `json:"estimateNote,omitempty"`
+		AtRead           float64            `json:"atRead,omitempty"`
+		Reason           string             `json:"reason,omitempty"`
+		Recovered        bool               `json:"recovered,omitempty"`
+		QuotaSource      string             `json:"quotaSource,omitempty"`
+		QuotaReadAt      int64              `json:"quotaReadAt,omitempty"`
+		LastUsageAt      int64              `json:"lastUsageAt,omitempty"`
+		QuotaBehindUsage bool               `json:"quotaBehindUsage,omitempty"`
+		QuotaLagSeconds  int64              `json:"quotaLagSeconds,omitempty"`
+		Observations     []QuotaObservation `json:"observations,omitempty"`
+		UsageTimeline    []MemberPoint      `json:"usageTimeline,omitempty"`
+		Audit            *QuotaAudit        `json:"audit,omitempty"`
+	}
+	type agy0412MemberUse struct {
+		Pool              string        `json:"pool"`
+		At                int64         `json:"at"`
+		Retained          bool          `json:"retained,omitempty"`
+		TotalTokens       int64         `json:"totalTokens,omitempty"`
+		EstimatedTokens   bool          `json:"estimatedTokens,omitempty"`
+		WindowPct         *float64      `json:"windowPct,omitempty"`
+		WindowPctBasis    string        `json:"windowPctBasis,omitempty"`
+		SharePct          *float64      `json:"sharePct,omitempty"`
+		TimelineSource    string        `json:"timelineSource,omitempty"`
+		Timeline          []MemberPoint `json:"timeline,omitempty"`
+		QuotaLimitX       float64       `json:"quotaLimitX,omitempty"`
+		QuotaLimitPct     float64       `json:"quotaLimitPct,omitempty"`
+		QuotaLimitUsedPct *float64      `json:"quotaLimitUsedPct,omitempty"`
+		OverQuotaLimit    bool          `json:"overQuotaLimit,omitempty"`
+		agy0412Amount
+	}
+	type agy0412MemberRow struct {
+		Name          string             `json:"name"`
+		You           bool               `json:"you,omitempty"`
+		ViewOnly      bool               `json:"viewOnly,omitempty"`
+		QuotaLimitX   float64            `json:"quotaLimitX,omitempty"`
+		QuotaLimitPct float64            `json:"quotaLimitPct,omitempty"`
+		Usage         []agy0412MemberUse `json:"usage"`
+	}
+	type agy0412Report struct {
+		Group         string                        `json:"group"`
+		Now           int64                         `json:"now"`
+		UploadAllowed bool                          `json:"uploadAllowed"`
+		Pools         []agy0412MemberPool           `json:"pools"`
+		Members       []agy0412MemberRow            `json:"members"`
+		Limits        map[string]agy0412MemberLimit `json:"limits,omitempty"`
+	}
+
+	// 1. agy-usage 0.4.12 sends Accept + X-Magpie-Family-Metrics: 1 + X-Magpie-Family-Estimate-Meta: 1
+	// and decodes with DisallowUnknownFields().
+	req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+	req.Header.Set("Authorization", "Bearer "+cred.Upload)
+	req.Header.Set("Accept", reportType)
+	req.Header.Set("X-Magpie-Family-Metrics", "1")
+	req.Header.Set(hdrEstimateMeta, "1")
+	rec := httptest.NewRecorder()
+	manager.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("0.4.12 /v1/check status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(rec.Body.Bytes()))
+	dec.DisallowUnknownFields()
+	var got agy0412Report
+	if err := dec.Decode(&got); err != nil {
+		t.Fatalf("agy-usage 0.4.12 DisallowUnknownFields decode failed: %v\nbody=%s", err, rec.Body.String())
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		t.Fatalf("unexpected trailing JSON data: %v", err)
+	}
+	if got.Group != groupName || len(got.Pools) != 1 {
+		t.Fatalf("unexpected decoded 0.4.12 report: %+v", got)
+	}
+	pool := got.Pools[0]
+	if pool.Estimate <= 0 || pool.EstimateBasis == "" || pool.EstimateBias == "" || pool.EstimateNote == "" {
+		t.Fatalf("expected pool estimate and metadata in 0.4.12 report, got: %+v", pool)
+	}
+	if lim := got.Limits["Gemini"]; lim.Reset != reset.UnixMilli() || lim.CapacityX != 20 || lim.Estimate != pool.Estimate {
+		t.Fatalf("unexpected limits entry in 0.4.12 report: %+v", got.Limits)
+	}
+
+	// 2. Legacy agy-usage 0.4.6-0.4.11 (without X-Magpie-Family-Estimate-Meta) still omits all 3 metadata fields.
+	legacyReq := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+	legacyReq.Header.Set("Authorization", "Bearer "+cred.Upload)
+	legacyReq.Header.Set("Accept", reportType)
+	legacyReq.Header.Set("X-Magpie-Family-Metrics", "1")
+	legacyRec := httptest.NewRecorder()
+	manager.ServeHTTP(legacyRec, legacyReq)
+	if legacyRec.Code != http.StatusOK {
+		t.Fatalf("legacy /v1/check status=%d", legacyRec.Code)
+	}
+	for _, forbidden := range []string{`"estimateBasis"`, `"estimateBias"`, `"estimateNote"`} {
+		if bytes.Contains(legacyRec.Body.Bytes(), []byte(forbidden)) {
+			t.Fatalf("legacy 0.4.6-0.4.11 response unexpectedly included %s", forbidden)
+		}
+	}
+}

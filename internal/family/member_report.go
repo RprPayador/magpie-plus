@@ -67,12 +67,9 @@ type memberReport struct {
 }
 
 type memberLimit struct {
-	Reset         int64   `json:"reset"`
-	CapacityX     float64 `json:"capacityX,omitempty"`
-	Estimate      float64 `json:"estimate,omitempty"`
-	EstimateBasis string  `json:"estimateBasis,omitempty"`
-	EstimateBias  string  `json:"estimateBias,omitempty"`
-	EstimateNote  string  `json:"estimateNote,omitempty"`
+	Reset     int64   `json:"reset"`
+	CapacityX float64 `json:"capacityX,omitempty"`
+	Estimate  float64 `json:"estimate,omitempty"`
 }
 
 func publicQuotaAudit(source *QuotaAudit, names map[string]string) *QuotaAudit {
@@ -248,13 +245,7 @@ func (srv *Server) memberReportWithAllOptions(access grant, now time.Time, inclu
 			if report.Limits == nil {
 				report.Limits = make(map[string]memberLimit)
 			}
-			lim := memberLimit{Reset: pool.Reset, CapacityX: capacity, Estimate: est}
-			if includeEstimateMeta && est > 0 {
-				lim.EstimateBasis = pool.EstimateBasis
-				lim.EstimateBias = pool.EstimateBias
-				lim.EstimateNote = pool.EstimateNote
-			}
-			report.Limits[pool.Name] = lim
+			report.Limits[pool.Name] = memberLimit{Reset: pool.Reset, CapacityX: capacity, Estimate: est}
 		}
 		for _, person := range pool.Members {
 			index, found := members[person.Name]
