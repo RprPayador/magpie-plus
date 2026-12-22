@@ -317,6 +317,17 @@ func TestFamilyNativeArtifact(t *testing.T) {
 	if err := send(9); err != nil {
 		t.Fatal(err)
 	}
+	if pool := check(5.40); math.Abs(collected.USD()-5.40) > 1e-9 || pool.Total.Retained {
+		t.Fatal("verified-call ledger should preserve rotated logs without server retention")
+	}
+	// Clearing the local verified-call ledger simulates an older client / cleared cache:
+	// local scan drops to $3.60 while the server still retains $5.40.
+	if err := os.Remove(filepath.Join(home, "config", "magpie", "family-verified-calls.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := send(10); err != nil {
+		t.Fatal(err)
+	}
 	restart()
 	if pool := check(5.40); math.Abs(collected.USD()-3.60) > 1e-9 || !pool.Total.Retained || !pool.Total.Incomplete || pool.Estimate != 0 {
 		t.Fatal("rotation replaced an accepted snapshot")
@@ -378,7 +389,7 @@ func TestFamilyNativeArtifact(t *testing.T) {
 	}
 	offline.Store(false)
 	restart()
-	for _, offset := range []int{10, 11} {
+	for _, offset := range []int{11, 12} {
 		if err := send(offset); err != nil {
 			t.Fatal(err)
 		}

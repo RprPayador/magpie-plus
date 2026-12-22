@@ -198,7 +198,7 @@ func (srv *Server) memberReportWithDeviceOption(access grant, now time.Time, inc
 		}
 		est := pool.Estimate
 		if includeMetrics {
-			if est <= 0 && pool.AtRead > 0 {
+			if est <= 0 {
 				if fw, _ := resolveFullWindowUSD(&pool); fw > 0 {
 					est = roundMoney2(fw)
 				}

@@ -208,12 +208,85 @@ func mergeDeviceSamples(devices map[string]sample) sample {
 
 func (window *Window) retain(before Window) {
 	const tolerance = 1e-7
+	bucketPreserved := false
+	hasBothBuckets := len(before.Buckets) > 0 && len(window.Buckets) > 0
+	if hasBothBuckets {
+		newByAt := make(map[int64]UsageBucket, len(window.Buckets))
+		merged := make(map[int64]UsageBucket, len(window.Buckets)+len(before.Buckets))
+		for _, b := range window.Buckets {
+			newByAt[b.At] = b
+			merged[b.At] = b
+		}
+		var dIn, dOut, dCache, dAtRead float64
+		var dInTok, dOutTok, dCacheTok int64
+		for _, bBefore := range before.Buckets {
+			bNew := newByAt[bBefore.At]
+			if bBefore.USD() > bNew.USD()+tolerance {
+				inDelta := max(0.0, bBefore.Input-bNew.Input)
+				outDelta := max(0.0, bBefore.Output-bNew.Output)
+				cacheDelta := max(0.0, bBefore.Cache-bNew.Cache)
+				inTokDelta := max(int64(0), bBefore.InputTokens-bNew.InputTokens)
+				outTokDelta := max(int64(0), bBefore.OutputTokens-bNew.OutputTokens)
+				cacheTokDelta := max(int64(0), bBefore.CacheTokens-bNew.CacheTokens)
+
+				merged[bBefore.At] = UsageBucket{
+					At:           bBefore.At,
+					Input:        bNew.Input + inDelta,
+					Output:       bNew.Output + outDelta,
+					Cache:        bNew.Cache + cacheDelta,
+					InputTokens:  bNew.InputTokens + inTokDelta,
+					OutputTokens: bNew.OutputTokens + outTokDelta,
+					CacheTokens:  bNew.CacheTokens + cacheTokDelta,
+				}
+				dIn += inDelta
+				dOut += outDelta
+				dCache += cacheDelta
+				dInTok += inTokDelta
+				dOutTok += outTokDelta
+				dCacheTok += cacheTokDelta
+				if bBefore.At*1000 <= window.Read {
+					dAtRead += inDelta + outDelta + cacheDelta
+				}
+				bucketPreserved = true
+			}
+		}
+		if bucketPreserved {
+			window.Input += dIn
+			window.Output += dOut
+			window.Cache += dCache
+			window.InputTokens += dInTok
+			window.OutputTokens += dOutTok
+			window.CacheTokens += dCacheTok
+			if before.Last > window.Last {
+				window.Last = before.Last
+			}
+			window.AtRead += dAtRead
+			if window.Last <= window.Read {
+				window.AtRead = window.USD()
+			} else if window.AtRead > window.USD() {
+				window.AtRead = window.USD()
+			}
+			window.Retained = true
+		}
+		buckets := make([]UsageBucket, 0, len(merged))
+		for _, b := range merged {
+			buckets = append(buckets, b)
+		}
+		slices.SortFunc(buckets, func(left, right UsageBucket) int {
+			return cmp.Compare(left.At, right.At)
+		})
+		if len(buckets) > maxWindowBuckets {
+			buckets = buckets[len(buckets)-maxWindowBuckets:]
+		}
+		window.Buckets = buckets
+	}
+
 	if window.USD()+tolerance < before.USD() {
 		overlap := window.Overlap
 		window.Amount = before.Amount
 		window.Overlap = window.Overlap || overlap
 		window.Last, window.AtRead, window.Codes = before.Last, before.AtRead, before.Codes
-		if len(before.Buckets) > 0 {
+		if !bucketPreserved && len(before.Buckets) > 0 {
 			window.Buckets = slices.Clone(before.Buckets)
 		}
 		if window.Last <= window.Read {
@@ -224,13 +297,17 @@ func (window *Window) retain(before Window) {
 		if len(window.Buckets) == 0 && len(before.Buckets) > 0 {
 			window.Buckets = slices.Clone(before.Buckets)
 		}
-		if before.Retained {
-			matches := before.Last > 0 && window.Last == before.Last && window.CoverageFrom == before.CoverageFrom &&
-				slices.Equal(window.Codes, before.Codes) && math.Abs(window.Input-before.Input) <= tolerance &&
-				math.Abs(window.Output-before.Output) <= tolerance && math.Abs(window.Cache-before.Cache) <= tolerance &&
-				sameModels(window.Models, before.Models)
-			complete := !window.Incomplete && !window.Overlap && !window.Conflict && !window.Recovered && window.Unpriced == 0
-			window.Retained = window.Retained || !matches || !complete
+		if before.Retained && !bucketPreserved {
+			complete := !window.Incomplete && !window.Overlap && !window.Conflict && window.Unpriced == 0
+			if hasBothBuckets {
+				window.Retained = window.Retained || !complete
+			} else {
+				matches := before.Last > 0 && window.Last == before.Last && window.CoverageFrom == before.CoverageFrom &&
+					slices.Equal(window.Codes, before.Codes) && math.Abs(window.Input-before.Input) <= tolerance &&
+					math.Abs(window.Output-before.Output) <= tolerance && math.Abs(window.Cache-before.Cache) <= tolerance &&
+					sameModels(window.Models, before.Models)
+				window.Retained = window.Retained || !matches || !complete
+			}
 		}
 	}
 	window.Incomplete = window.Incomplete || window.Retained

@@ -331,6 +331,9 @@ func resolveFullWindowUSD(pool *Pool) (float64, string) {
 	if pool.Estimate > 0 {
 		return pool.Estimate, "estimate"
 	}
+	if pool.Reason == "recovered" && (pool.Used == nil || *pool.Used < 1) {
+		return 0, ""
+	}
 	if pool.QuotaBehindUsage {
 		if pool.Used != nil && *pool.Used > 0 && pool.AtRead > 0 {
 			return pool.AtRead / (*pool.Used / 100.0), "pool_share"

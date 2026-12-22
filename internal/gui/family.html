@@ -2513,25 +2513,30 @@ function poolAmount(pool) {
   return found ? { amount, partial: isPartial } : { amount: null, partial: isPartial };
 }
 function wholeEstimate(pool) {
+  const isRecovered = pool.reason === "recovered";
   if (numeric(pool.estimate) && pool.estimate > 0) {
-    return { value: pool.estimate, base: numeric(pool.atRead) && pool.atRead > 0 ? pool.atRead : usd(pool.total), local: false, lowerBound: false, partial: false };
+    return { value: pool.estimate, base: numeric(pool.atRead) && pool.atRead > 0 ? pool.atRead : usd(pool.total), local: false, lowerBound: false, partial: false, recovered: isRecovered };
   }
   if (pool.quotaBehindUsage) {
     if (numeric(pool.atRead) && pool.atRead > 0 && numeric(pool.used) && pool.used > 0 && pool.used <= 100) {
+      if (isRecovered && pool.used < 1) return { value: null, reason: "recovered" };
       const value = pool.atRead / (pool.used / 100);
       return numeric(value) && value > 0
-        ? { value, base: pool.atRead, local: true, partial: true, lowerBound: false, alignedAtRead: true }
+        ? { value, base: pool.atRead, local: true, partial: true, lowerBound: false, alignedAtRead: true, recovered: isRecovered }
         : { value: null, reason: "behind-usage" };
     }
     return { value: null, reason: "behind-usage" };
   }
-  if (!["", "coverage", "low", "cutoff", "unpriced"].includes(pool.reason || "")) return { value: null, reason: pool.reason || "unsupported" };
+  if (!["", "coverage", "low", "cutoff", "unpriced", "recovered"].includes(pool.reason || "")) return { value: null, reason: pool.reason || "unsupported" };
   if (!numeric(pool.used) || pool.used <= 0 || pool.used > 100) return { value: null, reason: "missing-usage" };
+  if (isRecovered && pool.used < 1) return { value: null, reason: "recovered" };
   const ev = poolAmount(pool);
   if (!numeric(ev.amount) || ev.amount <= 0) return { value: null, reason: pool.reason || "missing-amount" };
   const value = ev.amount / (pool.used / 100);
   const partialEv = !!ev.partial || pool.reason === "coverage" || pool.reason === "unpriced";
-  return numeric(value) && value > 0 ? { value, base: ev.amount, local: true, partial: partialEv, lowerBound: partialEv } : { value: null, reason: "invalid-estimate" };
+  return numeric(value) && value > 0
+    ? { value, base: ev.amount, local: true, partial: partialEv, lowerBound: !isRecovered && partialEv, recovered: isRecovered }
+    : { value: null, reason: "invalid-estimate" };
 }
 
 let admin = Array.isArray(payload.reports);
@@ -3157,7 +3162,9 @@ function renderHeroAndAux(parent, report, pool, allPools, capBtn) {
   }
   const h2LR = add(h2L, "span", "", "hero-label-right");
   if (est?.value) {
-    const tagTxt = est.alignedAtRead ? "截至读数点防错位" : (est.local ? "本地估算" : "官方对齐");
+    const tagTxt = est.alignedAtRead
+      ? (est.recovered ? "参考估值 · 截至读数点" : "截至读数点防错位")
+      : (est.recovered ? "参考估值" : (est.local ? "本地估算" : "官方对齐"));
     add(h2LR, "span", tagTxt, "usage-source" + (est.alignedAtRead ? " accent" : ""));
   } else if (quotaOnly) {
     add(h2LR, "span", "纯额度同步", "usage-source");
@@ -3174,7 +3181,12 @@ function renderHeroAndAux(parent, report, pool, allPools, capBtn) {
   }
 
   const h2S = add(h2, "div", "", "hero-sub");
-  if (cap > 0 && numeric(rem)) {
+  if (est?.value && est.recovered) {
+    const subParts = [];
+    if (cap > 0 && numeric(rem)) subParts.push(`约剩 ${times(cap * rem / 100)}`);
+    subParts.push("参考估值 · 周期内曾有额度回升");
+    add(h2S, "span", subParts.join(" · "));
+  } else if (cap > 0 && numeric(rem)) {
     const remWrap = add(h2S, "span");
     remWrap.append("约剩 ");
     add(remWrap, "span", times(cap * rem / 100));

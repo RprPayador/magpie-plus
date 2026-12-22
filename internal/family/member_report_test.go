@@ -523,3 +523,147 @@ func TestMemberReportMetricsHeaderAndPrivacy(t *testing.T) {
 		}
 	}
 }
+
+func TestMemberReportRecoveredReferenceEstimateWhenAtReadZero(t *testing.T) {
+	dir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const groupName = "Ultra-Recovered"
+	const ownerEmail = "owner@example.invalid"
+	const reportType = "application/vnd.magpie.family-report+json"
+
+	adminCall := func(body map[string]any) AdminResult {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "/v1/admin", bytes.NewReader(raw))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Authorization", "Bearer "+manager.key)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", adminMediaType)
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("admin %v failed (%d): %s", body["action"], rec.Code, rec.Body.String())
+		}
+		var res AdminResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	res := adminCall(map[string]any{"action": "create", "name": groupName, "ownerEmail": ownerEmail})
+	res = adminCall(map[string]any{
+		"action": "add", "revision": res.Revision, "family": groupName,
+		"email": ownerEmail, "alias": "主人", "source": "self", "intent": "active",
+		"term": map[string]any{"start": "2026-12-01", "end": "2027-01-01", "fen": 100, "product": "20x-Ultra"},
+	})
+	res = adminCall(map[string]any{
+		"action": "capacity", "revision": res.Revision, "name": groupName, "pool": "Gemini", "capacityX": 20,
+	})
+	inv := adminCall(map[string]any{"action": "invite", "revision": res.Revision, "email": ownerEmail, "history": true})
+
+	srv := httptest.NewServer(manager)
+	defer srv.Close()
+	redeemReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/v1/redeem", nil)
+	redeemReq.Header.Set("Authorization", "Bearer "+identityTag(inv.Invite[:64], ownerEmail))
+	redeemReq.Header.Set("X-Magpie-Family-History", "allow")
+	redeemRes, err := http.DefaultClient.Do(redeemReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cred redemption
+	if redeemRes.StatusCode != 200 || json.NewDecoder(redeemRes.Body).Decode(&cred) != nil {
+		redeemRes.Body.Close()
+		t.Fatalf("redeem failed: %d", redeemRes.StatusCode)
+	}
+	redeemRes.Body.Close()
+
+	base := time.UnixMilli(cred.Permit.From).Add(10 * time.Minute).Truncate(time.Second)
+	now := base
+	manager.service.Now = func() time.Time { return now }
+	reset := base.Add(72 * time.Hour)
+
+	// First upload at 20% used ($200), then quota recovers to 16% used ($338.56).
+	now = base.Add(10 * time.Minute)
+	snap1 := weekly(now, reset, 20, 200)
+	snap1.Windows[0].Codes = []string{cred.Permit.Code}
+	raw1, _ := json.Marshal(snap1)
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(raw1))
+	req1.Header.Set("Authorization", "Bearer "+cred.Upload)
+	req1.Header.Set("Content-Type", "application/json")
+	rec1 := httptest.NewRecorder()
+	manager.ServeHTTP(rec1, req1)
+	if rec1.Code != 204 {
+		t.Fatalf("upload 1 failed: %d", rec1.Code)
+	}
+
+	now = base.Add(20 * time.Minute)
+	snap2 := weekly(now, reset, 16, 338.56)
+	snap2.Windows[0].Codes = []string{cred.Permit.Code}
+	snap2.Windows[0].Recovered = true
+	raw2, _ := json.Marshal(snap2)
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(raw2))
+	req2.Header.Set("Authorization", "Bearer "+cred.Upload)
+	req2.Header.Set("Content-Type", "application/json")
+	rec2 := httptest.NewRecorder()
+	manager.ServeHTTP(rec2, req2)
+	if rec2.Code != 204 {
+		t.Fatalf("upload 2 failed: %d", rec2.Code)
+	}
+
+	// Push fresh vps-gcp-agy snapshot AFTER snap2.Read so fuseQuotaSnapshots clears pool.AtRead to 0
+	// while QuotaBehindUsage == false (read is fresher than last usage!).
+	now = base.Add(25 * time.Minute)
+	used16 := 16.0
+	adminCall(map[string]any{
+		"action": "quota-snapshot",
+		"quotaSnapshots": []QuotaSnapshot{{
+			Family: groupName,
+			Pool:   "Gemini",
+			Used:   &used16,
+			Reset:  reset.UnixMilli(),
+			Read:   now.UnixMilli(),
+			Source: "vps-gcp-agy",
+		}},
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+	req.Header.Set("Authorization", "Bearer "+cred.Upload)
+	req.Header.Set("Accept", reportType)
+	req.Header.Set("X-Magpie-Family-Metrics", "1")
+	req.Header.Set("X-Magpie-Family-Limits", "1")
+	rec := httptest.NewRecorder()
+	manager.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("metrics check failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var got memberReport
+	if err := decode(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if len(got.Pools) != 1 {
+		t.Fatalf("expected 1 pool, got %+v", got.Pools)
+	}
+	pool := got.Pools[0]
+	// $338.56 / 0.16 = $2116.00 even though pool.AtRead == 0 and Reason == "recovered"!
+	if pool.AtRead != 0 || pool.QuotaBehindUsage {
+		t.Fatalf("expected AtRead==0 and QuotaBehindUsage==false on fresh vps-gcp-agy read, got atRead=%v behind=%v",
+			pool.AtRead, pool.QuotaBehindUsage)
+	}
+	if pool.Estimate != 2116 {
+		t.Fatalf("expected recovered reference estimate 2116, got %v", pool.Estimate)
+	}
+	if got.Limits["Gemini"].Estimate != 2116 {
+		t.Fatalf("expected limits estimate 2116, got %+v", got.Limits)
+	}
+
+	// Verify resolveFullWindowUSD refuses noisy division when reason=="recovered" and used < 1%.
+	tinyUsed := 0.5
+	tinyPool := Pool{Reason: "recovered", Used: &tinyUsed, Total: Amount{Input: 338.56}}
+	if fw, _ := resolveFullWindowUSD(&tinyPool); fw != 0 {
+		t.Fatalf("expected 0 estimate when recovered and used < 1%%, got %v", fw)
+	}
+}

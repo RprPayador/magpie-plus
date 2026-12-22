@@ -2,6 +2,7 @@ package family
 
 import (
 	"encoding/json"
+	"math"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -345,5 +346,133 @@ func TestFamilyFreshnessFollowsSyncInterval(t *testing.T) {
 	}
 	if pool := book.reportWithFresh("Gemini", &people, now.UnixMilli(), freshWindow(3600)); pool.Reason == "stale" || pool.Members[0].Coverage == "stale" || pool.Estimate == 0 {
 		t.Fatalf("long interval marked stale: %+v", pool)
+	}
+}
+
+func TestFamilyBucketLevelMonotonicMergePreservesDeletedSession(t *testing.T) {
+	now := time.Now().Truncate(time.Hour)
+	reset := now.Add(48 * time.Hour)
+	people := group{Members: []memberSpec{{Name: "owner"}}}
+	book := ledger{Current: newPeriod(reset.UnixMilli())}
+	writer := digest("owner")
+
+	b1At := now.Add(-3 * time.Hour).Unix()
+	b2At := now.Add(-2 * time.Hour).Unix()
+	b3At := now.Add(-30 * time.Minute).Unix()
+	b1At -= b1At % BucketSeconds
+	b2At -= b2At % BucketSeconds
+	b3At -= b3At % BucketSeconds
+
+	// 1. Initial upload: $332.64 = b1 ($3.23) + b2 ($329.41).
+	snap1 := weekly(now.Add(-time.Hour), reset, 15, 332.64)
+	snap1.Windows[0].Amount = Amount{
+		Input: 101.00, Output: 202.00, Cache: 29.64,
+		InputTokens: 1_100_000, OutputTokens: 2_100_000, CacheTokens: 5_500_000,
+	}
+	snap1.Windows[0].AtRead = 332.64
+	snap1.Windows[0].Buckets = []UsageBucket{
+		{At: b1At, Input: 1.00, Output: 2.00, Cache: 0.23, InputTokens: 100_000, OutputTokens: 100_000, CacheTokens: 500_000},
+		{At: b2At, Input: 100.00, Output: 200.00, Cache: 29.41, InputTokens: 1_000_000, OutputTokens: 2_000_000, CacheTokens: 5_000_000},
+	}
+	if !snap1.valid() {
+		t.Fatal("snap1 invalid")
+	}
+	book.accept(writer, snap1.At, snap1.Windows[0])
+
+	// 2. Deleted b1 ($3.23) + new spend in b3 ($3.57) => client sends $332.98 (> $332.64!).
+	// Bucket-level monotonic merge MUST preserve exact $3.23 => $336.21 (NOT $332.98!).
+	snap2 := weekly(now.Add(-20*time.Minute), reset, 16, 332.98)
+	snap2.Windows[0].Amount = Amount{
+		Input: 101.07, Output: 202.00, Cache: 29.91,
+		InputTokens: 1_150_000, OutputTokens: 2_120_000, CacheTokens: 5_200_000,
+	}
+	snap2.Windows[0].AtRead = 332.98
+	snap2.Windows[0].Buckets = []UsageBucket{
+		{At: b2At, Input: 100.00, Output: 200.00, Cache: 29.41, InputTokens: 1_000_000, OutputTokens: 2_000_000, CacheTokens: 5_000_000},
+		{At: b3At, Input: 1.07, Output: 2.00, Cache: 0.50, InputTokens: 150_000, OutputTokens: 120_000, CacheTokens: 200_000},
+	}
+	if !snap2.valid() {
+		t.Fatal("snap2 invalid")
+	}
+	book.accept(writer, snap2.At, snap2.Windows[0])
+
+	pool2 := book.report("Gemini", &people, snap2.At)
+	if math.Abs(pool2.Total.USD()-336.21) > 1e-6 {
+		t.Fatalf("bucket merge lost deleted spend: got $%.4f, want $336.2100", pool2.Total.USD())
+	}
+	if !pool2.Total.Retained || !pool2.Total.Incomplete {
+		t.Fatalf("expected Retained=true while holding deleted bucket, got %+v", pool2.Total)
+	}
+	if math.Abs(pool2.AtRead-336.21) > 1e-6 {
+		t.Fatalf("expected AtRead=$336.21, got %.4f", pool2.AtRead)
+	}
+	if len(book.Current.Entries[writer].Buckets) != 3 {
+		t.Fatalf("expected 3 merged buckets, got %d", len(book.Current.Entries[writer].Buckets))
+	}
+
+	// 3. Subsequent upload still missing b1 with +$1.00 in b3 => $337.21 (zero double counting!).
+	snap3 := weekly(now.Add(-10*time.Minute), reset, 16.5, 333.98)
+	snap3.Windows[0].Amount = Amount{
+		Input: 101.07, Output: 203.00, Cache: 29.91,
+		InputTokens: 1_150_000, OutputTokens: 2_200_000, CacheTokens: 5_200_000,
+	}
+	snap3.Windows[0].AtRead = 333.98
+	snap3.Windows[0].Buckets = []UsageBucket{
+		{At: b2At, Input: 100.00, Output: 200.00, Cache: 29.41, InputTokens: 1_000_000, OutputTokens: 2_000_000, CacheTokens: 5_000_000},
+		{At: b3At, Input: 1.07, Output: 3.00, Cache: 0.50, InputTokens: 150_000, OutputTokens: 200_000, CacheTokens: 200_000},
+	}
+	book.accept(writer, snap3.At, snap3.Windows[0])
+
+	pool3 := book.report("Gemini", &people, snap3.At)
+	if math.Abs(pool3.Total.USD()-337.21) > 1e-6 {
+		t.Fatalf("subsequent upload double-counted or lost spend: got $%.4f, want $337.2100", pool3.Total.USD())
+	}
+	if !pool3.Total.Retained {
+		t.Fatalf("expected Retained=true while deleted bucket b1 is still held by server")
+	}
+}
+
+func TestFamilyRecoveredDoesNotTrapRetainedPermanently(t *testing.T) {
+	now := time.Now().Truncate(time.Hour)
+	reset := now.Add(48 * time.Hour)
+	people := group{Members: []memberSpec{{Name: "owner"}}}
+	book := ledger{Current: newPeriod(reset.UnixMilli())}
+	writer := digest("owner")
+
+	b1At := now.Add(-3 * time.Hour).Unix()
+	b2At := now.Add(-1 * time.Hour).Unix()
+	b1At -= b1At % BucketSeconds
+	b2At -= b2At % BucketSeconds
+
+	// 1. Initial upload with quota=20%, spend=$100 in b1.
+	snap1 := weekly(now.Add(-2*time.Hour), reset, 20, 100)
+	snap1.Windows[0].Buckets = []UsageBucket{{At: b1At, Input: 100}}
+	book.accept(writer, snap1.At, snap1.Windows[0])
+
+	// 2. Temporary dip in spend ($90) + quota recovers to 15% => Retained=true, Recovered=true.
+	snap2 := weekly(now.Add(-90*time.Minute), reset, 15, 90)
+	snap2.Windows[0].Recovered = true
+	snap2.Windows[0].Buckets = []UsageBucket{{At: b1At, Input: 90}}
+	book.accept(writer, snap2.At, snap2.Windows[0])
+	if pool := book.report("Gemini", &people, snap2.At); !pool.Total.Retained || pool.Reason != "recovered" {
+		t.Fatalf("expected Retained=true and Reason=recovered after dip, got %+v", pool)
+	}
+
+	// 3. Complete upload arrives with intact b1 ($100) + new b2 ($20) while Recovered=true.
+	// Recovered must NOT trap Retained=true permanently!
+	snap3 := weekly(now.Add(-30*time.Minute), reset, 16, 120)
+	snap3.Windows[0].Recovered = true
+	snap3.Windows[0].Buckets = []UsageBucket{
+		{At: b1At, Input: 100},
+		{At: b2At, Input: 20},
+	}
+	book.accept(writer, snap3.At, snap3.Windows[0])
+	pool3 := book.report("Gemini", &people, snap3.At)
+	if pool3.Total.Retained || pool3.Total.Incomplete || pool3.Coverage != "complete" {
+		t.Fatalf("Recovered permanently trapped Retained/Coverage: retained=%v incomplete=%v coverage=%q reasons=%v",
+			pool3.Total.Retained, pool3.Total.Incomplete, pool3.Coverage, pool3.Members[0].Reasons)
+	}
+	if pool3.Reason != "recovered" || math.Abs(pool3.Total.USD()-120) > 1e-6 {
+		t.Fatalf("unexpected pool state after clearing retained: %+v", pool3)
 	}
 }

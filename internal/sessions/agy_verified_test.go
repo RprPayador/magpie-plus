@@ -2,6 +2,10 @@ package sessions
 
 import (
 	"bytes"
+	"database/sql"
+	"encoding/binary"
+	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -124,7 +128,11 @@ func TestFamilyAgyProcessEvidence(t *testing.T) {
 		{"unrelated log", auth + strings.Replace(response, "http_helpers.go", "errorreport.go", 1), false},
 		{"quoted event", auth + "text " + response, false},
 		{"torn response", auth + strings.TrimSuffix(response, "\n"), false},
-		{"overlong record", auth + strings.Repeat("x", 70000) + "\n" + response, false},
+		{"overlong record", auth + strings.Repeat("x", 70000) + "\n" + response, true},
+		{"repeated same auth", auth + response + auth, true},
+		{"repeated same auth case-insensitive", auth + strings.Replace(auth, "member@", "MEMBER@", 1) + response, true},
+		{"repeated auth then other account", auth + response + private, false},
+		{"oversized oauth line", auth + "I1212 13:02:02.000000    655 server_oauth.go:243] applyAuthResult: email=" + strings.Repeat("a", 70000) + "\n" + response, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if err := os.WriteFile(path, []byte(test.body), 0600); err != nil {
@@ -135,5 +143,219 @@ func TestFamilyAgyProcessEvidence(t *testing.T) {
 				t.Fatal("incorrect native account attribution")
 			}
 		})
+	}
+}
+
+func makeVerifiedTestDB(t *testing.T, dbPath, model string, at time.Time, id string, inTok, outTok, cacheReadTok int) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("CREATE TABLE IF NOT EXISTS steps(idx INTEGER PRIMARY KEY, metadata BLOB)")
+	exec("CREATE TABLE IF NOT EXISTS gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)")
+	field := func(num int, data []byte) []byte {
+		tag := binary.AppendUvarint(nil, uint64(num<<3|2))
+		return append(binary.AppendUvarint(tag, uint64(len(data))), data...)
+	}
+	exec("INSERT OR REPLACE INTO gen_metadata VALUES(1,?)", field(1, field(19, []byte(model))))
+	usageBytes := binary.AppendUvarint([]byte{16}, uint64(inTok))
+	usageBytes = binary.AppendUvarint(append(usageBytes, 24), uint64(outTok))
+	if cacheReadTok > 0 {
+		usageBytes = binary.AppendUvarint(append(usageBytes, 40), uint64(cacheReadTok))
+	}
+	usageBytes = append(usageBytes, field(11, []byte(id))...)
+	data := field(1, binary.AppendUvarint([]byte{8}, uint64(at.Unix())))
+	data = append(data, field(8, binary.AppendUvarint([]byte{8}, uint64(at.Unix()+1)))...)
+	data = append(data, field(9, usageBytes)...)
+	data = append(data, field(20, []byte{24, 1})...)
+	exec("INSERT INTO steps VALUES(?,?)", 1, data)
+}
+
+func writeVerifiedTestLog(t *testing.T, dir, name, account string, ids ...string) {
+	t.Helper()
+	const prefix = "I1222 20:05:22.330498   7340 "
+	text := prefix + "server_oauth.go:215] applyAuthResult: email=" + account + ", authMethod=consumer, quotaProject=\n"
+	for _, id := range ids {
+		text += prefix + "http_helpers.go:92] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: trace-id ResponseID: " + id + "\n"
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "log"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "log", name), []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVerifiedAgyCallsLedgerDeleteSafeAndIsolated(t *testing.T) {
+	root := t.TempDir()
+	testenv.SetHome(t, root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("ORCA_USER_DATA_PATH", filepath.Join(root, "orca"))
+	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+
+	const loginA = "alice@example.invalid"
+	const loginB = "bob@example.invalid"
+	// Pricing for gemini-4-neon: $3/1M input, $15/1M output, $0.15/1M cache_read.
+	// Session A: 200_000 in ($0.60) + 170_000 out ($2.55) + 533_333 cache ($0.08) = $3.2300.
+	// Session B: 190_000 in ($0.57) + 200_000 out ($3.00) + 0 cache ($0.00)       = $3.5700.
+	// Combined: $6.8000.
+	priceNeon := func(c Call) float64 {
+		return float64(c.Tokens.Input)*3.0/1e6 + float64(c.Tokens.Output)*15.0/1e6 + float64(c.Tokens.CacheRead)*0.15/1e6
+	}
+
+	now := time.Now().Truncate(time.Second)
+	start := now.Add(-2 * time.Hour)
+	atA := now.Add(-45 * time.Minute)
+	atB := now.Add(-15 * time.Minute)
+
+	cliDir := AgyDir()
+	dbA := filepath.Join(cliDir, "conversations", "conv-secret-alpha.db")
+	logA := filepath.Join(cliDir, "log", "cli-20261222_200522.log")
+	makeVerifiedTestDB(t, dbA, "gemini-4-neon-d", atA, "resp-alpha-000001", 200_000, 170_000, 533_333)
+	writeVerifiedTestLog(t, cliDir, "cli-20261222_200522.log", loginA, "resp-alpha-000001")
+
+	// 1. Initial scan captures Session A ($3.23) and writes family-verified-calls.json.
+	calls1 := VerifiedAgyCalls(start, now, loginA)
+	if len(calls1) != 1 || calls1[0].ResponseID != "resp-alpha-000001" || calls1[0].Model != "gemini-4-neon" {
+		t.Fatalf("initial scan mismatch: %+v", calls1)
+	}
+	if usd := priceNeon(calls1[0]); math.Abs(usd-3.23) > 1e-4 {
+		t.Fatalf("session A price mismatch: got %.4f, want 3.2300", usd)
+	}
+
+	// Verify 0 PII in persisted ledger and no disk churn on identical re-scan.
+	ledgerPath := verifiedCallsPath()
+	rawLedger, err := os.ReadFile(ledgerPath)
+	if err != nil {
+		t.Fatalf("expected ledger at %s: %v", ledgerPath, err)
+	}
+	for _, forbidden := range []string{"@", "alice", "example.invalid", "conv-secret-alpha", cliDir, "conversations"} {
+		if bytes.Contains(rawLedger, []byte(forbidden)) {
+			t.Fatalf("verified-call ledger leaked PII/path %q: %s", forbidden, string(rawLedger))
+		}
+	}
+	oldMod := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(ledgerPath, oldMod, oldMod); err != nil {
+		t.Fatal(err)
+	}
+	callsRepeat := VerifiedAgyCalls(start, now, loginA)
+	if len(callsRepeat) != 1 {
+		t.Fatalf("repeat scan double-counted: %+v", callsRepeat)
+	}
+	if fi, err := os.Stat(ledgerPath); err != nil || !fi.ModTime().Equal(oldMod) {
+		t.Fatalf("unchanged scan churned ledger file on disk")
+	}
+
+	// 2. Delete Session A's .db and process log from disk, then add Session B ($3.57).
+	if err := os.Remove(dbA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(logA); err != nil {
+		t.Fatal(err)
+	}
+	dbB := filepath.Join(cliDir, "conversations", "conv-secret-beta.db")
+	makeVerifiedTestDB(t, dbB, "gemini-4-neon-d", atB, "resp-beta-000002", 190_000, 200_000, 0)
+	writeVerifiedTestLog(t, cliDir, "cli-20261222_203522.log", loginA, "resp-beta-000002")
+
+	calls2 := VerifiedAgyCalls(start, now, loginA)
+	if len(calls2) != 2 {
+		t.Fatalf("expected 2 calls after deleting session A and adding B, got %d: %+v", len(calls2), calls2)
+	}
+	var totalUSD float64
+	models := map[string]int{}
+	for _, c := range calls2 {
+		totalUSD += priceNeon(c)
+		models[c.Model]++
+	}
+	if math.Abs(totalUSD-6.80) > 1e-4 {
+		t.Fatalf("delete-safe total mismatch: got $%.4f, want $6.8000", totalUSD)
+	}
+	if models["gemini-4-neon"] != 2 {
+		t.Fatalf("model breakdown lost: %+v", models)
+	}
+
+	// 3. Live scan wins for existing ResponseID (streaming multi-step update, zero double counting).
+	if err := os.Remove(dbB); err != nil {
+		t.Fatal(err)
+	}
+	makeVerifiedTestDB(t, dbB, "gemini-4-neon-d", atB, "resp-beta-000002", 290_000, 200_000, 0) // +$0.30
+	calls3 := VerifiedAgyCalls(start, now, loginA)
+	if len(calls3) != 2 {
+		t.Fatalf("streaming update caused duplicate: %+v", calls3)
+	}
+	totalUSD = 0
+	for _, c := range calls3 {
+		totalUSD += priceNeon(c)
+	}
+	if math.Abs(totalUSD-7.10) > 1e-4 {
+		t.Fatalf("streaming update total mismatch: got $%.4f, want $7.1000", totalUSD)
+	}
+
+	// 4. Switching login account isolates & resets ledger cleanly (0 calls from loginA leak to loginB).
+	callsB := VerifiedAgyCalls(start, now, loginB)
+	if len(callsB) != 0 {
+		t.Fatalf("account switch leaked calls from loginA to loginB: %+v", callsB)
+	}
+	var switched verifiedCallsLedger
+	dataAfterSwitch, err := os.ReadFile(ledgerPath)
+	if err != nil || json.Unmarshal(dataAfterSwitch, &switched) != nil {
+		t.Fatalf("failed to read ledger after account switch: %v", err)
+	}
+	if switched.Binding != verifiedCallsBinding(loginB) || len(switched.Calls) != 0 {
+		t.Fatalf("account switch did not reset binding/calls: %+v", switched)
+	}
+}
+
+func TestAgyVerifiedStepsZeroByteWALFreshShmMtime(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().Truncate(time.Second)
+	start := now.Add(-30 * time.Minute)
+	callAt := now.Add(-10 * time.Minute)
+	staleMod := start.Add(-2 * time.Hour)
+
+	dbPath := filepath.Join(dir, "session.db")
+	makeVerifiedTestDB(t, dbPath, "gemini-4-neon-d", callAt, "resp-checkpointed-wal", 100_000, 20_000, 0)
+
+	// Freeze .db mtime before start, create a 0-byte -wal (checkpointed) with stale mtime,
+	// and touch -shm with a fresh mtime after start.
+	if err := os.WriteFile(dbPath+"-wal", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dbPath+"-shm", []byte("shm"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(dbPath, staleMod, staleMod); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(dbPath+"-wal", staleMod, staleMod); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(dbPath+"-shm", callAt, callAt); err != nil {
+		t.Fatal(err)
+	}
+
+	acceptAll := func(step agAppCall) bool { return step.response == "resp-checkpointed-wal" }
+	calls := agyVerifiedSteps(dbPath, acceptAll, start, now)
+	if len(calls) != 1 || calls[0].ResponseID != "resp-checkpointed-wal" {
+		t.Fatalf("expected call with 0-byte WAL and fresh -shm mtime, got %+v", calls)
+	}
+
+	// When all three (.db, -wal, -shm) are older than start, it is skipped.
+	if err := os.Chtimes(dbPath+"-shm", staleMod, staleMod); err != nil {
+		t.Fatal(err)
+	}
+	if skipped := agyVerifiedSteps(dbPath, acceptAll, start, now); len(skipped) != 0 {
+		t.Fatalf("expected stale db+wal+shm to be skipped, got %+v", skipped)
 	}
 }
