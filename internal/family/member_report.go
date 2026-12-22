@@ -160,6 +160,7 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 			obs := mergeOfficialQuotaObservations(srv.dir, full.Group, pool, quotaObservations(qIn))
 			pool.Observations = obs
 			qIn.Observations = obs
+			qIn.Owner = access.group.Owner
 			qIn.MemberJoinAt = joinAt
 			inputs = append(inputs, qIn)
 			names = append(names, pool.Name)
@@ -189,6 +190,7 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 				}
 				if len(joinAt) > 0 {
 					qIn.Observations = pool.Observations
+					qIn.Owner = access.group.Owner
 					qIn.MemberJoinAt = joinAt
 					auditList := analyzeQuota([]QuotaInput{qIn})
 					if len(auditList) == 1 {

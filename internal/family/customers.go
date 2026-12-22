@@ -234,7 +234,7 @@ func (manager *Managed) build(book directory) (*Server, error) {
 		if !validName(name) || strings.ContainsRune(name, '@') || groups[name] != nil {
 			return nil, ErrDenied
 		}
-		groups[name] = &group{Name: name}
+		groups[name] = &group{Name: name, Owner: book.Owners[name]}
 	}
 	if book.Name != "" && groups[book.Name] == nil || len(groups) > 64 {
 		return nil, ErrDenied

@@ -24,6 +24,7 @@ const hdrEstimateMeta = "X-Magpie-Family-Estimate-Meta"
 
 type group struct {
 	Name    string       `json:"name"`
+	Owner   string       `json:"owner,omitempty"`
 	Viewers []string     `json:"viewers"`
 	Members []memberSpec `json:"members"`
 }
