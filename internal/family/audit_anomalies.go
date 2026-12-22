@@ -105,19 +105,22 @@ func poolCycleBaselineEstimateFromData(
 	poolStart, poolReset int64,
 	poolUsed *float64,
 	memberJoinAt map[string]int64,
+	ownerEmail string,
 ) (float64, int) {
 	if len(observations) > 0 {
 		cycleStart := poolStart
 		if cycleStart == 0 && poolReset > 0 {
 			cycleStart = poolReset - weekMS
 		}
+		ownerNorm := strings.ToLower(strings.TrimSpace(ownerEmail))
 		var totalMemberUSD float64
 		for _, m := range members {
 			if m.Coverage != "exempt" {
 				totalMemberUSD += m.USD()
 			}
 		}
-		// Identify major non-late members (>=10% of pool USD and not a late mid-cycle joiner).
+		// Identify major existing members (>=10% of pool USD, excluding late mid-cycle joiners
+		// other than the family owner who may have re-redeemed a device mid-cycle).
 		firstPointByMember := make(map[string]int64)
 		for _, pt := range points {
 			ts := pt.Window.Read
@@ -142,11 +145,12 @@ func poolCycleBaselineEstimateFromData(
 				continue
 			}
 			nameNorm := strings.ToLower(strings.TrimSpace(m.Name))
+			isOwner := ownerNorm != "" && nameNorm == ownerNorm
 			joinAt := int64(0)
 			if memberJoinAt != nil {
 				joinAt = memberJoinAt[nameNorm]
 			}
-			isLateJoiner := cycleStart > 0 && joinAt > cycleStart+prejoinMinJoinDelayMS
+			isLateJoiner := !isOwner && cycleStart > 0 && joinAt > cycleStart+prejoinMinJoinDelayMS
 			if isLateJoiner {
 				continue
 			}
@@ -199,7 +203,7 @@ func poolCycleBaselineEstimate(pool *Pool) (float64, int) {
 	if pool == nil {
 		return 0, 0
 	}
-	return poolCycleBaselineEstimateFromData(pool.Observations, pool.History, pool.Members, nil, pool.Start, pool.Reset, pool.Used, nil)
+	return poolCycleBaselineEstimateFromData(pool.Observations, pool.History, pool.Members, nil, pool.Start, pool.Reset, pool.Used, nil, "")
 }
 
 func detectPrejoinPollution(
@@ -307,6 +311,7 @@ func (audit *QuotaAudit) applyStructuredAnomalies(input QuotaInput) {
 		input.Reset,
 		input.Used,
 		input.MemberJoinAt,
+		input.Owner,
 	)
 	currentEst := input.Estimate
 	if currentEst <= 0 && input.Used != nil && *input.Used > 0 && *input.Used <= 100 &&

@@ -724,9 +724,14 @@ func TestPartialEarlyCoverageObservationsDoNotPoisonBaseline(t *testing.T) {
 		{Name: "owner095@example.invalid", At: ownerFirstAt, Window: Window{Read: ownerFirstAt}},
 	}
 
-	baseline, count := poolCycleBaselineEstimateFromData(obs, nil, members, points, cycleStart, cycleReset, &usedNow, nil)
+	// Owner re-redeemed a device mid-cycle (joinAt > cycleStart + 6h) — must NOT be treated as a late joiner!
+	memberJoinAt := map[string]int64{
+		"owner095@example.invalid": ownerFirstAt,
+		"cxli@example.invalid":     ownerFirstAt - 3600*1000,
+	}
+	baseline, count := poolCycleBaselineEstimateFromData(obs, nil, members, points, cycleStart, cycleReset, &usedNow, memberJoinAt, "owner095@example.invalid")
 	if count != 10 || baseline < 1950 || baseline > 2070 {
-		t.Fatalf("expected steady baseline ~$2010 (excluding 27 partial-coverage $84 points), got baseline=%.2f count=%d", baseline, count)
+		t.Fatalf("expected steady baseline ~$2010 (excluding 27 partial-coverage $84 points even when owner re-redeemed mid-cycle), got baseline=%.2f count=%d", baseline, count)
 	}
 
 	// Verify resolvePoolEstimateLocal (without points) also ignores the $84 partial-coverage points.
