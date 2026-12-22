@@ -691,3 +691,59 @@ func TestExemptMemberDoesNotParalyzeQuotaAudit(t *testing.T) {
 		t.Fatalf("expected exempt member not to paralyze audit calibration, got %+v", audits)
 	}
 }
+
+func TestPartialEarlyCoverageObservationsDoNotPoisonBaseline(t *testing.T) {
+	fPtr := func(v float64) *float64 { return &v }
+	cycleStart := int64(1797600000000)
+	cycleReset := cycleStart + weekMS
+	ownerFirstAt := cycleStart + 40*3600*1000
+
+	// 27 early observations before owner (095, $412) reported: only ldd+yuhan ($6-$16) at 15-20% -> $40-$84!
+	obs := make([]QuotaObservation, 0, 40)
+	for i := range 27 {
+		at := cycleStart + int64(i+1)*3600*1000
+		obs = append(obs, QuotaObservation{At: at, Used: 18.0 + float64(i)*0.1, USD: fPtr(15.0)})
+	}
+	// 10 steady observations after owner reported: $420-$447 at 21-22.2% -> ~$2,010.
+	for i := range 10 {
+		at := ownerFirstAt + int64(i)*300*1000
+		used := 21.0 + float64(i)*0.12
+		usdVal := used / 100.0 * 2010.0
+		obs = append(obs, QuotaObservation{At: at, Used: used, USD: fPtr(usdVal)})
+	}
+
+	usedNow := 22.23
+	members := []Member{
+		{Name: "owner095@example.invalid", Alias: "095", Coverage: "complete", Amount: Amount{Input: 412.49}},
+		{Name: "yuhan@example.invalid", Alias: "yuhan", Coverage: "complete", Amount: Amount{Input: 10.69}},
+		{Name: "ldd@example.invalid", Alias: "ldd", Coverage: "stale", Amount: Amount{Input: 6.26}},
+		{Name: "cxli@example.invalid", Alias: "cx li", Coverage: "complete", Amount: Amount{Input: 18.12}},
+	}
+	points := []QuotaPoint{
+		{Name: "ldd@example.invalid", At: cycleStart + 3600*1000, Window: Window{Read: cycleStart + 3600*1000}},
+		{Name: "owner095@example.invalid", At: ownerFirstAt, Window: Window{Read: ownerFirstAt}},
+	}
+
+	baseline, count := poolCycleBaselineEstimateFromData(obs, nil, members, points, cycleStart, cycleReset, &usedNow, nil)
+	if count != 10 || baseline < 1950 || baseline > 2070 {
+		t.Fatalf("expected steady baseline ~$2010 (excluding 27 partial-coverage $84 points), got baseline=%.2f count=%d", baseline, count)
+	}
+
+	// Verify resolvePoolEstimateLocal (without points) also ignores the $84 partial-coverage points.
+	pool := Pool{
+		Name:         "Gemini",
+		Start:        cycleStart,
+		Reset:        cycleReset,
+		Used:         &usedNow,
+		Reason:       "recovered",
+		Coverage:     "partial",
+		Issues:       []string{"stale"},
+		Total:        Amount{Input: 447.56, Incomplete: true},
+		Members:      members,
+		Observations: obs,
+	}
+	res := (*Server)(nil).resolvePoolEstimateLocal("Ultra-095", &pool)
+	if res.Bias == EstimateBiasHigh {
+		t.Fatalf("clean $2013 Ultra-095 must NOT be flagged EstimateBiasHigh by early $84 partial points: %+v", res)
+	}
+}

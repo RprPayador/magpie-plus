@@ -91,19 +91,96 @@ func earliestRecordJoinAt(record authorization) int64 {
 }
 
 // poolCycleBaselineEstimateFromData computes the steady-state reference
-// full-window estimate for a pool. When the current cycle has >= 3 valid
-// observations (used >= 2% and usd > 0), it returns the median of those
-// per-point estimates (inherently robust against a sudden late spike).
-// Otherwise it falls back to the most recent closed cycle's explicit estimate.
-func poolCycleBaselineEstimateFromData(observations []QuotaObservation, history []Closed) (float64, int) {
+// full-window estimate for a pool. It excludes provably incomplete early-cycle
+// observations where a major existing member had not yet reported (e.g. obs.At
+// before that member's first quota point, or obs.USD tiny relative to a major
+// non-late member's spend while pool used% is already high). When >= 3 valid
+// observations (used >= 2% and usd > 0) remain, it returns their median;
+// otherwise it falls back to the most recent closed cycle's explicit estimate.
+func poolCycleBaselineEstimateFromData(
+	observations []QuotaObservation,
+	history []Closed,
+	members []Member,
+	points []QuotaPoint,
+	poolStart, poolReset int64,
+	poolUsed *float64,
+	memberJoinAt map[string]int64,
+) (float64, int) {
 	if len(observations) > 0 {
+		cycleStart := poolStart
+		if cycleStart == 0 && poolReset > 0 {
+			cycleStart = poolReset - weekMS
+		}
+		var totalMemberUSD float64
+		for _, m := range members {
+			if m.Coverage != "exempt" {
+				totalMemberUSD += m.USD()
+			}
+		}
+		// Identify major non-late members (>=10% of pool USD and not a late mid-cycle joiner).
+		firstPointByMember := make(map[string]int64)
+		for _, pt := range points {
+			ts := pt.Window.Read
+			if ts <= 0 {
+				ts = pt.At
+			}
+			if ts <= 0 {
+				continue
+			}
+			if prev, ok := firstPointByMember[pt.Name]; !ok || ts < prev {
+				firstPointByMember[pt.Name] = ts
+			}
+		}
+		var fullCoverageAt int64
+		var maxNonLateMemberUSD float64
+		for _, m := range members {
+			if m.Coverage == "exempt" {
+				continue
+			}
+			u := m.USD()
+			if u <= 0 {
+				continue
+			}
+			nameNorm := strings.ToLower(strings.TrimSpace(m.Name))
+			joinAt := int64(0)
+			if memberJoinAt != nil {
+				joinAt = memberJoinAt[nameNorm]
+			}
+			isLateJoiner := cycleStart > 0 && joinAt > cycleStart+prejoinMinJoinDelayMS
+			if isLateJoiner {
+				continue
+			}
+			if u > maxNonLateMemberUSD {
+				maxNonLateMemberUSD = u
+			}
+			if totalMemberUSD > 0 && u/totalMemberUSD >= 0.10 {
+				if firstAt := firstPointByMember[m.Name]; firstAt > fullCoverageAt {
+					fullCoverageAt = firstAt
+				}
+			}
+		}
+		curUsed := 0.0
+		if poolUsed != nil && *poolUsed > 0 && *poolUsed <= 100 {
+			curUsed = *poolUsed
+		}
+
 		ests := make([]float64, 0, len(observations))
 		for _, obs := range observations {
-			if obs.Used >= 2.0 && obs.Used <= 100 && obs.USD != nil && *obs.USD > 0 {
-				v := *obs.USD / (obs.Used / 100.0)
-				if v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
-					ests = append(ests, v)
-				}
+			if obs.Used < 2.0 || obs.Used > 100 || obs.USD == nil || *obs.USD <= 0 {
+				continue
+			}
+			if fullCoverageAt > 0 && obs.At > 0 && obs.At < fullCoverageAt {
+				continue
+			}
+			// Also reject provably partial-coverage points when points history is unavailable:
+			// if used% is already >=50% of current used%, yet obs.USD is <15% of a single
+			// non-late member's spend, that member had not reported yet at obs.At.
+			if maxNonLateMemberUSD > 20 && curUsed >= 5 && obs.Used >= curUsed*0.50 && *obs.USD < maxNonLateMemberUSD*0.15 {
+				continue
+			}
+			v := *obs.USD / (obs.Used / 100.0)
+			if v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
+				ests = append(ests, v)
 			}
 		}
 		if len(ests) >= 3 {
@@ -122,7 +199,7 @@ func poolCycleBaselineEstimate(pool *Pool) (float64, int) {
 	if pool == nil {
 		return 0, 0
 	}
-	return poolCycleBaselineEstimateFromData(pool.Observations, pool.History)
+	return poolCycleBaselineEstimateFromData(pool.Observations, pool.History, pool.Members, nil, pool.Start, pool.Reset, pool.Used, nil)
 }
 
 func detectPrejoinPollution(
@@ -221,7 +298,16 @@ func (audit *QuotaAudit) applyStructuredAnomalies(input QuotaInput) {
 	if audit == nil {
 		return
 	}
-	baselineEst, _ := poolCycleBaselineEstimateFromData(input.Observations, input.History)
+	baselineEst, _ := poolCycleBaselineEstimateFromData(
+		input.Observations,
+		input.History,
+		input.Members,
+		input.Points,
+		input.Start,
+		input.Reset,
+		input.Used,
+		input.MemberJoinAt,
+	)
 	currentEst := input.Estimate
 	if currentEst <= 0 && input.Used != nil && *input.Used > 0 && *input.Used <= 100 &&
 		!(input.Reason == "recovered" && *input.Used < 1) {

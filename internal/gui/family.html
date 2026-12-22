@@ -2636,9 +2636,17 @@ function poolHasIncomplete(pool) {
 }
 function cycleBaselineEstimate(pool) {
   const obs = Array.isArray(pool?.observations) ? pool.observations : [];
+  const curUsed = numeric(pool?.used) && pool.used > 0 && pool.used <= 100 ? pool.used : 0;
+  let maxMemberUsd = 0;
+  for (const m of pool?.members || []) {
+    if (m.coverage === "exempt") continue;
+    const mu = usd(m) || 0;
+    if (mu > maxMemberUsd) maxMemberUsd = mu;
+  }
   const ests = [];
   for (const o of obs) {
     if (numeric(o?.used) && o.used >= 2 && o.used <= 100 && numeric(o?.usd) && o.usd > 0) {
+      if (maxMemberUsd > 20 && curUsed >= 5 && o.used >= curUsed * 0.5 && o.usd < maxMemberUsd * 0.15) continue;
       const v = o.usd / (o.used / 100);
       if (numeric(v) && v > 0) ests.push(v);
     }
