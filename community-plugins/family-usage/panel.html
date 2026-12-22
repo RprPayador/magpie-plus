@@ -732,7 +732,7 @@ function renderFamilyReport(report) {
     const groupUsd = members.reduce((s, m) => s + list(m.usage).filter(u => u.pool === pool.name).reduce((a, u) => a + useUsd(u), 0), 0);
     const groupTok = members.reduce((s, m) => s + list(m.usage).filter(u => u.pool === pool.name).reduce((a, u) => a + (u.totalTokens || (u.inputTokens || 0) + (u.outputTokens || 0) + (u.cacheTokens || 0)), 0), 0);
     const untriggered = !validTime(pool.reset) && measured && pool.used === 0;
-    const estVal = numeric(pool.estimate) && pool.estimate > 0
+    let estVal = numeric(pool.estimate) && pool.estimate > 0
       ? pool.estimate
       : (numeric(lim?.estimate) && lim.estimate > 0
         ? lim.estimate
@@ -741,6 +741,19 @@ function renderFamilyReport(report) {
             ? pool.atRead / (pool.used / 100)
             : (groupUsd > 0 ? groupUsd / (pool.used / 100) : 0))
           : 0));
+    let estNote = pool.estimateNote || lim?.estimateNote || "";
+    let estBias = pool.estimateBias || lim?.estimateBias || "";
+    if (!(estVal > 0)) {
+      const obs = list(pool.observations);
+      for (let i = obs.length - 1; i >= 0; i--) {
+        if (numeric(obs[i]?.used) && obs[i].used > 0 && numeric(obs[i]?.usd) && obs[i].usd > 0) {
+          estVal = obs[i].usd / (obs[i].used / 100);
+          estNote = estNote || "参考估值 · 沿用本周期历史";
+          estBias = estBias || "uncertain";
+          break;
+        }
+      }
+    }
 
     const top = mk("div", "", "row");
     const tL = mk("span", "", "row");
@@ -755,11 +768,13 @@ function renderFamilyReport(report) {
     const c1 = mk("div", "", "pool-stat");
     c1.append(mk("small", measured ? `已用 ${pct(pool.used)}` : "等待读数"), mk("strong", measured ? `剩余 ${pct(left)}` : "—", "pool-big left"), mk("small", formatCountdown(pool.reset, now)));
     const c2 = mk("div", "", "pool-stat");
-    c2.append(
-      mk("small", "整窗估值"),
-      mk("strong", estVal > 0 ? `≈ ${money(estVal)}` : (untriggered ? "尚未触发" : "—"), "pool-big"),
-      mk("small", groupUsd > 0 ? `本期 ${money(groupUsd)}${groupTok > 0 ? " · " + compact(groupTok) + " tok" : ""}` : (untriggered ? "本期暂无消耗" : "等待成员上报"))
-    );
+    const estHead = mk("small", "整窗估值");
+    const estNum = mk("strong", estVal > 0 ? `≈ ${money(estVal)}` : "暂无历史估值", "pool-big");
+    c2.append(estHead, estNum);
+    if (estVal > 0 && estNote) {
+      c2.append(mk("span", estNote, "tag" + (estBias === "low" || estBias === "high" ? " warning" : "")));
+    }
+    c2.append(mk("small", groupUsd > 0 ? `本期 ${money(groupUsd)}${groupTok > 0 ? " · " + compact(groupTok) + " tok" : ""}` : (untriggered ? "本期暂无消耗" : "等待成员上报")));
     hero.append(c1, c2);
     card.append(hero);
 

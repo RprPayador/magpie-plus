@@ -4,9 +4,25 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"maps"
 	"math"
 	"slices"
 	"strings"
+	"time"
+)
+
+const (
+	EstimateBasisAligned      = "aligned"
+	EstimateBasisLiveAtRead   = "live_at_read"
+	EstimateBasisLiveTotal    = "live_total"
+	EstimateBasisCycleHistory = "cycle_history"
+	EstimateBasisPriorCycle   = "prior_cycle"
+	EstimateBasisPlanHistory  = "plan_history"
+
+	EstimateBiasNormal    = "normal"
+	EstimateBiasLow       = "low"
+	EstimateBiasHigh      = "high"
+	EstimateBiasUncertain = "uncertain"
 )
 
 const (
@@ -327,23 +343,541 @@ func (srv *Server) populatePoolAlignment(group string, pool *Pool) {
 	}
 }
 
-func resolveFullWindowUSD(pool *Pool) (float64, string) {
-	if pool.Estimate > 0 {
-		return pool.Estimate, "estimate"
+type estimateResult struct {
+	Value float64
+	Basis string
+	Bias  string
+	Note  string
+}
+
+func poolHasIncompleteOrMissing(pool *Pool) bool {
+	if pool == nil {
+		return false
 	}
-	if pool.Reason == "recovered" && (pool.Used == nil || *pool.Used < 1) {
-		return 0, ""
+	if pool.Coverage != "" && pool.Coverage != "complete" {
+		return true
 	}
-	if pool.QuotaBehindUsage {
-		if pool.Used != nil && *pool.Used > 0 && pool.AtRead > 0 {
-			return pool.AtRead / (*pool.Used / 100.0), "pool_share"
+	if pool.Total.Incomplete || pool.Total.Retained || pool.Total.Overlap || pool.Total.Unpriced > 0 {
+		return true
+	}
+	switch pool.Reason {
+	case "coverage", "unpriced", "stale", "conflict":
+		return true
+	}
+	for _, issue := range pool.Issues {
+		switch issue {
+		case "stale", "waiting", "retained", "evidence", "incomplete", "coverage", "coverage-start", "overlap", "unpriced":
+			return true
 		}
+	}
+	return false
+}
+
+func classifyLiveEstimateBias(basis string, behind, recovered, incomplete bool) (string, string) {
+	if basis == EstimateBasisAligned {
+		return EstimateBiasNormal, ""
+	}
+	if basis == EstimateBasisLiveTotal && behind {
+		if incomplete || recovered {
+			return EstimateBiasUncertain, "偏差待校 · 额度落后且记录不全"
+		}
+		return EstimateBiasHigh, "可能偏高 · 额度落后于用量"
+	}
+	if recovered && incomplete {
+		return EstimateBiasLow, "可能偏低 · 额度回升且有成员未同步"
+	}
+	if recovered {
+		return EstimateBiasLow, "可能偏低 · 周期内额度曾回升"
+	}
+	if incomplete {
+		return EstimateBiasLow, "可能偏低 · 有成员未上报/久未同步"
+	}
+	if behind {
+		return EstimateBiasUncertain, "按上次读数折算 · 额度待追平"
+	}
+	if basis == EstimateBasisLiveAtRead {
+		return EstimateBiasUncertain, "按上次读数折算 · 待对齐"
+	}
+	return EstimateBiasNormal, ""
+}
+
+func (srv *Server) cycleHistoryEstimate(group string, pool *Pool) float64 {
+	if pool == nil {
+		return 0
+	}
+	// First check pool.Observations (already merged with official snapshots when available),
+	// preferring used >= 1% to avoid noisy division near 0%.
+	for _, minUsed := range []float64{1.0, 0.0} {
+		for i := len(pool.Observations) - 1; i >= 0; i-- {
+			obs := pool.Observations[i]
+			if obs.Used > minUsed && obs.Used <= 100 && obs.USD != nil && *obs.USD > 0 {
+				if v := roundMoney2(*obs.USD / (obs.Used / 100.0)); v > 0 {
+					return v
+				}
+			}
+		}
+	}
+	if srv == nil || srv.dir == "" || group == "" {
+		return 0
+	}
+	cycleStart := pool.Start
+	if cycleStart == 0 && pool.Reset > 0 {
+		cycleStart = pool.Reset - weekMS
+	}
+	if cycleStart <= 0 || pool.Reset <= cycleStart {
+		return 0
+	}
+	type memberPointRaw struct {
+		member string
+		read   int64
+		used   float64
+		usd    float64
+	}
+	var pts []memberPointRaw
+	for _, m := range pool.Members {
+		if m.Coverage == "exempt" {
+			continue
+		}
+		raw, err := readQuotaHistory(srv.quotaPath(group, m.Name, pool.Name))
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		for line := range bytes.Lines(raw) {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) == 0 {
+				continue
+			}
+			var entry sample
+			if json.Unmarshal(trimmed, &entry) != nil || entry.Pool != pool.Name || entry.Used == nil {
+				continue
+			}
+			if pool.Reset > 0 && entry.Reset != 0 && entry.Reset != pool.Reset {
+				continue
+			}
+			ts := entry.Read
+			if ts <= 0 {
+				ts = entry.At
+			}
+			if ts < cycleStart || ts >= pool.Reset {
+				continue
+			}
+			if !(*entry.Used > 0 && *entry.Used <= 100) {
+				continue
+			}
+			u := entry.AtRead
+			if u <= 0 {
+				u = entry.Amount.USD()
+			}
+			if u <= 0 {
+				continue
+			}
+			pts = append(pts, memberPointRaw{member: m.Name, read: ts, used: *entry.Used, usd: u})
+		}
+	}
+	if len(pts) == 0 {
+		return 0
+	}
+	slices.SortStableFunc(pts, func(a, b memberPointRaw) int {
+		return cmp.Compare(a.read, b.read)
+	})
+	latestByMember := make(map[string]float64, len(pool.Members))
+	type aggPoint struct {
+		used float64
+		usd  float64
+	}
+	var agg []aggPoint
+	for i := 0; i < len(pts); {
+		readTS := pts[i].read
+		usedVal := pts[i].used
+		for i < len(pts) && pts[i].read == readTS {
+			if pts[i].usd > latestByMember[pts[i].member] {
+				latestByMember[pts[i].member] = pts[i].usd
+			}
+			usedVal = pts[i].used
+			i++
+		}
+		var sum float64
+		for _, v := range latestByMember {
+			sum += v
+		}
+		if sum > 0 && usedVal > 0 {
+			agg = append(agg, aggPoint{used: usedVal, usd: sum})
+		}
+	}
+	for _, minUsed := range []float64{1.0, 0.0} {
+		for i := len(agg) - 1; i >= 0; i-- {
+			if agg[i].used > minUsed && agg[i].used <= 100 && agg[i].usd > 0 {
+				if v := roundMoney2(agg[i].usd / (agg[i].used / 100.0)); v > 0 {
+					return v
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func priorCycleEstimate(pool *Pool, allowLegacyTotal bool) float64 {
+	if pool == nil || len(pool.History) == 0 {
+		return 0
+	}
+	for _, h := range pool.History {
+		if h.Estimate > 0 {
+			return roundMoney2(h.Estimate)
+		}
+	}
+	if allowLegacyTotal {
+		for _, h := range pool.History {
+			if u := h.USD(); u > 0 {
+				return roundMoney2(u)
+			}
+		}
+	}
+	return 0
+}
+
+// resolvePoolEstimateLocal implements Tiers 1-5a of full-window USD estimation:
+// 1. aligned, 2. live_at_read, 3. live_total, 4. cycle_history, 5a. prior_cycle.
+// Tier 5b (plan_history across families) is applied by applyCrossFamilyPlanEstimates
+// or applyPlanHistoryEstimateForPool when Tiers 1-5a yield no basis.
+func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateResult {
+	if pool == nil {
+		return estimateResult{}
+	}
+	used := 0.0
+	if pool.Used != nil && !math.IsNaN(*pool.Used) && !math.IsInf(*pool.Used, 0) {
+		used = *pool.Used
+	}
+	atRead := pool.AtRead
+	totalUSD := pool.Total.USD()
+	isRecovered := pool.Reason == "recovered"
+	incomplete := poolHasIncompleteOrMissing(pool)
+	behind := pool.QuotaBehindUsage
+
+	// Tier 1: aligned (exact real-time aligned reading, complete coverage, no recovery/lag).
+	if used > 0 && used <= 100 && atRead > 0 && !behind && !isRecovered && !incomplete {
+		val := pool.Estimate
+		if val <= 0 || pool.EstimateBasis != "" {
+			val = roundMoney2(atRead / (used / 100.0))
+		}
+		if val > 0 {
+			return estimateResult{
+				Value: val,
+				Basis: EstimateBasisAligned,
+				Bias:  EstimateBiasNormal,
+				Note:  "",
+			}
+		}
+	}
+
+	// Tier 2: live_at_read (aligned reading snapshot even under recovered / lag / partial coverage).
+	if used > 0 && used <= 100 && atRead > 0 && !(isRecovered && used < 1) {
+		if val := roundMoney2(atRead / (used / 100.0)); val > 0 {
+			bias, note := classifyLiveEstimateBias(EstimateBasisLiveAtRead, behind, isRecovered, incomplete)
+			return estimateResult{
+				Value: val,
+				Basis: EstimateBasisLiveAtRead,
+				Bias:  bias,
+				Note:  note,
+			}
+		}
+	}
+
+	// Tier 3: live_total (cumulative USD when atRead is unavailable).
+	if used > 0 && used <= 100 && atRead <= 0 && totalUSD > 0 && !(isRecovered && used < 1) {
+		if val := roundMoney2(totalUSD / (used / 100.0)); val > 0 {
+			bias, note := classifyLiveEstimateBias(EstimateBasisLiveTotal, behind, isRecovered, incomplete)
+			return estimateResult{
+				Value: val,
+				Basis: EstimateBasisLiveTotal,
+				Bias:  bias,
+				Note:  note,
+			}
+		}
+	}
+
+	// Tier 4: cycle_history (latest valid observation / quota history point in current cycle).
+	if val := srv.cycleHistoryEstimate(group, pool); val > 0 {
+		return estimateResult{
+			Value: val,
+			Basis: EstimateBasisCycleHistory,
+			Bias:  EstimateBiasUncertain,
+			Note:  "参考估值 · 沿用本周期历史",
+		}
+	}
+
+	// Tier 5a: prior_cycle (most recent closed cycle of the same family & pool with explicit estimate).
+	if val := priorCycleEstimate(pool, false); val > 0 {
+		return estimateResult{
+			Value: val,
+			Basis: EstimateBasisPriorCycle,
+			Bias:  EstimateBiasUncertain,
+			Note:  "历史参考 · 沿用上周期",
+		}
+	}
+
+	// Preserve an explicitly pre-populated estimate (e.g. from unit test fixtures without Used/AtRead).
+	if pool.Estimate > 0 {
+		basis := pool.EstimateBasis
+		if basis == "" {
+			basis = EstimateBasisAligned
+		}
+		bias, note := pool.EstimateBias, pool.EstimateNote
+		if bias == "" {
+			bias, note = classifyLiveEstimateBias(basis, behind, isRecovered, incomplete)
+		}
+		return estimateResult{
+			Value: pool.Estimate,
+			Basis: basis,
+			Bias:  bias,
+			Note:  note,
+		}
+	}
+
+	return estimateResult{}
+}
+
+func applyEstimateToPool(pool *Pool, res estimateResult) {
+	if pool == nil {
+		return
+	}
+	if res.Value > 0 {
+		pool.Estimate = res.Value
+		pool.EstimateBasis = res.Basis
+		pool.EstimateBias = res.Bias
+		pool.EstimateNote = res.Note
+		return
+	}
+	pool.Estimate = 0
+	pool.EstimateBasis = ""
+	pool.EstimateBias = ""
+	pool.EstimateNote = ""
+}
+
+func estimateBasisRank(basis string) int {
+	switch basis {
+	case EstimateBasisAligned:
+		return 5
+	case EstimateBasisLiveAtRead:
+		return 4
+	case EstimateBasisLiveTotal:
+		return 3
+	case EstimateBasisCycleHistory:
+		return 2
+	case EstimateBasisPriorCycle:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func capacityForPool(group string, pool *Pool, capacities map[string]map[string]float64) float64 {
+	if capacities != nil {
+		if c := capacities[group][pool.Name]; c > 0 {
+			return c
+		}
+	}
+	if pool != nil && pool.Audit != nil && pool.Audit.CapacityX != nil && *pool.Audit.CapacityX > 0 {
+		return *pool.Audit.CapacityX
+	}
+	return 0
+}
+
+type planEstimateCandidate struct {
+	group string
+	pool  string
+	capX  float64
+	est   float64
+	rank  int
+	read  int64
+}
+
+// applyCrossFamilyPlanEstimates applies Tier 5b (plan_history) across families
+// for pools still lacking an estimate after Tiers 1-5a, and falls back to
+// legacy prior-cycle spend totals only when no cross-family estimate exists.
+func applyCrossFamilyPlanEstimates(reports []Report, capacities map[string]map[string]float64) {
+	var candidates []planEstimateCandidate
+	for rIdx := range reports {
+		rep := &reports[rIdx]
+		for pIdx := range rep.Pools {
+			p := &rep.Pools[pIdx]
+			capX := capacityForPool(rep.Group, p, capacities)
+			if p.Estimate > 0 && p.EstimateBasis != EstimateBasisPlanHistory {
+				rank := estimateBasisRank(p.EstimateBasis)
+				if rank == 0 {
+					rank = 3
+				}
+				candidates = append(candidates, planEstimateCandidate{
+					group: rep.Group,
+					pool:  p.Name,
+					capX:  capX,
+					est:   p.Estimate,
+					rank:  rank,
+					read:  p.Read,
+				})
+			} else if prior := priorCycleEstimate(p, false); prior > 0 {
+				var endTS int64
+				for _, h := range p.History {
+					if h.Estimate > 0 {
+						endTS = h.End
+						break
+					}
+				}
+				candidates = append(candidates, planEstimateCandidate{
+					group: rep.Group,
+					pool:  p.Name,
+					capX:  capX,
+					est:   prior,
+					rank:  estimateBasisRank(EstimateBasisPriorCycle),
+					read:  endTS,
+				})
+			}
+		}
+	}
+
+	pickCandidate := func(targetGroup, poolName string, targetCap float64) (float64, bool) {
+		var bestExact, bestScaled, bestUncapped *planEstimateCandidate
+		better := func(cur, prev *planEstimateCandidate) bool {
+			if prev == nil {
+				return true
+			}
+			if cur.rank != prev.rank {
+				return cur.rank > prev.rank
+			}
+			return cur.read > prev.read
+		}
+		for i := range candidates {
+			c := &candidates[i]
+			if c.group == targetGroup || c.pool != poolName || c.est <= 0 {
+				continue
+			}
+			if targetCap > 0 && c.capX > 0 {
+				if math.Abs(targetCap-c.capX) < 1e-6 {
+					if better(c, bestExact) {
+						bestExact = c
+					}
+				} else if better(c, bestScaled) {
+					bestScaled = c
+				}
+			} else if targetCap == 0 && c.capX == 0 {
+				if better(c, bestUncapped) {
+					bestUncapped = c
+				}
+			}
+		}
+		if bestExact != nil {
+			return roundMoney2(bestExact.est), true
+		}
+		if bestScaled != nil && bestScaled.capX > 0 && targetCap > 0 {
+			if scaled := roundMoney2(bestScaled.est * (targetCap / bestScaled.capX)); scaled > 0 {
+				return scaled, true
+			}
+		}
+		if bestUncapped != nil {
+			return roundMoney2(bestUncapped.est), true
+		}
+		return 0, false
+	}
+
+	for rIdx := range reports {
+		rep := &reports[rIdx]
+		for pIdx := range rep.Pools {
+			p := &rep.Pools[pIdx]
+			if p.Estimate > 0 {
+				continue
+			}
+			targetCap := capacityForPool(rep.Group, p, capacities)
+			if val, ok := pickCandidate(rep.Group, p.Name, targetCap); ok && val > 0 {
+				applyEstimateToPool(p, estimateResult{
+					Value: val,
+					Basis: EstimateBasisPlanHistory,
+					Bias:  EstimateBiasUncertain,
+					Note:  "参考估值 · 沿用同档位历史",
+				})
+				continue
+			}
+			// Final legacy fallback: closed cycle spend when no Estimate was stored and no plan_history exists.
+			if legacyVal := priorCycleEstimate(p, true); legacyVal > 0 {
+				applyEstimateToPool(p, estimateResult{
+					Value: legacyVal,
+					Basis: EstimateBasisPriorCycle,
+					Bias:  EstimateBiasUncertain,
+					Note:  "历史参考 · 沿用上周期",
+				})
+			}
+		}
+	}
+}
+
+func (srv *Server) applyPlanHistoryEstimateForPool(group string, pool *Pool, now time.Time) {
+	if pool == nil || pool.Estimate > 0 {
+		return
+	}
+	if srv == nil || len(srv.groups) <= 1 {
+		if legacyVal := priorCycleEstimate(pool, true); legacyVal > 0 {
+			applyEstimateToPool(pool, estimateResult{
+				Value: legacyVal,
+				Basis: EstimateBasisPriorCycle,
+				Bias:  EstimateBiasUncertain,
+				Note:  "历史参考 · 沿用上周期",
+			})
+		}
+		return
+	}
+	snaps, _ := readQuotaSnapshots(srv.dir)
+	synthetic := make([]Report, 0, len(srv.groups))
+	synthetic = append(synthetic, Report{
+		Group: group,
+		Pools: []Pool{*pool},
+	})
+	for _, otherName := range slices.Sorted(maps.Keys(srv.groups)) {
+		if otherName == group {
+			continue
+		}
+		otherGroup := srv.groups[otherName]
+		otherRep, err := srv.report(otherGroup, now)
+		if err != nil {
+			continue
+		}
+		if len(snaps[otherName]) > 0 {
+			otherBook := directory{Name: otherName, Families: []string{otherName}}
+			for _, person := range otherGroup.Members {
+				otherBook.Customers = append(otherBook.Customers, Customer{
+					Email:    person.Name,
+					Family:   otherName,
+					ViewOnly: person.ViewOnly,
+				})
+			}
+			fuseQuotaSnapshots(&otherRep, otherBook, snaps[otherName])
+		}
+		var matching []Pool
+		for i := range otherRep.Pools {
+			p := otherRep.Pools[i]
+			if p.Name != pool.Name {
+				continue
+			}
+			srv.populatePoolAlignment(otherName, &p)
+			applyEstimateToPool(&p, srv.resolvePoolEstimateLocal(otherName, &p))
+			matching = append(matching, p)
+		}
+		if len(matching) > 0 {
+			synthetic = append(synthetic, Report{Group: otherName, Pools: matching})
+		}
+	}
+	applyCrossFamilyPlanEstimates(synthetic, srv.capacities)
+	if synthetic[0].Pools[0].Estimate > 0 {
+		*pool = synthetic[0].Pools[0]
+	}
+}
+
+func resolveFullWindowUSD(pool *Pool) (float64, string) {
+	res := (*Server)(nil).resolvePoolEstimateLocal("", pool)
+	if res.Value <= 0 {
 		return 0, ""
 	}
-	if pool.Used != nil && *pool.Used > 0 && pool.Total.USD() > 0 {
-		return pool.Total.USD() / (*pool.Used / 100.0), "pool_share"
+	if res.Basis == EstimateBasisAligned {
+		return res.Value, "estimate"
 	}
-	return 0, ""
+	return res.Value, "pool_share"
 }
 
 func (srv *Server) enrichMemberMetrics(group string, pool *Pool) {
@@ -351,10 +885,18 @@ func (srv *Server) enrichMemberMetrics(group string, pool *Pool) {
 		return
 	}
 	srv.populatePoolAlignment(group, pool)
+	estRes := srv.resolvePoolEstimateLocal(group, pool)
+	applyEstimateToPool(pool, estRes)
 	if len(pool.Members) == 0 {
 		return
 	}
-	fullWindowUSD, basis := resolveFullWindowUSD(pool)
+	fullWindowUSD := estRes.Value
+	basis := "pool_share"
+	if estRes.Basis == EstimateBasisAligned {
+		basis = "estimate"
+	} else if fullWindowUSD <= 0 {
+		basis = ""
+	}
 	poolTotalUSD := pool.Total.USD()
 	var calibratedCap float64
 	auditMembers := map[string]float64{}

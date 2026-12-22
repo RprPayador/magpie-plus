@@ -120,8 +120,9 @@ func (amount *Amount) add(other Amount) {
 }
 
 type Closed struct {
-	Start int64 `json:"start"`
-	End   int64 `json:"end"`
+	Start    int64   `json:"start"`
+	End      int64   `json:"end"`
+	Estimate float64 `json:"estimate,omitempty"`
 	Amount
 }
 
@@ -247,6 +248,9 @@ type Pool struct {
 	QuotaOnly        bool               `json:"quotaOnly,omitempty"`
 	AtRead           float64            `json:"atRead,omitempty"`
 	Estimate         float64            `json:"estimate,omitempty"`
+	EstimateBasis    string             `json:"estimateBasis,omitempty"`
+	EstimateBias     string             `json:"estimateBias,omitempty"`
+	EstimateNote     string             `json:"estimateNote,omitempty"`
 	Reason           string             `json:"reason,omitempty"`
 	Coverage         string             `json:"coverage,omitempty"`
 	Issues           []string           `json:"issues,omitempty"`
@@ -360,7 +364,7 @@ func (snap Snapshot) valid() bool {
 		}
 		seen[window.Pool] = true
 		for _, previous := range window.Previous {
-			if previous.Start <= 0 || previous.Start >= previous.End || previous.End > start || previous.End-previous.Start > weekMS || !previous.Amount.valid() || previous.Retained {
+			if previous.Start <= 0 || previous.Start >= previous.End || previous.End > start || previous.End-previous.Start > weekMS || !previous.Amount.valid() || previous.Retained || previous.Estimate != 0 {
 				return false
 			}
 			start = previous.Start

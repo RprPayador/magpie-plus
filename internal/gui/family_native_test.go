@@ -292,7 +292,7 @@ func TestFamilyNativeArtifact(t *testing.T) {
 	if err := send(7); err != nil {
 		t.Fatal(err)
 	}
-	if pool := check(3.60); !pool.Total.Overlap || !pool.Total.Incomplete || pool.Estimate != 0 {
+	if pool := check(3.60); !pool.Total.Overlap || !pool.Total.Incomplete || pool.Estimate <= 0 || pool.EstimateBasis == family.EstimateBasisAligned || pool.EstimateBias != family.EstimateBiasLow {
 		t.Fatal("one-to-one without a shared ID was silently merged")
 	}
 	row.RouteID, row.Agent = 101, "orchestrator"
@@ -329,7 +329,7 @@ func TestFamilyNativeArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 	restart()
-	if pool := check(5.40); math.Abs(collected.USD()-3.60) > 1e-9 || !pool.Total.Retained || !pool.Total.Incomplete || pool.Estimate != 0 {
+	if pool := check(5.40); math.Abs(collected.USD()-3.60) > 1e-9 || !pool.Total.Retained || !pool.Total.Incomplete || pool.Estimate <= 0 || pool.EstimateBasis == family.EstimateBasisAligned || pool.EstimateBias != family.EstimateBiasLow {
 		t.Fatal("rotation replaced an accepted snapshot")
 	}
 	screen("native-retained")

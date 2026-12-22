@@ -368,7 +368,7 @@ func TestFamilyScheduler(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitUpload()
-	if pool := check(6); pool.Reason != "recovered" || pool.Estimate != 0 || len(pool.History) != 1 {
+	if pool := check(6); pool.Reason != "recovered" || pool.Estimate <= 0 || pool.EstimateBasis == family.EstimateBasisAligned || pool.EstimateBias != family.EstimateBiasLow || len(pool.History) != 1 {
 		t.Fatal("missed offline recovery")
 	}
 	before := uploads.Load()

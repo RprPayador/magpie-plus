@@ -1420,6 +1420,13 @@ function artifactsPage() {
     mount(m) {
       main = m;
       window.addEventListener("message", saveCapacity);
+      if (typeof MutationObserver === "function") {
+        new MutationObserver(() => {
+          if (!main?.isConnected || main.hidden || activeItem() !== family) return;
+          const frame = main.querySelector("#artStage > #artFrame[sandbox][srcdoc]");
+          frame?.contentWindow?.postMessage({ type: "family:theme", theme: document.documentElement.dataset.theme || "" }, "*");
+        }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+      }
       familyOffice();
       const join = main.querySelector("#artFamily");
       const form = join.querySelector("form");

@@ -178,9 +178,12 @@ type quotaObservation struct {
 }
 
 type memberLimit struct {
-	Reset     int64   `json:"reset"`
-	CapacityX float64 `json:"capacityX,omitempty"`
-	Estimate  float64 `json:"estimate,omitempty"`
+	Reset         int64   `json:"reset"`
+	CapacityX     float64 `json:"capacityX,omitempty"`
+	Estimate      float64 `json:"estimate,omitempty"`
+	EstimateBasis string  `json:"estimateBasis,omitempty"`
+	EstimateBias  string  `json:"estimateBias,omitempty"`
+	EstimateNote  string  `json:"estimateNote,omitempty"`
 }
 
 type memberPool struct {
@@ -193,6 +196,9 @@ type memberPool struct {
 	Reset            int64              `json:"reset"`
 	CapacityX        float64            `json:"capacityX,omitempty"`
 	Estimate         float64            `json:"estimate,omitempty"`
+	EstimateBasis    string             `json:"estimateBasis,omitempty"`
+	EstimateBias     string             `json:"estimateBias,omitempty"`
+	EstimateNote     string             `json:"estimateNote,omitempty"`
 	AtRead           float64            `json:"atRead,omitempty"`
 	QuotaSource      string             `json:"quotaSource,omitempty"`
 	QuotaReadAt      int64              `json:"quotaReadAt,omitempty"`
@@ -393,6 +399,7 @@ func (member membership) request(ctx context.Context, path, token string, report
 	if view {
 		headers["Accept"] = reportMediaType
 		headers["X-Magpie-Family-Metrics"] = "1"
+		headers["X-Magpie-Family-Estimate-Meta"] = "1"
 	}
 	if report != nil {
 		headers["Content-Type"] = "application/json"

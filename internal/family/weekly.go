@@ -41,6 +41,7 @@ type archive struct {
 	Entries       map[string]sample
 	DeviceEntries map[string]map[string]sample `json:",omitempty"`
 	Uncertain     bool
+	Estimate      float64 `json:"estimate,omitempty"`
 }
 
 type ledger struct {
@@ -380,10 +381,36 @@ func (cycle *period) putDevice(member, deviceID string, at int64, window Window)
 	return true
 }
 
+func cycleClosingEstimate(cycle period) float64 {
+	if cycle.Used <= 0 || cycle.Used > 100 || math.IsNaN(cycle.Used) || math.IsInf(cycle.Used, 0) {
+		return 0
+	}
+	if cycle.Recovered && cycle.Used < 1 {
+		return 0
+	}
+	var atReadSum, totalUSD float64
+	for _, entry := range cycle.Entries {
+		totalUSD += entry.USD()
+		switch {
+		case cycle.Read > 0 && entry.Read == cycle.Read:
+			atReadSum += entry.AtRead
+		case cycle.Read > 0 && entry.Last <= cycle.Read:
+			atReadSum += entry.USD()
+		}
+	}
+	if atReadSum > 0 {
+		return math.Round((atReadSum/(cycle.Used/100.0))*100) / 100
+	}
+	if totalUSD > 0 {
+		return math.Round((totalUSD/(cycle.Used/100.0))*100) / 100
+	}
+	return 0
+}
+
 func (book *ledger) advance(next period) {
 	cycle := book.Current
 	end := min(cycle.Reset, next.Reset-weekMS)
-	past := archive{Start: cycle.Reset - weekMS, End: end, Entries: map[string]sample{}}
+	past := archive{Start: cycle.Reset - weekMS, End: end, Entries: map[string]sample{}, Estimate: cycleClosingEstimate(cycle)}
 	for member := range cycle.Entries {
 		for devID, entry := range cycle.memberDevices(member) {
 			past.recordDevice(member, devID, entry)
@@ -513,7 +540,7 @@ func (book *ledger) acceptDevice(member, deviceID string, at int64, window Windo
 }
 
 func (past archive) summary(group *group) Closed {
-	closed := Closed{Start: past.Start, End: past.End}
+	closed := Closed{Start: past.Start, End: past.End, Estimate: past.Estimate}
 	for _, member := range group.Members {
 		if member.ViewOnly {
 			continue
@@ -536,7 +563,7 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 	cycle := book.Current
 	pool := Pool{Name: name, Start: cycle.Reset - weekMS, Reset: cycle.Reset, Read: cycle.Read, History: []Closed{}, Members: []Member{}}
 	if now >= cycle.Reset {
-		past := archive{Start: pool.Start, End: cycle.Reset, Entries: cycle.Entries, Uncertain: book.Pending != nil}
+		past := archive{Start: pool.Start, End: cycle.Reset, Entries: cycle.Entries, Uncertain: book.Pending != nil, Estimate: cycleClosingEstimate(cycle)}
 		closed := past.summary(group)
 		pool.History = append(pool.History, closed)
 		pool.Start, pool.Reset, pool.Read = 0, 0, 0

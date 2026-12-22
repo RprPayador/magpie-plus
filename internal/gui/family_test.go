@@ -712,3 +712,21 @@ func TestFamilyArtifact(t *testing.T) {
 		}
 	}
 }
+
+func TestFamilyPageAlwaysRendersEstimateWithBiasMeta(t *testing.T) {
+	if strings.Contains(familyPage, "待计价估值") {
+		t.Fatal("family.html must never fall back to blank '待计价估值'")
+	}
+	for _, want := range []string{
+		"暂无历史估值",
+		"estimateBasis",
+		"estimateBias",
+		"estimateNote",
+		"est-bias-pill",
+		"family:theme",
+	} {
+		if !strings.Contains(familyPage, want) {
+			t.Fatalf("family.html missing expected symbol %q", want)
+		}
+	}
+}

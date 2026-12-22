@@ -647,6 +647,22 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 		if len(result.RefreshStatuses) == 0 {
 			result.RefreshStatuses = nil
 		}
+		applyCrossFamilyPlanEstimates(result.Reports, book.Capacities)
+	} else {
+		for rIdx := range result.Reports {
+			report := &result.Reports[rIdx]
+			for index := range report.Pools {
+				pool := &report.Pools[index]
+				if service != nil {
+					service.populatePoolAlignment(report.Group, pool)
+					applyEstimateToPool(pool, service.resolvePoolEstimateLocal(report.Group, pool))
+				} else {
+					(*Server)(nil).populatePoolAlignment(report.Group, pool)
+					applyEstimateToPool(pool, (*Server)(nil).resolvePoolEstimateLocal(report.Group, pool))
+				}
+			}
+		}
+		applyCrossFamilyPlanEstimates(result.Reports, book.Capacities)
 	}
 	rw.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(rw).Encode(result)

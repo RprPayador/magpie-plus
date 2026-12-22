@@ -471,8 +471,6 @@ func (manager *Managed) collectAgentSnapshot() (agentSnapshot, error) {
 		}
 	}
 
-	reportMap := make(map[string]Report, len(reports))
-	order := make([]string, 0, len(reports))
 	for rIdx := range reports {
 		report := &reports[rIdx]
 		for pIdx := range report.Pools {
@@ -482,6 +480,13 @@ func (manager *Managed) collectAgentSnapshot() (agentSnapshot, error) {
 				(*Server)(nil).enrichMemberMetrics(report.Group, &report.Pools[pIdx])
 			}
 		}
+	}
+	applyCrossFamilyPlanEstimates(reports, book.Capacities)
+
+	reportMap := make(map[string]Report, len(reports))
+	order := make([]string, 0, len(reports))
+	for rIdx := range reports {
+		report := &reports[rIdx]
 		if refresher != nil {
 			owner := strings.ToLower(strings.TrimSpace(book.Owners[report.Group]))
 			if owner != "" {
@@ -667,6 +672,9 @@ type agentPoolSummary struct {
 	Reset            int64    `json:"reset,omitempty"`
 	ResetAt          string   `json:"resetAt,omitempty"`
 	Estimate         float64  `json:"estimate,omitempty"`
+	EstimateBasis    string   `json:"estimateBasis,omitempty"`
+	EstimateBias     string   `json:"estimateBias,omitempty"`
+	EstimateNote     string   `json:"estimateNote,omitempty"`
 	QuotaSource      string   `json:"quotaSource,omitempty"`
 	QuotaReadAt      int64    `json:"quotaReadAt,omitempty"`
 	LastUsageAt      int64    `json:"lastUsageAt,omitempty"`
@@ -1121,9 +1129,15 @@ func (snap agentSnapshot) buildPoolSummary(familyName string, pool Pool) agentPo
 		totalTokens = pool.Total.TotalTokens()
 	}
 	est := pool.Estimate
+	estBasis := pool.EstimateBasis
+	estBias := pool.EstimateBias
+	estNote := pool.EstimateNote
 	if est <= 0 {
-		if fw, _ := resolveFullWindowUSD(&pool); fw > 0 {
-			est = roundMoney2(fw)
+		if res := (*Server)(nil).resolvePoolEstimateLocal(familyName, &pool); res.Value > 0 {
+			est = res.Value
+			estBasis = res.Basis
+			estBias = res.Bias
+			estNote = res.Note
 		}
 	}
 	resetAt := ""
@@ -1141,6 +1155,9 @@ func (snap agentSnapshot) buildPoolSummary(familyName string, pool Pool) agentPo
 		Reset:            pool.Reset,
 		ResetAt:          resetAt,
 		Estimate:         est,
+		EstimateBasis:    estBasis,
+		EstimateBias:     estBias,
+		EstimateNote:     estNote,
 		QuotaSource:      pool.QuotaSource,
 		QuotaReadAt:      pool.QuotaReadAt,
 		LastUsageAt:      pool.LastUsageAt,

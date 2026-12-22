@@ -15,6 +15,9 @@ type memberPool struct {
 	Reset            int64              `json:"reset"`
 	CapacityX        float64            `json:"capacityX,omitempty"`
 	Estimate         float64            `json:"estimate,omitempty"`
+	EstimateBasis    string             `json:"estimateBasis,omitempty"`
+	EstimateBias     string             `json:"estimateBias,omitempty"`
+	EstimateNote     string             `json:"estimateNote,omitempty"`
 	AtRead           float64            `json:"atRead,omitempty"`
 	QuotaSource      string             `json:"quotaSource,omitempty"`
 	QuotaReadAt      int64              `json:"quotaReadAt,omitempty"`
@@ -64,9 +67,12 @@ type memberReport struct {
 }
 
 type memberLimit struct {
-	Reset     int64   `json:"reset"`
-	CapacityX float64 `json:"capacityX,omitempty"`
-	Estimate  float64 `json:"estimate,omitempty"`
+	Reset         int64   `json:"reset"`
+	CapacityX     float64 `json:"capacityX,omitempty"`
+	Estimate      float64 `json:"estimate,omitempty"`
+	EstimateBasis string  `json:"estimateBasis,omitempty"`
+	EstimateBias  string  `json:"estimateBias,omitempty"`
+	EstimateNote  string  `json:"estimateNote,omitempty"`
 }
 
 func publicQuotaAudit(source *QuotaAudit, names map[string]string) *QuotaAudit {
@@ -106,6 +112,10 @@ func (srv *Server) memberReportWithOptions(access grant, now time.Time, includeA
 }
 
 func (srv *Server) memberReportWithDeviceOption(access grant, now time.Time, includeAudit, includeMetrics, includeDevicesJSON bool) (memberReport, int, error) {
+	return srv.memberReportWithAllOptions(access, now, includeAudit, includeMetrics, includeDevicesJSON, false)
+}
+
+func (srv *Server) memberReportWithAllOptions(access grant, now time.Time, includeAudit, includeMetrics, includeDevicesJSON, includeEstimateMeta bool) (memberReport, int, error) {
 	full, err := srv.report(access.group, now)
 	if err != nil {
 		return memberReport{}, 0, err
@@ -163,11 +173,27 @@ func (srv *Server) memberReportWithDeviceOption(access grant, now time.Time, inc
 					pool.Members[mIdx].QuotaLimitPct = spec.QuotaLimitPct
 				}
 			}
-			srv.enrichMemberMetrics(full.Group, pool)
 			if !untriggered {
 				if obs := mergeOfficialQuotaObservations(srv.dir, full.Group, pool, quotaObservations(srv.quotaInput(full.Group, pool, srv.capacities[full.Group][pool.Name], interval))); len(obs) > 0 {
 					observations[pool.Name] = obs
+					pool.Observations = obs
 				}
+			}
+			srv.enrichMemberMetrics(full.Group, pool)
+			if pool.Estimate <= 0 {
+				srv.applyPlanHistoryEstimateForPool(full.Group, pool, now)
+			}
+		}
+	} else {
+		for index := range full.Pools {
+			pool := &full.Pools[index]
+			if pool.Reset <= full.Now || pool.Start == 0 {
+				continue
+			}
+			srv.populatePoolAlignment(full.Group, pool)
+			applyEstimateToPool(pool, srv.resolvePoolEstimateLocal(full.Group, pool))
+			if pool.Estimate <= 0 {
+				srv.applyPlanHistoryEstimateForPool(full.Group, pool, now)
 			}
 		}
 	}
@@ -198,16 +224,16 @@ func (srv *Server) memberReportWithDeviceOption(access grant, now time.Time, inc
 		}
 		est := pool.Estimate
 		if includeMetrics {
-			if est <= 0 {
-				if fw, _ := resolveFullWindowUSD(&pool); fw > 0 {
-					est = roundMoney2(fw)
-				}
-			}
 			mp.Start = pool.Start
 			mp.SessionUsed = cloneFloat(pool.SessionUsed)
 			mp.SessionReset = pool.SessionReset
 			mp.CapacityX = capacity
 			mp.Estimate = est
+			if includeEstimateMeta && est > 0 {
+				mp.EstimateBasis = pool.EstimateBasis
+				mp.EstimateBias = pool.EstimateBias
+				mp.EstimateNote = pool.EstimateNote
+			}
 			mp.AtRead = pool.AtRead
 			mp.QuotaSource = pool.QuotaSource
 			mp.QuotaReadAt = pool.QuotaReadAt
@@ -222,7 +248,13 @@ func (srv *Server) memberReportWithDeviceOption(access grant, now time.Time, inc
 			if report.Limits == nil {
 				report.Limits = make(map[string]memberLimit)
 			}
-			report.Limits[pool.Name] = memberLimit{Reset: pool.Reset, CapacityX: capacity, Estimate: est}
+			lim := memberLimit{Reset: pool.Reset, CapacityX: capacity, Estimate: est}
+			if includeEstimateMeta && est > 0 {
+				lim.EstimateBasis = pool.EstimateBasis
+				lim.EstimateBias = pool.EstimateBias
+				lim.EstimateNote = pool.EstimateNote
+			}
+			report.Limits[pool.Name] = lim
 		}
 		for _, person := range pool.Members {
 			index, found := members[person.Name]

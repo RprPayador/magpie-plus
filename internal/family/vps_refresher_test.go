@@ -382,18 +382,21 @@ func TestBehindUsageAntiMisalignedDivisionAndLazyTriggers(t *testing.T) {
 		t.Fatalf("expected unauthenticated with 0 agy calls, got status=%+v calls=%d", reps.RefreshStatuses[fam], agyCalls.Load())
 	}
 
-	// Verify Case B: when QuotaBehindUsage == true and AtRead == 0 (no aligned point), resolveFullWindowUSD refuses division!
+	// Verify Case B: when QuotaBehindUsage == true and AtRead == 0 (no aligned point),
+	// Tier 3 (live_total) still computes a full-window estimate and flags bias=high ("可能偏高 · 额度落后于用量").
 	poolNoAtRead := Pool{
 		Name:             "Gemini",
 		Used:             floatPtr(20),
+		Coverage:         "complete",
 		QuotaReadAt:      baseTime.Unix(),
 		LastUsageAt:      t1.Unix(),
 		QuotaBehindUsage: true,
 		QuotaLagSeconds:  1500,
 		Total:            Amount{Input: 20, Output: 12, Cache: 8},
 	}
-	if fullUSD, basis := resolveFullWindowUSD(&poolNoAtRead); fullUSD != 0 || basis != "" {
-		t.Fatalf("expected 0 when behind usage without AtRead, got %v (%q)", fullUSD, basis)
+	resNoAtRead := (*Server)(nil).resolvePoolEstimateLocal(fam, &poolNoAtRead)
+	if resNoAtRead.Value != 200 || resNoAtRead.Basis != EstimateBasisLiveTotal || resNoAtRead.Bias != EstimateBiasHigh || resNoAtRead.Note != "可能偏高 · 额度落后于用量" {
+		t.Fatalf("expected Tier 3 live_total estimate 200 with bias=high when behind usage without AtRead, got %+v", resNoAtRead)
 	}
 
 	// Now sign in owner on VPS => GET /v1/admin/reports detects QuotaBehindUsage and triggers non-blocking behind_usage refresh!

@@ -20,6 +20,8 @@ import (
 	"github.com/yetone/magpie/internal/steady"
 )
 
+const hdrEstimateMeta = "X-Magpie-Family-Estimate-Meta"
+
 type group struct {
 	Name    string       `json:"name"`
 	Viewers []string     `json:"viewers"`
@@ -277,7 +279,8 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		includeMetrics := metricsHeader == "1" || metricsHeader == "2"
 		includeLimits := req.Header.Get("X-Magpie-Family-Limits") == "1"
 		includeDevicesJSON := metricsHeader == "2" || req.Header.Get("X-Magpie-Family-Devices") == "1"
-		report, myDeviceCount, err := srv.memberReportWithDeviceOption(access, now, includeLimits && !includeMetrics, includeMetrics, includeDevicesJSON)
+		includeEstimateMeta := req.Header.Get(hdrEstimateMeta) == "1"
+		report, myDeviceCount, err := srv.memberReportWithAllOptions(access, now, includeLimits && !includeMetrics, includeMetrics, includeDevicesJSON, includeEstimateMeta)
 		if err != nil {
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
@@ -332,6 +335,9 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		}
 		for index := range report.Pools {
 			srv.enrichMemberMetrics(report.Group, &report.Pools[index])
+			if report.Pools[index].Estimate <= 0 {
+				srv.applyPlanHistoryEstimateForPool(report.Group, &report.Pools[index], now)
+			}
 		}
 		rw.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(rw).Encode(report)

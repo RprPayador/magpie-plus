@@ -471,6 +471,36 @@ button.text:hover:not(:disabled) { background: var(--pill); color: var(--fg); }
   background: var(--pill);
   border-color: var(--line);
 }
+.est-bias-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1.35;
+  padding: 1px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--fg-2);
+  max-width: 100%;
+}
+.est-bias-pill.warn {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 38%, var(--line));
+  background: color-mix(in srgb, var(--warn) 9%, transparent);
+}
+.est-bias-pill.uncertain {
+  color: var(--tone-3);
+  border-color: color-mix(in srgb, var(--tone-3) 34%, var(--line));
+  background: color-mix(in srgb, var(--tone-3) 8%, transparent);
+}
+.hero-sub-aux {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  white-space: nowrap;
+}
 
 .status-txt {
   display: inline-flex;
@@ -2089,6 +2119,9 @@ const axisPad = (labels, minPad = 34, maxPad = 60) => {
 const numeric = v => typeof v === "number" && Number.isFinite(v);
 const usd = a => a && numeric(a.input) && numeric(a.output) && numeric(a.cache) ? a.input + a.output + a.cache : null;
 const money = v => numeric(v) ? "$" + v.toFixed(2) : "—";
+const moneyHero = v => numeric(v)
+  ? "$" + v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  : "—";
 const moneyAxis = v => {
   if (!numeric(v)) return "—";
   if (Math.abs(v) < 1e-6) return "$0";
@@ -2512,31 +2545,163 @@ function poolAmount(pool) {
   }
   return found ? { amount, partial: isPartial } : { amount: null, partial: isPartial };
 }
-function wholeEstimate(pool) {
+function poolHasIncomplete(pool) {
+  if (!pool) return false;
+  if (pool.coverage && pool.coverage !== "complete") return true;
+  if (pool.total?.incomplete || pool.total?.retained || pool.total?.overlap || (pool.total?.unpriced || 0) > 0) return true;
+  if (["coverage", "unpriced", "stale", "conflict"].includes(pool.reason || "")) return true;
+  for (const issue of pool.issues || []) {
+    if (["stale", "waiting", "retained", "evidence", "incomplete", "coverage", "coverage-start", "overlap", "unpriced"].includes(issue)) return true;
+  }
+  return false;
+}
+function deriveEstimateBiasNote(basis, pool) {
+  if (basis === "aligned") return { bias: "normal", note: "" };
+  if (basis === "prior_cycle") return { bias: "uncertain", note: "历史参考 · 沿用上周期" };
+  if (basis === "plan_history") return { bias: "uncertain", note: "参考估值 · 沿用同档位历史" };
+  if (basis === "cycle_history") return { bias: "uncertain", note: "参考估值 · 沿用本周期历史" };
+  const behind = !!pool?.quotaBehindUsage;
+  const recovered = pool?.reason === "recovered";
+  const incomplete = poolHasIncomplete(pool);
+  if (basis === "live_total" && behind) {
+    return (incomplete || recovered)
+      ? { bias: "uncertain", note: "偏差待校 · 额度落后且记录不全" }
+      : { bias: "high", note: "可能偏高 · 额度落后于用量" };
+  }
+  if (recovered && incomplete) return { bias: "low", note: "可能偏低 · 额度回升且有成员未同步" };
+  if (recovered) return { bias: "low", note: "可能偏低 · 周期内额度曾回升" };
+  if (incomplete) return { bias: "low", note: "可能偏低 · 有成员未上报/久未同步" };
+  if (behind) return { bias: "uncertain", note: "按上次读数折算 · 额度待追平" };
+  if (basis === "live_at_read") return { bias: "uncertain", note: "按上次读数折算 · 待对齐" };
+  return { bias: "normal", note: "" };
+}
+function localPoolEstimateNoCross(pool) {
+  if (!pool) return null;
   const isRecovered = pool.reason === "recovered";
+  const incomplete = poolHasIncomplete(pool);
+  const behind = !!pool.quotaBehindUsage;
+  const used = numeric(pool.used) ? pool.used : 0;
+  const atRead = numeric(pool.atRead) ? pool.atRead : 0;
   if (numeric(pool.estimate) && pool.estimate > 0) {
-    return { value: pool.estimate, base: numeric(pool.atRead) && pool.atRead > 0 ? pool.atRead : usd(pool.total), local: false, lowerBound: false, partial: false, recovered: isRecovered };
-  }
-  if (pool.quotaBehindUsage) {
-    if (numeric(pool.atRead) && pool.atRead > 0 && numeric(pool.used) && pool.used > 0 && pool.used <= 100) {
-      if (isRecovered && pool.used < 1) return { value: null, reason: "recovered" };
-      const value = pool.atRead / (pool.used / 100);
-      return numeric(value) && value > 0
-        ? { value, base: pool.atRead, local: true, partial: true, lowerBound: false, alignedAtRead: true, recovered: isRecovered }
-        : { value: null, reason: "behind-usage" };
+    let basis = pool.estimateBasis || "";
+    if (!basis) {
+      if (!behind && !isRecovered && !incomplete && atRead > 0) basis = "aligned";
+      else if (atRead > 0) basis = "live_at_read";
+      else basis = "live_total";
     }
-    return { value: null, reason: "behind-usage" };
+    const derived = deriveEstimateBiasNote(basis, pool);
+    const bias = pool.estimateBias || derived.bias;
+    const note = typeof pool.estimateNote === "string" && (pool.estimateNote !== "" || bias === "normal")
+      ? pool.estimateNote
+      : derived.note;
+    const isHist = basis === "cycle_history" || basis === "prior_cycle" || basis === "plan_history";
+    const base = isHist ? null : (basis === "live_total" ? usd(pool.total) : (atRead > 0 ? atRead : usd(pool.total)));
+    return {
+      value: pool.estimate,
+      base,
+      basis,
+      bias,
+      note,
+      local: false,
+      lowerBound: !isHist && !isRecovered && bias === "low",
+      partial: incomplete,
+      alignedAtRead: basis === "live_at_read" && behind,
+      recovered: isRecovered
+    };
   }
-  if (!["", "coverage", "low", "cutoff", "unpriced", "recovered"].includes(pool.reason || "")) return { value: null, reason: pool.reason || "unsupported" };
-  if (!numeric(pool.used) || pool.used <= 0 || pool.used > 100) return { value: null, reason: "missing-usage" };
-  if (isRecovered && pool.used < 1) return { value: null, reason: "recovered" };
+  if (used > 0 && used <= 100 && atRead > 0 && !(isRecovered && used < 1)) {
+    const value = atRead / (used / 100);
+    if (numeric(value) && value > 0) {
+      const basis = (!behind && !isRecovered && !incomplete) ? "aligned" : "live_at_read";
+      const { bias, note } = deriveEstimateBiasNote(basis, pool);
+      return {
+        value, base: atRead, basis, bias, note, local: true,
+        lowerBound: !isRecovered && bias === "low",
+        partial: incomplete, alignedAtRead: behind, recovered: isRecovered
+      };
+    }
+  }
   const ev = poolAmount(pool);
-  if (!numeric(ev.amount) || ev.amount <= 0) return { value: null, reason: pool.reason || "missing-amount" };
-  const value = ev.amount / (pool.used / 100);
-  const partialEv = !!ev.partial || pool.reason === "coverage" || pool.reason === "unpriced";
-  return numeric(value) && value > 0
-    ? { value, base: ev.amount, local: true, partial: partialEv, lowerBound: !isRecovered && partialEv, recovered: isRecovered }
-    : { value: null, reason: "invalid-estimate" };
+  if (used > 0 && used <= 100 && numeric(ev.amount) && ev.amount > 0 && !(isRecovered && used < 1)) {
+    const value = ev.amount / (used / 100);
+    if (numeric(value) && value > 0) {
+      const { bias, note } = deriveEstimateBiasNote("live_total", pool);
+      return {
+        value, base: ev.amount, basis: "live_total", bias, note, local: true,
+        lowerBound: !isRecovered && bias === "low",
+        partial: incomplete || !!ev.partial, alignedAtRead: false, recovered: isRecovered
+      };
+    }
+  }
+  const obs = Array.isArray(pool.observations) ? pool.observations : [];
+  for (const minUsed of [1, 0]) {
+    for (let i = obs.length - 1; i >= 0; i--) {
+      const o = obs[i];
+      if (numeric(o?.used) && o.used > minUsed && o.used <= 100 && numeric(o?.usd) && o.usd > 0) {
+        const value = o.usd / (o.used / 100);
+        if (numeric(value) && value > 0) {
+          const { bias, note } = deriveEstimateBiasNote("cycle_history", pool);
+          return {
+            value, base: null, basis: "cycle_history", bias, note, local: true,
+            lowerBound: false, partial: true, alignedAtRead: false, recovered: isRecovered
+          };
+        }
+      }
+    }
+  }
+  for (const h of pool.history || []) {
+    if (numeric(h?.estimate) && h.estimate > 0) {
+      const { bias, note } = deriveEstimateBiasNote("prior_cycle", pool);
+      return {
+        value: h.estimate, base: null, basis: "prior_cycle", bias, note, local: true,
+        lowerBound: false, partial: true, alignedAtRead: false, recovered: isRecovered
+      };
+    }
+  }
+  return null;
+}
+function wholeEstimate(pool, allReports = reports) {
+  const direct = localPoolEstimateNoCross(pool);
+  if (direct?.value > 0) return direct;
+  const targetCap = numeric(pool?.audit?.capacityX) && pool.audit.capacityX > 0 ? pool.audit.capacityX : 0;
+  let exactCand = null, scaledCand = null, uncappedCand = null;
+  for (const rep of allReports || []) {
+    for (const other of rep?.pools || []) {
+      if (other === pool || other.name !== pool?.name) continue;
+      if (other.estimateBasis === "plan_history") continue;
+      const cand = localPoolEstimateNoCross(other);
+      if (!cand?.value) continue;
+      const srcCap = numeric(other?.audit?.capacityX) && other.audit.capacityX > 0 ? other.audit.capacityX : 0;
+      if (targetCap > 0 && srcCap > 0) {
+        if (Math.abs(targetCap - srcCap) < 1e-6) {
+          if (!exactCand || (other.read || 0) > (exactCand.read || 0)) exactCand = { value: cand.value, read: other.read || 0 };
+        } else if (!scaledCand || (other.read || 0) > (scaledCand.read || 0)) {
+          scaledCand = { value: cand.value * (targetCap / srcCap), read: other.read || 0 };
+        }
+      } else if (targetCap === 0 && srcCap === 0) {
+        if (!uncappedCand || (other.read || 0) > (uncappedCand.read || 0)) uncappedCand = { value: cand.value, read: other.read || 0 };
+      }
+    }
+  }
+  const picked = exactCand || scaledCand || uncappedCand;
+  if (picked && numeric(picked.value) && picked.value > 0) {
+    const { bias, note } = deriveEstimateBiasNote("plan_history", pool);
+    return {
+      value: picked.value, base: null, basis: "plan_history", bias, note, local: true,
+      lowerBound: false, partial: true, alignedAtRead: false, recovered: pool?.reason === "recovered"
+    };
+  }
+  for (const h of pool?.history || []) {
+    const hu = usd(h);
+    if (numeric(hu) && hu > 0) {
+      const { bias, note } = deriveEstimateBiasNote("prior_cycle", pool);
+      return {
+        value: hu, base: null, basis: "prior_cycle", bias, note, local: true,
+        lowerBound: false, partial: true, alignedAtRead: false, recovered: pool?.reason === "recovered"
+      };
+    }
+  }
+  return { value: null, basis: "", bias: "", note: "", reason: pool?.reason || "no-history" };
 }
 
 let admin = Array.isArray(payload.reports);
@@ -2870,8 +3035,15 @@ function scheduleRefreshPoll(resetCounter = false) {
   }, 4000);
 }
 
-if (admin) window.addEventListener("message", event => {
+window.addEventListener("message", event => {
   if (event.source !== parent || !event.data) return;
+  if (event.data.type === "family:theme") {
+    const theme = event.data.theme;
+    if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
+    else delete document.documentElement.dataset.theme;
+    return;
+  }
+  if (!admin) return;
   if (event.data.type === "family:capacity-result" && event.data.ok === false) saving?.();
   if (event.data.type === "family:member-limit-result") {
     savingLimit?.(!!event.data.ok);
@@ -3162,41 +3334,52 @@ function renderHeroAndAux(parent, report, pool, allPools, capBtn) {
   }
   const h2LR = add(h2L, "span", "", "hero-label-right");
   if (est?.value) {
-    const tagTxt = est.alignedAtRead
-      ? (est.recovered ? "参考估值 · 截至读数点" : "截至读数点防错位")
-      : (est.recovered ? "参考估值" : (est.local ? "本地估算" : "官方对齐"));
-    add(h2LR, "span", tagTxt, "usage-source" + (est.alignedAtRead ? " accent" : ""));
+    const basisTagMap = {
+      aligned: "官方对齐",
+      live_at_read: est.alignedAtRead ? "按读数点折算" : "参考估值",
+      live_total: "参考估值",
+      cycle_history: "本周期历史",
+      prior_cycle: "上周期参考",
+      plan_history: "同档位参考"
+    };
+    const tagTxt = est.local && (est.basis === "live_at_read" || est.basis === "live_total")
+      ? "本地估算"
+      : (basisTagMap[est.basis] || "参考估值");
+    const tagTone = est.basis === "aligned"
+      ? " good"
+      : (est.bias === "low" || est.bias === "high" ? " warn" : (est.bias === "uncertain" ? " accent" : ""));
+    add(h2LR, "span", tagTxt, "usage-source" + tagTone);
   } else if (quotaOnly) {
     add(h2LR, "span", "纯额度同步", "usage-source");
   }
 
   const h2B = add(h2, "div", "", "hero-big");
   if (est?.value) {
-    add(h2B, "strong", `${est.lowerBound ? "≥" : "≈"} ${money(est.value)}`);
-    if (numeric(est.base) && numeric(pool.used)) {
+    add(h2B, "strong", `${est.lowerBound ? "≥" : "≈"} ${moneyHero(est.value)}`);
+    if (numeric(est.base) && est.base > 0 && numeric(pool.used) && pool.used > 0) {
       add(h2B, "span", `${money(est.base)} ÷ ${percent(pool.used)}`, "hero-formula");
     }
   } else {
-    add(h2B, "strong", "待计价估值", "muted-big");
+    add(h2B, "strong", "暂无历史估值", "muted-big");
   }
 
   const h2S = add(h2, "div", "", "hero-sub");
-  if (est?.value && est.recovered) {
-    const subParts = [];
-    if (cap > 0 && numeric(rem)) subParts.push(`约剩 ${times(cap * rem / 100)}`);
-    subParts.push("参考估值 · 周期内曾有额度回升");
-    add(h2S, "span", subParts.join(" · "));
-  } else if (cap > 0 && numeric(rem)) {
-    const remWrap = add(h2S, "span");
+  if (est?.value && est.note) {
+    const biasCls = est.bias === "low" || est.bias === "high" ? " warn" : " uncertain";
+    add(h2S, "span", est.note, "est-bias-pill" + biasCls);
+  } else if (est?.value && !(cap > 0 && numeric(rem))) {
+    add(h2S, "span", "完整证据 · 周期对齐");
+  } else if (!est?.value) {
+    add(h2S, "span", isQuotaOnlyPool(pool) ? "暂无同档位或历史参考估值" : "暂无实时及历史参考数据");
+  }
+  const h2SAux = add(h2S, "span", "", "hero-sub-aux");
+  if (cap > 0 && numeric(rem)) {
+    const remWrap = add(h2SAux, "span");
     remWrap.append("约剩 ");
     add(remWrap, "span", times(cap * rem / 100));
-  } else if (est?.value) {
-    add(h2S, "span", est.partial ? "部分证据 · 仅供参考" : "完整证据 · 周期对齐");
-  } else {
-    add(h2S, "span", isQuotaOnlyPool(pool) ? "未启成员用量上报，不生成美元估算" : (reasons[pool.reason] || "待成员上报后估算"));
   }
   if (admin && !capBtn.disabled) {
-    const quickCap = add(h2S, "button", cap > 0 ? "调倍数" : "设倍数", "text");
+    const quickCap = add(h2SAux, "button", cap > 0 ? "调倍数" : "设倍数", "text");
     quickCap.type = "button";
     quickCap.style.padding = "0 5px";
     quickCap.style.fontSize = "11px";
@@ -4970,7 +5153,9 @@ function renderFamilyBoard(report) {
     // Tier C: Analytics (Trend + Models ONLY — skipped cleanly for quota-only groups!)
     renderAnalyticsRow(body, report, pool, memberColors);
 
-    if (pool.reason && pool.reason !== "quota-only") {
+    const poolEst = wholeEstimate(pool);
+    const coveredByEstimateNote = !!(poolEst?.value && poolEst.note && ["recovered", "coverage", "unpriced", "stale", "low", "cutoff"].includes(pool.reason || ""));
+    if (pool.reason && pool.reason !== "quota-only" && !coveredByEstimateNote) {
       const issues = pool.reason === "coverage" ? (pool.issues || []).map(issueText).filter(Boolean) : [];
       const text = issues.length ? "覆盖提示：" + issues.join("、") : (reasons[pool.reason] || "缺少有效读数");
       const warn = ["conflict", "stale", "recovered"].includes(pool.reason);
