@@ -454,6 +454,7 @@ func (manager *Managed) collectAgentSnapshot() (agentSnapshot, error) {
 					c := capVal
 					pool.Audit = &QuotaAudit{CapacityX: &c, Status: "limited"}
 				}
+				pool.Observations = mergeOfficialQuotaObservations(dir, report.Group, pool, nil)
 				continue
 			}
 			if service != nil && service.groups[report.Group] != nil {
@@ -466,7 +467,7 @@ func (manager *Managed) collectAgentSnapshot() (agentSnapshot, error) {
 		audits := analyzeQuota(inputs)
 		for idx, pool := range targets {
 			pool.Audit = &audits[idx]
-			pool.Observations = quotaObservations(inputs[idx])
+			pool.Observations = mergeOfficialQuotaObservations(dir, inputs[idx].Group, pool, quotaObservations(inputs[idx]))
 		}
 	}
 
@@ -2253,6 +2254,7 @@ func (manager *Managed) handleAgentOverview(rw http.ResponseWriter, req *http.Re
 	}
 
 	alerts := snap.buildAlerts(expiringDays, mask)
+	autoRefresh := manager.autoRefreshInfo()
 
 	writeAgentOK(rw, snap.book.Revision, snap.now, map[string]any{
 		"summary": map[string]any{
@@ -2272,7 +2274,8 @@ func (manager *Managed) handleAgentOverview(rw http.ResponseWriter, req *http.Re
 			"behindUsageFamilies":   behindUsageFamilies,
 			"unauthenticatedOwners": unauthOwners,
 		},
-		"families": families,
+		"autoRefresh": autoRefresh,
+		"families":    families,
 		"finance": map[string]any{
 			"byCurrency": financeFull["byCurrency"],
 			"intents":    financeFull["intents"],
@@ -4544,7 +4547,7 @@ func agentSchemaDocument() map[string]any {
 			{
 				"method":      "GET",
 				"path":        "/v1/agent/overview",
-				"summary":     "Aggregated operational overview across families, seats, weekly spend/tokens, finance, plugin updates, and prioritized alerts",
+				"summary":     "Aggregated operational overview across families, seats, weekly spend/tokens, VPS hourly lazy auto-refresh status, finance, plugin updates, and prioritized alerts",
 				"queryParams": []string{"expiringDays (int, default 7)", "mask (bool, default false)"},
 			},
 			{
@@ -4652,7 +4655,7 @@ func agentSchemaDocument() map[string]any {
 			{
 				"method":      "POST",
 				"path":        "/v1/agent/refresh",
-				"summary":     "Trigger official VPS US-egress agy usage refresh for one or all bound families under 3m cooldown and 8-12s serial stagger guardrails",
+				"summary":     "Trigger official VPS US-egress agy usage refresh for one or all bound families under 3m cooldown and 8-12s serial stagger guardrails (complements the 1h automatic + lazy deduplication background scheduler)",
 				"requestBody": map[string]string{"family": "string? (omit for all bound families)", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
 			},
 		},

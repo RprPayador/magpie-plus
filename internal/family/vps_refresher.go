@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -21,60 +22,110 @@ import (
 )
 
 const (
-	defaultVPSManualCooldown = 3 * time.Minute
-	defaultVPSUsageCooldown  = 15 * time.Minute
-	defaultVPSStaleAfter     = 30 * time.Minute
-	defaultVPSMinJitter      = 8 * time.Second
-	defaultVPSMaxJitter      = 12 * time.Second
-	defaultVPSExecTimeout    = 25 * time.Second
-	defaultVPSEgressLabel    = "egress"
-	vpsQuotaSource           = "vps-gcp-agy"
+	defaultVPSManualCooldown          = 3 * time.Minute
+	defaultVPSUsageCooldown           = 15 * time.Minute
+	defaultVPSStaleAfter              = 30 * time.Minute
+	defaultVPSAutoRefreshInterval     = 1 * time.Hour
+	minVPSAutoRefreshInterval         = 15 * time.Minute
+	defaultVPSAutoRefreshFreshMargin  = 10 * time.Minute
+	defaultVPSAutoRefreshStartupDelay = 10 * time.Second
+	maxVPSAutoRefreshBackoff          = 6 * time.Hour
+	defaultVPSMinJitter               = 8 * time.Second
+	defaultVPSMaxJitter               = 12 * time.Second
+	defaultVPSExecTimeout             = 25 * time.Second
+	defaultVPSEgressLabel             = "egress"
+	vpsQuotaSource                    = "vps-gcp-agy"
 )
 
 // VPSRefresherConfig configures the server-side isolated official `agy usage`
 // refresher running on the family host over the egress loopback proxy.
 type VPSRefresherConfig struct {
-	AgyBin         string
-	HomesDir       string
-	HTTPProxy      string
-	SocksProxy     string
-	EgressLabel    string
-	ManualCooldown time.Duration
-	UsageCooldown  time.Duration
-	StaleAfter     time.Duration
-	MinJitter      time.Duration
-	MaxJitter      time.Duration
-	ExecTimeout    time.Duration
-	Now            func() time.Time
-	RandInt63n     func(int64) int64
-	Sleep          func(context.Context, time.Duration) error
-	RunAgy         func(ctx context.Context, bin, homeDir, httpProxy, socksProxy string) ([]byte, error)
+	AgyBin                  string
+	HomesDir                string
+	HTTPProxy               string
+	SocksProxy              string
+	EgressLabel             string
+	ManualCooldown          time.Duration
+	UsageCooldown           time.Duration
+	StaleAfter              time.Duration
+	AutoRefreshInterval     time.Duration
+	AutoRefreshDisabled     bool
+	AutoRefreshFreshWindow  time.Duration
+	AutoRefreshStartupDelay time.Duration
+	MinJitter               time.Duration
+	MaxJitter               time.Duration
+	ExecTimeout             time.Duration
+	Now                     func() time.Time
+	RandInt63n              func(int64) int64
+	Sleep                   func(context.Context, time.Duration) error
+	RunAgy                  func(ctx context.Context, bin, homeDir, httpProxy, socksProxy string) ([]byte, error)
+	Logf                    func(format string, args ...any)
+}
+
+// VPSAutoRefreshCandidate describes one bound family evaluated during a lazy
+// periodic auto-refresh sweep.
+type VPSAutoRefreshCandidate struct {
+	Family           string
+	Owner            string
+	HasActiveOrPaid  bool
+	LastLiveReadAtMS int64
+	ExistingStatus   *FamilyRefreshStatus
+}
+
+// VPSAutoRefreshSweepStats records zero-PII counts from the most recent
+// background hourly lazy refresh sweep.
+type VPSAutoRefreshSweepStats struct {
+	AtMS                   int64 `json:"lastSweepAt,omitempty"`
+	Evaluated              int   `json:"lastEvaluated,omitempty"`
+	Queued                 int   `json:"lastQueued"`
+	SkippedFresh           int   `json:"lastSkippedFresh"`
+	SkippedUnauthenticated int   `json:"lastSkippedUnauth"`
+	SkippedInactive        int   `json:"lastSkippedIdle"`
+	SkippedBusyOrBackoff   int   `json:"lastSkippedBusyOrBackoff"`
+}
+
+// VPSAutoRefreshInfo exposes the active auto-refresh cadence and latest lazy
+// deduplication statistics for /v1/agent/overview.
+type VPSAutoRefreshInfo struct {
+	VPSEnabled         bool   `json:"vpsEnabled"`
+	Enabled            bool   `json:"enabled"`
+	Running            bool   `json:"running"`
+	Strategy           string `json:"strategy"`
+	IntervalSeconds    int    `json:"intervalSeconds"`
+	FreshWindowSeconds int    `json:"freshWindowSeconds"`
+	VPSAutoRefreshSweepStats
 }
 
 type vpsRefreshJob struct {
 	family   string
 	owner    string
-	reason   string // "manual", "stale", "behind_usage", "usage_event"
+	reason   string // "manual", "stale", "behind_usage", "usage_event", "auto_hourly"
 	isManual bool
 }
 
 // VPSRefresher executes official isolated `agy usage --output-format json`
-// on demand with strict anti-risk guardrails:
-//   - Zero idle periodic background polling.
-//   - Per-owner cooldown: 3m for manual/page-open refresh, 15m for usage-event catch-up.
+// with strict anti-risk guardrails:
+//   - Optional hourly automatic refresh with lazy deduplication (skips fresh,
+//     unauthenticated, idle/empty, in-flight, cooldown, and backed-off owners).
+//   - Per-owner cooldown: 3m for manual/page-open refresh, 15m for usage-event/auto catch-up.
 //   - Global single-flight lock: at most 1 refresh goroutine runs at any time.
 //   - Serial execution with 8-12s random jitter between distinct owners.
 //   - Never invokes `agy` when isolated credentials are absent.
 type VPSRefresher struct {
-	cfg     VPSRefresherConfig
-	onDone  func(familyName string, snapshots []QuotaSnapshot, status FamilyRefreshStatus)
-	mu      sync.Mutex
-	running bool
-	idleCh  chan struct{}
-	pending map[string]vpsRefreshJob
-	order   []string
-	active  map[string]string // family -> reason
-	lastRun map[string]time.Time
+	cfg          VPSRefresherConfig
+	onDone       func(familyName string, snapshots []QuotaSnapshot, status FamilyRefreshStatus)
+	mu           sync.Mutex
+	running      bool
+	idleCh       chan struct{}
+	pending      map[string]vpsRefreshJob
+	order        []string
+	active       map[string]string // family -> reason
+	lastRun      map[string]time.Time
+	failCount    map[string]int
+	backoffUntil map[string]time.Time
+	autoRunning  bool
+	autoDone     chan struct{}
+	lastSweep    VPSAutoRefreshSweepStats
 }
 
 // OwnerHomeKey returns the deterministic 16-hex directory name for an owner's
@@ -91,6 +142,47 @@ func VPSLoginCommand(owner string) string {
 	return fmt.Sprintf(`family-owner-login -Email %s`, strings.TrimSpace(owner))
 }
 
+func parseVPSAutoRefreshEnv(logf func(string, ...any)) (interval time.Duration, disabled bool, freshWindow time.Duration) {
+	rawInterval := strings.TrimSpace(os.Getenv("FAMILY_VPS_AUTO_REFRESH_INTERVAL"))
+	switch {
+	case rawInterval == "":
+		interval = defaultVPSAutoRefreshInterval
+	case rawInterval == "0" || strings.EqualFold(rawInterval, "off") || strings.EqualFold(rawInterval, "false") || strings.EqualFold(rawInterval, "disabled"):
+		disabled = true
+		return 0, true, 0
+	default:
+		parsed, err := time.ParseDuration(rawInterval)
+		if err != nil {
+			if logf != nil {
+				logf("family-usage: invalid FAMILY_VPS_AUTO_REFRESH_INTERVAL=%q, falling back to %s", rawInterval, defaultVPSAutoRefreshInterval)
+			}
+			interval = defaultVPSAutoRefreshInterval
+		} else if parsed <= 0 {
+			return 0, true, 0
+		} else if parsed < minVPSAutoRefreshInterval {
+			if logf != nil {
+				logf("family-usage: clamping FAMILY_VPS_AUTO_REFRESH_INTERVAL=%s to minimum %s", parsed, minVPSAutoRefreshInterval)
+			}
+			interval = minVPSAutoRefreshInterval
+		} else {
+			interval = parsed
+		}
+	}
+
+	rawFresh := strings.TrimSpace(os.Getenv("FAMILY_VPS_AUTO_REFRESH_FRESH_WINDOW"))
+	if rawFresh != "" {
+		parsed, err := time.ParseDuration(rawFresh)
+		if err != nil || parsed <= 0 {
+			if logf != nil {
+				logf("family-usage: invalid FAMILY_VPS_AUTO_REFRESH_FRESH_WINDOW=%q, using default freshness window", rawFresh)
+			}
+		} else {
+			freshWindow = parsed
+		}
+	}
+	return interval, false, freshWindow
+}
+
 // NewVPSRefresherFromEnv returns a configured VPSRefresher when both AGY_BIN
 // and AGY_HOMES_DIR are set in the environment, or nil otherwise.
 func NewVPSRefresherFromEnv(onDone func(string, []QuotaSnapshot, FamilyRefreshStatus)) *VPSRefresher {
@@ -99,12 +191,18 @@ func NewVPSRefresherFromEnv(onDone func(string, []QuotaSnapshot, FamilyRefreshSt
 	if bin == "" || homes == "" {
 		return nil
 	}
+	interval, disabled, freshWindow := parseVPSAutoRefreshEnv(log.Printf)
 	return NewVPSRefresher(VPSRefresherConfig{
-		AgyBin:      bin,
-		HomesDir:    homes,
-		HTTPProxy:   strings.TrimSpace(os.Getenv("AGY_EGRESS_PROXY")),
-		SocksProxy:  strings.TrimSpace(os.Getenv("AGY_EGRESS_SOCKS")),
-		EgressLabel: strings.TrimSpace(os.Getenv("FAMILY_AGY_EGRESS_LABEL")),
+		AgyBin:                  bin,
+		HomesDir:                homes,
+		HTTPProxy:               strings.TrimSpace(os.Getenv("AGY_EGRESS_PROXY")),
+		SocksProxy:              strings.TrimSpace(os.Getenv("AGY_EGRESS_SOCKS")),
+		EgressLabel:             strings.TrimSpace(os.Getenv("FAMILY_AGY_EGRESS_LABEL")),
+		AutoRefreshInterval:     interval,
+		AutoRefreshDisabled:     disabled,
+		AutoRefreshFreshWindow:  freshWindow,
+		AutoRefreshStartupDelay: defaultVPSAutoRefreshStartupDelay,
+		Logf:                    log.Printf,
 	}, onDone)
 }
 
@@ -121,6 +219,26 @@ func NewVPSRefresher(cfg VPSRefresherConfig, onDone func(string, []QuotaSnapshot
 	}
 	if cfg.StaleAfter <= 0 {
 		cfg.StaleAfter = defaultVPSStaleAfter
+	}
+	if cfg.AutoRefreshDisabled {
+		cfg.AutoRefreshInterval = 0
+		cfg.AutoRefreshFreshWindow = 0
+	} else {
+		if cfg.AutoRefreshInterval <= 0 {
+			cfg.AutoRefreshInterval = defaultVPSAutoRefreshInterval
+		} else if cfg.AutoRefreshInterval < minVPSAutoRefreshInterval {
+			cfg.AutoRefreshInterval = minVPSAutoRefreshInterval
+		}
+		if cfg.AutoRefreshFreshWindow <= 0 {
+			if cfg.AutoRefreshInterval > defaultVPSAutoRefreshFreshMargin {
+				cfg.AutoRefreshFreshWindow = cfg.AutoRefreshInterval - defaultVPSAutoRefreshFreshMargin
+			} else {
+				cfg.AutoRefreshFreshWindow = cfg.AutoRefreshInterval * 5 / 6
+			}
+		}
+	}
+	if cfg.AutoRefreshStartupDelay < 0 {
+		cfg.AutoRefreshStartupDelay = 0
 	}
 	if cfg.MinJitter < 0 {
 		cfg.MinJitter = 0
@@ -150,12 +268,14 @@ func NewVPSRefresher(cfg VPSRefresherConfig, onDone func(string, []QuotaSnapshot
 	closed := make(chan struct{})
 	close(closed)
 	return &VPSRefresher{
-		cfg:     cfg,
-		onDone:  onDone,
-		idleCh:  closed,
-		pending: map[string]vpsRefreshJob{},
-		active:  map[string]string{},
-		lastRun: map[string]time.Time{},
+		cfg:          cfg,
+		onDone:       onDone,
+		idleCh:       closed,
+		pending:      map[string]vpsRefreshJob{},
+		active:       map[string]string{},
+		lastRun:      map[string]time.Time{},
+		failCount:    map[string]int{},
+		backoffUntil: map[string]time.Time{},
 	}
 }
 
@@ -295,6 +415,8 @@ func (r *VPSRefresher) refreshingStatus(existing *FamilyRefreshStatus, reason st
 	}
 	if reason == "behind_usage" {
 		st.Message = "额度读数落后最新消费，正在经 VPS 美区出口对齐…"
+	} else if reason == "auto_hourly" {
+		st.Message = "每小时自动巡检：正在经 VPS 美区出口刷新官方额度…"
 	}
 	if existing != nil && existing.Source != "" {
 		st.Source = existing.Source
@@ -320,7 +442,7 @@ func (r *VPSRefresher) Enqueue(familyName, owner, reason string, existing *Famil
 
 	isManual := reason == "manual"
 	cooldown := r.cfg.ManualCooldown
-	if reason == "usage_event" {
+	if reason == "usage_event" || reason == "auto_hourly" {
 		cooldown = r.cfg.UsageCooldown
 	}
 
@@ -339,37 +461,16 @@ func (r *VPSRefresher) Enqueue(familyName, owner, reason string, existing *Famil
 		return r.refreshingStatus(existing, job.reason, now), false
 	}
 
+	if reason == "auto_hourly" {
+		if until, ok := r.backoffUntil[normOwner]; ok && now.Before(until) {
+			return r.cooldownStatus(existing, reason, now, until), false
+		}
+	}
+
 	if last, ok := r.lastRun[normOwner]; ok && !last.IsZero() {
 		until := last.Add(cooldown)
 		if now.Before(until) {
-			remSec := int64(math.Ceil(until.Sub(now).Seconds()))
-			if remSec < 1 {
-				remSec = 1
-			}
-			mode := "cooldown"
-			src := vpsQuotaSource
-			updatedAt := last.UnixMilli()
-			if existing != nil {
-				if existing.Mode == "live-agy" || existing.Mode == "orca-cache" {
-					mode = existing.Mode
-				}
-				if existing.Source != "" {
-					src = existing.Source
-				}
-				if existing.UpdatedAt > 0 {
-					updatedAt = existing.UpdatedAt
-				}
-			}
-			return FamilyRefreshStatus{
-				Mode:          mode,
-				Source:        src,
-				UpdatedAt:     updatedAt,
-				Cooldown:      true,
-				CooldownUntil: until.UnixMilli(),
-				Reason:        reason,
-				Egress:        r.cfg.EgressLabel,
-				Message:       fmt.Sprintf("防风控冷却中（剩余 %ds），已展示最新读数", remSec),
-			}, false
+			return r.cooldownStatus(existing, reason, now, until), false
 		}
 	}
 
@@ -386,6 +487,196 @@ func (r *VPSRefresher) Enqueue(familyName, owner, reason string, existing *Famil
 		go r.drain()
 	}
 	return r.refreshingStatus(existing, reason, now), true
+}
+
+func (r *VPSRefresher) cooldownStatus(existing *FamilyRefreshStatus, reason string, now, until time.Time) FamilyRefreshStatus {
+	remSec := int64(math.Ceil(until.Sub(now).Seconds()))
+	if remSec < 1 {
+		remSec = 1
+	}
+	mode := "cooldown"
+	src := vpsQuotaSource
+	updatedAt := now.UnixMilli()
+	if existing != nil {
+		if existing.Mode == "live-agy" || existing.Mode == "orca-cache" {
+			mode = existing.Mode
+		}
+		if existing.Source != "" {
+			src = existing.Source
+		}
+		if existing.UpdatedAt > 0 {
+			updatedAt = existing.UpdatedAt
+		}
+	}
+	return FamilyRefreshStatus{
+		Mode:          mode,
+		Source:        src,
+		UpdatedAt:     updatedAt,
+		Cooldown:      true,
+		CooldownUntil: until.UnixMilli(),
+		Reason:        reason,
+		Egress:        r.cfg.EgressLabel,
+		Message:       fmt.Sprintf("防风控冷却中（剩余 %ds），已展示最新读数", remSec),
+	}
+}
+
+// AutoRefreshInfo returns current hourly auto-refresh configuration and latest
+// sweep deduplication counts without exposing any account PII.
+func (r *VPSRefresher) AutoRefreshInfo() VPSAutoRefreshInfo {
+	if r == nil {
+		return VPSAutoRefreshInfo{
+			VPSEnabled: false,
+			Enabled:    false,
+			Strategy:   "disabled",
+		}
+	}
+	r.mu.Lock()
+	running := r.autoRunning
+	sweep := r.lastSweep
+	r.mu.Unlock()
+	if r.cfg.AutoRefreshDisabled || r.cfg.AutoRefreshInterval <= 0 {
+		return VPSAutoRefreshInfo{
+			VPSEnabled:               true,
+			Enabled:                  false,
+			Running:                  false,
+			Strategy:                 "on-demand-only",
+			VPSAutoRefreshSweepStats: sweep,
+		}
+	}
+	return VPSAutoRefreshInfo{
+		VPSEnabled:               true,
+		Enabled:                  true,
+		Running:                  running,
+		Strategy:                 "hourly-lazy-dedup",
+		IntervalSeconds:          int(r.cfg.AutoRefreshInterval / time.Second),
+		FreshWindowSeconds:       int(r.cfg.AutoRefreshFreshWindow / time.Second),
+		VPSAutoRefreshSweepStats: sweep,
+	}
+}
+
+// StartAutoRefresh launches the cancellable background hourly lazy refresh
+// loop. Calling it when auto-refresh is disabled or already running is a no-op.
+func (r *VPSRefresher) StartAutoRefresh(ctx context.Context, collect func() []VPSAutoRefreshCandidate) bool {
+	if r == nil || r.cfg.AutoRefreshDisabled || r.cfg.AutoRefreshInterval <= 0 || collect == nil {
+		return false
+	}
+	r.mu.Lock()
+	if r.autoRunning {
+		r.mu.Unlock()
+		return false
+	}
+	r.autoRunning = true
+	done := make(chan struct{})
+	r.autoDone = done
+	r.mu.Unlock()
+
+	if r.cfg.Logf != nil {
+		r.cfg.Logf("family-usage: vps hourly lazy auto-refresh started (interval=%s fresh_window=%s startup_delay=%s)",
+			r.cfg.AutoRefreshInterval, r.cfg.AutoRefreshFreshWindow, r.cfg.AutoRefreshStartupDelay)
+	}
+
+	go func() {
+		defer func() {
+			r.mu.Lock()
+			r.autoRunning = false
+			close(done)
+			r.mu.Unlock()
+		}()
+		r.autoRefreshLoop(ctx, collect)
+	}()
+	return true
+}
+
+// WaitAutoRefreshStopped blocks until the background auto-refresh goroutine exits.
+func (r *VPSRefresher) WaitAutoRefreshStopped(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	ch := r.autoDone
+	r.mu.Unlock()
+	if ch == nil {
+		return nil
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *VPSRefresher) autoRefreshLoop(ctx context.Context, collect func() []VPSAutoRefreshCandidate) {
+	if r.cfg.AutoRefreshStartupDelay > 0 {
+		if err := r.cfg.Sleep(ctx, r.cfg.AutoRefreshStartupDelay); err != nil {
+			return
+		}
+	}
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		r.RunAutoRefreshSweep(collect())
+		if err := r.cfg.Sleep(ctx, r.cfg.AutoRefreshInterval); err != nil {
+			return
+		}
+	}
+}
+
+// RunAutoRefreshSweep evaluates every bound family with lazy deduplication and
+// enqueues only stale, authenticated, active families onto the existing serial
+// staggered queue.
+func (r *VPSRefresher) RunAutoRefreshSweep(candidates []VPSAutoRefreshCandidate) VPSAutoRefreshSweepStats {
+	if r == nil || r.cfg.AutoRefreshDisabled || r.cfg.AutoRefreshInterval <= 0 {
+		return VPSAutoRefreshSweepStats{}
+	}
+	now := r.cfg.Now()
+	nowMS := now.UnixMilli()
+	freshMS := r.cfg.AutoRefreshFreshWindow.Milliseconds()
+	stats := VPSAutoRefreshSweepStats{AtMS: nowMS}
+
+	for _, cand := range candidates {
+		stats.Evaluated++
+		owner := strings.ToLower(strings.TrimSpace(cand.Owner))
+		// Lazy Skip 1: Unauthenticated owner.
+		if owner == "" || !r.HasCredentials(owner) {
+			stats.SkippedUnauthenticated++
+			continue
+		}
+		// Lazy Skip 3: Empty / inactive family with no customers or active members.
+		if !cand.HasActiveOrPaid {
+			stats.SkippedInactive++
+			continue
+		}
+		// Lazy Skip 2: Already has a live official reading fresher than freshWindow.
+		lastLiveMS := cand.LastLiveReadAtMS
+		if cand.ExistingStatus != nil && cand.ExistingStatus.Mode == "live-agy" &&
+			(cand.ExistingStatus.Source == vpsQuotaSource || cand.ExistingStatus.Source == "agy-live") &&
+			cand.ExistingStatus.UpdatedAt > lastLiveMS {
+			lastLiveMS = cand.ExistingStatus.UpdatedAt
+		}
+		if lastLiveMS > 0 && freshMS > 0 && nowMS-lastLiveMS < freshMS {
+			stats.SkippedFresh++
+			continue
+		}
+		// Lazy Skip 4: In-flight, cooldown, or failure backoff enforced atomically inside Enqueue.
+		_, queued := r.Enqueue(cand.Family, owner, "auto_hourly", cand.ExistingStatus)
+		if queued {
+			stats.Queued++
+		} else {
+			stats.SkippedBusyOrBackoff++
+		}
+	}
+
+	r.mu.Lock()
+	r.lastSweep = stats
+	r.mu.Unlock()
+
+	if r.cfg.Logf != nil {
+		r.cfg.Logf("family-usage: hourly lazy sweep evaluated=%d queued=%d skipped_fresh=%d skipped_unauth=%d skipped_idle=%d skipped_busy_backoff=%d",
+			stats.Evaluated, stats.Queued, stats.SkippedFresh, stats.SkippedUnauthenticated, stats.SkippedInactive, stats.SkippedBusyOrBackoff)
+	}
+	return stats
 }
 
 // WaitIdle blocks until any active single-flight refresh goroutine completes.
@@ -463,6 +754,7 @@ func (r *VPSRefresher) drain() {
 			r.mu.Unlock()
 
 			snaps, status = r.executeOne(job)
+			r.recordOutcome(job.owner, status, r.cfg.Now())
 			passResults[job.owner] = struct {
 				snaps  []QuotaSnapshot
 				status FamilyRefreshStatus
@@ -476,6 +768,30 @@ func (r *VPSRefresher) drain() {
 		if r.onDone != nil {
 			r.onDone(job.family, snaps, status)
 		}
+	}
+}
+
+func (r *VPSRefresher) recordOutcome(owner string, status FamilyRefreshStatus, now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if status.Mode == "live-agy" {
+		delete(r.failCount, owner)
+		delete(r.backoffUntil, owner)
+		return
+	}
+	if status.Mode == "error" || status.Mode == "unauthenticated" {
+		fails := r.failCount[owner] + 1
+		r.failCount[owner] = fails
+		base := r.cfg.AutoRefreshInterval
+		if base <= 0 {
+			base = defaultVPSAutoRefreshInterval
+		}
+		shift := min(fails-1, 3)
+		backoff := time.Duration(1<<shift)*base + base/2
+		if backoff > maxVPSAutoRefreshBackoff {
+			backoff = maxVPSAutoRefreshBackoff
+		}
+		r.backoffUntil[owner] = now.Add(backoff)
 	}
 }
 
@@ -501,6 +817,7 @@ func (r *VPSRefresher) executeOne(job vpsRefreshJob) ([]QuotaSnapshot, FamilyRef
 			Mode:      "error",
 			Source:    vpsQuotaSource,
 			UpdatedAt: now.UnixMilli(),
+			Reason:    job.reason,
 			Egress:    r.cfg.EgressLabel,
 			Message:   "VPS 官方直刷失败：" + sanitizeRefreshError(err.Error()),
 		}
@@ -514,16 +831,22 @@ func (r *VPSRefresher) executeOne(job vpsRefreshJob) ([]QuotaSnapshot, FamilyRef
 			Mode:      "error",
 			Source:    vpsQuotaSource,
 			UpdatedAt: now.UnixMilli(),
+			Reason:    job.reason,
 			Egress:    r.cfg.EgressLabel,
 			Message:   "VPS 官方额度解析失败：" + sanitizeRefreshError(parseErr.Error()),
 		}
+	}
+	msg := fmt.Sprintf("已通过 VPS 美区出口 (%s) 官方 AGY 直刷", r.cfg.EgressLabel)
+	if job.reason == "auto_hourly" {
+		msg = fmt.Sprintf("每小时自动巡检：已通过 VPS 美区出口 (%s) 官方 AGY 直刷", r.cfg.EgressLabel)
 	}
 	return snaps, FamilyRefreshStatus{
 		Mode:      "live-agy",
 		Source:    vpsQuotaSource,
 		UpdatedAt: now.UnixMilli(),
+		Reason:    job.reason,
 		Egress:    r.cfg.EgressLabel,
-		Message:   fmt.Sprintf("已通过 VPS 美区出口 (%s) 官方 AGY 直刷", r.cfg.EgressLabel),
+		Message:   msg,
 	}
 }
 

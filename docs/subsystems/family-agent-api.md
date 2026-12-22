@@ -72,7 +72,7 @@
 
 | 方法与路径 | 说明 | 查询参数 |
 | --- | --- | --- |
-| `GET /v1/agent/overview` | 一次获取全局运营总览：`summary`（家庭数/席位/付费客户/空位/周总 USD & Token/到期/超软上限/落后组/未授权主号）、`families[]` 精简聚合卡、`finance`、`updates`（`agy`/`magpie` 最新上架版本）、`alerts[]` | `expiringDays`（默认 `7`）、`mask`（`true`/`false`） |
+| `GET /v1/agent/overview` | 一次获取全局运营总览：`summary`（家庭数/席位/付费客户/空位/周总 USD & Token/到期/超软上限/落后组/未授权主号）、`autoRefresh`（VPS `1h` 自动刷新 + `50m` 懒惰去重配置及最近巡检统计）、`families[]` 精简聚合卡、`finance`、`updates`（`agy`/`magpie` 最新上架版本）、`alerts[]` | `expiringDays`（默认 `7`）、`mask`（`true`/`false`） |
 | `GET /v1/agent/customers` | 联表聚合客户列表：档案 + 全部订单 + 有效服务期与剩余天数 + 多设备槽位（`deviceCount`、`devices[]`）+ 所属家庭各池用量/软上限 + 邀请状态与客户端在线心跳 | `q`、`family`（支持 `unassigned`）、`product`、`status`（`active`/`expiring`/`expired`/`unassigned`/`upcoming`）、`exempt`、`overLimit`、`expiringDays`、`sort`（`expiry`/`spend`/`name`/`updated`，支持 `-` 降序）、`order`（`asc`/`desc`）、`limit`、`offset`、`mask`（`true` 脱敏邮箱与联系方式） |
 | `GET /v1/agent/customers/{id}` | 单客户 360° 完整档案，含多设备明细 `devices[]`、各池 `timeline` 时序点列与 `models` 模型细分；`{id}` 支持 1-based 编号（如 `1`）、`stableId`（`cust_...`）或精确邮箱 | `expiringDays`、`mask` |
 | `GET /v1/agent/families` | 全部家庭组完整结构化视图：主号、容量倍数（`1× Pro` / `20× Ultra`）、各池实时余量/估值/落后对齐/反代审计/聚合时序、成员（含 `deviceCount`/`devices[]`）与空余可售席位列表、VPS 刷新状态 | `expiringDays`、`mask` |
@@ -104,7 +104,7 @@
 | `POST /v1/agent/customers/{id}/orders` | 新增/续费订单（严格校验周期不重叠与金额范围） | `start`、`end`、`fen`/`yuan`、`product`、`costFen`/`costYuan`、`currency`、`paidAt`、`status`、`note` |
 | `PATCH /v1/agent/orders/{orderId}` | 修正既有订单字段并重校验不重叠边界（`orderId` 形如 `ord_<12hex>_<start>`，也支持 `<id>:<start>`） | `product`、`fen`/`yuan`、`costFen`/`costYuan`、`currency`、`paidAt`、`start`、`end`、`status`、`note` |
 | `POST /v1/agent/invites` | 签发一次性邀请码（支持单人最多 5 台活跃/待兑换设备：`mode: "add_device"` 在已有活跃设备时默认保留旧设备，`mode: "replace"` / `replaceExisting: true` 替换全部设备；可选 `deviceLabel`、`ttl`/`ttlMinutes` 5m–72h、默认 15m）或撤销单台设备（`deviceId`）/全部设备（省略 `deviceId`）；邀请码严禁写入服务端普通日志 | `action`（`issue` 默认 / `revoke`）、`customerId` 或 `email`、`mode`（`add_device`/`replace`）、`replaceExisting`（`bool`）、`deviceLabel`（可选设备备注）、`deviceId`（仅 `revoke`）、`backfill7d`（`bool`）、`ttl`（如 `"12h"`）、`ttlMinutes`（`5`–`4320`） |
-| `POST /v1/agent/refresh` | 触发 VPS 美区出口官方 `agy usage` 刷新（严格遵守 3 分钟单号冷却与 8–12 秒串行错峰） | `family`（可选，省略则刷新全部已绑定主号的家庭组） |
+| `POST /v1/agent/refresh` | 触发 VPS 美区出口官方 `agy usage` 按需刷新（严格遵守 3 分钟单号冷却与 8–12 秒串行错峰；与后台每小时自动刷新 + 50 分钟懒惰去重巡检互补，后台可通过 `FAMILY_VPS_AUTO_REFRESH_INTERVAL` / `FAMILY_VPS_AUTO_REFRESH_FRESH_WINDOW` 调整） | `family`（可选，省略则刷新全部已绑定主号的家庭组） |
 
 ---
 

@@ -300,6 +300,102 @@ func (manager *Managed) SetVPSRefresher(refresher *VPSRefresher) {
 	manager.refresher = refresher
 }
 
+// StartAutoRefresh launches the cancellable background hourly lazy VPS official
+// quota refresh loop when a VPS refresher is configured on this Managed instance.
+func (manager *Managed) StartAutoRefresh(ctx context.Context) bool {
+	manager.mu.RLock()
+	refresher := manager.refresher
+	manager.mu.RUnlock()
+	if refresher == nil {
+		return false
+	}
+	return refresher.StartAutoRefresh(ctx, manager.collectAutoRefreshCandidates)
+}
+
+// RunAutoRefreshSweep runs a single lazy hourly refresh evaluation immediately.
+func (manager *Managed) RunAutoRefreshSweep() VPSAutoRefreshSweepStats {
+	manager.mu.RLock()
+	refresher := manager.refresher
+	manager.mu.RUnlock()
+	if refresher == nil {
+		return VPSAutoRefreshSweepStats{}
+	}
+	return refresher.RunAutoRefreshSweep(manager.collectAutoRefreshCandidates())
+}
+
+// WaitAutoRefreshStopped waits until the background auto-refresh goroutine exits.
+func (manager *Managed) WaitAutoRefreshStopped(ctx context.Context) error {
+	manager.mu.RLock()
+	refresher := manager.refresher
+	manager.mu.RUnlock()
+	if refresher == nil {
+		return nil
+	}
+	return refresher.WaitAutoRefreshStopped(ctx)
+}
+
+func (manager *Managed) autoRefreshInfo() VPSAutoRefreshInfo {
+	manager.mu.RLock()
+	refresher := manager.refresher
+	manager.mu.RUnlock()
+	return refresher.AutoRefreshInfo()
+}
+
+func (manager *Managed) collectAutoRefreshCandidates() []VPSAutoRefreshCandidate {
+	manager.mu.RLock()
+	book := cloneDirectory(manager.book)
+	service := manager.service
+	dir := manager.dir
+	manager.mu.RUnlock()
+
+	snaps, snapErr := readQuotaSnapshots(dir)
+	if snapErr != nil {
+		snaps = quotaSnapshotStore{}
+	}
+	refreshState, refreshErr := readQuotaRefreshState(dir)
+	if refreshErr != nil {
+		refreshState = quotaRefreshState{}
+	}
+
+	customerCount := make(map[string]int, len(book.Families))
+	for _, c := range book.Customers {
+		if c.Family != "" {
+			customerCount[c.Family]++
+		}
+	}
+
+	candidates := make([]VPSAutoRefreshCandidate, 0, len(book.Families))
+	for _, fam := range book.Families {
+		owner := strings.ToLower(strings.TrimSpace(book.Owners[fam]))
+		if owner == "" {
+			continue
+		}
+		hasActiveOrPaid := customerCount[fam] > 0
+		if !hasActiveOrPaid && service != nil && service.groups[fam] != nil && len(service.groups[fam].Members) > 0 {
+			hasActiveOrPaid = true
+		}
+		var lastLiveMS int64
+		for _, s := range snaps[fam] {
+			if (s.Source == vpsQuotaSource || s.Source == "agy-live") && s.Read > lastLiveMS {
+				lastLiveMS = s.Read
+			}
+		}
+		var existingPtr *FamilyRefreshStatus
+		if st, ok := refreshState.Families[fam]; ok {
+			copied := st
+			existingPtr = &copied
+		}
+		candidates = append(candidates, VPSAutoRefreshCandidate{
+			Family:           fam,
+			Owner:            owner,
+			HasActiveOrPaid:  hasActiveOrPaid,
+			LastLiveReadAtMS: lastLiveMS,
+			ExistingStatus:   existingPtr,
+		})
+	}
+	return candidates
+}
+
 func (manager *Managed) now() time.Time {
 	if manager.service != nil {
 		return manager.service.Now()
@@ -324,6 +420,9 @@ func (manager *Managed) onVPSRefreshDone(familyName string, snaps []QuotaSnapsho
 			if store, err := readQuotaSnapshots(manager.dir); err == nil {
 				store = mergeQuotaSnapshots(store, normalized)
 				_ = writeQuotaSnapshots(manager.dir, store)
+			}
+			for _, snap := range normalized {
+				_ = recordOfficialQuota(manager.dir, snap)
 			}
 		}
 	}
@@ -478,6 +577,7 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 						c := capVal
 						pool.Audit = &QuotaAudit{CapacityX: &c, Status: "limited"}
 					}
+					pool.Observations = mergeOfficialQuotaObservations(manager.dir, report.Group, pool, nil)
 					continue
 				}
 				if service != nil && service.groups[report.Group] != nil {
@@ -491,7 +591,7 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 		audits := analyzeQuota(inputs)
 		for index, pool := range targets {
 			pool.Audit = &audits[index]
-			pool.Observations = quotaObservations(inputs[index])
+			pool.Observations = mergeOfficialQuotaObservations(manager.dir, inputs[index].Group, pool, quotaObservations(inputs[index]))
 		}
 	}
 	if withAudit {
@@ -805,6 +905,9 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			store = mergeQuotaSnapshots(store, normalized)
 			if err := writeQuotaSnapshots(manager.dir, store); err != nil {
 				return result, err
+			}
+			for _, snap := range normalized {
+				_ = recordOfficialQuota(manager.dir, snap)
 			}
 		}
 		nowMS := time.Now().UnixMilli()
@@ -1158,6 +1261,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				delete(store, deletedFamily)
 				_ = writeQuotaSnapshots(manager.dir, store)
 			}
+			removeOfficialQuotaFiles(manager.dir, deletedFamily)
 			if rState, rErr := readQuotaRefreshState(manager.dir); rErr == nil && len(rState.Families) > 0 {
 				if _, ok := rState.Families[deletedFamily]; ok {
 					delete(rState.Families, deletedFamily)

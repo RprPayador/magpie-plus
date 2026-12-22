@@ -506,3 +506,522 @@ func TestBehindUsageAntiMisalignedDivisionAndLazyTriggers(t *testing.T) {
 		t.Fatalf("legacy memberReport leaked new admin fields: %s", string(rawMR))
 	}
 }
+
+func TestVPSAutoRefreshEnvConfig(t *testing.T) {
+	homesDir := t.TempDir()
+	t.Setenv("AGY_BIN", "/usr/local/bin/agy")
+	t.Setenv("AGY_HOMES_DIR", homesDir)
+
+	// 1. Defaults: 1h interval, 50m fresh window.
+	t.Setenv("FAMILY_VPS_AUTO_REFRESH_INTERVAL", "")
+	t.Setenv("FAMILY_VPS_AUTO_REFRESH_FRESH_WINDOW", "")
+	r := NewVPSRefresherFromEnv(nil)
+	if r == nil || r.cfg.AutoRefreshDisabled || r.cfg.AutoRefreshInterval != time.Hour || r.cfg.AutoRefreshFreshWindow != 50*time.Minute {
+		t.Fatalf("unexpected default auto-refresh config: %+v", r.cfg)
+	}
+	info := r.AutoRefreshInfo()
+	if !info.VPSEnabled || !info.Enabled || info.IntervalSeconds != 3600 || info.FreshWindowSeconds != 3000 || info.Strategy != "hourly-lazy-dedup" {
+		t.Fatalf("unexpected AutoRefreshInfo: %+v", info)
+	}
+
+	// 2. Minimum clamp: 5m -> 15m interval, derived fresh window = 5m (interval - 10m).
+	t.Setenv("FAMILY_VPS_AUTO_REFRESH_INTERVAL", "5m")
+	t.Setenv("FAMILY_VPS_AUTO_REFRESH_FRESH_WINDOW", "")
+	rClamp := NewVPSRefresherFromEnv(nil)
+	if rClamp.cfg.AutoRefreshDisabled || rClamp.cfg.AutoRefreshInterval != 15*time.Minute || rClamp.cfg.AutoRefreshFreshWindow != 5*time.Minute {
+		t.Fatalf("expected 15m clamp with 5m fresh window, got interval=%s fresh=%s disabled=%v",
+			rClamp.cfg.AutoRefreshInterval, rClamp.cfg.AutoRefreshFreshWindow, rClamp.cfg.AutoRefreshDisabled)
+	}
+
+	// 3. Explicit custom fresh window preserved.
+	t.Setenv("FAMILY_VPS_AUTO_REFRESH_INTERVAL", "2h")
+	t.Setenv("FAMILY_VPS_AUTO_REFRESH_FRESH_WINDOW", "40m")
+	rCustom := NewVPSRefresherFromEnv(nil)
+	if rCustom.cfg.AutoRefreshInterval != 2*time.Hour || rCustom.cfg.AutoRefreshFreshWindow != 40*time.Minute {
+		t.Fatalf("custom env override not respected: interval=%s fresh=%s",
+			rCustom.cfg.AutoRefreshInterval, rCustom.cfg.AutoRefreshFreshWindow)
+	}
+
+	// 4. Disabled when set to 0.
+	t.Setenv("FAMILY_VPS_AUTO_REFRESH_INTERVAL", "0")
+	rOff := NewVPSRefresherFromEnv(nil)
+	if !rOff.cfg.AutoRefreshDisabled || rOff.cfg.AutoRefreshInterval != 0 {
+		t.Fatalf("expected disabled when interval=0, got %+v", rOff.cfg)
+	}
+	if rOff.StartAutoRefresh(t.Context(), func() []VPSAutoRefreshCandidate { return nil }) {
+		t.Fatal("StartAutoRefresh must return false when disabled")
+	}
+	if offInfo := rOff.AutoRefreshInfo(); offInfo.Enabled || offInfo.Strategy != "on-demand-only" {
+		t.Fatalf("unexpected disabled info: %+v", offInfo)
+	}
+}
+
+func TestVPSHourlyAutoRefreshLazyDedupAndBackoff(t *testing.T) {
+	dir := t.TempDir()
+	homesDir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ownerFresh := "fresh@example.invalid"
+	ownerIdle := "idle@example.invalid"
+	ownerStale2 := "stale2@example.invalid"
+	ownerUnauth := "unauth@example.invalid"
+	ownerEmpty := "empty@example.invalid"
+	ownerFlaky := "flaky@example.invalid"
+	for _, em := range []string{ownerFresh, ownerIdle, ownerStale2, ownerEmpty, ownerFlaky} {
+		writeFakeOwnerCred(t, homesDir, em)
+	}
+
+	saveAdmin := func(req AdminRequest) {
+		t.Helper()
+		req.Revision = manager.book.Revision
+		if _, err := manager.handle(req); err != nil {
+			t.Fatal(req.Action, err)
+		}
+	}
+	addCustomer := func(fam, email string) {
+		t.Helper()
+		f := fam
+		saveAdmin(AdminRequest{
+			Action: "add", Email: email, Family: &f,
+			Source: "web", Intent: "active", Term: Term{Start: "2026-12-01", End: "2027-01-01", Fen: 5000},
+		})
+	}
+
+	saveAdmin(AdminRequest{Action: "create", Name: "Fam-Fresh", OwnerEmail: strPtr(ownerFresh)})
+	addCustomer("Fam-Fresh", "m1@example.invalid")
+
+	saveAdmin(AdminRequest{Action: "create", Name: "Fam-StaleIdle", OwnerEmail: strPtr(ownerIdle)})
+	addCustomer("Fam-StaleIdle", "m2@example.invalid")
+
+	saveAdmin(AdminRequest{Action: "create", Name: "Fam-Stale2", OwnerEmail: strPtr(ownerStale2)})
+	addCustomer("Fam-Stale2", "m3@example.invalid")
+
+	saveAdmin(AdminRequest{Action: "create", Name: "Fam-Unauth", OwnerEmail: strPtr(ownerUnauth)})
+	addCustomer("Fam-Unauth", "m4@example.invalid")
+
+	// Fam-Empty has authenticated owner but ZERO customers and ZERO active usage.
+	saveAdmin(AdminRequest{Action: "create", Name: "Fam-Empty", OwnerEmail: strPtr(ownerEmpty)})
+
+	baseTime := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	curTime := baseTime
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	setClock := func(ts time.Time) {
+		clockMu.Lock()
+		curTime = ts
+		clockMu.Unlock()
+	}
+	manager.service.Now = nowFn
+
+	// Seed Fam-Fresh with a live vps-gcp-agy snapshot 30m ago (< 50m fresh window).
+	// Seed Fam-StaleIdle with a live vps-gcp-agy snapshot 55m ago (>= 50m fresh window) and NO new usage (quotaBehindUsage=false).
+	resetMS := baseTime.Add(5 * 24 * time.Hour).UnixMilli()
+	used10 := 10.0
+	used20 := 20.0
+	seedStore := mergeQuotaSnapshots(quotaSnapshotStore{}, []QuotaSnapshot{
+		{Family: "Fam-Fresh", Pool: "Gemini", Used: &used10, Reset: resetMS, Read: baseTime.Add(-30 * time.Minute).UnixMilli(), Source: vpsQuotaSource},
+		{Family: "Fam-StaleIdle", Pool: "Gemini", Used: &used20, Reset: resetMS, Read: baseTime.Add(-55 * time.Minute).UnixMilli(), Source: vpsQuotaSource},
+	})
+	if err := writeQuotaSnapshots(dir, seedStore); err != nil {
+		t.Fatal(err)
+	}
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var callMu sync.Mutex
+	calledHomes := map[string]int{}
+	failHomes := map[string]bool{}
+	var sleepMu sync.Mutex
+	var jitterSleeps []time.Duration
+
+	refresher := NewVPSRefresher(VPSRefresherConfig{
+		AgyBin:                 "/usr/local/bin/agy",
+		HomesDir:               homesDir,
+		AutoRefreshInterval:    time.Hour,
+		AutoRefreshFreshWindow: 50 * time.Minute,
+		Now:                    nowFn,
+		Sleep: func(_ context.Context, d time.Duration) error {
+			sleepMu.Lock()
+			jitterSleeps = append(jitterSleeps, d)
+			sleepMu.Unlock()
+			return nil
+		},
+		RunAgy: func(_ context.Context, _ string, homeDir, _, _ string) ([]byte, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+			key := filepath.Base(homeDir)
+			callMu.Lock()
+			calledHomes[key]++
+			shouldFail := failHomes[key]
+			callMu.Unlock()
+			inFlight.Add(-1)
+			if shouldFail {
+				return nil, context.DeadlineExceeded
+			}
+			return []byte(sampleVPSAgyJSON), nil
+		},
+	}, manager.onVPSRefreshDone)
+	manager.SetVPSRefresher(refresher)
+
+	// Sweep 1 at baseTime:
+	// - Fam-Fresh (30m old < 50m): skipped_fresh
+	// - Fam-Unauth: skipped_unauth
+	// - Fam-Empty: skipped_idle
+	// - Fam-StaleIdle (55m old >= 50m, idle) & Fam-Stale2 (never read): queued & executed serially!
+	stats := manager.RunAutoRefreshSweep()
+	if stats.Evaluated != 5 || stats.Queued != 2 || stats.SkippedFresh != 1 ||
+		stats.SkippedUnauthenticated != 1 || stats.SkippedInactive != 1 || stats.SkippedBusyOrBackoff != 0 {
+		t.Fatalf("unexpected sweep 1 stats: %+v", stats)
+	}
+	if err := refresher.WaitIdle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if maxInFlight.Load() != 1 {
+		t.Fatalf("expected serial execution (maxInFlight=1), got %d", maxInFlight.Load())
+	}
+	sleepMu.Lock()
+	sleeps := append([]time.Duration(nil), jitterSleeps...)
+	sleepMu.Unlock()
+	if len(sleeps) != 1 || sleeps[0] < 8*time.Second || sleeps[0] > 12*time.Second {
+		t.Fatalf("expected 1 serial stagger sleep in [8s,12s], got %v", sleeps)
+	}
+	callMu.Lock()
+	if calledHomes[OwnerHomeKey(ownerFresh)] != 0 ||
+		calledHomes[OwnerHomeKey(ownerUnauth)] != 0 ||
+		calledHomes[OwnerHomeKey(ownerEmpty)] != 0 ||
+		calledHomes[OwnerHomeKey(ownerIdle)] != 1 ||
+		calledHomes[OwnerHomeKey(ownerStale2)] != 1 {
+		t.Fatalf("unexpected call counts after sweep 1: %+v", calledHomes)
+	}
+	callMu.Unlock()
+
+	// Sweep 2 at +10m: Fam-Fresh is 40m old (<50m), Fam-StaleIdle & Fam-Stale2 are 10m old (<50m) => ALL fresh!
+	setClock(baseTime.Add(10 * time.Minute))
+	stats2 := manager.RunAutoRefreshSweep()
+	if stats2.Queued != 0 || stats2.SkippedFresh != 3 {
+		t.Fatalf("expected all 3 active authed families skipped as fresh, got %+v", stats2)
+	}
+
+	// Verify failure backoff: add Fam-Flaky whose agy call fails.
+	saveAdmin(AdminRequest{Action: "create", Name: "Fam-Flaky", OwnerEmail: strPtr(ownerFlaky)})
+	addCustomer("Fam-Flaky", "m5@example.invalid")
+	callMu.Lock()
+	failHomes[OwnerHomeKey(ownerFlaky)] = true
+	callMu.Unlock()
+
+	// Advance to +25m: Fam-Fresh is now 55m old (>=50m), Fam-Flaky has no live read => both queued.
+	setClock(baseTime.Add(25 * time.Minute))
+	stats3 := manager.RunAutoRefreshSweep()
+	if stats3.Queued != 2 {
+		t.Fatalf("expected Fam-Fresh and Fam-Flaky queued at +25m, got %+v", stats3)
+	}
+	if err := refresher.WaitIdle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// Fam-Flaky failed once -> backed off for 1h30m (skips next +1h sweep!).
+	// Advance +1h from +25m => +1h25m (Fam-Flaky failed 1h ago, still inside 1h30m backoff!).
+	setClock(baseTime.Add(85 * time.Minute))
+	stats4 := manager.RunAutoRefreshSweep()
+	if stats4.SkippedBusyOrBackoff != 1 {
+		t.Fatalf("expected Fam-Flaky skipped by failure backoff at +1h, got %+v", stats4)
+	}
+	if err := refresher.WaitIdle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	callMu.Lock()
+	flakyCallsBefore := calledHomes[OwnerHomeKey(ownerFlaky)]
+	callMu.Unlock()
+	if flakyCallsBefore != 1 {
+		t.Fatalf("backed-off owner should not have been retried at +1h: calls=%d", flakyCallsBefore)
+	}
+
+	// Advance past 1h30m backoff (+2h from failure => +145m total) and heal Fam-Flaky => retries & clears backoff!
+	callMu.Lock()
+	failHomes[OwnerHomeKey(ownerFlaky)] = false
+	callMu.Unlock()
+	setClock(baseTime.Add(145 * time.Minute))
+	stats5 := manager.RunAutoRefreshSweep()
+	if stats5.SkippedBusyOrBackoff != 0 || stats5.Queued < 1 {
+		t.Fatalf("expected Fam-Flaky retried after backoff expiry, got %+v", stats5)
+	}
+	if err := refresher.WaitIdle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	callMu.Lock()
+	flakyCallsAfter := calledHomes[OwnerHomeKey(ownerFlaky)]
+	callMu.Unlock()
+	if flakyCallsAfter != 2 {
+		t.Fatalf("expected Fam-Flaky retried once after backoff, got %d", flakyCallsAfter)
+	}
+}
+
+func TestVPSHourlyOfficialObservationsAndOverview(t *testing.T) {
+	dir := t.TempDir()
+	homesDir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	owner := "owner@example.invalid"
+	fam := "Family-Obs"
+	writeFakeOwnerCred(t, homesDir, owner)
+
+	saveAdmin := func(req AdminRequest) {
+		t.Helper()
+		req.Revision = manager.book.Revision
+		if _, err := manager.handle(req); err != nil {
+			t.Fatal(req.Action, err)
+		}
+	}
+	saveAdmin(AdminRequest{Action: "create", Name: fam, OwnerEmail: strPtr(owner)})
+	saveAdmin(AdminRequest{
+		Action: "add", Email: "alice@example.invalid", Family: &fam,
+		Source: "web", Intent: "active", Term: Term{Start: "2026-12-01", End: "2027-01-01", Fen: 9900},
+	})
+
+	baseTime := time.Date(2026, 12, 22, 1, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	curTime := baseTime
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	setClock := func(ts time.Time) {
+		clockMu.Lock()
+		curTime = ts
+		clockMu.Unlock()
+	}
+	manager.service.Now = nowFn
+
+	// Simulate 3 hourly official readings:
+	// Hour 0: 3.89% used, Hour 1: STILL 3.89% used (unchanged!), Hour 2: 15.0% used (drifted during idle!)
+	var callIdx atomic.Int32
+	jsonWithRem := func(rem string) []byte {
+		return []byte(strings.Replace(sampleVPSAgyJSON, `"remaining_fraction": 0.9611`, `"remaining_fraction": `+rem, 1))
+	}
+
+	refresher := NewVPSRefresher(VPSRefresherConfig{
+		AgyBin:                 "/usr/local/bin/agy",
+		HomesDir:               homesDir,
+		AutoRefreshInterval:    time.Hour,
+		AutoRefreshFreshWindow: 50 * time.Minute,
+		Now:                    nowFn,
+		Sleep:                  func(context.Context, time.Duration) error { return nil },
+		RunAgy: func(context.Context, string, string, string, string) ([]byte, error) {
+			idx := callIdx.Add(1)
+			switch idx {
+			case 1, 2:
+				return jsonWithRem("0.9611"), nil // 3.89% used twice across two hours
+			default:
+				return jsonWithRem("0.8500"), nil // 15.0% used on hour 2
+			}
+		},
+	}, manager.onVPSRefreshDone)
+	manager.SetVPSRefresher(refresher)
+
+	for hour := 0; hour < 3; hour++ {
+		setClock(baseTime.Add(time.Duration(hour) * time.Hour))
+		st := manager.RunAutoRefreshSweep()
+		if st.Queued != 1 {
+			t.Fatalf("hour %d expected queued=1, got %+v", hour, st)
+		}
+		if err := refresher.WaitIdle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Verify quota-official-*.jsonl recorded all 3 hourly observations with zero PII.
+	obsPath := officialQuotaPath(dir, fam, "Gemini")
+	rawJSONL, err := os.ReadFile(obsPath)
+	if err != nil {
+		t.Fatalf("expected official history file %s: %v", obsPath, err)
+	}
+	if lines := strings.Count(string(rawJSONL), "\n"); lines != 3 {
+		t.Fatalf("expected 3 hourly official lines (including unchanged used%%), got %d:\n%s", lines, string(rawJSONL))
+	}
+	if strings.Contains(string(rawJSONL), "example.invalid") {
+		t.Fatalf("official history leaked email PII: %s", string(rawJSONL))
+	}
+
+	// Verify strict DisallowUnknownFields Client.Reports() succeeds and exposes all 3 official observations!
+	srv := httptest.NewServer(manager)
+	defer srv.Close()
+	client := Client{base: srv.URL, admin: manager.key, view: viewerKey(manager.key)}
+	reps, err := client.Reports(t.Context())
+	if err != nil || len(reps.Reports) != 1 {
+		t.Fatalf("strict Client.Reports failed: %v", err)
+	}
+	var gemPool *Pool
+	for i := range reps.Reports[0].Pools {
+		if reps.Reports[0].Pools[i].Name == "Gemini" {
+			gemPool = &reps.Reports[0].Pools[i]
+			break
+		}
+	}
+	if gemPool == nil || len(gemPool.Observations) != 3 {
+		t.Fatalf("expected 3 Gemini observations in strict report, got %+v", gemPool)
+	}
+	if math.Abs(gemPool.Observations[0].Used-3.89) > 1e-4 ||
+		math.Abs(gemPool.Observations[1].Used-3.89) > 1e-4 ||
+		math.Abs(gemPool.Observations[2].Used-15.0) > 1e-4 {
+		t.Fatalf("unexpected official observation series: %+v", gemPool.Observations)
+	}
+
+	// Verify /v1/agent/overview exposes autoRefresh cadence & sweep metadata cleanly.
+	req := httptest.NewRequest(http.MethodGet, srv.URL+"/v1/agent/overview", nil)
+	req.RemoteAddr = "127.0.0.1:45678"
+	req.Header.Set("Authorization", "Bearer "+manager.key)
+	rw := httptest.NewRecorder()
+	manager.ServeHTTP(rw, req)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("overview status %d: %s", rw.Code, rw.Body.String())
+	}
+	var ov struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			AutoRefresh VPSAutoRefreshInfo `json:"autoRefresh"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rw.Body.Bytes(), &ov); err != nil || !ov.OK {
+		t.Fatalf("unmarshal overview failed: %v", err)
+	}
+	ar := ov.Data.AutoRefresh
+	if !ar.VPSEnabled || !ar.Enabled || ar.IntervalSeconds != 3600 || ar.FreshWindowSeconds != 3000 ||
+		ar.Strategy != "hourly-lazy-dedup" || ar.Evaluated != 1 || ar.Queued != 1 {
+		t.Fatalf("unexpected overview autoRefresh metadata: %+v", ar)
+	}
+}
+
+func TestVPSAutoRefreshLoopContextCancellation(t *testing.T) {
+	dir := t.TempDir()
+	homesDir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := "loop@example.invalid"
+	fam := "Fam-Loop"
+	writeFakeOwnerCred(t, homesDir, owner)
+	reqCreate := AdminRequest{Action: "create", Name: fam, OwnerEmail: strPtr(owner), Revision: manager.book.Revision}
+	if _, err := manager.handle(reqCreate); err != nil {
+		t.Fatal(err)
+	}
+	reqAdd := AdminRequest{
+		Action: "add", Email: "member@example.invalid", Family: &fam,
+		Source: "web", Intent: "active", Term: Term{Start: "2026-12-01", End: "2027-01-01", Fen: 1000},
+		Revision: manager.book.Revision,
+	}
+	if _, err := manager.handle(reqAdd); err != nil {
+		t.Fatal(err)
+	}
+
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 22, 2, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	manager.service.Now = nowFn
+
+	tickCh := make(chan struct{})
+	sleepHit := make(chan time.Duration, 4)
+	var agyCalls atomic.Int32
+
+	refresher := NewVPSRefresher(VPSRefresherConfig{
+		AgyBin:                 "/usr/local/bin/agy",
+		HomesDir:               homesDir,
+		AutoRefreshInterval:    time.Hour,
+		AutoRefreshFreshWindow: 50 * time.Minute,
+		Now:                    nowFn,
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			select {
+			case sleepHit <- d:
+			default:
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-tickCh:
+				return nil
+			}
+		},
+		RunAgy: func(context.Context, string, string, string, string) ([]byte, error) {
+			agyCalls.Add(1)
+			return []byte(sampleVPSAgyJSON), nil
+		},
+	}, manager.onVPSRefreshDone)
+	manager.SetVPSRefresher(refresher)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	if !manager.StartAutoRefresh(ctx) {
+		t.Fatal("StartAutoRefresh returned false")
+	}
+	// Starting twice must be a no-op.
+	if manager.StartAutoRefresh(ctx) {
+		t.Fatal("second StartAutoRefresh should be a no-op")
+	}
+
+	// First sweep runs immediately (startupDelay=0) and enters Sleep(1h).
+	select {
+	case d := <-sleepHit:
+		if d != time.Hour {
+			t.Fatalf("expected 1h loop sleep, got %s", d)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first auto-refresh loop sleep")
+	}
+	if err := refresher.WaitIdle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if agyCalls.Load() != 1 {
+		t.Fatalf("want 1 agy call after startup sweep, got %d", agyCalls.Load())
+	}
+
+	// Advance clock by 1h and trigger next tick => second sweep runs!
+	clockMu.Lock()
+	curTime = curTime.Add(time.Hour)
+	clockMu.Unlock()
+	tickCh <- struct{}{}
+
+	select {
+	case d := <-sleepHit:
+		if d != time.Hour {
+			t.Fatalf("expected second 1h loop sleep, got %s", d)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second auto-refresh loop sleep")
+	}
+	if err := refresher.WaitIdle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if agyCalls.Load() != 2 {
+		t.Fatalf("want 2 agy calls after hourly tick, got %d", agyCalls.Load())
+	}
+
+	// Cancel context => goroutine must exit cleanly without leak.
+	cancel()
+	waitCtx, waitCancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer waitCancel()
+	if err := manager.WaitAutoRefreshStopped(waitCtx); err != nil {
+		t.Fatalf("auto-refresh loop did not stop cleanly on cancel: %v", err)
+	}
+	if info := manager.autoRefreshInfo(); info.Running {
+		t.Fatalf("expected Running=false after shutdown, got %+v", info)
+	}
+}

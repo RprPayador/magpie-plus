@@ -2,9 +2,13 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/yetone/magpie/internal/family"
@@ -16,7 +20,13 @@ func main() {
 		if err != nil {
 			log.Fatal("cannot open managed family directory")
 		}
-		listen(handler)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		handler.StartAutoRefresh(ctx)
+		listen(ctx, handler)
+		waitCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = handler.WaitAutoRefreshStopped(waitCtx)
+		cancel()
 		return
 	}
 	if len(os.Args) >= 2 && os.Args[1] == "init" {
@@ -68,14 +78,24 @@ func main() {
 		}
 		return
 	}
-	listen(handler)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	listen(ctx, handler)
 }
 
-func listen(handler http.Handler) {
+func listen(ctx context.Context, handler http.Handler) {
 	server := http.Server{
 		Addr: "127.0.0.1:3496", Handler: handler,
 		ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second,
 		IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192,
 	}
-	log.Fatal(server.ListenAndServe())
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdownCtx)
+	}()
+	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
 }

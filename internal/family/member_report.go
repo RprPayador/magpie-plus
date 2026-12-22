@@ -165,7 +165,7 @@ func (srv *Server) memberReportWithDeviceOption(access grant, now time.Time, inc
 			}
 			srv.enrichMemberMetrics(full.Group, pool)
 			if !untriggered {
-				if obs := quotaObservations(srv.quotaInput(full.Group, pool, srv.capacities[full.Group][pool.Name], interval)); len(obs) > 0 {
+				if obs := mergeOfficialQuotaObservations(srv.dir, full.Group, pool, quotaObservations(srv.quotaInput(full.Group, pool, srv.capacities[full.Group][pool.Name], interval))); len(obs) > 0 {
 					observations[pool.Name] = obs
 				}
 			}
