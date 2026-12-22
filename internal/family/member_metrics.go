@@ -373,7 +373,84 @@ func poolHasIncompleteOrMissing(pool *Pool) bool {
 	return false
 }
 
-func classifyLiveEstimateBias(basis string, behind, recovered, incomplete bool) (string, string) {
+func classifyEstimateBiasWithBaseline(pool *Pool, basis string, currentEst, baselineEst float64, hasPrejoinSuspect bool) (string, string) {
+	behind := pool != nil && pool.QuotaBehindUsage
+	recovered := pool != nil && pool.Reason == "recovered"
+	incomplete := poolHasIncompleteOrMissing(pool)
+	unpriced := 0
+	used := 0.0
+	totalUSD := 0.0
+	if pool != nil {
+		unpriced = pool.Total.Unpriced
+		totalUSD = pool.Total.USD()
+		if pool.Used != nil && !math.IsNaN(*pool.Used) && !math.IsInf(*pool.Used, 0) {
+			used = *pool.Used
+		}
+	}
+
+	// 1. Hard over-reported / spike-high detection (overrides static recovered/stale flags).
+	spikeByBaseline := baselineEst > 0 && currentEst > baselineEst*1.30
+	spikeByPoolShare := baselineEst > 0 && used > 0 && (totalUSD/baselineEst)*100.0 > used*1.30
+	if spikeByBaseline || spikeByPoolShare || hasPrejoinSuspect {
+		if hasPrejoinSuspect {
+			return EstimateBiasHigh, "异常偏高 · 疑似含入组前/组外旧账"
+		}
+		if behind {
+			return EstimateBiasHigh, "可能偏高 · 额度读数落后于用量"
+		}
+		return EstimateBiasHigh, "明显偏高 · 显著高于本周期历史均值"
+	}
+
+	// 2. Hard under-reported / drop-low detection against steady baseline.
+	if baselineEst > 0 && currentEst > 0 && currentEst < baselineEst*0.85 {
+		if unpriced > 0 {
+			return EstimateBiasLow, "可能偏低 · 含未定价调用或成员缺口"
+		}
+		if incomplete && recovered {
+			return EstimateBiasLow, "可能偏低 · 低于稳态均值且有成员缺口"
+		}
+		if incomplete {
+			return EstimateBiasLow, "可能偏低 · 有成员未上报/久未同步"
+		}
+		if recovered {
+			return EstimateBiasLow, "可能偏低 · 低于本周期稳态均值"
+		}
+		return EstimateBiasLow, "明显偏低 · 显著低于本周期历史均值"
+	}
+
+	// 3. Within normal steady band [0.85 * baseline, 1.30 * baseline].
+	if baselineEst > 0 && currentEst > 0 {
+		if basis == EstimateBasisAligned && !recovered && !behind && !incomplete && unpriced == 0 {
+			return EstimateBiasNormal, ""
+		}
+		relDiff := (currentEst - baselineEst) / baselineEst
+		if math.Abs(relDiff) <= 0.05 {
+			return EstimateBiasUncertain, "参考估值 · 接近周期稳态"
+		}
+		if relDiff > 0.05 {
+			if behind {
+				return EstimateBiasHigh, "可能偏高 · 额度读数落后于用量"
+			}
+			if recovered {
+				return EstimateBiasHigh, "可能偏高 · 额度回升且高于稳态均值"
+			}
+			return EstimateBiasUncertain, "参考估值 · 略高于周期稳态"
+		}
+		if unpriced > 0 {
+			return EstimateBiasLow, "可能偏低 · 含未定价调用或成员缺口"
+		}
+		if incomplete {
+			return EstimateBiasLow, "可能偏低 · 低于稳态均值且有成员缺口"
+		}
+		if recovered {
+			return EstimateBiasLow, "可能偏低 · 低于本周期稳态均值"
+		}
+		return EstimateBiasUncertain, "参考估值 · 略低于周期稳态"
+	}
+
+	// 4. Fallback when no steady baseline is available yet.
+	// Note: recovered alone has ambiguous sign (smaller denominator can push ratio UP),
+	// so never blindly classify recovered without baseline as EstimateBiasLow.
 	if basis == EstimateBasisAligned {
 		return EstimateBiasNormal, ""
 	}
@@ -384,10 +461,13 @@ func classifyLiveEstimateBias(basis string, behind, recovered, incomplete bool) 
 		return EstimateBiasHigh, "可能偏高 · 额度落后于用量"
 	}
 	if recovered && incomplete {
-		return EstimateBiasLow, "可能偏低 · 额度回升且有成员未同步"
+		return EstimateBiasUncertain, "偏差待校 · 额度回升且有成员未同步"
 	}
 	if recovered {
-		return EstimateBiasLow, "可能偏低 · 周期内额度曾回升"
+		return EstimateBiasUncertain, "偏差待校 · 周期内额度曾回升"
+	}
+	if unpriced > 0 {
+		return EstimateBiasLow, "可能偏低 · 含未定价调用或成员缺口"
 	}
 	if incomplete {
 		return EstimateBiasLow, "可能偏低 · 有成员未上报/久未同步"
@@ -552,6 +632,8 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 	isRecovered := pool.Reason == "recovered"
 	incomplete := poolHasIncompleteOrMissing(pool)
 	behind := pool.QuotaBehindUsage
+	baselineEst, _ := poolCycleBaselineEstimate(pool)
+	hasPrejoin := poolHasPrejoinSuspect(pool, baselineEst)
 
 	// Tier 1: aligned (exact real-time aligned reading, complete coverage, no recovery/lag).
 	if used > 0 && used <= 100 && atRead > 0 && !behind && !isRecovered && !incomplete {
@@ -560,11 +642,12 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 			val = roundMoney2(atRead / (used / 100.0))
 		}
 		if val > 0 {
+			bias, note := classifyEstimateBiasWithBaseline(pool, EstimateBasisAligned, val, baselineEst, hasPrejoin)
 			return estimateResult{
 				Value: val,
 				Basis: EstimateBasisAligned,
-				Bias:  EstimateBiasNormal,
-				Note:  "",
+				Bias:  bias,
+				Note:  note,
 			}
 		}
 	}
@@ -572,7 +655,7 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 	// Tier 2: live_at_read (aligned reading snapshot even under recovered / lag / partial coverage).
 	if used > 0 && used <= 100 && atRead > 0 && !(isRecovered && used < 1) {
 		if val := roundMoney2(atRead / (used / 100.0)); val > 0 {
-			bias, note := classifyLiveEstimateBias(EstimateBasisLiveAtRead, behind, isRecovered, incomplete)
+			bias, note := classifyEstimateBiasWithBaseline(pool, EstimateBasisLiveAtRead, val, baselineEst, hasPrejoin)
 			return estimateResult{
 				Value: val,
 				Basis: EstimateBasisLiveAtRead,
@@ -585,7 +668,7 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 	// Tier 3: live_total (cumulative USD when atRead is unavailable).
 	if used > 0 && used <= 100 && atRead <= 0 && totalUSD > 0 && !(isRecovered && used < 1) {
 		if val := roundMoney2(totalUSD / (used / 100.0)); val > 0 {
-			bias, note := classifyLiveEstimateBias(EstimateBasisLiveTotal, behind, isRecovered, incomplete)
+			bias, note := classifyEstimateBiasWithBaseline(pool, EstimateBasisLiveTotal, val, baselineEst, hasPrejoin)
 			return estimateResult{
 				Value: val,
 				Basis: EstimateBasisLiveTotal,
@@ -623,7 +706,7 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 		}
 		bias, note := pool.EstimateBias, pool.EstimateNote
 		if bias == "" {
-			bias, note = classifyLiveEstimateBias(basis, behind, isRecovered, incomplete)
+			bias, note = classifyEstimateBiasWithBaseline(pool, basis, pool.Estimate, baselineEst, hasPrejoin)
 		}
 		return estimateResult{
 			Value: pool.Estimate,

@@ -113,6 +113,10 @@ func (srv *Server) memberReportWithDeviceOption(access grant, now time.Time, inc
 }
 
 func (srv *Server) memberReportWithAllOptions(access grant, now time.Time, includeAudit, includeMetrics, includeDevicesJSON, includeEstimateMeta bool) (memberReport, int, error) {
+	return srv.memberReportWithRecords(access, now, includeAudit, includeMetrics, includeDevicesJSON, includeEstimateMeta, nil)
+}
+
+func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeAudit, includeMetrics, includeDevicesJSON, includeEstimateMeta bool, records map[string]authorization) (memberReport, int, error) {
 	full, err := srv.report(access.group, now)
 	if err != nil {
 		return memberReport{}, 0, err
@@ -142,6 +146,7 @@ func (srv *Server) memberReportWithAllOptions(access grant, now time.Time, inclu
 	}
 	audits := make(map[string]*QuotaAudit, len(full.Pools))
 	observations := make(map[string][]QuotaObservation, len(full.Pools))
+	joinAt := extractGroupJoinTimes(access.group, records)
 	if includeAudit {
 		inputs := make([]QuotaInput, 0, len(full.Pools))
 		names := make([]string, 0, len(full.Pools))
@@ -150,7 +155,13 @@ func (srv *Server) memberReportWithAllOptions(access grant, now time.Time, inclu
 			if pool.Reset <= full.Now || pool.Start == 0 {
 				continue
 			}
-			inputs = append(inputs, srv.quotaInput(full.Group, pool, srv.capacities[full.Group][pool.Name], interval))
+			srv.populatePoolAlignment(full.Group, pool)
+			qIn := srv.quotaInput(full.Group, pool, srv.capacities[full.Group][pool.Name], interval)
+			obs := mergeOfficialQuotaObservations(srv.dir, full.Group, pool, quotaObservations(qIn))
+			pool.Observations = obs
+			qIn.Observations = obs
+			qIn.MemberJoinAt = joinAt
+			inputs = append(inputs, qIn)
 			names = append(names, pool.Name)
 		}
 		for index, audit := range analyzeQuota(inputs) {
@@ -171,9 +182,18 @@ func (srv *Server) memberReportWithAllOptions(access grant, now time.Time, inclu
 				}
 			}
 			if !untriggered {
-				if obs := mergeOfficialQuotaObservations(srv.dir, full.Group, pool, quotaObservations(srv.quotaInput(full.Group, pool, srv.capacities[full.Group][pool.Name], interval))); len(obs) > 0 {
+				qIn := srv.quotaInput(full.Group, pool, srv.capacities[full.Group][pool.Name], interval)
+				if obs := mergeOfficialQuotaObservations(srv.dir, full.Group, pool, quotaObservations(qIn)); len(obs) > 0 {
 					observations[pool.Name] = obs
 					pool.Observations = obs
+				}
+				if len(joinAt) > 0 {
+					qIn.Observations = pool.Observations
+					qIn.MemberJoinAt = joinAt
+					auditList := analyzeQuota([]QuotaInput{qIn})
+					if len(auditList) == 1 {
+						pool.Audit = &auditList[0]
+					}
 				}
 			}
 			srv.enrichMemberMetrics(full.Group, pool)

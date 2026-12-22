@@ -1,0 +1,355 @@
+package family
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"time"
+)
+
+const (
+	prejoinMinJoinDelayMS = int64(6 * time.Hour / time.Millisecond)
+	prejoinBucketGraceMS  = int64(30 * time.Minute / time.Millisecond)
+)
+
+type prejoinSuspect struct {
+	Member      string
+	DisplayName string
+	Detail      string
+}
+
+func memberPublicDisplayName(m Member) string {
+	if a := strings.TrimSpace(m.Alias); a != "" && !strings.ContainsRune(a, '@') {
+		return a
+	}
+	if s := strings.TrimSpace(m.Salutation); s != "" && !strings.ContainsRune(s, '@') {
+		return s
+	}
+	if n := strings.TrimSpace(m.Name); n != "" && !strings.ContainsRune(n, '@') {
+		return n
+	}
+	return "该成员"
+}
+
+func extractMemberJoinTimes(groupName string, book directory, records map[string]authorization) map[string]int64 {
+	if len(records) == 0 || groupName == "" {
+		return nil
+	}
+	out := make(map[string]int64)
+	for _, c := range book.Customers {
+		if c.Family != groupName || c.ViewOnly {
+			continue
+		}
+		pid := c.person().id(groupName)
+		if ts := earliestRecordJoinAt(records[pid]); ts > 0 {
+			out[strings.ToLower(strings.TrimSpace(c.Email))] = ts
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func extractGroupJoinTimes(current *group, records map[string]authorization) map[string]int64 {
+	if current == nil || len(records) == 0 {
+		return nil
+	}
+	out := make(map[string]int64)
+	for _, person := range current.Members {
+		if person.ViewOnly {
+			continue
+		}
+		pid := person.id(current.Name)
+		if ts := earliestRecordJoinAt(records[pid]); ts > 0 {
+			out[strings.ToLower(strings.TrimSpace(person.Name))] = ts
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func earliestRecordJoinAt(record authorization) int64 {
+	var earliest int64
+	consider := func(ts int64) {
+		if ts > 0 && (earliest == 0 || ts < earliest) {
+			earliest = ts
+		}
+	}
+	for _, slot := range record.slots() {
+		if slot.Revoked {
+			continue
+		}
+		consider(slot.IssuedAt)
+		consider(slot.RedeemedAt)
+		consider(slot.Permit.From)
+	}
+	return earliest
+}
+
+// poolCycleBaselineEstimateFromData computes the steady-state reference
+// full-window estimate for a pool. When the current cycle has >= 3 valid
+// observations (used >= 2% and usd > 0), it returns the median of those
+// per-point estimates (inherently robust against a sudden late spike).
+// Otherwise it falls back to the most recent closed cycle's explicit estimate.
+func poolCycleBaselineEstimateFromData(observations []QuotaObservation, history []Closed) (float64, int) {
+	if len(observations) > 0 {
+		ests := make([]float64, 0, len(observations))
+		for _, obs := range observations {
+			if obs.Used >= 2.0 && obs.Used <= 100 && obs.USD != nil && *obs.USD > 0 {
+				v := *obs.USD / (obs.Used / 100.0)
+				if v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
+					ests = append(ests, v)
+				}
+			}
+		}
+		if len(ests) >= 3 {
+			return roundMoney2(quotaMedian(ests)), len(ests)
+		}
+	}
+	for _, h := range history {
+		if h.Estimate > 0 && !math.IsNaN(h.Estimate) && !math.IsInf(h.Estimate, 0) {
+			return roundMoney2(h.Estimate), 0
+		}
+	}
+	return 0, 0
+}
+
+func poolCycleBaselineEstimate(pool *Pool) (float64, int) {
+	if pool == nil {
+		return 0, 0
+	}
+	return poolCycleBaselineEstimateFromData(pool.Observations, pool.History)
+}
+
+func detectPrejoinPollution(
+	members []Member,
+	poolStart, poolReset int64,
+	poolUsed *float64,
+	poolTotalUSD, baselineEst float64,
+	observations []QuotaObservation,
+	memberJoinAt map[string]int64,
+	ownerEmail string,
+) []prejoinSuspect {
+	cycleStart := poolStart
+	if cycleStart == 0 && poolReset > 0 {
+		cycleStart = poolReset - weekMS
+	}
+	ownerNorm := strings.ToLower(strings.TrimSpace(ownerEmail))
+	var suspects []prejoinSuspect
+
+	for _, m := range members {
+		if m.Coverage == "exempt" {
+			continue
+		}
+		memberUSD := m.USD()
+		if memberUSD <= 0 {
+			continue
+		}
+		nameNorm := strings.ToLower(strings.TrimSpace(m.Name))
+		isOwner := ownerNorm != "" && nameNorm == ownerNorm
+		disp := memberPublicDisplayName(m)
+
+		var reasons []string
+
+		// Check A: single member's baseline-implied share exceeds entire pool's official used% by >15%.
+		if baselineEst > 0 && poolUsed != nil && *poolUsed > 0 && memberUSD > 20 {
+			impliedPct := (memberUSD / baselineEst) * 100.0
+			if impliedPct > *poolUsed*1.15 {
+				reasons = append(reasons, fmt.Sprintf("单人上报 $%.2f（按稳态基线 $%.0f 折算占 %.1f%%）已超过全组官方已用 %.1f%%", memberUSD, baselineEst, impliedPct, *poolUsed))
+			}
+		}
+
+		// Check B: large share of historical 30m buckets strictly pre-dates member's join/invite time.
+		joinAt := int64(0)
+		if memberJoinAt != nil {
+			joinAt = memberJoinAt[nameNorm]
+		}
+		if !isOwner && cycleStart > 0 && joinAt > cycleStart+prejoinMinJoinDelayMS && len(m.buckets) > 0 {
+			cutoffMS := joinAt - prejoinBucketGraceMS
+			var prejoinUSD float64
+			prejoinBuckets := 0
+			for _, b := range m.buckets {
+				if b.At*1000 < cutoffMS {
+					prejoinUSD += b.USD()
+					prejoinBuckets++
+				}
+			}
+			if prejoinUSD >= 20 && prejoinUSD/memberUSD >= 0.60 {
+				reasons = append(reasons, fmt.Sprintf("含 %d 个入组前历史分桶（$%.2f，占本人上报 %.0f%%）", prejoinBuckets, prejoinUSD, (prejoinUSD/memberUSD)*100.0))
+			}
+		}
+
+		// Check C: member holds >30% of pool spend while official used% delta since join is <1/3 of implied delta.
+		if !isOwner && cycleStart > 0 && joinAt > cycleStart+prejoinMinJoinDelayMS &&
+			baselineEst > 0 && poolUsed != nil && *poolUsed > 0 && poolTotalUSD > 0 &&
+			memberUSD > 30 && memberUSD/poolTotalUSD > 0.30 {
+			var beforeTS int64
+			var usedBefore float64
+			foundBefore := false
+			for _, obs := range observations {
+				if obs.At > 0 && obs.At <= joinAt && obs.Used >= 0 && obs.Used <= 100 && obs.At >= beforeTS {
+					beforeTS = obs.At
+					usedBefore = obs.Used
+					foundBefore = true
+				}
+			}
+			if foundBefore {
+				deltaUsed := max(0.0, *poolUsed-usedBefore)
+				impliedDelta := (memberUSD / baselineEst) * 100.0
+				if impliedDelta > 3.0*max(deltaUsed, 0.5) {
+					reasons = append(reasons, fmt.Sprintf("占全组金额 %.0f%% 但入组后官方已用仅增 %.1f%%（折算需 %.1f%%）", (memberUSD/poolTotalUSD)*100.0, deltaUsed, impliedDelta))
+				}
+			}
+		}
+
+		if len(reasons) > 0 {
+			suspects = append(suspects, prejoinSuspect{
+				Member:      m.Name,
+				DisplayName: disp,
+				Detail:      fmt.Sprintf("成员 %s 疑似含入组前/组外旧账：%s。", disp, strings.Join(reasons, "；")),
+			})
+		}
+	}
+	return suspects
+}
+
+func (audit *QuotaAudit) applyStructuredAnomalies(input QuotaInput) {
+	if audit == nil {
+		return
+	}
+	baselineEst, _ := poolCycleBaselineEstimateFromData(input.Observations, input.History)
+	currentEst := input.Estimate
+	if currentEst <= 0 && input.Used != nil && *input.Used > 0 && *input.Used <= 100 &&
+		!(input.Reason == "recovered" && *input.Used < 1) {
+		switch {
+		case input.AtRead > 0:
+			currentEst = roundMoney2(input.AtRead / (*input.Used / 100.0))
+		case input.Total.USD() > 0:
+			currentEst = roundMoney2(input.Total.USD() / (*input.Used / 100.0))
+		}
+	}
+
+	var highSignals []QuotaSignal
+	var otherSignals []QuotaSignal
+
+	// 1. estimate_anomaly: current full-window estimate deviates >+30% or <-25% from steady baseline.
+	if baselineEst > 0 && currentEst > 0 {
+		ratio := (currentEst - baselineEst) / baselineEst
+		if ratio > 0.30 {
+			highSignals = append(highSignals, QuotaSignal{
+				Kind:   "estimate_anomaly",
+				Detail: fmt.Sprintf("整窗估值 $%.0f 较本周期稳态中位数 $%.0f 异常偏高 +%d%%，疑似含组外或入组前历史消费。", currentEst, baselineEst, int(math.Round(ratio*100))),
+			})
+		} else if ratio < -0.25 {
+			highSignals = append(highSignals, QuotaSignal{
+				Kind:   "estimate_anomaly",
+				Detail: fmt.Sprintf("整窗估值 $%.0f 较本周期稳态中位数 $%.0f 异常偏低 -%d%%，疑似额度虚涨、成员漏报或存在未定价调用。", currentEst, baselineEst, int(math.Round(-ratio*100))),
+			})
+		}
+	}
+
+	// 2. prejoin_pollution: single member outlier or heavy pre-join buckets.
+	suspects := detectPrejoinPollution(
+		input.Members,
+		input.Start,
+		input.Reset,
+		input.Used,
+		input.Total.USD(),
+		baselineEst,
+		input.Observations,
+		input.MemberJoinAt,
+		input.Owner,
+	)
+	for _, s := range suspects {
+		highSignals = append(highSignals, QuotaSignal{
+			Kind:   "prejoin_pollution",
+			Member: s.Member,
+			Detail: s.Detail,
+		})
+	}
+
+	// 3. unpriced_gap: >=10 unpriced calls on a member or across the pool.
+	memberUnpricedFound := false
+	for _, m := range input.Members {
+		if m.Coverage == "exempt" || m.Unpriced < 10 {
+			continue
+		}
+		memberUnpricedFound = true
+		disp := memberPublicDisplayName(m)
+		otherSignals = append(otherSignals, QuotaSignal{
+			Kind:   "unpriced_gap",
+			Member: m.Name,
+			Detail: fmt.Sprintf("成员 %s 存在 %d 次未定价调用未计入美元金额，可能导致实际消费低估。", disp, m.Unpriced),
+		})
+	}
+	if !memberUnpricedFound && input.Total.Unpriced >= 10 {
+		otherSignals = append(otherSignals, QuotaSignal{
+			Kind:   "unpriced_gap",
+			Detail: fmt.Sprintf("全池存在 %d 次未定价调用未计入美元金额，可能导致实际消费低估。", input.Total.Unpriced),
+		})
+	}
+
+	if len(highSignals) == 0 && len(otherSignals) == 0 {
+		return
+	}
+
+	type sigKey struct {
+		kind, member, model string
+	}
+	seen := make(map[sigKey]bool, len(audit.Signals)+len(highSignals)+len(otherSignals))
+	merged := make([]QuotaSignal, 0, len(audit.Signals)+len(highSignals)+len(otherSignals))
+	appendUnique := func(sig QuotaSignal) {
+		k := sigKey{sig.Kind, sig.Member, sig.Model}
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		merged = append(merged, sig)
+	}
+
+	// High-severity anomalies always override "limited"/"learning"/"ok" -> "review"
+	// and suppress passive "暂不判断差额" coverage disclaimers.
+	if len(highSignals) > 0 {
+		audit.Status = "review"
+		for _, sig := range highSignals {
+			appendUnique(sig)
+		}
+		for _, sig := range otherSignals {
+			appendUnique(sig)
+		}
+		for _, existing := range audit.Signals {
+			if existing.Kind == "coverage" && strings.Contains(existing.Detail, "暂不判断差额") {
+				continue
+			}
+			appendUnique(existing)
+		}
+	} else {
+		for _, existing := range audit.Signals {
+			appendUnique(existing)
+		}
+		for _, sig := range otherSignals {
+			appendUnique(sig)
+		}
+		if audit.Status == "ok" {
+			audit.Status = "review"
+		}
+	}
+
+	audit.Signals = merged[:min(16, len(merged))]
+}
+
+func poolHasPrejoinSuspect(pool *Pool, baselineEst float64) bool {
+	if pool == nil {
+		return false
+	}
+	if pool.Audit != nil && slices.ContainsFunc(pool.Audit.Signals, func(s QuotaSignal) bool {
+		return s.Kind == "prejoin_pollution"
+	}) {
+		return true
+	}
+	return len(detectPrejoinPollution(pool.Members, pool.Start, pool.Reset, pool.Used, pool.Total.USD(), baselineEst, pool.Observations, nil, "")) > 0
+}

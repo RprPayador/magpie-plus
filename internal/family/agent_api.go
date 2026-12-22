@@ -447,6 +447,7 @@ func (manager *Managed) collectAgentSnapshot() (agentSnapshot, error) {
 
 	for rIdx := range reports {
 		report := &reports[rIdx]
+		joinAt := extractMemberJoinTimes(report.Group, book, records)
 		for pIdx := range report.Pools {
 			pool := &report.Pools[pIdx]
 			if pool.QuotaOnly {
@@ -458,7 +459,14 @@ func (manager *Managed) collectAgentSnapshot() (agentSnapshot, error) {
 				continue
 			}
 			if service != nil && service.groups[report.Group] != nil {
-				inputs = append(inputs, service.quotaInput(report.Group, pool, book.Capacities[report.Group][pool.Name], interval))
+				service.populatePoolAlignment(report.Group, pool)
+				qIn := service.quotaInput(report.Group, pool, book.Capacities[report.Group][pool.Name], interval)
+				obs := mergeOfficialQuotaObservations(dir, report.Group, pool, quotaObservations(qIn))
+				pool.Observations = obs
+				qIn.Observations = obs
+				qIn.Owner = book.Owners[report.Group]
+				qIn.MemberJoinAt = joinAt
+				inputs = append(inputs, qIn)
 				targets = append(targets, pool)
 			}
 		}
@@ -467,7 +475,6 @@ func (manager *Managed) collectAgentSnapshot() (agentSnapshot, error) {
 		audits := analyzeQuota(inputs)
 		for idx, pool := range targets {
 			pool.Audit = &audits[idx]
-			pool.Observations = mergeOfficialQuotaObservations(dir, inputs[idx].Group, pool, quotaObservations(inputs[idx]))
 		}
 	}
 
@@ -640,6 +647,7 @@ type agentCustomerView struct {
 	Note           string                `json:"note,omitempty"`
 	QuotaLimitX    float64               `json:"quotaLimitX,omitempty"`
 	QuotaLimitPct  float64               `json:"quotaLimitPct,omitempty"`
+	UsageSince     int64                 `json:"usageSince,omitempty"`
 	OverQuotaLimit bool                  `json:"overQuotaLimit"`
 	ServiceStatus  string                `json:"serviceStatus"`
 	Product        string                `json:"product,omitempty"`
@@ -1079,6 +1087,7 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 		Note:           c.Note,
 		QuotaLimitX:    c.QuotaLimitX,
 		QuotaLimitPct:  c.QuotaLimitPct,
+		UsageSince:     c.UsageSince,
 		OverQuotaLimit: usageView.OverQuotaLimit,
 		ServiceStatus:  serviceStatus,
 		Product:        product,
@@ -1649,9 +1658,31 @@ func (snap agentSnapshot) buildAlerts(expiringDays int, mask bool) []agentAlert 
 		}
 	}
 
+	customerByEmail := make(map[string]struct {
+		id   string
+		name string
+	}, len(snap.book.Customers))
+	for idx, c := range snap.book.Customers {
+		nm := c.Salutation
+		if nm == "" {
+			nm = c.Alias
+		}
+		if nm == "" {
+			if mask {
+				nm = maskEmail(c.Email)
+			} else {
+				nm = c.Email
+			}
+		}
+		customerByEmail[strings.ToLower(strings.TrimSpace(c.Email))] = struct {
+			id   string
+			name string
+		}{id: strconv.Itoa(idx + 1), name: nm}
+	}
+
 	for _, fam := range snap.reportOrder {
 		report := snap.reports[fam]
-		// 4. Quota behind usage
+		// 4. Quota behind usage + consistency audit anomalies
 		for _, pool := range report.Pools {
 			if pool.QuotaBehindUsage {
 				lagMin := int64(math.Ceil(float64(pool.QuotaLagSeconds) / 60.0))
@@ -1668,6 +1699,66 @@ func (snap agentSnapshot) buildAlerts(expiringDays int, mask bool) []agentAlert 
 						"lastUsageAt":     pool.LastUsageAt,
 					},
 				})
+			}
+			if pool.Audit != nil {
+				for _, sig := range pool.Audit.Signals {
+					switch sig.Kind {
+					case "prejoin_pollution":
+						cust := customerByEmail[strings.ToLower(strings.TrimSpace(sig.Member))]
+						action := "核查疑似成员入组时间，并通过 PATCH /v1/agent/customers/{id} 设置 usageSince 截断入组前历史脏桶"
+						if cust.id != "" {
+							action = fmt.Sprintf("核查成员 %s 入组时间并设置 usageSince 截断入组前旧账：PATCH /v1/agent/customers/%s {\"usageSince\": <入组毫秒时间戳>}", cust.name, cust.id)
+						}
+						alerts = append(alerts, agentAlert{
+							Severity:        "high",
+							Code:            "prejoin_pollution",
+							Family:          fam,
+							CustomerID:      cust.id,
+							CustomerName:    cust.name,
+							Summary:         fmt.Sprintf("家庭组 %s（%s）检测到疑似入组前/组外串账：%s", fam, pool.Name, sig.Detail),
+							SuggestedAction: action,
+							Details: map[string]any{
+								"pool":         pool.Name,
+								"signalKind":   sig.Kind,
+								"detail":       sig.Detail,
+								"estimate":     pool.Estimate,
+								"estimateBias": pool.EstimateBias,
+							},
+						})
+					case "estimate_anomaly":
+						alerts = append(alerts, agentAlert{
+							Severity:        "high",
+							Code:            "estimate_anomaly",
+							Family:          fam,
+							Summary:         fmt.Sprintf("家庭组 %s（%s）整窗估值异常：%s", fam, pool.Name, sig.Detail),
+							SuggestedAction: "排查是否含入组前旧订阅回填、未定价调用或额度读数滞后，必要时为异常成员设置 usageSince",
+							Details: map[string]any{
+								"pool":         pool.Name,
+								"signalKind":   sig.Kind,
+								"detail":       sig.Detail,
+								"estimate":     pool.Estimate,
+								"estimateBias": pool.EstimateBias,
+								"estimateNote": pool.EstimateNote,
+							},
+						})
+					case "unpriced_gap":
+						cust := customerByEmail[strings.ToLower(strings.TrimSpace(sig.Member))]
+						alerts = append(alerts, agentAlert{
+							Severity:        "medium",
+							Code:            "unpriced_gap",
+							Family:          fam,
+							CustomerID:      cust.id,
+							CustomerName:    cust.name,
+							Summary:         fmt.Sprintf("家庭组 %s（%s）存在大量未定价调用：%s", fam, pool.Name, sig.Detail),
+							SuggestedAction: "检查成员插件价目版本，或确认是否含入组前旧订阅未定价调用（可配合 usageSince 清洗）",
+							Details: map[string]any{
+								"pool":       pool.Name,
+								"signalKind": sig.Kind,
+								"detail":     sig.Detail,
+							},
+						})
+					}
+				}
 			}
 		}
 
@@ -3023,6 +3114,7 @@ func (manager *Managed) handleAgentCreateCustomer(rw http.ResponseWriter, req *h
 		ViewOnly      *bool            `json:"viewOnly,omitempty"`
 		QuotaLimitX   *float64         `json:"quotaLimitX,omitempty"`
 		QuotaLimitPct *float64         `json:"quotaLimitPct,omitempty"`
+		UsageSince    *int64           `json:"usageSince,omitempty"`
 		Order         *agentOrderInput `json:"order,omitempty"`
 		Term          *agentOrderInput `json:"term,omitempty"`
 	}
@@ -3104,6 +3196,15 @@ func (manager *Managed) handleAgentCreateCustomer(rw http.ResponseWriter, req *h
 		limitPct = math.Round(*input.QuotaLimitPct*100) / 100
 	}
 
+	var usageSince int64
+	if input.UsageSince != nil {
+		if *input.UsageSince < 0 {
+			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "usageSince must be >= 0 (Unix ms)", nil)
+			return
+		}
+		usageSince = *input.UsageSince
+	}
+
 	orderIn := input.Order
 	if input.Term != nil {
 		if orderIn != nil {
@@ -3131,7 +3232,7 @@ func (manager *Managed) handleAgentCreateCustomer(rw http.ResponseWriter, req *h
 	payloadHash := hashAgentPayload(map[string]any{
 		"email": email, "salutation": salutation, "contact": contact, "source": source,
 		"intent": intent, "note": input.Note, "family": familyName, "alias": alias,
-		"exempt": exempt, "quotaLimitX": limitX, "quotaLimitPct": limitPct, "order": firstTerm,
+		"exempt": exempt, "quotaLimitX": limitX, "quotaLimitPct": limitPct, "usageSince": usageSince, "order": firstTerm,
 		"expectedRevision": expectedRev,
 	})
 
@@ -3192,6 +3293,7 @@ func (manager *Managed) handleAgentCreateCustomer(rw http.ResponseWriter, req *h
 		ViewOnly:      exempt,
 		QuotaLimitX:   limitX,
 		QuotaLimitPct: limitPct,
+		UsageSince:    usageSince,
 	}
 	book.Customers = append(book.Customers, newCust)
 	newID := strconv.Itoa(len(book.Customers))
@@ -3207,6 +3309,7 @@ func (manager *Managed) handleAgentCreateCustomer(rw http.ResponseWriter, req *h
 		"exempt":        exempt,
 		"quotaLimitX":   limitX,
 		"quotaLimitPct": limitPct,
+		"usageSince":    usageSince,
 		"orderId":       agentOrderID(email, firstTerm.Start),
 		"order":         firstTerm,
 	}
@@ -3261,6 +3364,7 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 		ViewOnly      *bool    `json:"viewOnly,omitempty"`
 		QuotaLimitX   *float64 `json:"quotaLimitX,omitempty"`
 		QuotaLimitPct *float64 `json:"quotaLimitPct,omitempty"`
+		UsageSince    *int64   `json:"usageSince,omitempty"`
 	}
 	if decode(raw, &input) != nil {
 		writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "invalid JSON payload or unknown field", nil)
@@ -3291,7 +3395,7 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 
 	if input.Salutation == nil && input.Contact == nil && input.Source == nil && input.Intent == nil &&
 		input.Note == nil && input.Family == nil && aliasPtr == nil && exemptPtr == nil &&
-		input.QuotaLimitX == nil && input.QuotaLimitPct == nil {
+		input.QuotaLimitX == nil && input.QuotaLimitPct == nil && input.UsageSince == nil {
 		writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "at least one updatable field must be provided", nil)
 		return
 	}
@@ -3331,6 +3435,10 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 		writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "quotaLimitPct must be between 0 and 100", nil)
 		return
 	}
+	if input.UsageSince != nil && *input.UsageSince < 0 {
+		writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "usageSince must be >= 0 (Unix ms)", nil)
+		return
+	}
 
 	actionKey := "PATCH /v1/agent/customers/" + idParam
 	payloadHash := hashAgentPayload(map[string]any{
@@ -3338,6 +3446,7 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 		"source": input.Source, "intent": input.Intent, "note": input.Note,
 		"family": input.Family, "alias": aliasPtr, "exempt": exemptPtr,
 		"quotaLimitX": input.QuotaLimitX, "quotaLimitPct": input.QuotaLimitPct,
+		"usageSince":       input.UsageSince,
 		"expectedRevision": expectedRev,
 	})
 
@@ -3467,6 +3576,18 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 			wouldChange = true
 		}
 	}
+	var scrubUsageSince int64
+	if input.UsageSince != nil {
+		next := *input.UsageSince
+		if next != c.UsageSince {
+			diff["usageSince"] = map[string]int64{"before": c.UsageSince, "after": next}
+			c.UsageSince = next
+			wouldChange = true
+		}
+		if next > 0 {
+			scrubUsageSince = next
+		}
+	}
 
 	nextRev := book.Revision
 	if wouldChange {
@@ -3486,6 +3607,7 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 		"exempt":        c.ViewOnly,
 		"quotaLimitX":   c.QuotaLimitX,
 		"quotaLimitPct": c.QuotaLimitPct,
+		"usageSince":    c.UsageSince,
 	}
 
 	if dryRun {
@@ -3499,6 +3621,7 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 		return
 	}
 
+	scrubbed := false
 	if wouldChange {
 		book.Revision = nextRev
 		if err := manager.commitBookLocked(book); err != nil {
@@ -3513,9 +3636,15 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 			}
 		}
 	}
+	if scrubUsageSince > 0 && c.Family != "" && manager.service != nil {
+		if didScrub, err := manager.service.scrubMemberUsageSince(c.Family, c.Email, scrubUsageSince); err == nil && didScrub {
+			scrubbed = true
+		}
+	}
 
 	body := writeAgentOK(rw, manager.book.Revision, now, map[string]any{
 		"changed":  wouldChange,
+		"scrubbed": scrubbed,
 		"diff":     diff,
 		"customer": summary,
 	})
@@ -4624,13 +4753,13 @@ func agentSchemaDocument() map[string]any {
 				"method":      "POST",
 				"path":        "/v1/agent/customers",
 				"summary":     "Create a customer with initial order; supports unassigned family, displayName/alias, exempt, and soft quota limits",
-				"requestBody": map[string]string{"email": "string (required)", "salutation": "string?", "contact": "string?", "source": "string?", "intent": "string?", "note": "string?", "family": "string? (empty=unassigned)", "displayName": "string?", "exempt": "bool?", "quotaLimitX": "float64?", "quotaLimitPct": "float64?", "order": "{start, end, fen|yuan, product, costFen|costYuan?, currency?, paidAt?, status?, note?}", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
+				"requestBody": map[string]string{"email": "string (required)", "salutation": "string?", "contact": "string?", "source": "string?", "intent": "string?", "note": "string?", "family": "string? (empty=unassigned)", "displayName": "string?", "exempt": "bool?", "quotaLimitX": "float64?", "quotaLimitPct": "float64?", "usageSince": "int64? (Unix ms cutoff; drops historical buckets ending <= usageSince to prevent pre-join pollution)", "order": "{start, end, fen|yuan, product, costFen|costYuan?, currency?, paidAt?, status?, note?}", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
 			},
 			{
 				"method":      "PATCH",
 				"path":        "/v1/agent/customers/{id}",
-				"summary":     "Incrementally update only provided customer profile fields (changing family rotates membership and invalidates old invite/upload grant)",
-				"requestBody": map[string]string{"salutation": "string?", "contact": "string?", "source": "string?", "intent": "string?", "note": "string?", "family": "string?", "displayName": "string?", "exempt": "bool?", "quotaLimitX": "float64?", "quotaLimitPct": "float64?", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
+				"summary":     "Incrementally update only provided customer profile fields (changing family rotates membership and invalidates old invite/upload grant; setting usageSince > 0 immediately scrubs pre-cutoff ledger buckets and quota history)",
+				"requestBody": map[string]string{"salutation": "string?", "contact": "string?", "source": "string?", "intent": "string?", "note": "string?", "family": "string?", "displayName": "string?", "exempt": "bool?", "quotaLimitX": "float64?", "quotaLimitPct": "float64?", "usageSince": "int64? (Unix ms cutoff; 0 clears; >0 truncates pre-join buckets & scrubs persisted dirty history)", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
 			},
 			{
 				"method":      "POST",
@@ -4661,7 +4790,7 @@ func agentSchemaDocument() map[string]any {
 					"replaceExisting":  "bool? (optional alias for mode=replace)",
 					"deviceLabel":      "string? (optional human label for the device, <=40 chars)",
 					"deviceId":         "string? (action=revoke only; omit to revoke all devices of the member)",
-					"backfill7d":       "bool?",
+					"backfill7d":       "bool? (换绑已有旧订阅消费的账号时应设置 backfill7d: false 或配合客户 usageSince 截断入组前历史消费)",
 					"ttl":              "string? (Go duration, e.g. 15m, 12h, 72h; default 15m; range 5m-72h)",
 					"ttlMinutes":       "int? (minutes, default 15; range 5-4320; must match ttl if both set)",
 					"expectedRevision": "int?",

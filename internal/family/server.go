@@ -35,6 +35,19 @@ type memberSpec struct {
 	Membership    string  `json:"membership,omitempty"`
 	QuotaLimitX   float64 `json:"quotaLimitX,omitempty"`
 	QuotaLimitPct float64 `json:"quotaLimitPct,omitempty"`
+	UsageSince    int64   `json:"usageSince,omitempty"`
+}
+
+func memberUsageSince(current *group, memberName string) int64 {
+	if current == nil || memberName == "" {
+		return 0
+	}
+	for _, person := range current.Members {
+		if person.Name == memberName {
+			return person.UsageSince
+		}
+	}
+	return 0
 }
 
 func (person memberSpec) id(family string) string {
@@ -280,7 +293,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		includeLimits := req.Header.Get("X-Magpie-Family-Limits") == "1"
 		includeDevicesJSON := metricsHeader == "2" || req.Header.Get("X-Magpie-Family-Devices") == "1"
 		includeEstimateMeta := req.Header.Get(hdrEstimateMeta) == "1"
-		report, myDeviceCount, err := srv.memberReportWithAllOptions(access, now, includeLimits && !includeMetrics, includeMetrics, includeDevicesJSON, includeEstimateMeta)
+		report, myDeviceCount, err := srv.memberReportWithRecords(access, now, includeLimits && !includeMetrics, includeMetrics, includeDevicesJSON, includeEstimateMeta, records)
 		if err != nil {
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
@@ -386,13 +399,18 @@ func (srv *Server) saveDevice(access grant, deviceID string, snap Snapshot, cove
 			return err
 		}
 		memberKey := digest(access.writer)
+		usageSince := memberUsageSince(access.group, access.writer)
 		acceptedPools := make(map[string]bool, len(snap.Windows))
 		for _, window := range snap.Windows {
-			window.CoverageFrom = coverageFrom
-			window.Incomplete = window.Reset-weekMS < coverageFrom || window.Overlap || window.Retained
+			effCoverageFrom := coverageFrom
+			if usageSince > effCoverageFrom {
+				effCoverageFrom = usageSince
+			}
+			window.CoverageFrom = effCoverageFrom
+			window.Incomplete = window.Reset-weekMS < effCoverageFrom || window.Overlap || window.Retained
 			for index := range window.Previous {
 				previous := &window.Previous[index]
-				previous.Incomplete = previous.Start < coverageFrom || previous.Overlap || previous.Retained
+				previous.Incomplete = previous.Start < effCoverageFrom || previous.Overlap || previous.Retained
 			}
 			book := pools[window.Pool]
 			if book == nil {
@@ -404,7 +422,7 @@ func (srv *Server) saveDevice(access grant, deviceID string, snap Snapshot, cove
 			}
 			prevReset := book.Current.Reset
 			prevUSD := book.Current.Entries[memberKey].USD()
-			accepted := book.acceptDevice(memberKey, deviceID, snap.At, window)
+			accepted := book.acceptDeviceWithSince(memberKey, deviceID, snap.At, window, usageSince)
 			if accepted {
 				acceptedPools[window.Pool] = true
 			}
@@ -416,8 +434,8 @@ func (srv *Server) saveDevice(access grant, deviceID string, snap Snapshot, cove
 			} else if nextEntry.USD() > 1e-7 {
 				deltaUSD += nextEntry.USD()
 			}
-			if window.Last > maxLastMS {
-				maxLastMS = window.Last
+			if nextEntry.Last > maxLastMS {
+				maxLastMS = nextEntry.Last
 			}
 		}
 		data, err := json.Marshal(pools)
@@ -448,6 +466,50 @@ func (srv *Server) saveDevice(access grant, deviceID string, snap Snapshot, cove
 		srv.onUsageSaved(access.group.Name, deltaUSD, maxLastMS)
 	}
 	return nil
+}
+
+func (srv *Server) scrubMemberUsageSince(groupName, memberName string, usageSince int64) (bool, error) {
+	if srv == nil || srv.dir == "" || groupName == "" || memberName == "" || usageSince <= 0 {
+		return false, nil
+	}
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	path := srv.path(groupName)
+	pools, err := srv.read(path)
+	if err != nil {
+		return false, err
+	}
+	memberKey := digest(memberName)
+	ledgerChanged := false
+	for _, book := range pools {
+		if book != nil && book.scrubMemberUsageSince(memberKey, usageSince) {
+			ledgerChanged = true
+		}
+	}
+	if ledgerChanged {
+		data, err := json.Marshal(pools)
+		if err != nil {
+			return false, err
+		}
+		if err := steady.WriteFile(path, data, 0600); err != nil {
+			return false, err
+		}
+	}
+	historyChanged := false
+	for poolName, book := range pools {
+		if book == nil {
+			continue
+		}
+		entry, hasEntry := book.Current.Entries[memberKey]
+		changed, err := srv.scrubQuotaHistoryUsageSince(groupName, memberName, poolName, usageSince, book.Current.Reset, entry, hasEntry)
+		if err != nil {
+			return ledgerChanged || historyChanged, err
+		}
+		if changed {
+			historyChanged = true
+		}
+	}
+	return ledgerChanged || historyChanged, nil
 }
 
 func (srv *Server) report(current *group, now time.Time) (Report, error) {

@@ -46,6 +46,7 @@ type Customer struct {
 	Membership    string  `json:"membership,omitempty"`
 	QuotaLimitX   float64 `json:"quotaLimitX,omitempty"`
 	QuotaLimitPct float64 `json:"quotaLimitPct,omitempty"`
+	UsageSince    int64   `json:"usageSince,omitempty"`
 }
 
 func (customer Customer) person() memberSpec {
@@ -56,6 +57,7 @@ func (customer Customer) person() memberSpec {
 		Membership:    customer.Membership,
 		QuotaLimitX:   customer.QuotaLimitX,
 		QuotaLimitPct: customer.QuotaLimitPct,
+		UsageSince:    customer.UsageSince,
 	}
 }
 
@@ -91,6 +93,7 @@ type AdminRequest struct {
 	CapacityX       *float64                       `json:"capacityX,omitempty"`
 	QuotaLimitX     *float64                       `json:"quotaLimitX,omitempty"`
 	QuotaLimitPct   *float64                       `json:"quotaLimitPct,omitempty"`
+	UsageSince      *int64                         `json:"usageSince,omitempty"`
 	OwnerEmail      *string                        `json:"ownerEmail,omitempty"`
 	QuotaSnapshots  []QuotaSnapshot                `json:"quotaSnapshots,omitempty"`
 	RefreshStatuses map[string]FamilyRefreshStatus `json:"refreshStatuses,omitempty"`
@@ -570,6 +573,7 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 	if withAudit {
 		for rIdx := range result.Reports {
 			report := &result.Reports[rIdx]
+			joinAt := extractMemberJoinTimes(report.Group, book, records)
 			for index := range report.Pools {
 				pool := &report.Pools[index]
 				if pool.QuotaOnly {
@@ -581,7 +585,14 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 					continue
 				}
 				if service != nil && service.groups[report.Group] != nil {
-					inputs = append(inputs, service.quotaInput(report.Group, pool, book.Capacities[report.Group][pool.Name], interval))
+					service.populatePoolAlignment(report.Group, pool)
+					qIn := service.quotaInput(report.Group, pool, book.Capacities[report.Group][pool.Name], interval)
+					obs := mergeOfficialQuotaObservations(manager.dir, report.Group, pool, quotaObservations(qIn))
+					pool.Observations = obs
+					qIn.Observations = obs
+					qIn.Owner = book.Owners[report.Group]
+					qIn.MemberJoinAt = joinAt
+					inputs = append(inputs, qIn)
 					targets = append(targets, pool)
 				}
 			}
@@ -591,7 +602,6 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 		audits := analyzeQuota(inputs)
 		for index, pool := range targets {
 			pool.Audit = &audits[index]
-			pool.Observations = mergeOfficialQuotaObservations(manager.dir, inputs[index].Group, pool, quotaObservations(inputs[index]))
 		}
 	}
 	if withAudit {
@@ -785,7 +795,7 @@ func (manager *Managed) legacyRequest(input *AdminRequest) bool {
 		input.Mode != "" || input.ReplaceExisting || input.DeviceID != "" || input.DeviceLabel != "" || input.Term.Product != "" ||
 		input.IntervalSeconds != 0 || input.AutoUpgrade != nil || input.Client != "" || input.Version != "" || len(input.Selections) != 0 ||
 		input.OwnerEmail != nil || len(input.QuotaSnapshots) != 0 || len(input.RefreshStatuses) != 0 ||
-		input.QuotaLimitX != nil || input.QuotaLimitPct != nil {
+		input.QuotaLimitX != nil || input.QuotaLimitPct != nil || input.UsageSince != nil {
 		return false
 	}
 	switch input.Action {
@@ -1054,6 +1064,8 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 	case "create", "add", "edit", "renew", "profile", "capacity", "delete-family", "family-owner", "set-member-limit":
 		var deletedFamily string
 		var revokedOldPersonID string
+		var scrubFamily, scrubEmail string
+		var scrubUsageSince int64
 		if input.Action == "set-member-limit" {
 			if index < 0 || (input.QuotaLimitX == nil && input.QuotaLimitPct == nil) {
 				return result, ErrDenied
@@ -1219,6 +1231,19 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				}
 				customer.QuotaLimitPct = math.Round(*input.QuotaLimitPct*100) / 100
 			}
+			if input.UsageSince != nil {
+				if *input.UsageSince < 0 {
+					return result, ErrDenied
+				}
+				if *input.UsageSince != customer.UsageSince {
+					customer.UsageSince = *input.UsageSince
+					if customer.UsageSince > 0 && customer.Family != "" {
+						scrubFamily = customer.Family
+						scrubEmail = customer.Email
+						scrubUsageSince = customer.UsageSince
+					}
+				}
+			}
 			if input.Action != "profile" {
 				terms := slices.Clone(customer.Terms)
 				position := len(terms)
@@ -1265,6 +1290,9 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			return result, errUnavailable
 		}
 		manager.book, manager.service = book, service
+		if scrubUsageSince > 0 && scrubFamily != "" && scrubEmail != "" && manager.service != nil {
+			_, _ = manager.service.scrubMemberUsageSince(scrubFamily, scrubEmail, scrubUsageSince)
+		}
 		if revokedOldPersonID != "" {
 			if svc := manager.service; svc != nil {
 				_ = svc.revoke(revokedOldPersonID)

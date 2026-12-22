@@ -330,11 +330,143 @@ func sameModels(left, right []ModelAmount) bool {
 	return true
 }
 
+func clipWindowUsageSince(w Window, usageSince int64) (Window, bool) {
+	if usageSince <= 0 {
+		return w, false
+	}
+	const tolerance = 1e-7
+	clipped := false
+	if len(w.Previous) > 0 {
+		keptPrev := make([]Closed, 0, len(w.Previous))
+		for _, prev := range w.Previous {
+			if prev.End <= usageSince {
+				clipped = true
+				continue
+			}
+			keptPrev = append(keptPrev, prev)
+		}
+		w.Previous = keptPrev
+	}
+	if len(w.Buckets) > 0 {
+		bucketDurMS := int64(BucketSeconds) * 1000
+		kept := make([]UsageBucket, 0, len(w.Buckets))
+		var droppedUSD float64
+		droppedCount := 0
+		for _, b := range w.Buckets {
+			if b.At*1000+bucketDurMS <= usageSince {
+				droppedUSD += b.USD()
+				droppedCount++
+				continue
+			}
+			kept = append(kept, b)
+		}
+		if droppedCount > 0 || droppedUSD > 0.005 {
+			clipped = true
+			var inUSD, outUSD, cacheUSD, atReadUSD float64
+			var inTok, outTok, cacheTok int64
+			for _, b := range kept {
+				inUSD += b.Input
+				outUSD += b.Output
+				cacheUSD += b.Cache
+				inTok += b.InputTokens
+				outTok += b.OutputTokens
+				cacheTok += b.CacheTokens
+				if w.Read > 0 && b.At*1000 <= w.Read {
+					atReadUSD += b.USD()
+				}
+			}
+			w.Input = inUSD
+			w.Output = outUSD
+			w.Cache = cacheUSD
+			w.InputTokens = inTok
+			w.OutputTokens = outTok
+			w.CacheTokens = cacheTok
+			clippedTotal := w.USD()
+			if atReadUSD > clippedTotal {
+				atReadUSD = clippedTotal
+			}
+			if w.Read > 0 {
+				w.AtRead = atReadUSD
+			} else {
+				w.AtRead = 0
+			}
+			w.Unpriced = 0
+			if len(w.Models) > 0 {
+				var modelSum float64
+				hasModelUnpriced := false
+				for _, m := range w.Models {
+					modelSum += m.USD()
+					if m.Unpriced > 0 {
+						hasModelUnpriced = true
+					}
+				}
+				if clippedTotal <= tolerance || modelSum > clippedTotal*1.05+0.01 {
+					w.Models = nil
+				} else if hasModelUnpriced {
+					cleaned := make([]ModelAmount, len(w.Models))
+					copy(cleaned, w.Models)
+					for i := range cleaned {
+						cleaned[i].Unpriced = 0
+					}
+					w.Models = cleaned
+				}
+			}
+			w.Buckets = kept
+			if len(kept) == 0 {
+				w.Last = 0
+			}
+			w.Retained = false
+			if w.CoverageFrom < usageSince {
+				w.CoverageFrom = usageSince
+			}
+			w.Incomplete = (w.Reset > 0 && w.Reset-weekMS < w.CoverageFrom) || w.Overlap || w.Retained
+		}
+		return w, clipped
+	}
+	if w.Last > 0 && w.Last < usageSince {
+		clipped = true
+		w.Amount = Amount{}
+		w.AtRead = 0
+		w.Last = 0
+		if w.CoverageFrom < usageSince {
+			w.CoverageFrom = usageSince
+		}
+		w.Incomplete = (w.Reset > 0 && w.Reset-weekMS < w.CoverageFrom) || w.Overlap
+	}
+	return w, clipped
+}
+
+func clipSampleUsageSince(s sample, usageSince int64) (sample, bool) {
+	if usageSince <= 0 {
+		return s, false
+	}
+	copied := cloneSample(s)
+	w, clipped := clipWindowUsageSince(copied.Window, usageSince)
+	copied.Window = w
+	return copied, clipped
+}
+
+func mergeDeviceSamplesWithSince(devices map[string]sample, usageSince int64) sample {
+	if usageSince <= 0 || len(devices) == 0 {
+		return mergeDeviceSamples(devices)
+	}
+	cleaned := make(map[string]sample, len(devices))
+	for devID, s := range devices {
+		cs, _ := clipSampleUsageSince(s, usageSince)
+		cleaned[devID] = cs
+	}
+	return mergeDeviceSamples(cleaned)
+}
+
 func (cycle *period) put(member string, at int64, window Window) {
 	cycle.putDevice(member, defaultDeviceID, at, window)
 }
 
 func (cycle *period) putDevice(member, deviceID string, at int64, window Window) bool {
+	return cycle.putDeviceWithSince(member, deviceID, at, window, 0)
+}
+
+func (cycle *period) putDeviceWithSince(member, deviceID string, at int64, window Window, usageSince int64) bool {
 	if deviceID == "" {
 		deviceID = defaultDeviceID
 	}
@@ -356,9 +488,21 @@ func (cycle *period) putDevice(member, deviceID string, at int64, window Window)
 	if at <= before.At || window.Read < before.Read {
 		return false
 	}
+	if usageSince > 0 {
+		window, _ = clipWindowUsageSince(window, usageSince)
+		before, _ = clipSampleUsageSince(before, usageSince)
+		for devID, other := range devs {
+			if devID == deviceID {
+				continue
+			}
+			if cleaned, changed := clipSampleUsageSince(other, usageSince); changed {
+				devs[devID] = cleaned
+			}
+		}
+	}
 	window.retain(before.Window)
 	devs[deviceID] = sample{at, window}
-	cycle.Entries[member] = mergeDeviceSamples(devs)
+	cycle.Entries[member] = mergeDeviceSamplesWithSince(devs, usageSince)
 	cycle.Recovered = cycle.Recovered || window.Recovered
 	if cycle.FirstRead == 0 {
 		cycle.FirstRead = window.Read
@@ -436,6 +580,13 @@ func (past *archive) record(member string, entry sample) {
 }
 
 func (past *archive) recordDevice(member, deviceID string, entry sample) {
+	past.recordDeviceWithSince(member, deviceID, entry, 0)
+}
+
+func (past *archive) recordDeviceWithSince(member, deviceID string, entry sample, usageSince int64) {
+	if usageSince > 0 && past.End <= usageSince {
+		return
+	}
 	if deviceID == "" {
 		deviceID = defaultDeviceID
 	}
@@ -457,11 +608,15 @@ func (past *archive) recordDevice(member, deviceID string, entry sample) {
 	if entry.At <= before.At || entry.Last >= past.End {
 		return
 	}
+	if usageSince > 0 {
+		entry, _ = clipSampleUsageSince(entry, usageSince)
+		before, _ = clipSampleUsageSince(before, usageSince)
+	}
 	entry.retain(before.Window)
 	amount := entry.Amount
 	amount.Incomplete = amount.Incomplete || entry.At < past.End
 	devs[deviceID] = sample{At: entry.At, Window: Window{Amount: amount}}
-	past.Entries[member] = mergeDeviceSamples(devs)
+	past.Entries[member] = mergeDeviceSamplesWithSince(devs, usageSince)
 }
 
 func (book *ledger) accept(member string, at int64, window Window) {
@@ -469,8 +624,15 @@ func (book *ledger) accept(member string, at int64, window Window) {
 }
 
 func (book *ledger) acceptDevice(member, deviceID string, at int64, window Window) bool {
+	return book.acceptDeviceWithSince(member, deviceID, at, window, 0)
+}
+
+func (book *ledger) acceptDeviceWithSince(member, deviceID string, at int64, window Window, usageSince int64) bool {
 	if deviceID == "" {
 		deviceID = defaultDeviceID
+	}
+	if usageSince > 0 {
+		window, _ = clipWindowUsageSince(window, usageSince)
 	}
 	cycle := &book.Current
 	start := window.Reset - weekMS
@@ -488,7 +650,7 @@ func (book *ledger) acceptDevice(member, deviceID string, at int64, window Windo
 		for index := range book.History {
 			past := &book.History[index]
 			if past.Start == start && window.Read < past.End && at < past.End {
-				past.recordDevice(member, deviceID, sample{at, window})
+				past.recordDeviceWithSince(member, deviceID, sample{at, window}, usageSince)
 			}
 		}
 		return false
@@ -499,12 +661,12 @@ func (book *ledger) acceptDevice(member, deviceID string, at int64, window Windo
 			}
 			book.Pending = nil
 		}
-		accepted = cycle.putDevice(member, deviceID, at, window)
+		accepted = cycle.putDeviceWithSince(member, deviceID, at, window, usageSince)
 	case window.Conflict || window.Read <= cycle.Read:
 		return false
 	case start >= cycle.Reset:
 		next := newPeriod(window.Reset)
-		accepted = next.putDevice(member, deviceID, at, window)
+		accepted = next.putDeviceWithSince(member, deviceID, at, window, usageSince)
 		book.advance(next)
 	case start <= cycle.Read || window.Reset-cycle.Reset <= int64(5*time.Minute/time.Millisecond):
 		cycle.Conflict = true
@@ -519,7 +681,7 @@ func (book *ledger) acceptDevice(member, deviceID string, at int64, window Windo
 			book.Pending = &next
 			pending = &next
 		}
-		pending.putDevice(member, deviceID, at, window)
+		pending.putDeviceWithSince(member, deviceID, at, window, usageSince)
 		if pending.Conflict || pending.Recovered || pending.Used >= cycle.Used {
 			return false
 		}
@@ -529,20 +691,80 @@ func (book *ledger) acceptDevice(member, deviceID string, at int64, window Windo
 		}
 	}
 	for _, closed := range window.Previous {
+		if usageSince > 0 && closed.End <= usageSince {
+			continue
+		}
 		for index := range book.History {
 			past := &book.History[index]
 			if past.Start == closed.Start && past.End == closed.End {
-				past.recordDevice(member, deviceID, sample{At: at, Window: Window{Amount: closed.Amount}})
+				past.recordDeviceWithSince(member, deviceID, sample{At: at, Window: Window{Amount: closed.Amount}}, usageSince)
 			}
 		}
 	}
 	return accepted
 }
 
+func (cycle *period) scrubMemberUsageSince(memberKey string, usageSince int64) bool {
+	if usageSince <= 0 {
+		return false
+	}
+	changed := false
+	if devs := cycle.memberDevices(memberKey); len(devs) > 0 {
+		nextDevs := make(map[string]sample, len(devs))
+		for devID, s := range devs {
+			cs, clipped := clipSampleUsageSince(s, usageSince)
+			if clipped {
+				changed = true
+			}
+			nextDevs[devID] = cs
+		}
+		if changed {
+			if cycle.DeviceEntries == nil {
+				cycle.DeviceEntries = map[string]map[string]sample{}
+			}
+			cycle.DeviceEntries[memberKey] = nextDevs
+			if cycle.Entries == nil {
+				cycle.Entries = map[string]sample{}
+			}
+			cycle.Entries[memberKey] = mergeDeviceSamples(nextDevs)
+		}
+	}
+	return changed
+}
+
+func (book *ledger) scrubMemberUsageSince(memberKey string, usageSince int64) bool {
+	if usageSince <= 0 {
+		return false
+	}
+	changed := book.Current.scrubMemberUsageSince(memberKey, usageSince)
+	if book.Pending != nil && book.Pending.scrubMemberUsageSince(memberKey, usageSince) {
+		changed = true
+	}
+	for index := range book.History {
+		past := &book.History[index]
+		if past.End <= usageSince {
+			if _, ok := past.Entries[memberKey]; ok {
+				delete(past.Entries, memberKey)
+				changed = true
+			}
+			if past.DeviceEntries != nil {
+				if _, ok := past.DeviceEntries[memberKey]; ok {
+					delete(past.DeviceEntries, memberKey)
+					changed = true
+				}
+			}
+		}
+	}
+	return changed
+}
+
 func (past archive) summary(group *group) Closed {
 	closed := Closed{Start: past.Start, End: past.End, Estimate: past.Estimate}
 	for _, member := range group.Members {
 		if member.ViewOnly {
+			continue
+		}
+		if member.UsageSince > 0 && past.End <= member.UsageSince {
 			continue
 		}
 		entry, found := past.Entries[digest(member.Name)]
@@ -595,12 +817,29 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 			pool.Members = append(pool.Members, member)
 			continue
 		}
+		var devs map[string]sample
+		if found {
+			rawDevs := cycle.memberDevices(memberKey)
+			if person.UsageSince > 0 && len(rawDevs) > 0 {
+				devs = make(map[string]sample, len(rawDevs))
+				for devID, devSample := range rawDevs {
+					cs, _ := clipSampleUsageSince(devSample, person.UsageSince)
+					devs[devID] = cs
+				}
+				entry = mergeDeviceSamples(devs)
+			} else if person.UsageSince > 0 {
+				entry, _ = clipSampleUsageSince(entry, person.UsageSince)
+				devs = rawDevs
+			} else {
+				devs = rawDevs
+			}
+		}
 		member.At, member.Codes, member.Amount = entry.At, entry.Codes, entry.Amount
 		if len(entry.Buckets) > 0 {
 			member.buckets = slices.Clone(entry.Buckets)
 		}
 		if found {
-			if devs := cycle.memberDevices(memberKey); len(devs) > 0 {
+			if len(devs) > 0 {
 				member.DeviceCount = len(devs)
 				devList := make([]MemberDeviceUsage, 0, len(devs))
 				for devID, devSample := range devs {

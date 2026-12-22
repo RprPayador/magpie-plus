@@ -723,6 +723,11 @@ func TestFamilyPageAlwaysRendersEstimateWithBiasMeta(t *testing.T) {
 		"estimateBias",
 		"estimateNote",
 		"est-bias-pill",
+		"est-bias-pill.danger",
+		"estimate_anomaly",
+		"prejoin_pollution",
+		"unpriced_gap",
+		"audit-banner",
 		"family:theme",
 	} {
 		if !strings.Contains(familyPage, want) {

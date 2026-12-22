@@ -885,12 +885,20 @@ function artifactsPage() {
         const customerCell = cell("", "", "fd-customer");
         customerCell.append(el("b", "", name(customer)));
         if (name(customer) !== email) customerCell.append(el("small", "", email));
-        if (customer.quotaLimitX > 0 || customer.quotaLimitPct > 0) {
-          const limLabel = customer.quotaLimitX > 0
-            ? `上限 ${+customer.quotaLimitX.toFixed(2)}×`
-            : `上限 ${+customer.quotaLimitPct.toFixed(1)}%`;
+        if (customer.quotaLimitX > 0 || customer.quotaLimitPct > 0 || customer.usageSince > 0) {
           const limWrap = el("div", "fd-tags");
-          limWrap.append(el("span", "fd-tag fd-limit-tag", limLabel));
+          if (customer.quotaLimitX > 0 || customer.quotaLimitPct > 0) {
+            const limLabel = customer.quotaLimitX > 0
+              ? `上限 ${+customer.quotaLimitX.toFixed(2)}×`
+              : `上限 ${+customer.quotaLimitPct.toFixed(1)}%`;
+            limWrap.append(el("span", "fd-tag fd-limit-tag", limLabel));
+          }
+          if (customer.usageSince > 0) {
+            const dt = new Date(customer.usageSince);
+            const pad2 = n => String(n).padStart(2, "0");
+            const sinceText = `起算 ${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+            limWrap.append(el("span", "fd-tag", sinceText));
+          }
           customerCell.append(limWrap);
         }
         cell("").append(badge(groupName(customer), customer.family ? "fd-family" : "fd-muted"));
@@ -1276,7 +1284,7 @@ function artifactsPage() {
             <label><input type="radio" name="fdInviteTTL" value="4320">72 小时</label>
           </fieldset>
         </div>
-        <label class="fd-history-opt" hidden><input type="checkbox" class="fd-allow-history">自动补报当前周期内、过去 7 天可核验的记录</label>
+        <label class="fd-history-opt" hidden><input type="checkbox" class="fd-allow-history">自动补报当前周期内、过去 7 天可核验的记录（换绑已有旧订阅消费的账号请勿勾选）</label>
         <div class="fd-confirm-actions"><button type="button" class="fd-no">取消</button><button type="button" class="fd-yes primary"></button></div>
       </section>
       <form class="fd-editor" hidden autocomplete="off">

@@ -489,6 +489,12 @@ button.text:hover:not(:disabled) { background: var(--pill); color: var(--fg); }
   border-color: color-mix(in srgb, var(--warn) 38%, var(--line));
   background: color-mix(in srgb, var(--warn) 9%, transparent);
 }
+.est-bias-pill.danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--line));
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  font-weight: 500;
+}
 .est-bias-pill.uncertain {
   color: var(--tone-3);
   border-color: color-mix(in srgb, var(--tone-3) 34%, var(--line));
@@ -1732,6 +1738,7 @@ section.card.pad {
 .drawer-tab .tab-meta { font-size: 11px; color: var(--muted); }
 .drawer-tab .tab-meta.good { color: var(--good); }
 .drawer-tab .tab-meta.warn { color: var(--warn); }
+.drawer-tab .tab-meta.danger { color: var(--danger); font-weight: 600; }
 
 .drawer-body {
   padding: 14px 16px;
@@ -1753,16 +1760,70 @@ section.card.pad {
 .audit-kpi + .audit-kpi { border-left: 1px solid var(--line-2); }
 .audit-kpi small { display: block; font-size: 11px; color: var(--muted); }
 .audit-kpi strong { display: block; margin-top: 2px; font-size: 14px; font-weight: 600; color: var(--fg); }
+.audit-kpi strong.danger { color: var(--danger); }
+.audit-kpi strong.warn { color: var(--warn); }
+.audit-kpi strong.good { color: var(--good); }
 
 .audit-signals {
-  padding: 8px 12px;
+  padding: 9px 12px;
   border: 1px solid color-mix(in srgb, var(--warn) 32%, var(--line));
   background: color-mix(in srgb, var(--warn) 8%, var(--card));
   border-radius: 8px;
   color: var(--fg);
   font-size: 12px;
   display: grid;
-  gap: 3px;
+  gap: 6px;
+}
+.audit-signals.danger {
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--line));
+  background: color-mix(in srgb, var(--danger) 9%, var(--card));
+}
+.audit-banner {
+  margin: 0 16px 10px;
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 42%, var(--line));
+  background: color-mix(in srgb, var(--danger) 8%, var(--card));
+  border-radius: 8px;
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--fg);
+}
+.audit-banner-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--danger);
+}
+.audit-sig-row {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  line-height: 1.45;
+  flex-wrap: wrap;
+}
+.audit-sig-kind {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--fg-2);
+}
+.audit-sig-kind.danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--line));
+  background: color-mix(in srgb, var(--danger) 12%, var(--card));
+}
+.audit-sig-kind.warn {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 38%, var(--line));
+  background: color-mix(in srgb, var(--warn) 10%, var(--card));
 }
 
 .audit-evidence {
@@ -2034,7 +2095,25 @@ const issueLabels = {
   coverage: "周期覆盖不完整",
   exempt: "免报成员不计入异常"
 };
-const auditLabels = { ok: "未见异常", review: "待核查", learning: "样本学习中", limited: "样本不足" };
+const auditLabels = { ok: "未见异常", review: "待核查", warning: "异常告警", anomaly: "异常告警", learning: "样本学习中", limited: "样本不足" };
+const auditSignalMeta = {
+  estimate_anomaly: { label: "估值异常", tone: "danger" },
+  prejoin_pollution: { label: "疑似串账", tone: "danger" },
+  unpriced_gap: { label: "未定价缺口", tone: "warn" },
+  policy: { label: "同向偏差", tone: "warn" },
+  member: { label: "单人偏差", tone: "warn" },
+  timing: { label: "时序偏差", tone: "warn" },
+  gap: { label: "额度差额", tone: "warn" },
+  coverage: { label: "覆盖说明", tone: "" }
+};
+const isHighSeveritySignal = sig => sig && (sig.kind === "estimate_anomaly" || sig.kind === "prejoin_pollution");
+const hasHighSeverityAudit = audit => Array.isArray(audit?.signals) && audit.signals.some(isHighSeveritySignal);
+function auditSignalMemberLabel(pool, rawMember) {
+  if (!rawMember) return "";
+  const match = (pool?.members || []).find(m => m.name === rawMember || m.alias === rawMember || m.salutation === rawMember);
+  if (match) return match.alias || match.salutation || (match.name.includes("@") ? maskEmail(match.name) : match.name);
+  return rawMember.includes("@") ? maskEmail(rawMember) : rawMember;
+}
 const seriesTones = ["var(--tone-3)", "var(--tone-2)", "var(--tone-1)", "var(--tone-4)", "var(--tone-0)", "var(--tone-5)"];
 const memberPalette = ["var(--member-0)", "var(--member-1)", "var(--member-2)", "var(--member-3)", "var(--member-4)", "var(--member-5)"];
 
@@ -2555,21 +2634,63 @@ function poolHasIncomplete(pool) {
   }
   return false;
 }
-function deriveEstimateBiasNote(basis, pool) {
-  if (basis === "aligned") return { bias: "normal", note: "" };
+function cycleBaselineEstimate(pool) {
+  const obs = Array.isArray(pool?.observations) ? pool.observations : [];
+  const ests = [];
+  for (const o of obs) {
+    if (numeric(o?.used) && o.used >= 2 && o.used <= 100 && numeric(o?.usd) && o.usd > 0) {
+      const v = o.usd / (o.used / 100);
+      if (numeric(v) && v > 0) ests.push(v);
+    }
+  }
+  if (ests.length >= 3) {
+    ests.sort((a, b) => a - b);
+    const mid = Math.floor(ests.length / 2);
+    return ests.length % 2 ? ests[mid] : (ests[mid - 1] + ests[mid]) / 2;
+  }
+  for (const h of pool?.history || []) {
+    if (numeric(h?.estimate) && h.estimate > 0) return h.estimate;
+  }
+  return 0;
+}
+function deriveEstimateBiasNote(basis, pool, currentVal = 0) {
   if (basis === "prior_cycle") return { bias: "uncertain", note: "历史参考 · 沿用上周期" };
   if (basis === "plan_history") return { bias: "uncertain", note: "参考估值 · 沿用同档位历史" };
   if (basis === "cycle_history") return { bias: "uncertain", note: "参考估值 · 沿用本周期历史" };
   const behind = !!pool?.quotaBehindUsage;
   const recovered = pool?.reason === "recovered";
   const incomplete = poolHasIncomplete(pool);
+  const unpriced = pool?.total?.unpriced || 0;
+  const baseline = cycleBaselineEstimate(pool);
+  const hasPrejoin = Array.isArray(pool?.audit?.signals) && pool.audit.signals.some(s => s.kind === "prejoin_pollution");
+  if ((baseline > 0 && currentVal > baseline * 1.30) || hasPrejoin) {
+    if (hasPrejoin) return { bias: "high", note: "异常偏高 · 疑似含入组前/组外旧账" };
+    if (behind) return { bias: "high", note: "可能偏高 · 额度读数落后于用量" };
+    return { bias: "high", note: "明显偏高 · 显著高于本周期历史均值" };
+  }
+  if (baseline > 0 && currentVal > 0 && currentVal < baseline * 0.85) {
+    if (unpriced > 0) return { bias: "low", note: "可能偏低 · 含未定价调用或成员缺口" };
+    if (incomplete && recovered) return { bias: "low", note: "可能偏低 · 低于稳态均值且有成员缺口" };
+    if (incomplete) return { bias: "low", note: "可能偏低 · 有成员未上报/久未同步" };
+    if (recovered) return { bias: "low", note: "可能偏低 · 低于本周期稳态均值" };
+    return { bias: "low", note: "明显偏低 · 显著低于本周期历史均值" };
+  }
+  if (baseline > 0 && currentVal > 0) {
+    if (basis === "aligned" && !recovered && !behind && !incomplete && unpriced === 0) return { bias: "normal", note: "" };
+    const rel = (currentVal - baseline) / baseline;
+    if (Math.abs(rel) <= 0.05) return { bias: "uncertain", note: "参考估值 · 接近周期稳态" };
+    if (rel > 0.05) return behind ? { bias: "high", note: "可能偏高 · 额度读数落后于用量" } : (recovered ? { bias: "high", note: "可能偏高 · 额度回升且高于稳态均值" } : { bias: "uncertain", note: "参考估值 · 略高于周期稳态" });
+    return incomplete ? { bias: "low", note: "可能偏低 · 低于稳态均值且有成员缺口" } : (recovered ? { bias: "low", note: "可能偏低 · 低于本周期稳态均值" } : { bias: "uncertain", note: "参考估值 · 略低于周期稳态" });
+  }
+  if (basis === "aligned") return { bias: "normal", note: "" };
   if (basis === "live_total" && behind) {
     return (incomplete || recovered)
       ? { bias: "uncertain", note: "偏差待校 · 额度落后且记录不全" }
       : { bias: "high", note: "可能偏高 · 额度落后于用量" };
   }
-  if (recovered && incomplete) return { bias: "low", note: "可能偏低 · 额度回升且有成员未同步" };
-  if (recovered) return { bias: "low", note: "可能偏低 · 周期内额度曾回升" };
+  if (recovered && incomplete) return { bias: "uncertain", note: "偏差待校 · 额度回升且有成员未同步" };
+  if (recovered) return { bias: "uncertain", note: "偏差待校 · 周期内额度曾回升" };
+  if (unpriced > 0) return { bias: "low", note: "可能偏低 · 含未定价调用或成员缺口" };
   if (incomplete) return { bias: "low", note: "可能偏低 · 有成员未上报/久未同步" };
   if (behind) return { bias: "uncertain", note: "按上次读数折算 · 额度待追平" };
   if (basis === "live_at_read") return { bias: "uncertain", note: "按上次读数折算 · 待对齐" };
@@ -2589,7 +2710,7 @@ function localPoolEstimateNoCross(pool) {
       else if (atRead > 0) basis = "live_at_read";
       else basis = "live_total";
     }
-    const derived = deriveEstimateBiasNote(basis, pool);
+    const derived = deriveEstimateBiasNote(basis, pool, pool.estimate);
     const bias = pool.estimateBias || derived.bias;
     const note = typeof pool.estimateNote === "string" && (pool.estimateNote !== "" || bias === "normal")
       ? pool.estimateNote
@@ -2613,7 +2734,7 @@ function localPoolEstimateNoCross(pool) {
     const value = atRead / (used / 100);
     if (numeric(value) && value > 0) {
       const basis = (!behind && !isRecovered && !incomplete) ? "aligned" : "live_at_read";
-      const { bias, note } = deriveEstimateBiasNote(basis, pool);
+      const { bias, note } = deriveEstimateBiasNote(basis, pool, value);
       return {
         value, base: atRead, basis, bias, note, local: true,
         lowerBound: !isRecovered && bias === "low",
@@ -2625,7 +2746,7 @@ function localPoolEstimateNoCross(pool) {
   if (used > 0 && used <= 100 && numeric(ev.amount) && ev.amount > 0 && !(isRecovered && used < 1)) {
     const value = ev.amount / (used / 100);
     if (numeric(value) && value > 0) {
-      const { bias, note } = deriveEstimateBiasNote("live_total", pool);
+      const { bias, note } = deriveEstimateBiasNote("live_total", pool, value);
       return {
         value, base: ev.amount, basis: "live_total", bias, note, local: true,
         lowerBound: !isRecovered && bias === "low",
@@ -3185,7 +3306,7 @@ function renderTopHeaderAndSummary(selected) {
   let totalOccupied = 0, totalLimit = 0, totalOpen = 0, totalPaid = 0;
   let globalAmount = newAmount();
   let globalTokens = 0, globalTokensEst = false;
-  let reviewCount = 0, okCount = 0, overLimitCount = 0;
+  let reviewCount = 0, anomalyCount = 0, okCount = 0, overLimitCount = 0;
   let policyInterval = 0, autoUpgrade = null;
   let latestSync = payload.refreshCompletedAt || 0;
   const primaryPools = [];
@@ -3215,7 +3336,8 @@ function renderTopHeaderAndSummary(selected) {
           if (tk.estimated) globalTokensEst = true;
         }
       }
-      if (p.audit?.status === "review") reviewCount++;
+      if (hasHighSeverityAudit(p.audit)) anomalyCount++;
+      if (p.audit?.status === "review" || p.audit?.status === "warning" || p.audit?.status === "anomaly") reviewCount++;
       else if (p.audit?.status === "ok") okCount++;
       if ((p.quotaRead || p.read || 0) > latestSync) latestSync = p.quotaRead || p.read;
     }
@@ -3285,8 +3407,8 @@ function renderTopHeaderAndSummary(selected) {
   const c4 = add(strip, "div", "", "summary-cell");
   const h4 = add(c4, "div", "", "sum-head");
   add(h4, "span", "同步与审计");
-  const auditCls = reviewCount > 0 ? "warn" : okCount > 0 ? "good" : "";
-  const auditText = reviewCount > 0 ? `${reviewCount} 组待核查` : okCount > 0 ? "核查正常" : "常规监测";
+  const auditCls = anomalyCount > 0 ? "danger" : reviewCount > 0 ? "warn" : okCount > 0 ? "good" : "";
+  const auditText = anomalyCount > 0 ? `${anomalyCount} 组异常告警` : reviewCount > 0 ? `${reviewCount} 组待核查` : okCount > 0 ? "核查正常" : "常规监测";
   const st = add(h4, "span", "", "status-txt " + auditCls);
   add(st, "i", "", "s-dot " + (auditCls || "good"));
   st.append(auditText);
@@ -3345,9 +3467,10 @@ function renderHeroAndAux(parent, report, pool, allPools, capBtn) {
     const tagTxt = est.local && (est.basis === "live_at_read" || est.basis === "live_total")
       ? "本地估算"
       : (basisTagMap[est.basis] || "参考估值");
-    const tagTone = est.basis === "aligned"
+    const isSevereHigh = est.bias === "high" && (est.note?.includes("异常") || est.note?.includes("明显"));
+    const tagTone = est.basis === "aligned" && est.bias === "normal"
       ? " good"
-      : (est.bias === "low" || est.bias === "high" ? " warn" : (est.bias === "uncertain" ? " accent" : ""));
+      : (isSevereHigh ? " danger" : (est.bias === "low" || est.bias === "high" ? " warn" : (est.bias === "uncertain" ? " accent" : "")));
     add(h2LR, "span", tagTxt, "usage-source" + tagTone);
   } else if (quotaOnly) {
     add(h2LR, "span", "纯额度同步", "usage-source");
@@ -3365,7 +3488,8 @@ function renderHeroAndAux(parent, report, pool, allPools, capBtn) {
 
   const h2S = add(h2, "div", "", "hero-sub");
   if (est?.value && est.note) {
-    const biasCls = est.bias === "low" || est.bias === "high" ? " warn" : " uncertain";
+    const isSevereHigh = est.bias === "high" && (est.note.includes("异常") || est.note.includes("明显"));
+    const biasCls = isSevereHigh ? " danger" : (est.bias === "low" || est.bias === "high" ? " warn" : " uncertain");
     add(h2S, "span", est.note, "est-bias-pill" + biasCls);
   } else if (est?.value && !(cap > 0 && numeric(rem))) {
     add(h2S, "span", "完整证据 · 周期对齐");
@@ -4967,23 +5091,31 @@ function renderAuditDrawer(target, pool) {
     add(target, "p", "服务端尚未提供该池的反代一致性核查数据。", "empty-inline");
     return;
   }
+  const highAlert = hasHighSeverityAudit(audit);
+  const statusLabel = highAlert ? "异常告警" : (auditLabels[audit.status] || "暂无读数");
+  const statusCls = highAlert ? "danger" : (audit.status === "review" ? "warn" : (audit.status === "ok" ? "good" : ""));
   const strip = add(target, "div", "", "audit-strip");
-  for (const [label, val] of [
-    ["核查状态", auditLabels[audit.status] || "暂无读数"],
-    ["观测消耗", times(audit.observedX)],
-    ["已解释", times(audit.explainedX)],
-    ["未解释", times(audit.unknownX)],
-    ["采样数", numeric(audit.samples) ? `${audit.samples} 组` : "—"]
+  for (const [label, val, cls] of [
+    ["核查状态", statusLabel, statusCls],
+    ["观测消耗", times(audit.observedX), ""],
+    ["已解释", times(audit.explainedX), ""],
+    ["未解释", times(audit.unknownX), ""],
+    ["采样数", numeric(audit.samples) ? `${audit.samples} 组` : "—", ""]
   ]) {
     const box = add(strip, "div", "", "audit-kpi");
     add(box, "small", label);
-    add(box, "strong", val);
+    add(box, "strong", val, cls);
   }
-  add(target, "p", "提示：上报延迟、缺少计价或其他设备使用都可能产生差额，不能据此认定反代。", "note");
+  add(target, "p", "提示：入组前历史回填、上报延迟、缺少计价或其他设备使用都可能产生异常差额，请结合成员入组时间与原始采样核查。", "note");
   if (audit.signals?.length) {
-    const sigBox = add(target, "div", "", "audit-signals");
+    const sigBox = add(target, "div", "", "audit-signals" + (highAlert ? " danger" : ""));
     for (const sig of audit.signals) {
-      add(sigBox, "div", [sig.member, sig.model, sig.detail || sig.kind].filter(Boolean).join(" · "));
+      const meta = auditSignalMeta[sig.kind] || { label: sig.kind || "提示", tone: "" };
+      const row = add(sigBox, "div", "", "audit-sig-row");
+      add(row, "span", meta.label, "audit-sig-kind" + (meta.tone ? " " + meta.tone : ""));
+      const mLabel = auditSignalMemberLabel(pool, sig.member);
+      const parts = [mLabel && !String(sig.detail || "").includes(mLabel) ? mLabel : "", sig.model, sig.detail || sig.kind].filter(Boolean);
+      add(row, "span", parts.join(" · "));
     }
   }
   const intervals = [...(audit.intervals || [])].sort((a, b) => a.end - b.end);
@@ -5164,6 +5296,23 @@ function renderFamilyBoard(report) {
       note.append(text);
     }
 
+    // Prominent anomaly callout when consistency audit flags high-severity anomalies
+    if (hasHighSeverityAudit(pool.audit)) {
+      const banner = add(body, "div", "", "audit-banner");
+      const bHead = add(banner, "div", "", "audit-banner-head");
+      add(bHead, "i", "", "s-dot danger");
+      bHead.append("一致性异常告警");
+      for (const sig of pool.audit.signals) {
+        if (!isHighSeveritySignal(sig) && sig.kind !== "unpriced_gap") continue;
+        const meta = auditSignalMeta[sig.kind] || { label: sig.kind, tone: "warn" };
+        const row = add(banner, "div", "", "audit-sig-row");
+        add(row, "span", meta.label, "audit-sig-kind" + (meta.tone ? " " + meta.tone : ""));
+        const mLabel = auditSignalMemberLabel(pool, sig.member);
+        const parts = [mLabel && !String(sig.detail || "").includes(mLabel) ? mLabel : "", sig.detail || sig.kind].filter(Boolean);
+        add(row, "span", parts.join(" · "));
+      }
+    }
+
     // Tier D: Unified Members & Seats Section (Zero Duplication!)
     renderMemberList(body, report, pool, memberColors);
 
@@ -5174,8 +5323,9 @@ function renderFamilyBoard(report) {
     drawerBody.hidden = true;
 
     const auditStatus = pool.audit?.status;
-    const auditTag = auditLabels[auditStatus] || "暂无";
-    const auditCls = auditStatus === "review" ? "warn" : auditStatus === "ok" ? "good" : "";
+    const auditHigh = hasHighSeverityAudit(pool.audit);
+    const auditTag = auditHigh ? "异常告警" : (auditLabels[auditStatus] || "暂无");
+    const auditCls = auditHigh ? "danger" : (auditStatus === "review" ? "warn" : auditStatus === "ok" ? "good" : "");
     const histCount = (pool.history || []).length;
     const obsCount = (pool.observations || []).length;
 

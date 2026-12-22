@@ -50,8 +50,8 @@ func TestFiveTierEstimateFallbackAndBiasMetadata(t *testing.T) {
 					Total:            Amount{Input: 382.5317, Incomplete: true},
 				},
 				wantVal:  1979.63,
-				wantBias: EstimateBiasLow,
-				wantNote: "可能偏低 · 额度回升且有成员未同步",
+				wantBias: EstimateBiasUncertain,
+				wantNote: "偏差待校 · 额度回升且有成员未同步",
 			},
 			{
 				name: "recovered_only",
@@ -64,8 +64,8 @@ func TestFiveTierEstimateFallbackAndBiasMetadata(t *testing.T) {
 					Total:    Amount{Input: 360},
 				},
 				wantVal:  1800,
-				wantBias: EstimateBiasLow,
-				wantNote: "可能偏低 · 周期内额度曾回升",
+				wantBias: EstimateBiasUncertain,
+				wantNote: "偏差待校 · 周期内额度曾回升",
 			},
 			{
 				name: "incomplete_only",
@@ -403,7 +403,7 @@ func TestMemberEstimateMetaHeaderGateAndLegacyDisallowUnknownFields(t *testing.T
 		wantBias  string
 		wantNote  string
 	}{
-		{"src_recovered", srcCred.Upload, EstimateBasisLiveAtRead, EstimateBiasLow, "可能偏低 · 周期内额度曾回升"},
+		{"src_recovered", srcCred.Upload, EstimateBasisLiveAtRead, EstimateBiasUncertain, "偏差待校 · 周期内额度曾回升"},
 		{"dst_plan_history", dstCred.Upload, EstimateBasisPlanHistory, EstimateBiasUncertain, "参考估值 · 沿用同档位历史"},
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
@@ -449,7 +449,7 @@ func TestMemberEstimateMetaHeaderGateAndLegacyDisallowUnknownFields(t *testing.T
 	for _, r := range adminReps.Reports {
 		if r.Group == srcFam {
 			p := r.Pools[0]
-			if p.Estimate != 41.49 || p.EstimateBasis != EstimateBasisLiveAtRead || p.EstimateBias != EstimateBiasLow {
+			if p.Estimate != 41.49 || p.EstimateBasis != EstimateBasisLiveAtRead || p.EstimateBias != EstimateBiasUncertain {
 				t.Fatalf("admin src pool mismatch: %+v", p)
 			}
 			foundSrc = true

@@ -9,12 +9,22 @@ import (
 
 type QuotaInput struct {
 	Group, Pool     string
+	Start           int64
 	Reset           int64
 	CapacityX       float64
 	IntervalSeconds int
 	Limited         bool
+	Used            *float64
+	AtRead          float64
+	Estimate        float64
+	Total           Amount
+	Reason          string
+	Owner           string
 	Points          []QuotaPoint
 	Members         []Member
+	Observations    []QuotaObservation
+	History         []Closed
+	MemberJoinAt    map[string]int64
 }
 
 type QuotaPoint struct {

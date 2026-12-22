@@ -150,7 +150,7 @@ func TestFamilyWeeklyTransitions(t *testing.T) {
 	}
 	send(first, weekly(reset.Add(3*time.Minute), next, 62, 3))
 	send(second, weekly(reset.Add(4*time.Minute), next, 12, 4))
-	if pool := get(); pool.Reason != "recovered" || pool.Total.USD() != 7 || pool.Estimate <= 0 || pool.EstimateBasis != EstimateBasisLiveAtRead || pool.EstimateBias != EstimateBiasLow || len(pool.History) != 1 {
+	if pool := get(); pool.Reason != "recovered" || pool.Total.USD() != 7 || pool.Estimate <= 0 || pool.EstimateBasis != EstimateBasisLiveAtRead || pool.EstimateBias != EstimateBiasHigh || len(pool.History) != 1 {
 		t.Fatalf("unconfirmed drop %+v", pool)
 	}
 	send(second, weekly(reset.Add(6*time.Minute), next, 68, 4))

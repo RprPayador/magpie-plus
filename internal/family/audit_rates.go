@@ -229,6 +229,7 @@ func analyzeQuota(inputs []QuotaInput) []QuotaAudit {
 	quotaSignals(inputs, results, evidence)
 	for index := range results {
 		audit := &results[index]
+		audit.applyStructuredAnomalies(inputs[index])
 		audit.Signals = audit.Signals[:min(16, len(audit.Signals))]
 		audit.Rates = audit.Rates[:min(128, len(audit.Rates))]
 		if len(audit.Intervals) > 64 {

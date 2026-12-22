@@ -323,19 +323,115 @@ func (srv *Server) recordQuota(group, member string, entry sample) error {
 	return steady.WriteFile(path, append(data, history...), 0600)
 }
 
+func (srv *Server) scrubQuotaHistoryUsageSince(group, member, pool string, usageSince, currentReset int64, currentEntry sample, hasCurrent bool) (bool, error) {
+	if srv == nil || srv.dir == "" || usageSince <= 0 {
+		return false, nil
+	}
+	path := srv.quotaPath(group, member, pool)
+	history, err := readQuotaHistory(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if len(history) == 0 {
+		return false, nil
+	}
+	var kept [][]byte
+	changed := false
+	hasLatest := false
+	maxAllowedUSD := currentEntry.USD() + 0.01
+	for line := range bytes.Lines(history) {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		var entry sample
+		if json.Unmarshal(trimmed, &entry) != nil {
+			changed = true
+			continue
+		}
+		sameCycle := currentReset == 0 || entry.Reset == 0 || entry.Reset == currentReset
+		polluted := entry.At < usageSince || (entry.Read > 0 && entry.Read < usageSince) ||
+			(entry.Last > 0 && entry.Last < usageSince)
+		if !polluted && sameCycle && hasCurrent {
+			if entry.USD() > maxAllowedUSD || entry.AtRead > maxAllowedUSD || (currentEntry.Unpriced == 0 && entry.Unpriced > 0) {
+				polluted = true
+			}
+		}
+		if polluted {
+			changed = true
+			continue
+		}
+		if hasCurrent && entry.At == currentEntry.At {
+			hasLatest = true
+		}
+		copied := make([]byte, len(trimmed)+1)
+		copy(copied, trimmed)
+		copied[len(trimmed)] = '\n'
+		kept = append(kept, copied)
+	}
+	if !changed {
+		return false, nil
+	}
+	var out bytes.Buffer
+	if hasCurrent && !hasLatest && currentEntry.At >= usageSince && currentEntry.Used != nil {
+		cleanLatest := cloneSample(currentEntry)
+		cleanLatest.Previous = nil
+		cleanLatest.Buckets = nil
+		if encoded, mErr := json.Marshal(cleanLatest); mErr == nil {
+			out.Write(encoded)
+			out.WriteByte('\n')
+		}
+	}
+	for _, line := range kept {
+		out.Write(line)
+	}
+	if err := steady.WriteFile(path, out.Bytes(), 0600); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (srv *Server) quotaInput(group string, pool *Pool, capacity float64, interval int) QuotaInput {
-	input := QuotaInput{Group: group, Pool: pool.Name, Reset: pool.Reset, CapacityX: capacity,
-		Members: pool.Members, IntervalSeconds: interval, Limited: pool.Used == nil || interval == 0}
+	tracked := make([]Member, 0, len(pool.Members))
+	for _, member := range pool.Members {
+		if member.Coverage == "exempt" {
+			continue
+		}
+		tracked = append(tracked, member)
+	}
+	input := QuotaInput{
+		Group:           group,
+		Pool:            pool.Name,
+		Start:           pool.Start,
+		Reset:           pool.Reset,
+		CapacityX:       capacity,
+		Used:            cloneFloat(pool.Used),
+		AtRead:          pool.AtRead,
+		Estimate:        pool.Estimate,
+		Total:           pool.Total,
+		Reason:          pool.Reason,
+		History:         pool.History,
+		Members:         tracked,
+		IntervalSeconds: interval,
+		Limited:         pool.Used == nil || interval == 0 || len(tracked) == 0,
+	}
 	if pool.Start == 0 {
 		return input
 	}
-	for _, member := range pool.Members {
-		if member.Coverage == "exempt" || member.At == 0 {
+	for _, member := range tracked {
+		if member.At == 0 {
 			input.Limited = true
 			continue
 		}
 		if member.Coverage == "stale" || member.Coverage == "waiting" {
 			input.Limited = true
+		}
+		usageSince := int64(0)
+		if srv != nil && srv.groups != nil {
+			usageSince = memberUsageSince(srv.groups[group], member.Name)
 		}
 		history, err := readQuotaHistory(srv.quotaPath(group, member.Name, pool.Name))
 		if err != nil {
@@ -344,8 +440,12 @@ func (srv *Server) quotaInput(group string, pool *Pool, capacity float64, interv
 		}
 		first := len(input.Points)
 		for line := range bytes.Lines(history) {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) == 0 {
+				continue
+			}
 			var entry sample
-			if json.Unmarshal(line, &entry) != nil || entry.Used == nil || entry.Pool != pool.Name ||
+			if json.Unmarshal(trimmed, &entry) != nil || entry.Used == nil || entry.Pool != pool.Name ||
 				entry.Reset != pool.Reset || !slices.Equal(entry.Codes, member.Codes) ||
 				entry.Read < pool.Start || entry.Read >= pool.Reset || entry.Read > entry.At {
 				input.Limited = true
@@ -353,6 +453,12 @@ func (srv *Server) quotaInput(group string, pool *Pool, capacity float64, interv
 			}
 			if entry.At > member.At {
 				continue
+			}
+			if usageSince > 0 {
+				if entry.At < usageSince || entry.Read < usageSince ||
+					entry.USD() > member.USD()+0.01 || entry.AtRead > member.USD()+0.01 {
+					continue
+				}
 			}
 			if entry.At-entry.Read > int64(2*input.IntervalSeconds)*1000 {
 				entry.Incomplete = true

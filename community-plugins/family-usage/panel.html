@@ -772,7 +772,10 @@ function renderFamilyReport(report) {
     const estNum = mk("strong", estVal > 0 ? `≈ ${money(estVal)}` : "暂无历史估值", "pool-big");
     c2.append(estHead, estNum);
     if (estVal > 0 && estNote) {
-      c2.append(mk("span", estNote, "tag" + (estBias === "low" || estBias === "high" ? " warning" : "")));
+      const estCls = (estBias === "high" && (estNote.includes("异常") || estNote.includes("明显")))
+        ? " danger"
+        : (estBias === "low" || estBias === "high" ? " warning" : "");
+      c2.append(mk("span", estNote, "tag" + estCls));
     }
     c2.append(mk("small", groupUsd > 0 ? `本期 ${money(groupUsd)}${groupTok > 0 ? " · " + compact(groupTok) + " tok" : ""}` : (untriggered ? "本期暂无消耗" : "等待成员上报")));
     hero.append(c1, c2);
