@@ -168,7 +168,8 @@ func wslT3Agy(h WSLHome) []wslEntry {
 }
 
 // wslOrcaAgy are the transcripts of agy run by Orca inside a WSL distro
-// (~/.config/orca/agy-sessions/*, ~/.config/Orca/agy-sessions/*, or
+// (~/.config/orca/agy-sessions/*, ~/.config/Orca/agy-sessions/*,
+// ~/.config/orca-dev/agy-sessions/*, ~/.orca/agy-sessions/*, or
 // ~/.gemini/sessions/*).
 func wslOrcaAgy(h WSLHome) []file {
 	open := func(p string) string {
@@ -181,6 +182,7 @@ func wslOrcaAgy(h WSLHome) []file {
 		open(filepath.Join(h.Home, ".config", "orca")),
 		open(filepath.Join(h.Home, ".config", "Orca")),
 		open(filepath.Join(h.Home, ".config", "orca-dev")),
+		open(filepath.Join(h.Home, ".orca")),
 	}
 	own := orcaAgyDirs()
 	var out []file

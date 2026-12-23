@@ -5,10 +5,13 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +21,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/family"
 	"github.com/yetone/magpie/internal/provider"
@@ -468,5 +472,147 @@ func TestSumWithBucketsPreservesUnpricedModels(t *testing.T) {
 	}
 	if m, ok := byModel["unknown"]; !ok || m.Unpriced != 1 || m.USD() != 0 {
 		t.Fatalf("expected unknown unpriced=1 $0 for empty model name, got %+v (all=%+v)", m, total.Models)
+	}
+}
+
+func TestCollectHeadlessOrcadDotOrcaPricingAndLedger(t *testing.T) {
+	home := t.TempDir()
+	testenv.SetHome(t, home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "xdg-cache"))
+	t.Setenv("ORCA_USER_DATA_PATH", "")
+	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+	catalog.Reset()
+	t.Cleanup(catalog.Reset)
+
+	const login = "member@example.invalid"
+	now := time.Now().Truncate(time.Second)
+	issuedAt := now.Add(-2 * time.Hour)
+	callAt := now.Add(-15 * time.Minute)
+	readAt := now.Add(-1 * time.Minute)
+	resetAt := now.Add(4 * 24 * time.Hour)
+
+	var random [32]byte
+	rand.Read(random[:])
+	viewSum := sha256.Sum256(random[:])
+	service, err := family.NewServer([]byte(`[{"name":"home","members":[{"name":"one"}],"viewers":["`+hex.EncodeToString(viewSum[:])+`"]}]`), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.Now = func() time.Time { return issuedAt }
+	invite, err := service.Invite("home", "one", login, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(service)
+	defer srv.Close()
+	if err := family.Join(t.Context(), srv.URL, invite, login); err != nil {
+		t.Fatal(err)
+	}
+	service.Now = func() time.Time { return now }
+	client, err := family.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit, err := client.Check(t.Context(), login, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Write a real headless Linux orcad slot under ~/.orca/agy-sessions/<slot>
+	// with gemini-4-helium, gemini-4-neon, and gemini-3.5-flash-lite calls.
+	slot := filepath.Join(home, ".orca", "agy-sessions", "aca13fe2b0e47a27f0a014ae5fa5dbec")
+	if err := os.MkdirAll(filepath.Join(slot, "conversations"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(slot, "log"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(slot, "conversations", "orcad-conv.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	field := func(num int, raw []byte) []byte {
+		tag := binary.AppendUvarint(nil, uint64(num<<3|2))
+		return append(binary.AppendUvarint(tag, uint64(len(raw))), raw...)
+	}
+	exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)")
+	exec("CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)")
+	type spec struct {
+		idx                        int
+		model, respID              string
+		inTok, outTok, cacheReadTk int
+	}
+	specs := []spec{
+		// gemini-4-helium: $1.5/1M in + $7.5/1M out + $0.075/1M cache = $0.15 + $0.15 + $0.015 = $0.315
+		{1, "gemini-4-helium", "resp-orcad-local-01", 100_000, 20_000, 200_000},
+		// gemini-4-neon: $3/1M in + $15/1M out + $0.15/1M cache = $0.30 + $0.15 + $0.015 = $0.465
+		{2, "gemini-4-neon", "resp-orcad-local-02", 100_000, 10_000, 100_000},
+		// gemini-3.5-flash-lite: $0.3/1M in + $2.5/1M out + $0.03/1M cache = $0.03 + $0.025 + $0.003 = $0.058
+		{3, "gemini-3.5-flash-lite", "resp-orcad-local-03", 100_000, 10_000, 100_000},
+	}
+	const prefix = "I1223 05:21:59.521010      84 "
+	logText := prefix + "server_oauth.go:390] applyAuthResult: email=" + login + ", authMethod=consumer, quotaProject=\n"
+	for _, s := range specs {
+		exec("INSERT INTO gen_metadata VALUES(?,?)", s.idx, field(1, field(19, []byte(s.model))))
+		u := binary.AppendUvarint([]byte{16}, uint64(s.inTok))
+		u = binary.AppendUvarint(append(u, 24), uint64(s.outTok))
+		u = binary.AppendUvarint(append(u, 40), uint64(s.cacheReadTk))
+		u = append(u, field(11, []byte(s.respID))...)
+		meta := field(1, binary.AppendUvarint([]byte{8}, uint64(callAt.Unix())))
+		meta = append(meta, field(8, binary.AppendUvarint([]byte{8}, uint64(callAt.Unix()+1)))...)
+		meta = append(meta, field(9, u)...)
+		meta = append(meta, field(20, append([]byte{24}, byte(s.idx)))...)
+		exec("INSERT INTO steps VALUES(?,?)", s.idx, meta)
+		logText += prefix + "http_helpers.go:930] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: 0xdeadbeef ResponseID: " + s.respID + "\n"
+	}
+	if err := os.WriteFile(filepath.Join(slot, "log", "acp-server-20261223_052159-20154.log"), []byte(logText), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cards := []provider.SubscriptionQuota{{
+		Provider: "agy-cli",
+		User:     login,
+		ReadAt:   &readAt,
+		Windows: []provider.QuotaWindow{
+			{Name: "7 days", Pool: "Gemini", Used: 25, ResetsAt: &resetAt},
+			{Family: "Gemini", Pool: "Gemini", Model: "gemini-4-helium"},
+			{Family: "Gemini", Pool: "Gemini", Model: "gemini-4-neon"},
+			{Family: "Gemini", Pool: "Gemini", Model: "gemini-3.5-flash-lite"},
+		},
+	}}
+
+	snap := Collect(permit, login, now, cards)
+	if len(snap.Windows) != 1 {
+		t.Fatalf("expected 1 pool window, got %+v", snap.Windows)
+	}
+	w := snap.Windows[0]
+	wantUSD := 0.315 + 0.465 + 0.058
+	if w.Unpriced != 0 || math.Abs(w.Amount.USD()-wantUSD) > 1e-6 {
+		t.Fatalf("unexpected collected amount: unpriced=%d usd=%.6f (want %.6f) models=%+v", w.Unpriced, w.Amount.USD(), wantUSD, w.Models)
+	}
+	if len(w.Models) != 3 {
+		t.Fatalf("expected 3 priced models in snapshot, got %+v", w.Models)
+	}
+	ledgerPath := filepath.Join(appdir.Config(), "family-verified-calls.json")
+	rawLedger, err := os.ReadFile(ledgerPath)
+	if err != nil {
+		t.Fatalf("expected family-verified-calls.json to be written at %s: %v", ledgerPath, err)
+	}
+	var ledger struct {
+		Calls map[string]struct {
+			Model string `json:"model"`
+		} `json:"calls"`
+	}
+	if err := json.Unmarshal(rawLedger, &ledger); err != nil || len(ledger.Calls) != 3 {
+		t.Fatalf("expected 3 calls in family-verified-calls.json, err=%v got=%+v", err, ledger.Calls)
 	}
 }

@@ -2079,7 +2079,8 @@ the isolated one Cindy selected. A sibling Cindy plugin's agy-shaped folder
 is not read.
 Orca (read at f580700b) runs `agy acp --gemini-dir <home> --app-data-dir
 <slot>` for each of its Antigravity chats, so each chat has an agy data
-folder of its own under Orca's userData folder: `agy-sessions/<slot>`, the
+folder of its own under Orca's userData folder (or `~/.orca` for headless
+`orcad`): `agy-sessions/<slot>`, the
 slot the first 32 hex digits of the sha256 of Orca's chat id
 (`antigravitySessionSlotDir`, `nativeChatScratchFolderName`), or on
 Windows, when the userData folder is on another drive than the home,

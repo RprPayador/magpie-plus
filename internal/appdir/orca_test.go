@@ -19,6 +19,7 @@ func TestOrcaDirsOn(t *testing.T) {
 	wantWin := []string{
 		filepath.Join(appData, "orca"),
 		filepath.Join(appData, "orca-dev"),
+		filepath.Join(home, ".orca"),
 	}
 	if !slices.Equal(win, wantWin) {
 		t.Errorf("windows dirs = %v, want %v", win, wantWin)
@@ -34,6 +35,7 @@ func TestOrcaDirsOn(t *testing.T) {
 		filepath.Join(xdg, "orca"),
 		filepath.Join(xdg, "Orca"),
 		filepath.Join(xdg, "orca-dev"),
+		filepath.Join(home, ".orca"),
 	}
 	if !slices.Equal(lin, wantLin) {
 		t.Errorf("linux dirs = %v, want %v", lin, wantLin)
@@ -44,6 +46,7 @@ func TestOrcaDirsOn(t *testing.T) {
 		filepath.Join(home, ".config", "orca"),
 		filepath.Join(home, ".config", "Orca"),
 		filepath.Join(home, ".config", "orca-dev"),
+		filepath.Join(home, ".orca"),
 	}
 	if !slices.Equal(linNoEnv, wantLinNoEnv) {
 		t.Errorf("linux default dirs = %v, want %v", linNoEnv, wantLinNoEnv)
@@ -54,6 +57,7 @@ func TestOrcaDirsOn(t *testing.T) {
 		filepath.Join(home, "Library", "Application Support", "orca"),
 		filepath.Join(home, "Library", "Application Support", "Orca"),
 		filepath.Join(home, "Library", "Application Support", "orca-dev"),
+		filepath.Join(home, ".orca"),
 	}
 	if !slices.Equal(mac, wantMac) {
 		t.Errorf("darwin dirs = %v, want %v", mac, wantMac)
@@ -70,15 +74,34 @@ func TestOrcaDirsEnvOverrides(t *testing.T) {
 	t.Setenv("ORCA_USER_DATA_PATH", custom)
 	t.Setenv("ORCA_DEV_USER_DATA_PATH", dev)
 
-	got := OrcaDirsOn("linux", filepath.Join(dir, "home"), "", "")
+	home := filepath.Join(dir, "home")
+	got := OrcaDirsOn("linux", home, "", "")
 	if len(got) < 2 || got[0] != custom || got[1] != dev {
 		t.Fatalf("env overrides not first: %v", got)
+	}
+
+	// Pointing ORCA_USER_DATA_PATH at ~/.orca must deduplicate cleanly.
+	dotOrca := filepath.Join(home, ".orca")
+	if err := os.MkdirAll(dotOrca, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ORCA_USER_DATA_PATH", dotOrca)
+	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+	got = OrcaDirsOn("linux", home, "", "")
+	seen := 0
+	for _, p := range got {
+		if p == dotOrca {
+			seen++
+		}
+	}
+	if seen != 1 {
+		t.Fatalf("expected ~/.orca once after deduplication, got %d in %v", seen, got)
 	}
 
 	// Relative env value must be ignored by appdir.Getenv.
 	t.Setenv("ORCA_USER_DATA_PATH", "relative/orca")
 	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
-	got = OrcaDirsOn("linux", filepath.Join(dir, "home"), "", "")
+	got = OrcaDirsOn("linux", home, "", "")
 	if slices.Contains(got, filepath.Clean("relative/orca")) {
 		t.Fatalf("relative ORCA_USER_DATA_PATH was accepted: %v", got)
 	}

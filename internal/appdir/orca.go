@@ -7,15 +7,17 @@ import (
 	"strings"
 )
 
-// OrcaDirs are Orca's (orca.dev, github.com/stablyai/orca) Electron userData
-// folders for home, in search order and deduplicated.
+// OrcaDirs are Orca's (orca.dev, github.com/stablyai/orca) userData and
+// headless daemon (orcad) folders for home, in search order and deduplicated.
 //
 // Orca's package.json names the app "orca" while its installer productName is
-// "Orca", and development runs use "orca-dev" (or $ORCA_DEV_USER_DATA_PATH).
-// Starting with Orca 1.4.297, each Antigravity CLI (agy) ACP session runs with
-// --app-data-dir pointed at <userData>/agy-sessions/<slot>. Both "orca" and
-// "Orca" are included so case-sensitive Linux/macOS filesystems find either
-// spelling while case-insensitive filesystems collapse them to one entry.
+// "Orca", development runs use "orca-dev" (or $ORCA_DEV_USER_DATA_PATH), and
+// headless orcad stores its data in ~/.orca. Starting with Orca 1.4.297, each
+// Antigravity CLI (agy) ACP session runs with --app-data-dir pointed at
+// <userData>/agy-sessions/<slot> (or ~/.orca/agy-sessions/<slot> under orcad).
+// Both "orca" and "Orca" are included so case-sensitive Linux/macOS filesystems
+// find either spelling while case-insensitive filesystems collapse them to one
+// entry.
 func OrcaDirs(home string) []string {
 	return OrcaDirsOn(runtime.GOOS, home, Getenv("APPDATA"), Getenv("XDG_CONFIG_HOME"))
 }
@@ -52,6 +54,9 @@ func OrcaDirsOn(goos, home, appData, xdgConfig string) []string {
 			filepath.Join(base, "Orca"),
 			filepath.Join(base, "orca-dev"),
 		)
+	}
+	if home != "" {
+		raw = append(raw, filepath.Join(home, ".orca"))
 	}
 	var out []string
 	var infos []os.FileInfo

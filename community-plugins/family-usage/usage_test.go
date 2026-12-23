@@ -355,3 +355,34 @@ func TestBundledPricesNormalizationAndZeroCostProtection(test *testing.T) {
 		test.Fatalf("expected unpriced unknown model preserved in Models, got ok=%v bill=%+v", ok, unknown)
 	}
 }
+
+func TestHeadlessOrcadDotOrcaSlotDiscovered(test *testing.T) {
+	dirs := testPaths(test)
+	now := time.Now().Truncate(time.Second)
+	at := now.Add(-10 * time.Minute)
+	grant := testPermit(now)
+	member := membership{Scope: scope{CLI: true}, redemption: redemption{Permit: grant}}
+
+	slot := filepath.Join(dirs.home, ".orca", "agy-sessions", "0973262f3f88cce982e26fcfda6dae23")
+	fixture(test, filepath.Join(slot, "log", "acp-server-20261223_032709-13266.log"),
+		authentication+prefix+endpointLog+"response-orcad-dot-orca\n")
+	makeStep(test, slot, "response-orcad-dot-orca", at)
+	fixture(test, filepath.Join(dirs.cache, "models.json"), `{"google":{"models":{"gemini-4-neon":{"cost":{"input":3,"output":15,"cache_read":0.15}}}}}`)
+
+	var card cachedCard
+	card.At = now.Add(-time.Minute)
+	card.Quota.Provider, card.Quota.User = "agy-cli", account
+	used := 50.0
+	card.Quota.Windows = []quotaLine{{Name: "7 days", Pool: "Gemini", Used: &used, ResetsAt: now.Add(3 * 24 * time.Hour)}, {Family: "Gemini", Pool: "Gemini"}}
+	card.Spans = []span{{Span: 7 * 24 * time.Hour}, {Model: "gemini-4-neon-high"}}
+	fixture(test, filepath.Join(dirs.config, "quotas.json"), map[string]cachedCard{"agy-cli/" + account: card})
+
+	report, err := dirs.collect(test.Context(), member, account, nil, nil, now)
+	if err != nil || len(report.Windows) != 1 {
+		test.Fatalf("failed to collect ~/.orca/agy-sessions call: err=%v report=%+v", err, report)
+	}
+	line := report.Windows[0]
+	if math.Abs(line.total()-0.90) > 1e-8 || line.Unpriced != 0 {
+		test.Fatalf("unexpected ~/.orca/agy-sessions total: %+v", line)
+	}
+}

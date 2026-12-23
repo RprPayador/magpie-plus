@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/dirent"
@@ -255,7 +256,11 @@ func orcaAgyLocations(list func(string, string, string) []string) []string {
 	}
 	var folders []string
 	for _, data := range appdir.OrcaDirs(home) {
-		folders = append(folders, list(runtime.GOOS, home, data)...)
+		for _, dir := range list(runtime.GOOS, home, data) {
+			if !slices.ContainsFunc(folders, func(prev string) bool { return sameDir(prev, dir) }) {
+				folders = append(folders, dir)
+			}
+		}
 		home = ""
 	}
 	return folders

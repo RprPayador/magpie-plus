@@ -175,7 +175,7 @@ func (dirs paths) cliDirs() []string {
 	gemini := filepath.Join(dirs.home, ".gemini")
 	all := []string{filepath.Join(gemini, "antigravity-cli"), filepath.Join(gemini, "antigravity-acp")}
 	roots := []string{filepath.Join(gemini, "sessions")}
-	for _, base := range []string{filepath.Join(dirs.roaming, "orca"), filepath.Join(dirs.roaming, "orca-dev"), os.Getenv("ORCA_USER_DATA_PATH"), os.Getenv("ORCA_DEV_USER_DATA_PATH")} {
+	for _, base := range []string{filepath.Join(dirs.roaming, "orca"), filepath.Join(dirs.roaming, "Orca"), filepath.Join(dirs.roaming, "orca-dev"), filepath.Join(dirs.home, ".orca"), os.Getenv("ORCA_USER_DATA_PATH"), os.Getenv("ORCA_DEV_USER_DATA_PATH")} {
 		if localPath(base) {
 			roots = append(roots, filepath.Join(base, "agy-sessions"))
 		}

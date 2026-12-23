@@ -359,3 +359,74 @@ func TestAgyVerifiedStepsZeroByteWALFreshShmMtime(t *testing.T) {
 		t.Fatalf("expected stale db+wal+shm to be skipped, got %+v", skipped)
 	}
 }
+
+func TestVerifiedAgyCallsHeadlessOrcadDotOrca(t *testing.T) {
+	root := t.TempDir()
+	testenv.SetHome(t, root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("ORCA_USER_DATA_PATH", "")
+	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+
+	const member = "member@example.invalid"
+	const foreign = "other@example.invalid"
+	now := time.Now().Truncate(time.Second)
+	start := now.Add(-2 * time.Hour)
+
+	// Headless Linux orcad writes slots under ~/.orca/agy-sessions/<32-hex-slot>.
+	slotA := filepath.Join(root, ".orca", "agy-sessions", "0973262f3f88cce982e26fcfda6dae23")
+	slotB := filepath.Join(root, ".orca", "agy-sessions", "aca13fe2b0e47a27f0a014ae5fa5dbec")
+	slotForeign := filepath.Join(root, ".orca", "agy-sessions", "f851d79c70598c47e7c24e19fe91e721")
+
+	makeVerifiedTestDB(t, filepath.Join(slotA, "conversations", "conv-helium.db"), "gemini-4-helium", now.Add(-30*time.Minute), "resp-orcad-helium-01", 100_000, 10_000, 200_000)
+	writeVerifiedTestLog(t, slotA, "acp-server-20261223_032709-13266.log", member, "resp-orcad-helium-01")
+
+	makeVerifiedTestDB(t, filepath.Join(slotB, "conversations", "conv-neon.db"), "gemini-4-neon", now.Add(-20*time.Minute), "resp-orcad-neon-0002", 50_000, 5_000, 0)
+	makeVerifiedTestDB(t, filepath.Join(slotB, "conversations", "conv-lite.db"), "gemini-3.5-flash-lite", now.Add(-10*time.Minute), "resp-orcad-lite-0003", 80_000, 8_000, 100_000)
+	writeVerifiedTestLog(t, slotB, "acp-server-20261223_052159-20154.log", member, "resp-orcad-neon-0002", "resp-orcad-lite-0003")
+
+	// Foreign account in another ~/.orca/agy-sessions slot must stay fail-closed.
+	makeVerifiedTestDB(t, filepath.Join(slotForeign, "conversations", "conv-foreign.db"), "gemini-4-neon", now.Add(-15*time.Minute), "resp-orcad-foreign-4", 99_000, 9_000, 0)
+	writeVerifiedTestLog(t, slotForeign, "acp-server-20261222_190223-19693.log", foreign, "resp-orcad-foreign-4")
+
+	calls := VerifiedAgyCalls(start, now, member)
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 verified calls from ~/.orca/agy-sessions, got %d: %+v", len(calls), calls)
+	}
+	byID := map[string]Call{}
+	for _, c := range calls {
+		byID[c.ResponseID] = c
+	}
+	if byID["resp-orcad-helium-01"].Model != "gemini-4-helium" ||
+		byID["resp-orcad-neon-0002"].Model != "gemini-4-neon" ||
+		byID["resp-orcad-lite-0003"].Model != "gemini-3.5-flash-lite" {
+		t.Fatalf("unexpected models from ~/.orca/agy-sessions: %+v", byID)
+	}
+	if _, leaked := byID["resp-orcad-foreign-4"]; leaked {
+		t.Fatalf("foreign account call leaked from ~/.orca/agy-sessions")
+	}
+
+	// Pointing ORCA_USER_DATA_PATH at ~/.orca must deduplicate instead of triggering self-conflict.
+	t.Setenv("ORCA_USER_DATA_PATH", filepath.Join(root, ".orca"))
+	callsDedup := VerifiedAgyCalls(start, now, member)
+	if len(callsDedup) != 3 {
+		t.Fatalf("ORCA_USER_DATA_PATH=~/.orca caused conflict or duplication: got %d (%+v)", len(callsDedup), callsDedup)
+	}
+
+	// Verify family-verified-calls.json persisted all 3 calls with 0 PII.
+	rawLedger, err := os.ReadFile(verifiedCallsPath())
+	if err != nil {
+		t.Fatalf("missing verified calls ledger: %v", err)
+	}
+	var ledger verifiedCallsLedger
+	if err := json.Unmarshal(rawLedger, &ledger); err != nil {
+		t.Fatalf("invalid ledger JSON: %v", err)
+	}
+	if len(ledger.Calls) != 3 {
+		t.Fatalf("expected 3 calls in family-verified-calls.json, got %d: %+v", len(ledger.Calls), ledger.Calls)
+	}
+	for _, forbidden := range []string{"@", "member", "example.invalid", ".orca", "conv-helium"} {
+		if bytes.Contains(rawLedger, []byte(forbidden)) {
+			t.Fatalf("family-verified-calls.json leaked %q", forbidden)
+		}
+	}
+}

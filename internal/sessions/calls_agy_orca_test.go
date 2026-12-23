@@ -50,6 +50,13 @@ func TestAgyCallsInOrca(t *testing.T) {
 			},
 		},
 		{
+			name: "headless orcad ~/.orca/agy-sessions",
+			setup: func(t *testing.T, home, _, _ string) (string, string) {
+				root := filepath.Join(home, ".orca", "agy-sessions")
+				return filepath.Join(root, slot), root
+			},
+		},
+		{
 			name: "cross-drive gemini sessions fallback",
 			setup: func(t *testing.T, home, _, _ string) (string, string) {
 				root := filepath.Join(home, ".gemini", "sessions")
