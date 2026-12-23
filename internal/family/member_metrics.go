@@ -43,16 +43,26 @@ var publicTokenRates = map[string]tokenRate{
 	"gemini-4-hydrogen":                  {1.5, 7.5, 0.075},
 	"gemini-4-carbon":                    {4.0, 20.0, 0.20},
 	"gemini-4-argon":                     {4.0, 20.0, 0.20},
+	"gemini-pro-orchestrator":            {4.0, 20.0, 0.20},
+	"gemini-pro-orchestrator-carbon":     {4.0, 20.0, 0.20},
+	"gemini-pro-orchestrator-argon":      {4.0, 20.0, 0.20},
+	"gemini-pro-orchestrator-g1-pro":     {4.0, 20.0, 0.20},
+	"gemini-pro-orchestrator-neon":       {3.0, 15.0, 0.15},
+	"gemini-pro-orchestrator-helium":     {1.5, 7.5, 0.075},
+	"gemini-flash-worker-agy":            {1.5, 7.5, 0.075},
 	"gemini-3.1-pro-preview":             {2.0, 12.0, 0.20},
 	"gemini-3.1-pro-preview-customtools": {2.0, 12.0, 0.20},
+	"gemini-3.1-pro":                     {2.0, 12.0, 0.20},
+	"gemini-3-pro":                       {2.0, 12.0, 0.20},
 	"gemini-pro-latest":                  {2.0, 12.0, 0.20},
-	"gemini-3.5-flash":                   {1.5, 9.0, 0.15},
-	"gemini-3.6-flash":                   {0.75, 3.75, 0.075},
-	"gemini-3.7-flash":                   {0.75, 3.75, 0.075},
-	"gemini-3.8-flash":                   {0.75, 3.75, 0.075},
-	"gemini-flash-latest":                {0.75, 3.75, 0.075},
-	"gemini-2.5-pro":                     {0.75, 3.75, 0.075},
+	"gemini-3.5-flash":                   {1.5, 7.5, 0.15},
+	"gemini-3.6-flash":                   {1.5, 7.5, 0.15},
+	"gemini-3.7-flash":                   {1.5, 7.5, 0.15},
+	"gemini-3.8-flash":                   {1.5, 7.5, 0.15},
+	"gemini-flash-latest":                {1.5, 7.5, 0.15},
+	"gemini-2.5-pro":                     {1.5, 7.5, 0.15},
 	"gemini-3-flash-preview":             {0.5, 3.0, 0.05},
+	"gemini-3-flash":                     {0.5, 3.0, 0.05},
 	"gemini-2.5-flash":                   {0.3, 2.5, 0.03},
 	"gemini-3.5-flash-lite":              {0.3, 2.5, 0.03},
 	"gemini-flash-lite-latest":           {0.3, 2.5, 0.03},
@@ -64,9 +74,11 @@ var publicTokenRates = map[string]tokenRate{
 	"claude-opus-4-8":                    {5.0, 25.0, 0.50},
 	"claude-opus-5":                      {5.0, 25.0, 0.50},
 	"claude-opus-5-5":                    {4.0, 20.0, 0.20},
+	"claude-opus-5-6":                    {4.0, 20.0, 0.20},
 	"claude-sonnet-4-6":                  {3.0, 15.0, 0.30},
 	"claude-sonnet-5":                    {2.0, 10.0, 0.20},
 	"claude-sonnet-5-5":                  {2.0, 10.0, 0.10},
+	"claude-sonnet-5-6":                  {2.0, 10.0, 0.10},
 	"claude-haiku-4-5":                   {1.0, 5.0, 0.10},
 	"claude-haiku-5-5":                   {0.1, 0.5, 0.01},
 	"claude-fable-5":                     {10.0, 50.0, 1.0},
@@ -86,12 +98,29 @@ var publicTokenRates = map[string]tokenRate{
 	"gpt-5.3-codex":                      {1.75, 14.0, 0.175},
 	"gpt-5.2":                            {1.75, 14.0, 0.175},
 	"gpt-5.1":                            {1.25, 10.0, 0.125},
+	"gpt-5":                              {1.25, 10.0, 0.125},
+	"gpt-5-mini":                         {0.25, 2.0, 0.025},
+	"gpt-5-nano":                         {0.05, 0.4, 0.005},
 	"gpt-4.1":                            {2.0, 8.0, 0.50},
 	"gpt-4o":                             {2.5, 10.0, 1.25},
+	"gpt-oss-120b":                       {0.15, 0.60, 0.015},
+	"gpt-oss-20b":                        {0.05, 0.20, 0.005},
 }
 
 func lookupTokenRate(model, poolName string) tokenRate {
 	key := strings.ToLower(strings.TrimSpace(model))
+	if r, ok := publicTokenRates[key]; ok {
+		return r
+	}
+	for _, suffix := range []string{"-extra-high", "-extra-low", "-minimal", "-low", "-medium", "-high", "-xhigh", "-thinking", "-tiered", "-trial"} {
+		if strings.HasSuffix(key, suffix) {
+			trimmed := strings.TrimSuffix(key, suffix)
+			if r, ok := publicTokenRates[trimmed]; ok {
+				return r
+			}
+			key = trimmed
+		}
+	}
 	if r, ok := publicTokenRates[key]; ok {
 		return r
 	}
@@ -103,9 +132,9 @@ func lookupTokenRate(model, poolName string) tokenRate {
 	switch {
 	case strings.Contains(key, "neon"):
 		return tokenRate{3.0, 15.0, 0.15}
-	case strings.Contains(key, "helium"), strings.Contains(key, "hydrogen"):
+	case strings.Contains(key, "helium"), strings.Contains(key, "hydrogen"), strings.Contains(key, "worker-agy"):
 		return tokenRate{1.5, 7.5, 0.075}
-	case strings.Contains(key, "carbon"), strings.Contains(key, "argon"):
+	case strings.Contains(key, "carbon"), strings.Contains(key, "argon"), strings.Contains(key, "orchestrator"):
 		return tokenRate{4.0, 20.0, 0.20}
 	case strings.Contains(key, "opus"):
 		return tokenRate{5.0, 25.0, 0.50}
@@ -116,11 +145,13 @@ func lookupTokenRate(model, poolName string) tokenRate {
 	case strings.Contains(key, "astra"):
 		return tokenRate{8.0, 40.0, 0.40}
 	case strings.Contains(key, "flash"):
-		return tokenRate{0.75, 3.75, 0.075}
+		return tokenRate{1.5, 7.5, 0.15}
 	case strings.Contains(key, "gemini"):
 		return tokenRate{2.0, 12.0, 0.20}
 	case strings.Contains(key, "claude"):
 		return tokenRate{3.0, 15.0, 0.30}
+	case strings.Contains(key, "gpt-oss"):
+		return tokenRate{0.15, 0.60, 0.015}
 	case strings.Contains(key, "gpt"):
 		return tokenRate{2.5, 15.0, 0.25}
 	}

@@ -826,6 +826,13 @@ function renderFamilyReport(report) {
       const lt = limX > 0 ? `上限 ${limX}×` : `上限 ${pct(limPct)}`;
       idL.append(mk("span", over ? `超限 · ${lt}` : lt, "tag " + (over ? "danger" : "warning")));
     }
+    if (focusUse && (focusUse.unpriced || 0) > 0) {
+      const upModels = list(focusUse.models).filter(m => (m.unpriced || 0) > 0).map(m => `${m.model} ×${m.unpriced}`);
+      const upTip = upModels.length ? `未定价：${upModels.join("、")}` : `未定价 ${focusUse.unpriced} 笔（未上报模型名）`;
+      const ut = mk("span", `未定价 ×${focusUse.unpriced}`, "tag warning");
+      ut.title = upTip;
+      idL.append(ut);
+    }
     const statusText = member.viewOnly ? "无需上报" : usage.length ? money(totalUsd) : "本周暂无上报";
     const idR = mk("span", "", "row");
     idR.append(mk("strong", statusText));
@@ -897,10 +904,12 @@ function render(data) {
     const item = mk("div", "", "local-pool-item");
     const stale = Date.now() >= pool.reset, left = 100 - pool.used;
     const quota = stale ? "已过周截止，等待新读数" : left <= 0 ? "周额度已耗尽" : "读数时剩余 " + (left < .01 ? "不足 0.01" : left.toFixed(2)) + "%";
+    const upModels = list(pool.models).filter(m => (m.unpriced || 0) > 0).map(m => `${m.model} ×${m.unpriced}`);
+    const upSuffix = pool.unpriced > 0 ? (upModels.length ? `（${upModels.join("、")}）` : "（未上报模型名）") : "";
     item.append(
       mk("strong", `${poolLabel(pool.pool)} · ${quota}`, left <= 0 ? "spent" : ""),
       mk("small", `读数 ${date(pool.read)} · 周截止 ${date(pool.reset)}`),
-      mk("small", `已计价 $${(pool.input + pool.output + pool.cache).toFixed(4)} · 未计价 ${pool.unpriced} 笔` + (pool.overlap ? " · 可能重叠" : "") + (pool.recovered ? " · 本周额度曾恢复" : ""))
+      mk("small", `已计价 $${(pool.input + pool.output + pool.cache).toFixed(4)} · 未计价 ${pool.unpriced} 笔${upSuffix}` + (pool.overlap ? " · 可能重叠" : "") + (pool.recovered ? " · 本周额度曾恢复" : ""))
     );
     poolsEl.append(item);
   }

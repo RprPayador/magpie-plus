@@ -1,10 +1,14 @@
 package main
 
 import (
+	_ "embed"
 	"encoding/json"
 	"path/filepath"
 	"strings"
 )
+
+//go:embed prices.json
+var bundledPrices []byte
 
 type rate struct {
 	Input, Output float64
@@ -21,11 +25,17 @@ type price struct {
 type catalog map[string]price
 
 func loadPrices(cache string) catalog {
+	prices := catalog{}
+	var flat map[string]price
+	if json.Unmarshal(bundledPrices, &flat) == nil {
+		for id, model := range flat {
+			prices[id] = model
+		}
+	}
 	var vendors map[string]json.RawMessage
 	if !readJSON(filepath.Join(cache, "models.json"), 128<<20, &vendors) {
-		return nil
+		return prices
 	}
-	prices := catalog{}
 	for vendor, prefix := range map[string]string{"google": "gemini-", "anthropic": "claude-", "openai": "gpt-"} {
 		var provider struct {
 			Models map[string]struct{ Cost price }
@@ -34,9 +44,26 @@ func loadPrices(cache string) catalog {
 			continue
 		}
 		for id, model := range provider.Models {
-			if strings.HasPrefix(id, prefix) {
-				prices[id] = model.Cost
+			if !strings.HasPrefix(id, prefix) {
+				continue
 			}
+			// Never let a zero-cost or incomplete models.json entry overwrite
+			// a valid bundled price.
+			if model.Cost.Input <= 0 && model.Cost.Output <= 0 {
+				continue
+			}
+			if prev, exists := prices[id]; exists {
+				if model.Cost.Read <= 0 && prev.Read > 0 {
+					model.Cost.Read = prev.Read
+				}
+				if model.Cost.Write <= 0 && prev.Write > 0 {
+					model.Cost.Write = prev.Write
+				}
+				if model.Cost.Hour <= 0 && prev.Hour > 0 {
+					model.Cost.Hour = prev.Hour
+				}
+			}
+			prices[id] = model.Cost
 		}
 	}
 	return prices
@@ -47,6 +74,12 @@ func (prices catalog) forCall(row call) rate {
 	base, ok := prices[row.Model]
 	if !ok {
 		base, ok = prices[id]
+	}
+	if !ok && id == "gemini-4-helium" {
+		base, ok = prices["gemini-helium"]
+	}
+	if !ok && strings.HasPrefix(id, "claude-mythos-") {
+		base, ok = prices["claude-fable-"+strings.TrimPrefix(id, "claude-mythos-")]
 	}
 	if !ok {
 		return rate{}
@@ -89,10 +122,25 @@ func (prices catalog) forCall(row call) rate {
 func (bill *amount) addPart(row call, prices catalog) (amount, bool) {
 	bill.Overlap = bill.Overlap || row.Overlap
 	bill.Incomplete = bill.Incomplete || row.Overlap
+	modelName := familyID(row.Model)
+	if modelName == "" {
+		modelName = normalize(row.Model)
+	}
 	cost := prices.forCall(row)
 	if row.Input > 0 && cost.Input <= 0 || row.Output > 0 && cost.Output <= 0 || row.Read > 0 && cost.Read <= 0 ||
 		row.Write > row.Hour && cost.Write <= 0 || row.Hour > 0 && cost.Hour <= 0 {
 		bill.Unpriced++
+		if modelName == "" {
+			modelName = "unknown"
+		}
+		bill.addModel(modelName, amount{
+			InputTokens:  max(int64(0), row.Input),
+			OutputTokens: max(int64(0), row.Output),
+			CacheTokens:  max(int64(0), row.Read+row.Write),
+			Unpriced:     1,
+			Incomplete:   row.Overlap,
+			Overlap:      row.Overlap,
+		})
 		return amount{}, false
 	}
 	part := amount{
@@ -109,7 +157,7 @@ func (bill *amount) addPart(row call, prices catalog) (amount, bool) {
 	bill.InputTokens += part.InputTokens
 	bill.OutputTokens += part.OutputTokens
 	bill.CacheTokens += part.CacheTokens
-	bill.addModel(familyID(row.Model), part)
+	bill.addModel(modelName, part)
 	return part, true
 }
 

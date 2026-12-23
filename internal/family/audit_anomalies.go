@@ -371,16 +371,28 @@ func (audit *QuotaAudit) applyStructuredAnomalies(input QuotaInput) {
 		}
 		memberUnpricedFound = true
 		disp := memberPublicDisplayName(m)
+		summary, items := SummarizeUnpricedModels(m.Unpriced, m.Models)
+		topModel := ""
+		if len(items) > 0 {
+			topModel = items[0].Model
+		}
 		otherSignals = append(otherSignals, QuotaSignal{
 			Kind:   "unpriced_gap",
+			Model:  topModel,
 			Member: m.Name,
-			Detail: fmt.Sprintf("成员 %s 存在 %d 次未定价调用未计入美元金额，可能导致实际消费低估。", disp, m.Unpriced),
+			Detail: fmt.Sprintf("成员 %s 存在 %d 次未定价调用未计入美元金额（%s），可能导致实际消费低估。", disp, m.Unpriced, summary),
 		})
 	}
 	if !memberUnpricedFound && input.Total.Unpriced >= 10 {
+		summary, items := SummarizeUnpricedModels(input.Total.Unpriced, input.Total.Models)
+		topModel := ""
+		if len(items) > 0 {
+			topModel = items[0].Model
+		}
 		otherSignals = append(otherSignals, QuotaSignal{
 			Kind:   "unpriced_gap",
-			Detail: fmt.Sprintf("全池存在 %d 次未定价调用未计入美元金额，可能导致实际消费低估。", input.Total.Unpriced),
+			Model:  topModel,
+			Detail: fmt.Sprintf("全池存在 %d 次未定价调用未计入美元金额（%s），可能导致实际消费低估。", input.Total.Unpriced, summary),
 		})
 	}
 

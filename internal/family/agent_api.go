@@ -572,54 +572,58 @@ type agentCustomerClient struct {
 }
 
 type agentCustomerDevice struct {
-	DeviceID                 string  `json:"deviceId"`
-	Label                    string  `json:"label,omitempty"`
-	State                    string  `json:"state"`
-	Client                   string  `json:"client,omitempty"`
-	Version                  string  `json:"version,omitempty"`
-	ClientState              string  `json:"clientState,omitempty"`
-	Online                   bool    `json:"online"`
-	LastSeen                 int64   `json:"lastSeen,omitempty"`
-	IssuedAt                 int64   `json:"issuedAt,omitempty"`
-	RedeemedAt               int64   `json:"redeemedAt,omitempty"`
-	ExpiresAt                int64   `json:"expiresAt,omitempty"`
-	Until                    int64   `json:"until,omitempty"`
-	USD                      float64 `json:"usd"`
-	TotalTokens              int64   `json:"totalTokens"`
-	EstimatedTokens          bool    `json:"estimatedTokens,omitempty"`
-	LastReportAt             int64   `json:"lastReportAt,omitempty"`
-	IntegrityStatus          string  `json:"integrityStatus,omitempty"`
-	IntegrityReason          string  `json:"integrityReason,omitempty"`
-	IntegrityHash            string  `json:"integrityHash,omitempty"`
-	IntegrityObservedVersion string  `json:"integrityObservedVersion,omitempty"`
-	IntegrityCheckedAt       int64   `json:"integrityCheckedAt,omitempty"`
-	IntegrityRejectedAt      int64   `json:"integrityRejectedAt,omitempty"`
-	IntegrityRejectCount     int     `json:"integrityRejectCount,omitempty"`
+	DeviceID                 string               `json:"deviceId"`
+	Label                    string               `json:"label,omitempty"`
+	State                    string               `json:"state"`
+	Client                   string               `json:"client,omitempty"`
+	Version                  string               `json:"version,omitempty"`
+	ClientState              string               `json:"clientState,omitempty"`
+	Online                   bool                 `json:"online"`
+	LastSeen                 int64                `json:"lastSeen,omitempty"`
+	IssuedAt                 int64                `json:"issuedAt,omitempty"`
+	RedeemedAt               int64                `json:"redeemedAt,omitempty"`
+	ExpiresAt                int64                `json:"expiresAt,omitempty"`
+	Until                    int64                `json:"until,omitempty"`
+	USD                      float64              `json:"usd"`
+	TotalTokens              int64                `json:"totalTokens"`
+	EstimatedTokens          bool                 `json:"estimatedTokens,omitempty"`
+	Unpriced                 int                  `json:"unpriced,omitempty"`
+	UnpricedModels           []UnpricedModelCount `json:"unpricedModels,omitempty"`
+	LastReportAt             int64                `json:"lastReportAt,omitempty"`
+	IntegrityStatus          string               `json:"integrityStatus,omitempty"`
+	IntegrityReason          string               `json:"integrityReason,omitempty"`
+	IntegrityHash            string               `json:"integrityHash,omitempty"`
+	IntegrityObservedVersion string               `json:"integrityObservedVersion,omitempty"`
+	IntegrityCheckedAt       int64                `json:"integrityCheckedAt,omitempty"`
+	IntegrityRejectedAt      int64                `json:"integrityRejectedAt,omitempty"`
+	IntegrityRejectCount     int                  `json:"integrityRejectCount,omitempty"`
 }
 
 type agentCustomerPoolUsage struct {
-	Pool              string              `json:"pool"`
-	USD               float64             `json:"usd"`
-	InputUSD          float64             `json:"inputUsd"`
-	OutputUSD         float64             `json:"outputUsd"`
-	CacheUSD          float64             `json:"cacheUsd"`
-	TotalTokens       int64               `json:"totalTokens"`
-	EstimatedTokens   bool                `json:"estimatedTokens"`
-	WindowPct         *float64            `json:"windowPct,omitempty"`
-	WindowPctBasis    string              `json:"windowPctBasis,omitempty"`
-	SharePct          *float64            `json:"sharePct,omitempty"`
-	QuotaLimitX       float64             `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct     float64             `json:"quotaLimitPct,omitempty"`
-	QuotaLimitUsedPct *float64            `json:"quotaLimitUsedPct,omitempty"`
-	OverQuotaLimit    bool                `json:"overQuotaLimit"`
-	LastReportAt      int64               `json:"lastReportAt,omitempty"`
-	Coverage          string              `json:"coverage,omitempty"`
-	Reasons           []string            `json:"reasons,omitempty"`
-	DeviceCount       int                 `json:"deviceCount,omitempty"`
-	Devices           []MemberDeviceUsage `json:"devices,omitempty"`
-	TimelineSource    string              `json:"timelineSource,omitempty"`
-	Timeline          []MemberPoint       `json:"timeline,omitempty"`
-	Models            []ModelAmount       `json:"models,omitempty"`
+	Pool              string               `json:"pool"`
+	USD               float64              `json:"usd"`
+	InputUSD          float64              `json:"inputUsd"`
+	OutputUSD         float64              `json:"outputUsd"`
+	CacheUSD          float64              `json:"cacheUsd"`
+	TotalTokens       int64                `json:"totalTokens"`
+	EstimatedTokens   bool                 `json:"estimatedTokens"`
+	Unpriced          int                  `json:"unpriced,omitempty"`
+	UnpricedModels    []UnpricedModelCount `json:"unpricedModels,omitempty"`
+	WindowPct         *float64             `json:"windowPct,omitempty"`
+	WindowPctBasis    string               `json:"windowPctBasis,omitempty"`
+	SharePct          *float64             `json:"sharePct,omitempty"`
+	QuotaLimitX       float64              `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct     float64              `json:"quotaLimitPct,omitempty"`
+	QuotaLimitUsedPct *float64             `json:"quotaLimitUsedPct,omitempty"`
+	OverQuotaLimit    bool                 `json:"overQuotaLimit"`
+	LastReportAt      int64                `json:"lastReportAt,omitempty"`
+	Coverage          string               `json:"coverage,omitempty"`
+	Reasons           []string             `json:"reasons,omitempty"`
+	DeviceCount       int                  `json:"deviceCount,omitempty"`
+	Devices           []MemberDeviceUsage  `json:"devices,omitempty"`
+	TimelineSource    string               `json:"timelineSource,omitempty"`
+	Timeline          []MemberPoint        `json:"timeline,omitempty"`
+	Models            []ModelAmount        `json:"models,omitempty"`
 }
 
 type agentCustomerUsage struct {
@@ -1005,6 +1009,8 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 						CacheUSD:          roundFloat4(m.Cache),
 						TotalTokens:       toks,
 						EstimatedTokens:   m.EstimatedTokens,
+						Unpriced:          m.Unpriced,
+						UnpricedModels:    UnpricedModelCounts(m.Models),
 						WindowPct:         cloneFloat(m.WindowPct),
 						WindowPctBasis:    m.WindowPctBasis,
 						SharePct:          cloneFloat(m.SharePct),
@@ -1027,6 +1033,10 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 						if pos, exists := deviceIndex[md.DeviceID]; exists {
 							devices[pos].USD = roundFloat4(devices[pos].USD + md.USD)
 							devices[pos].TotalTokens += md.TotalTokens
+							devices[pos].Unpriced += md.Unpriced
+							if len(md.UnpricedModels) > 0 {
+								devices[pos].UnpricedModels = mergeUnpricedModelCounts(devices[pos].UnpricedModels, md.UnpricedModels)
+							}
 							if md.EstimatedTokens {
 								devices[pos].EstimatedTokens = true
 							}
@@ -1047,6 +1057,8 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 								USD:             roundFloat4(md.USD),
 								TotalTokens:     md.TotalTokens,
 								EstimatedTokens: md.EstimatedTokens,
+								Unpriced:        md.Unpriced,
+								UnpricedModels:  slices.Clone(md.UnpricedModels),
 								LastReportAt:    md.LastReportAt,
 							})
 						}
@@ -1743,6 +1755,31 @@ func (snap agentSnapshot) buildAlerts(expiringDays int, mask bool) []agentAlert 
 						})
 					case "unpriced_gap":
 						cust := customerByEmail[strings.ToLower(strings.TrimSpace(sig.Member))]
+						unpricedCount := pool.Total.Unpriced
+						unpricedModels := pool.Total.Models
+						if sig.Member != "" {
+							for _, pm := range pool.Members {
+								if strings.EqualFold(pm.Name, sig.Member) {
+									unpricedCount = pm.Unpriced
+									unpricedModels = pm.Models
+									break
+								}
+							}
+						}
+						unpricedSummary, unpricedList := SummarizeUnpricedModels(unpricedCount, unpricedModels)
+						details := map[string]any{
+							"pool":            pool.Name,
+							"signalKind":      sig.Kind,
+							"detail":          sig.Detail,
+							"unpriced":        unpricedCount,
+							"unpricedSummary": unpricedSummary,
+						}
+						if len(unpricedList) > 0 {
+							details["unpricedModels"] = unpricedList
+						}
+						if sig.Model != "" {
+							details["model"] = sig.Model
+						}
 						alerts = append(alerts, agentAlert{
 							Severity:        "medium",
 							Code:            "unpriced_gap",
@@ -1750,12 +1787,8 @@ func (snap agentSnapshot) buildAlerts(expiringDays int, mask bool) []agentAlert 
 							CustomerID:      cust.id,
 							CustomerName:    cust.name,
 							Summary:         fmt.Sprintf("家庭组 %s（%s）存在大量未定价调用：%s", fam, pool.Name, sig.Detail),
-							SuggestedAction: "检查成员插件价目版本，或确认是否含入组前旧订阅未定价调用（可配合 usageSince 清洗）",
-							Details: map[string]any{
-								"pool":       pool.Name,
-								"signalKind": sig.Kind,
-								"detail":     sig.Detail,
-							},
+							SuggestedAction: "检查成员插件价目版本与未定价模型清单，或确认是否含入组前旧订阅未定价调用（可配合 usageSince 清洗）",
+							Details:         details,
 						})
 					}
 				}

@@ -261,7 +261,7 @@ func TestWeeklyQuota(test *testing.T) {
 	raw := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"displayName":"Gemini Models","description":"Models within this group: Gemini Neon, Gemini 3.8 Flash, Orchestrator (Neon)","buckets":[{"bucketId":"gemini-5h","remainingFraction":1},{"bucket_id":"gemini-weekly","window":"weekly","remaining_fraction":0,"reset_time":"` + now.Add(time.Hour).Format(time.RFC3339) + `"}]}]}}}`
 	result := parseUsage([]byte(raw), account, grant, at)
 	if len(result) != 1 || result[0].Used != 100 || result[0].Pool != "Gemini" ||
-		!slices.Equal(result[0].Models, []string{"gemini-4-neon", "gemini-3.8-flash"}) {
+		!slices.Equal(result[0].Models, []string{"gemini-4-neon", "gemini-3.8-flash", "gemini-4-hydrogen"}) {
 		test.Fatalf("spent week lost: %+v", result)
 	}
 	for _, change := range []string{strings.Replace(raw, `"remaining_fraction":0,`, "", 1), strings.Replace(raw, `"weekly"`, `"5h"`, 1), strings.Replace(raw, `"data":{`, `"data":{"email":"b@example.invalid",`, 1)} {
@@ -298,9 +298,45 @@ func TestOverlapAndPrices(test *testing.T) {
 	if bill.Unpriced != 1 || bill.total() != 0 {
 		test.Fatal("missing price became a zero charge")
 	}
+	if len(bill.Models) != 1 || bill.Models[0].Model != "gemini-4-neon" || bill.Models[0].Unpriced != 1 || bill.Models[0].total() != 0 {
+		test.Fatalf("unpriced call lost model name: %+v", bill.Models)
+	}
 	one.Model = "gemini-4-carbon"
 	bill.add(one, catalog{"gemini-4-carbon": {rate: rate{Input: 2, Read: .1, Output: 10}}})
 	if math.Abs(bill.total()-.000808) > 1e-9 {
 		test.Fatal("missing native AGY price floor")
+	}
+}
+
+func TestBundledPricesNormalizationAndZeroCostProtection(test *testing.T) {
+	cache := test.TempDir()
+	// Zero-cost models.json entry must NOT wipe bundled gemini-helium price.
+	fixture(test, filepath.Join(cache, "models.json"), `{"google":{"models":{"gemini-helium":{"cost":{}},"gemini-4-neon":{"cost":{"input":3,"output":15}}}}}`)
+	prices := loadPrices(cache)
+	for raw, wantFamily := range map[string]string{
+		"gemini-4-hydrogen-tiered-high":      "gemini-4-hydrogen",
+		"gemini-3.8-flash-tiered":            "gemini-3.8-flash",
+		"gemini-4-argon-trial":               "gemini-4-argon",
+		"gemini-helium-high":                 "gemini-4-helium",
+		"gemini-pro-orchestrator-neon":       "gemini-4-neon",
+		"gemini-pro-orchestrator":            "gemini-4-carbon",
+		"gemini-flash-worker-agy-extra-high": "gemini-4-hydrogen",
+		"claude-opus-5-6-high":               "claude-opus-5-6",
+		"gpt-oss-120b-medium":                "gpt-oss-120b",
+		"Gemini 4 Neon (XHigh)":              "gemini-4-neon",
+	} {
+		if got := familyID(raw); got != wantFamily {
+			test.Errorf("familyID(%q) = %q, want %q", raw, got, wantFamily)
+		}
+		var b amount
+		_, ok := b.addPart(call{Model: raw, tokens: tokens{Input: 1000, Output: 500, Read: 2000}}, prices)
+		if !ok || b.Unpriced != 0 || b.total() <= 0 {
+			test.Errorf("expected %q priced via bundled catalog, got ok=%v bill=%+v", raw, ok, b)
+		}
+	}
+	var unknown amount
+	_, ok := unknown.addPart(call{Model: "gemini-brand-new-unknown", tokens: tokens{Input: 1000, Output: 500}}, prices)
+	if ok || unknown.Unpriced != 1 || len(unknown.Models) != 1 || unknown.Models[0].Model != "gemini-brand-new-unknown" || unknown.Models[0].Unpriced != 1 {
+		test.Fatalf("expected unpriced unknown model preserved in Models, got ok=%v bill=%+v", ok, unknown)
 	}
 }

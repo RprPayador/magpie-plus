@@ -169,32 +169,61 @@ func OwnAgyUsage(start, now time.Time, cards []provider.SubscriptionQuota, login
 		if served := strings.TrimSpace(call.Served); served != "" {
 			call.Model = served
 		}
+		rawModel := strings.TrimSpace(call.Model)
+		normModel := NormalizeAgyModel(rawModel)
 		price := priceOf(call)
+		if price == nil && normModel != "" && normModel != rawModel {
+			alt := call
+			alt.Model = normModel
+			alt.Served = ""
+			price = priceOf(alt)
+		}
 		if price != nil && call.Provider == UnknownProvider {
 			native := provider.AgyPriced(call.Model, *price)
 			price = &native
 		}
 		cost := agyCost(call, price)
-		cost.Model = strings.TrimSpace(call.Model)
+		if cost.Unpriced {
+			if fb, ok := AgyFallbackPrice(rawModel); ok {
+				if altCost := agyCost(call, &fb); !altCost.Unpriced {
+					cost = altCost
+				}
+			}
+		}
+		if normModel != "" {
+			cost.Model = normModel
+		} else {
+			cost.Model = rawModel
+		}
 		cost.Overlap = overlap
 		cost.Uncertain = overlap
-		if _, found := pools[call.Model]; !found {
-			name := ""
-			for _, window := range card.Windows {
-				if !window.PoolWindow() || provider.WindowSpan(window) != 7*24*time.Hour || !window.CountsCall(card.Windows, call.Model, own) {
-					continue
+		matchModel := rawModel
+		if _, found := pools[matchModel]; !found {
+			findPool := func(m string) string {
+				if m == "" {
+					return ""
 				}
-				if name != "" && name != window.Pool {
-					name = ""
-					break
+				name := ""
+				for _, window := range card.Windows {
+					if !window.PoolWindow() || provider.WindowSpan(window) != 7*24*time.Hour || !window.CountsCall(card.Windows, m, own) {
+						continue
+					}
+					if name != "" && name != window.Pool {
+						return ""
+					}
+					name = window.Pool
 				}
-				name = window.Pool
+				return name
 			}
-			pools[call.Model] = name
+			name := findPool(rawModel)
+			if name == "" && normModel != "" && normModel != rawModel {
+				name = findPool(normModel)
+			}
+			pools[matchModel] = name
 		}
-		cost.Pool = pools[call.Model]
+		cost.Pool = pools[matchModel]
 		for _, run := range dry[card.Provider+"\x00"+strings.ToLower(login)] {
-			if run.holds(call.Time) && run.draws(card.Windows, call.Model, own) {
+			if run.holds(call.Time) && (run.draws(card.Windows, rawModel, own) || (normModel != "" && run.draws(card.Windows, normModel, own))) {
 				cost.Uncertain = true
 			}
 		}

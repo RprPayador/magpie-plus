@@ -2593,10 +2593,29 @@ const termProgress = (startStr, endStr, nowMs) => {
   };
 };
 
+function unpricedModelSummary(a) {
+  if (!a || !(a.unpriced > 0)) return "";
+  const named = [];
+  let namedCount = 0;
+  for (const m of a.models || []) {
+    if (m.unpriced > 0 && m.model) {
+      named.push(`${m.model} ×${m.unpriced}`);
+      namedCount += m.unpriced;
+    }
+  }
+  if (!named.length) return "未上报模型名（旧版或空模型字段）";
+  const parts = [...named];
+  if (a.unpriced > namedCount) parts.push(`另有 ${a.unpriced - namedCount} 次未上报模型名`);
+  return parts.join("、");
+}
+
 const partial = a => {
   if (!a) return "";
   const list = [];
-  if (a.unpriced) list.push(`${a.unpriced} 条未计价`);
+  if (a.unpriced) {
+    const detail = unpricedModelSummary(a);
+    list.push(detail ? `${a.unpriced} 条未计价（${detail}）` : `${a.unpriced} 条未计价`);
+  }
   if (a.overlap) list.push("含重叠时段");
   if (a.incomplete) list.push("不完整");
   return list.join(" · ");
@@ -4807,22 +4826,33 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
   // KPI 4: Top Models
   const k4 = add(kpi, "div", "", "mem-kpi");
   const mModels = [...(m.models || [])]
-    .map(item => ({ model: item.model, cost: usd(item) || 0 }))
-    .filter(item => item.cost > 0)
-    .sort((a, b) => b.cost - a.cost);
+    .map(item => ({ model: item.model, cost: usd(item) || 0, unpriced: item.unpriced || 0 }))
+    .filter(item => item.cost > 0 || item.unpriced > 0)
+    .sort((a, b) => (b.cost - a.cost) || (b.unpriced - a.unpriced));
+  const namedUnpriced = mModels.reduce((s, r) => s + r.unpriced, 0);
+  const unnamedUnpriced = Math.max(0, (m.unpriced || 0) - namedUnpriced);
+  if (unnamedUnpriced > 0) {
+    mModels.push({ model: "未上报模型名", cost: 0, unpriced: unnamedUnpriced, unnamed: true });
+  }
   const k4l = add(k4, "div", "", "mem-kpi-label");
   add(k4l, "span", "模型构成");
-  add(k4l, "span", mModels.length ? `${mModels.length} 个模型` : "未细分");
+  const unpricedBadge = (m.unpriced || 0) > 0 ? ` · ${m.unpriced} 笔未定价` : "";
+  add(k4l, "span", (mModels.length ? `${mModels.length} 个模型` : "未细分") + unpricedBadge);
   if (mModels.length) {
     const mBox = add(k4, "div", "", "mem-models-mini");
     const mSum = mModels.reduce((s, r) => s + r.cost, 0);
     for (const [idx, item] of mModels.slice(0, 3).entries()) {
       const line = add(mBox, "div", "", "mem-model-line");
-      add(line, "i").style.background = seriesTones[idx % seriesTones.length];
+      add(line, "i").style.background = item.cost > 0 ? seriesTones[idx % seriesTones.length] : "var(--warn)";
       const nm = add(line, "span", item.model, "mm-name");
-      nm.title = item.model;
-      add(line, "b", money(item.cost));
-      add(line, "small", mSum > 0 ? percent((item.cost / mSum) * 100) : "—");
+      nm.title = item.unnamed ? "旧版客户端或空模型字段，未上报具体模型名" : item.model;
+      if (item.cost > 0) {
+        add(line, "b", money(item.cost));
+        add(line, "small", item.unpriced > 0 ? `未定价 ×${item.unpriced}` : (mSum > 0 ? percent((item.cost / mSum) * 100) : "—"));
+      } else {
+        add(line, "b", `未定价 ×${item.unpriced}`);
+        add(line, "small", item.unnamed ? "旧版" : "$0");
+      }
     }
     if (mModels.length > 3) add(k4, "div", `另有 ${mModels.length - 3} 个模型`, "mem-kpi-sub");
   } else {
@@ -5480,14 +5510,29 @@ function renderMembersView(selected) {
 function renderModelsView(selected) {
   const rows = new Map();
   let missing = 0;
+  let anyUnpriced = false;
   for (const { report, pool } of currentPools(selected)) {
     for (const member of pool.members || []) {
       const models = member.models || [];
       if (!models.length && member.at) missing++;
+      let namedUnpriced = 0;
       for (const model of models) {
         const key = report.group + "\u0000" + member.name + "\u0000" + model.model;
         const row = rows.get(key) || { group: report.group, member: memberDisplayName(member), rawMember: member.name, model: model.model, amount: newAmount() };
         addAmount(row.amount, model);
+        if (model.unpriced > 0) {
+          namedUnpriced += model.unpriced;
+          anyUnpriced = true;
+        }
+        rows.set(key, row);
+      }
+      const unnamed = Math.max(0, (member.unpriced || 0) - namedUnpriced);
+      if (unnamed > 0) {
+        anyUnpriced = true;
+        const label = "未上报模型名（旧版或空模型字段）";
+        const key = report.group + "\u0000" + member.name + "\u0000" + label;
+        const row = rows.get(key) || { group: report.group, member: memberDisplayName(member), rawMember: member.name, model: label, amount: newAmount() };
+        row.amount.unpriced += unnamed;
         rows.set(key, row);
       }
     }
@@ -5495,12 +5540,14 @@ function renderModelsView(selected) {
   const box = add(root, "section", "", "card pad");
   const head = add(box, "div", "", "sec-head");
   add(head, "h3", "模型汇总");
-  add(head, "small", "按实际模型归类当前周期计价用量");
+  add(head, "small", "按实际模型归类当前周期计价与未定价调用");
   if (missing) add(box, "p", `${missing} 条成员记录未携带模型分类，升级后重新同步即可补齐。`, "note");
   const totals = new Map();
+  const unpricedTotals = new Map();
   for (const row of rows.values()) {
     const val = usd(row.amount);
-    if (numeric(val)) totals.set(row.model, (totals.get(row.model) || 0) + val);
+    if (numeric(val) && val > 0) totals.set(row.model, (totals.get(row.model) || 0) + val);
+    if (row.amount.unpriced > 0) unpricedTotals.set(row.model, (unpricedTotals.get(row.model) || 0) + row.amount.unpriced);
   }
   const maxVal = Math.max(0, ...totals.values());
   if (totals.size) {
@@ -5513,17 +5560,26 @@ function renderModelsView(selected) {
       const fill = add(bar, "i");
       fill.style.width = (maxVal ? total / maxVal * 100 : 0) + "%";
       fill.style.setProperty("--color", seriesTones[idx++ % seriesTones.length]);
-      add(line, "b", money(total));
+      const up = unpricedTotals.get(model) || 0;
+      add(line, "b", up > 0 ? `${money(total)} · 未定价 ×${up}` : money(total));
     }
+  }
+  if (unpricedTotals.size) {
+    const summary = [...unpricedTotals.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([model, count]) => `${model} ×${count}`)
+      .join("、");
+    add(box, "p", `未定价调用分布：${summary}`, "note");
   }
   const table = add(add(box, "div", "", "table-wrap"), "table");
   const trHead = add(add(table, "thead"), "tr");
   if (admin) add(trHead, "th", "家庭组");
-  for (const label of ["成员", "模型", "输入", "输出", "缓存", "合计"]) {
-    add(trHead, "th", label, ["输入", "输出", "缓存", "合计"].includes(label) ? "num" : "");
+  const cols = anyUnpriced ? ["成员", "模型", "输入", "输出", "缓存", "合计", "未定价"] : ["成员", "模型", "输入", "输出", "缓存", "合计"];
+  for (const label of cols) {
+    add(trHead, "th", label, ["输入", "输出", "缓存", "合计", "未定价"].includes(label) ? "num" : "");
   }
   const tbody = add(table, "tbody");
-  for (const row of [...rows.values()].sort((a, b) => (usd(b.amount) ?? -1) - (usd(a.amount) ?? -1))) {
+  for (const row of [...rows.values()].sort((a, b) => ((usd(b.amount) ?? -1) - (usd(a.amount) ?? -1)) || ((b.amount.unpriced || 0) - (a.amount.unpriced || 0)))) {
     if (search && ![row.group, row.member, row.rawMember, row.model].join(" ").toLowerCase().includes(search.toLowerCase())) continue;
     const tr = add(tbody, "tr");
     if (admin) add(tr, "td", row.group, "identity-cell");
@@ -5531,11 +5587,12 @@ function renderModelsView(selected) {
     add(tr, "td", row.model, "identity-cell");
     for (const [k] of fields) add(tr, "td", money(row.amount[k]), "num");
     add(tr, "td", money(usd(row.amount)), "num");
+    if (anyUnpriced) add(tr, "td", row.amount.unpriced > 0 ? `${row.amount.unpriced} 笔` : "—", "num");
   }
   if (!tbody.children.length) {
     const tr = add(tbody, "tr");
     const td = add(tr, "td", "当前周期暂无模型分类记录");
-    td.colSpan = admin ? 7 : 6;
+    td.colSpan = cols.length + (admin ? 1 : 0);
   }
 }
 

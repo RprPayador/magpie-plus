@@ -2,10 +2,13 @@ package family
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 )
@@ -176,22 +179,133 @@ type MemberPoint struct {
 	WindowPct       *float64 `json:"windowPct,omitempty"`
 }
 
+type UnpricedModelCount struct {
+	Model string `json:"model"`
+	Count int    `json:"count"`
+}
+
+// UnpricedModelCounts aggregates all models with Unpriced > 0 from models,
+// sorted by descending unpriced count then model name.
+func UnpricedModelCounts(models []ModelAmount) []UnpricedModelCount {
+	if len(models) == 0 {
+		return nil
+	}
+	byKey := make(map[string]UnpricedModelCount)
+	for _, m := range models {
+		if m.Unpriced <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(m.Model)
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		cur := byKey[key]
+		if cur.Model == "" {
+			cur.Model = name
+		}
+		cur.Count += m.Unpriced
+		byKey[key] = cur
+	}
+	if len(byKey) == 0 {
+		return nil
+	}
+	out := make([]UnpricedModelCount, 0, len(byKey))
+	for _, item := range byKey {
+		out = append(out, item)
+	}
+	slices.SortFunc(out, func(a, b UnpricedModelCount) int {
+		if diff := cmp.Compare(b.Count, a.Count); diff != 0 {
+			return diff
+		}
+		return cmp.Compare(strings.ToLower(a.Model), strings.ToLower(b.Model))
+	})
+	return out
+}
+
+const unpricedUnnamedNote = "未上报模型名（旧版或空模型字段）"
+
+// SummarizeUnpricedModels formats a concise human-readable summary of unpriced
+// models alongside the structured slice. When totalUnpriced > 0 but no model
+// names were reported (e.g. legacy clients), it explicitly labels them as
+// unnamed so operators can tell client-version gaps from missing prices.
+func SummarizeUnpricedModels(totalUnpriced int, models []ModelAmount) (string, []UnpricedModelCount) {
+	items := UnpricedModelCounts(models)
+	if len(items) == 0 {
+		if totalUnpriced > 0 {
+			return unpricedUnnamedNote, nil
+		}
+		return "", nil
+	}
+	named := 0
+	parts := make([]string, 0, len(items)+1)
+	for _, item := range items {
+		named += item.Count
+		parts = append(parts, fmt.Sprintf("模型 %s ×%d", item.Model, item.Count))
+	}
+	if totalUnpriced > named {
+		parts = append(parts, fmt.Sprintf("另有 %d 次%s", totalUnpriced-named, unpricedUnnamedNote))
+	}
+	return strings.Join(parts, "、"), items
+}
+
+func mergeUnpricedModelCounts(left, right []UnpricedModelCount) []UnpricedModelCount {
+	if len(left) == 0 {
+		return slices.Clone(right)
+	}
+	if len(right) == 0 {
+		return slices.Clone(left)
+	}
+	byKey := make(map[string]UnpricedModelCount, len(left)+len(right))
+	for _, list := range [][]UnpricedModelCount{left, right} {
+		for _, item := range list {
+			if item.Count <= 0 {
+				continue
+			}
+			name := strings.TrimSpace(item.Model)
+			if name == "" {
+				continue
+			}
+			key := strings.ToLower(name)
+			cur := byKey[key]
+			if cur.Model == "" {
+				cur.Model = name
+			}
+			cur.Count += item.Count
+			byKey[key] = cur
+		}
+	}
+	out := make([]UnpricedModelCount, 0, len(byKey))
+	for _, item := range byKey {
+		out = append(out, item)
+	}
+	slices.SortFunc(out, func(a, b UnpricedModelCount) int {
+		if diff := cmp.Compare(b.Count, a.Count); diff != 0 {
+			return diff
+		}
+		return cmp.Compare(strings.ToLower(a.Model), strings.ToLower(b.Model))
+	})
+	return out
+}
+
 type MemberDeviceUsage struct {
-	DeviceID             string  `json:"deviceId"`
-	Label                string  `json:"label,omitempty"`
-	USD                  float64 `json:"usd"`
-	TotalTokens          int64   `json:"totalTokens,omitempty"`
-	EstimatedTokens      bool    `json:"estimatedTokens,omitempty"`
-	LastReportAt         int64   `json:"lastReportAt,omitempty"`
-	Online               bool    `json:"online"`
-	Client               string  `json:"client,omitempty"`
-	Version              string  `json:"version,omitempty"`
-	State                string  `json:"state,omitempty"`
-	LastSeen             int64   `json:"lastSeen,omitempty"`
-	IntegrityStatus      string  `json:"integrityStatus,omitempty"`
-	IntegrityReason      string  `json:"integrityReason,omitempty"`
-	IntegrityHash        string  `json:"integrityHash,omitempty"`
-	IntegrityRejectCount int     `json:"integrityRejectCount,omitempty"`
+	DeviceID             string               `json:"deviceId"`
+	Label                string               `json:"label,omitempty"`
+	USD                  float64              `json:"usd"`
+	TotalTokens          int64                `json:"totalTokens,omitempty"`
+	EstimatedTokens      bool                 `json:"estimatedTokens,omitempty"`
+	Unpriced             int                  `json:"unpriced,omitempty"`
+	UnpricedModels       []UnpricedModelCount `json:"unpricedModels,omitempty"`
+	LastReportAt         int64                `json:"lastReportAt,omitempty"`
+	Online               bool                 `json:"online"`
+	Client               string               `json:"client,omitempty"`
+	Version              string               `json:"version,omitempty"`
+	State                string               `json:"state,omitempty"`
+	LastSeen             int64                `json:"lastSeen,omitempty"`
+	IntegrityStatus      string               `json:"integrityStatus,omitempty"`
+	IntegrityReason      string               `json:"integrityReason,omitempty"`
+	IntegrityHash        string               `json:"integrityHash,omitempty"`
+	IntegrityRejectCount int                  `json:"integrityRejectCount,omitempty"`
 	amount               Amount
 }
 

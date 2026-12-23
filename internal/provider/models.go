@@ -4034,10 +4034,26 @@ func effortBase(l string) (string, bool) {
 		}
 	}
 	last := base[strings.LastIndexByte(base, '/')+1:]
-	if !strings.ContainsAny(last, "0123456789") {
+	if !strings.ContainsAny(last, "0123456789") && !geminiCodenameBase(last) {
 		return "", false
 	}
 	return base, true
+}
+
+// geminiCodenameBase reports whether last is a Gemini 4 codename spelled
+// without the "4" (gemini-helium, gemini-neon, gemini-carbon, gemini-argon,
+// gemini-hydrogen), optionally followed by -trial or -tiered. Antigravity's
+// `agy models` lists gemini-helium-high/xhigh/medium/low without a digit.
+func geminiCodenameBase(last string) bool {
+	if !strings.HasPrefix(last, "gemini-") {
+		return false
+	}
+	stem := strings.TrimSuffix(strings.TrimSuffix(last, "-trial"), "-tiered")
+	switch stem {
+	case "gemini-helium", "gemini-neon", "gemini-carbon", "gemini-argon", "gemini-hydrogen":
+		return true
+	}
+	return false
 }
 
 // grokWindow is a Grok id offered at a context window of its own
@@ -4105,11 +4121,58 @@ func pricedNamesTo(dst []string, model string) []string {
 	}
 	if m, ok := antigravityRole(l); ok {
 		out = append(out, m)
+		out = appendGeminiAliases(out, m)
 	}
-	if last := l[strings.LastIndexByte(l, '/')+1:]; last == "gemini-4-helium" || strings.HasPrefix(last, "gemini-4-helium-") {
-		if base := EffortFamily(last); base == "gemini-4-helium" || strings.TrimSuffix(base, "-trial") == "gemini-4-helium" || strings.TrimSuffix(base, "-tiered") == "gemini-4-helium" {
-			out = append(out, "gemini-helium")
+	out = appendGeminiAliases(out, l)
+	return out
+}
+
+// appendGeminiAliases appends documented Gemini codename and preview aliases
+// for l (stripping route prefixes, efforts, -trial and -tiered): e.g.
+// gemini-4-helium <-> gemini-helium, gemini-neon -> gemini-4-neon,
+// gemini-3.1-pro -> gemini-3.1-pro-preview, gemini-3-flash -> gemini-3-flash-preview.
+func appendGeminiAliases(out []string, l string) []string {
+	last := l[strings.LastIndexByte(l, '/')+1:]
+	if !strings.HasPrefix(last, "gemini-") {
+		return out
+	}
+	base := last
+	if b, ok := effortBase(base); ok {
+		base = b
+	}
+	if b, ok := geminiTrialBase(base); ok {
+		base = b
+		if b2, ok := effortBase(base); ok {
+			base = b2
 		}
+	}
+	add := func(id string) {
+		if id != "" && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	switch base {
+	case "gemini-4-helium":
+		add("gemini-helium")
+	case "gemini-helium":
+		add("gemini-helium")
+		add("gemini-4-helium")
+	case "gemini-neon":
+		add("gemini-4-neon")
+	case "gemini-carbon":
+		add("gemini-4-carbon")
+	case "gemini-argon":
+		add("gemini-4-argon")
+	case "gemini-hydrogen":
+		add("gemini-4-hydrogen")
+	case "gemini-3.1-pro", "gemini-3-pro":
+		add("gemini-3.1-pro-preview")
+	case "gemini-3-flash":
+		add("gemini-3-flash-preview")
+	case "gemini-3.1-flash-lite-preview":
+		add("gemini-3.1-flash-lite")
+	case "gemini-3-flash-agent":
+		add("gemini-3.5-flash")
 	}
 	return out
 }
@@ -4181,6 +4244,7 @@ var antigravityRoles = map[string]string{
 	"gemini-pro-orchestrator-argon":  "gemini-4-argon",
 	"gemini-pro-orchestrator-g1-pro": "gemini-4-argon",
 	"gemini-pro-orchestrator-neon":   "gemini-4-neon",
+	"gemini-pro-orchestrator-helium": "gemini-4-helium",
 	"gemini-flash-worker-agy":        "gemini-4-hydrogen",
 }
 

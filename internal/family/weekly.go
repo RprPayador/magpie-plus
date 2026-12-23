@@ -844,12 +844,14 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 				devList := make([]MemberDeviceUsage, 0, len(devs))
 				for devID, devSample := range devs {
 					devList = append(devList, MemberDeviceUsage{
-						DeviceID:     devID,
-						Label:        displayDeviceLabel(devID, ""),
-						USD:          math.Round(devSample.USD()*10000) / 10000,
-						TotalTokens:  devSample.TotalTokens(),
-						LastReportAt: devSample.At,
-						amount:       devSample.Amount,
+						DeviceID:       devID,
+						Label:          displayDeviceLabel(devID, ""),
+						USD:            math.Round(devSample.USD()*10000) / 10000,
+						TotalTokens:    devSample.TotalTokens(),
+						Unpriced:       devSample.Unpriced,
+						UnpricedModels: UnpricedModelCounts(devSample.Models),
+						LastReportAt:   devSample.At,
+						amount:         devSample.Amount,
 					})
 				}
 				slices.SortFunc(devList, func(left, right MemberDeviceUsage) int {

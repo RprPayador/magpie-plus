@@ -193,6 +193,45 @@ func TestAntigravityCountsCarbonAtOriginalPrice(t *testing.T) {
 	}
 }
 
+func TestGeminiHeliumAndNonPreviewAliasesPriced(t *testing.T) {
+	t.Cleanup(AntigravityBuiltinForTest())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	os.MkdirAll(filepath.Dir(catalog.CachePath()), 0o755)
+	os.WriteFile(catalog.CachePath(), []byte(`{"google":{"id":"google","models":{
+	    "gemini-helium":{"id":"gemini-helium","cost":{"input":1.5,"output":7.5,"cache_read":0.075}},
+	    "gemini-4-neon":{"id":"gemini-4-neon","cost":{"input":3,"output":15,"cache_read":0.15}},
+	    "gemini-3.1-pro-preview":{"id":"gemini-3.1-pro-preview","cost":{"input":2,"output":12,"cache_read":0.2}},
+	    "gemini-3-flash-preview":{"id":"gemini-3-flash-preview","cost":{"input":0.5,"output":3,"cache_read":0.05}},
+	    "gemini-3.5-flash":{"id":"gemini-3.5-flash","cost":{"input":1.5,"output":7.5,"cache_read":0.15}}}}}`), 0o644)
+	catalog.Reset()
+	t.Cleanup(catalog.Reset)
+
+	cases := map[string]catalog.Price{
+		"gemini-helium-high":             {Input: 1.5, Output: 7.5, CacheRead: 0.075},
+		"gemini-helium-xhigh":            {Input: 1.5, Output: 7.5, CacheRead: 0.075},
+		"gemini-helium-medium":           {Input: 1.5, Output: 7.5, CacheRead: 0.075},
+		"gemini-helium-low":              {Input: 1.5, Output: 7.5, CacheRead: 0.075},
+		"gemini-helium-tiered-high":      {Input: 1.5, Output: 7.5, CacheRead: 0.075},
+		"gemini-4-helium-tiered-high":    {Input: 1.5, Output: 7.5, CacheRead: 0.075},
+		"gemini-pro-orchestrator-helium": {Input: 1.5, Output: 7.5, CacheRead: 0.075},
+		"gemini-neon-high":               {Input: 3, Output: 15, CacheRead: 0.15},
+		"gemini-3.1-pro":                 {Input: 2, Output: 12, CacheRead: 0.2},
+		"gemini-3.1-pro-high":            {Input: 2, Output: 12, CacheRead: 0.2},
+		"gemini-3-flash":                 {Input: 0.5, Output: 3, CacheRead: 0.05},
+		"gemini-3-flash-agent":           {Input: 1.5, Output: 7.5, CacheRead: 0.15},
+	}
+	for id, want := range cases {
+		pr, ok := MakerPrice(id)
+		if !ok || pr.Input != want.Input || pr.Output != want.Output || pr.CacheRead != want.CacheRead {
+			t.Errorf("MakerPrice(%q) = %+v, %v; want %+v", id, pr, ok, want)
+		}
+	}
+}
+
 func mustPrice(t *testing.T, p Provider, id string) catalog.Price {
 	t.Helper()
 	pr, ok := p.ListPrice(id)

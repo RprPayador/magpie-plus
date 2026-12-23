@@ -498,8 +498,8 @@ func TestFamilyArtifact(t *testing.T) {
 		}
 		if index == 1 {
 			usage.Append(usage.Record{Time: now.Add(-10 * time.Minute), ClientIP: "::1", Agent: "agy", Provider: "agy-cli", ProviderAccount: login,
-				Model: "private-model", Status: 200, RouteID: 5000, Input: 20000})
-			calls = append(calls, sessions.Call{Time: now.Add(-10 * time.Minute), Agent: "agy", Model: "private-model", Tokens: sessions.Tokens{Input: 20000}})
+				Model: "unpriced-model", Status: 200, RouteID: 5000, Input: 20000})
+			calls = append(calls, sessions.Call{Time: now.Add(-10 * time.Minute), Agent: "agy", Model: "unpriced-model", Tokens: sessions.Tokens{Input: 20000}})
 		}
 		usage.LogCalls = func(time.Time) []sessions.Call { return calls }
 		read := now.Add(time.Duration(index-2) * time.Minute)
@@ -507,7 +507,7 @@ func TestFamilyArtifact(t *testing.T) {
 		cards := []provider.SubscriptionQuota{
 			{Provider: "agy-cli", User: login, ReadAt: &read, Windows: []provider.QuotaWindow{
 				{Name: "private", Model: model, Family: "Claude", Pool: pool},
-				{Name: "private", Model: "private-model", Family: "Gemini", Pool: "Gemini"},
+				{Name: "private", Model: "unpriced-model", Family: "Gemini", Pool: "Gemini"},
 				{Name: "5 hours", Pool: pool, Aside: true, Used: float64(30 + index*60), ResetsAt: &reset},
 				{Name: "7 days", Pool: pool, Aside: true, Used: float64(58 + index*2), ResetsAt: &current},
 				{Name: "7 days", Pool: "Gemini", Aside: true, Used: 20, ResetsAt: &former},
@@ -532,8 +532,9 @@ func TestFamilyArtifact(t *testing.T) {
 		snap := familylocal.Collect(permit, login, now, cards)
 		data, _ := json.Marshal(snap)
 		if bytes.Contains(data, []byte("private")) || len(snap.Windows) != 2 || len(snap.Windows[0].Codes) != 1 || snap.Windows[1].Unpriced != index ||
-			len(snap.Windows[0].Models) == 0 || snap.Windows[0].Models[0].Model != model {
-			t.Fatalf("unexpected local snapshot: %d windows", len(snap.Windows))
+			len(snap.Windows[0].Models) == 0 || snap.Windows[0].Models[0].Model != model ||
+			(index == 1 && (len(snap.Windows[1].Models) != 1 || snap.Windows[1].Models[0].Model != "unpriced-model" || snap.Windows[1].Models[0].Unpriced != 1)) {
+			t.Fatalf("unexpected local snapshot: %d windows (%+v)", len(snap.Windows), snap.Windows)
 		}
 		if math.Abs(snap.Windows[0].USD()-3.42*float64(2-index)) > 1e-9 || len(snap.Windows[0].Previous) != 2 || math.Abs(snap.Windows[0].Previous[0].USD()-2.70) > 1e-9 {
 			t.Fatalf("incorrect window amounts %+v", snap.Windows)

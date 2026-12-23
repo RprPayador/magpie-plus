@@ -406,3 +406,67 @@ func TestFamilyScheduler(t *testing.T) {
 	}
 	t.Log("offline $3 -> $9, lost ack and retry $9, prior $12 after early reset, restart $6, switched or revoked uploads 0")
 }
+
+func TestSumWithBucketsPreservesUnpricedModels(t *testing.T) {
+	now := time.Date(2026, 12, 23, 13, 0, 0, 0, time.UTC)
+	start := now.Add(-time.Hour).UnixMilli()
+	end := now.Add(time.Hour).UnixMilli()
+	read := now.UnixMilli()
+
+	costs := []usage.AgyCost{
+		{
+			Time:         now.Add(-10 * time.Minute),
+			Model:        "gemini-4-neon",
+			Pool:         "Gemini",
+			Input:        3.0,
+			Output:       1.5,
+			Cache:        0.15,
+			InputTokens:  1000000,
+			OutputTokens: 100000,
+			CacheTokens:  1000000,
+		},
+		{
+			Time:         now.Add(-5 * time.Minute),
+			Model:        "gemini-unpriced-alpha",
+			Pool:         "Gemini",
+			InputTokens:  50000,
+			OutputTokens: 2000,
+			CacheTokens:  10000,
+			Unpriced:     true,
+		},
+		{
+			Time:         now.Add(-4 * time.Minute),
+			Model:        "gemini-unpriced-alpha",
+			Pool:         "Gemini",
+			InputTokens:  25000,
+			OutputTokens: 1000,
+			Unpriced:     true,
+		},
+		{
+			Time:         now.Add(-3 * time.Minute),
+			Model:        "",
+			Pool:         "Gemini",
+			InputTokens:  1000,
+			OutputTokens: 500,
+			Unpriced:     true,
+		},
+	}
+
+	total, cutUSD, _, _ := sumWithBuckets(costs, "Gemini", start, end, read, true)
+	if total.Unpriced != 3 {
+		t.Fatalf("total.Unpriced = %d, want 3", total.Unpriced)
+	}
+	if cutUSD != 4.65 {
+		t.Fatalf("cutUSD = %v, want 4.65", cutUSD)
+	}
+	byModel := map[string]family.ModelAmount{}
+	for _, m := range total.Models {
+		byModel[m.Model] = m
+	}
+	if m, ok := byModel["gemini-unpriced-alpha"]; !ok || m.Unpriced != 2 || m.USD() != 0 || m.InputTokens != 75000 {
+		t.Fatalf("expected gemini-unpriced-alpha unpriced=2 $0 in Models, got %+v (all=%+v)", m, total.Models)
+	}
+	if m, ok := byModel["unknown"]; !ok || m.Unpriced != 1 || m.USD() != 0 {
+		t.Fatalf("expected unknown unpriced=1 $0 for empty model name, got %+v (all=%+v)", m, total.Models)
+	}
+}

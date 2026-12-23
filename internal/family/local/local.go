@@ -109,9 +109,11 @@ func sumWithBuckets(costs []usage.AgyCost, pool string, start, end, read int64, 
 			Unpriced:     boolInt(cost.Unpriced),
 		}
 		part.Incomplete = cost.Uncertain || cost.Overlap
-		if !cost.Unpriced {
-			total.Models = appendModel(total.Models, cost.Model, part)
+		modelName := strings.TrimSpace(cost.Model)
+		if modelName == "" && cost.Unpriced {
+			modelName = "unknown"
 		}
+		total.Models = appendModel(total.Models, modelName, part)
 		if at <= read {
 			cut.Input += cost.Input
 			cut.Output += cost.Output
@@ -119,9 +121,7 @@ func sumWithBuckets(costs []usage.AgyCost, pool string, start, end, read int64, 
 			cut.InputTokens += cost.InputTokens
 			cut.OutputTokens += cost.OutputTokens
 			cut.CacheTokens += cost.CacheTokens
-			if !cost.Unpriced {
-				cut.Models = appendModel(cut.Models, cost.Model, part)
-			}
+			cut.Models = appendModel(cut.Models, modelName, part)
 		}
 	}
 	total.Incomplete = total.Overlap

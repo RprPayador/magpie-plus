@@ -73,7 +73,7 @@
 | 方法与路径 | 说明 | 查询参数 |
 | --- | --- | --- |
 | `GET /v1/agent/overview` | 一次获取全局运营总览：`summary`（家庭数/席位/付费客户/空位/周总 USD & Token/到期/超软上限/落后组/未授权主号）、`autoRefresh`（VPS `1h` 自动刷新 + `50m` 懒惰去重配置及最近巡检统计）、`families[]` 精简聚合卡、`finance`、`updates`（`agy`/`magpie` 最新上架版本）、`alerts[]` | `expiringDays`（默认 `7`）、`mask`（`true`/`false`） |
-| `GET /v1/agent/customers` | 联表聚合客户列表：档案 + 全部订单 + 有效服务期与剩余天数 + 多设备槽位（`deviceCount`、`devices[]`）+ 所属家庭各池用量/软上限 + 邀请状态与客户端在线心跳 | `q`、`family`（支持 `unassigned`）、`product`、`status`（`active`/`expiring`/`expired`/`unassigned`/`upcoming`）、`exempt`、`overLimit`、`expiringDays`、`sort`（`expiry`/`spend`/`name`/`updated`，支持 `-` 降序）、`order`（`asc`/`desc`）、`limit`、`offset`、`mask`（`true` 脱敏邮箱与联系方式） |
+| `GET /v1/agent/customers` | 联表聚合客户列表：档案 + 全部订单 + 有效服务期与剩余天数 + 多设备槽位（`deviceCount`、`devices[]`，含单设备 `unpriced`/`unpricedModels`）+ 所属家庭各池用量/软上限/未定价模型明细 + 邀请状态与客户端在线心跳 | `q`、`family`（支持 `unassigned`）、`product`、`status`（`active`/`expiring`/`expired`/`unassigned`/`upcoming`）、`exempt`、`overLimit`、`expiringDays`、`sort`（`expiry`/`spend`/`name`/`updated`，支持 `-` 降序）、`order`（`asc`/`desc`）、`limit`、`offset`、`mask`（`true` 脱敏邮箱与联系方式） |
 | `GET /v1/agent/customers/{id}` | 单客户 360° 完整档案，含多设备明细 `devices[]`、各池 `timeline` 时序点列与 `models` 模型细分；`{id}` 支持 1-based 编号（如 `1`）、`stableId`（`cust_...`）或精确邮箱 | `expiringDays`、`mask` |
 | `GET /v1/agent/families` | 全部家庭组完整结构化视图：主号、容量倍数（`1× Pro` / `20× Ultra`）、各池实时余量/估值/落后对齐/反代审计/聚合时序、成员（含 `deviceCount`/`devices[]`）与空余可售席位列表、VPS 刷新状态 | `expiringDays`、`mask` |
 | `GET /v1/agent/families/{name}` | 单个家庭组完整视图（不存在返回 `404 not_found`） | `expiringDays`、`mask` |

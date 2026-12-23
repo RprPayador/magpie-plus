@@ -288,13 +288,22 @@ func parseUsage(raw []byte, login string, grant permit, now int64) []reading {
 			models = modelName().FindAllString(pool, -1)
 		}
 		for index, model := range models {
-			models[index] = strings.ReplaceAll(normalize(model), " ", "-")
-			if name, found := strings.CutPrefix(models[index], "gemini-"); found &&
-				slices.Contains([]string{"neon", "argon", "carbon", "helium", "hydrogen"}, name) {
-				models[index] = "gemini-4-" + name
-			}
-			if strings.HasPrefix(models[index], "claude-") {
-				models[index] = strings.ReplaceAll(models[index], ".", "-")
+			models[index] = familyID(strings.ReplaceAll(normalize(model), " ", "-"))
+		}
+		descLower := normalize(group.Description)
+		for label, target := range map[string]string{
+			"orchestrator (neon)":   "gemini-4-neon",
+			"orchestrator (carbon)": "gemini-4-carbon",
+			"orchestrator (argon)":  "gemini-4-argon",
+			"orchestrator (helium)": "gemini-4-helium",
+		} {
+			if strings.Contains(descLower, label) {
+				if !slices.Contains(models, target) {
+					models = append(models, target)
+				}
+				if !slices.Contains(models, "gemini-4-hydrogen") {
+					models = append(models, "gemini-4-hydrogen")
+				}
 			}
 		}
 		for _, item := range group.Buckets {
