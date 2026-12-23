@@ -339,6 +339,7 @@ type Member struct {
 	QuotaLimitPct        float64             `json:"quotaLimitPct,omitempty"`
 	QuotaLimitUsedPct    *float64            `json:"quotaLimitUsedPct,omitempty"`
 	OverQuotaLimit       bool                `json:"overQuotaLimit,omitempty"`
+	EffectiveUsageSince  int64               `json:"effectiveUsageSince,omitempty"`
 	DeviceCount          int                 `json:"deviceCount,omitempty"`
 	Devices              []MemberDeviceUsage `json:"devices,omitempty"`
 	buckets              []UsageBucket

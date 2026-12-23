@@ -30,13 +30,15 @@ type group struct {
 }
 
 type memberSpec struct {
-	Name          string  `json:"name"`
-	Alias         string  `json:"alias,omitempty"`
-	ViewOnly      bool    `json:"viewOnly,omitempty"`
-	Membership    string  `json:"membership,omitempty"`
-	QuotaLimitX   float64 `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct float64 `json:"quotaLimitPct,omitempty"`
-	UsageSince    int64   `json:"usageSince,omitempty"`
+	Name            string  `json:"name"`
+	Alias           string  `json:"alias,omitempty"`
+	ViewOnly        bool    `json:"viewOnly,omitempty"`
+	Membership      string  `json:"membership,omitempty"`
+	QuotaLimitX     float64 `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct   float64 `json:"quotaLimitPct,omitempty"`
+	UsageSince      int64   `json:"usageSince,omitempty"`
+	OrderStartMS    int64   `json:"orderStartMs,omitempty"`
+	OrderStartExact bool    `json:"orderStartExact,omitempty"`
 }
 
 func memberUsageSince(current *group, memberName string) int64 {
@@ -45,7 +47,7 @@ func memberUsageSince(current *group, memberName string) int64 {
 	}
 	for _, person := range current.Members {
 		if person.Name == memberName {
-			return person.UsageSince
+			return memberEffectiveUsageSince(current, person)
 		}
 	}
 	return 0
@@ -404,9 +406,6 @@ func (srv *Server) saveDevice(access grant, deviceID string, snap Snapshot, cove
 		acceptedPools := make(map[string]bool, len(snap.Windows))
 		for _, window := range snap.Windows {
 			effCoverageFrom := coverageFrom
-			if usageSince > effCoverageFrom {
-				effCoverageFrom = usageSince
-			}
 			window.CoverageFrom = effCoverageFrom
 			window.Incomplete = window.Reset-weekMS < effCoverageFrom || window.Overlap || window.Retained
 			for index := range window.Previous {

@@ -4728,6 +4728,14 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
     const mini = add(tWrap, "span", "", "mem-term-mini");
     addSimpleTrack(mini, tp.pct, toneColor(tp.tone === "good" ? "neutral" : tp.tone), true);
   }
+  if (numeric(m.effectiveUsageSince) && m.effectiveUsageSince > 0) {
+    const dt = new Date(m.effectiveUsageSince);
+    if (!Number.isNaN(dt.getTime())) {
+      const pad2 = n => String(n).padStart(2, "0");
+      const sTag = add(meta, "span", `用量自 ${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())} 起计`, "usage-source");
+      sTag.title = "服务端防串账起算时间（取订单开始时间与显式 usageSince 的较晚值；早于此时间点的分桶不计入）";
+    }
+  }
   const covCls = m.coverage === "complete" ? "good" : m.coverage === "partial" || m.coverage === "stale" ? "warn" : "";
   const st = add(meta, "span", "", "status-txt " + covCls);
   add(st, "i", "", "s-dot " + covCls);

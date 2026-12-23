@@ -530,6 +530,7 @@ type agentOrderView struct {
 	CustomerName  string  `json:"customerName,omitempty"`
 	Family        string  `json:"family,omitempty"`
 	Start         string  `json:"start"`
+	StartAt       int64   `json:"startAt,omitempty"`
 	End           string  `json:"end"`
 	Product       string  `json:"product"`
 	Fen           int64   `json:"fen"`
@@ -636,41 +637,42 @@ type agentCustomerUsage struct {
 }
 
 type agentCustomerView struct {
-	ID             string                `json:"id"`
-	StableID       string                `json:"stableId"`
-	Email          string                `json:"email"`
-	Salutation     string                `json:"salutation,omitempty"`
-	Contact        string                `json:"contact,omitempty"`
-	DisplayName    string                `json:"displayName"`
-	Alias          string                `json:"alias,omitempty"`
-	Family         string                `json:"family,omitempty"`
-	Assigned       bool                  `json:"assigned"`
-	Exempt         bool                  `json:"exempt"`
-	Source         string                `json:"source"`
-	Intent         string                `json:"intent"`
-	Note           string                `json:"note,omitempty"`
-	QuotaLimitX    float64               `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct  float64               `json:"quotaLimitPct,omitempty"`
-	UsageSince     int64                 `json:"usageSince,omitempty"`
-	OverQuotaLimit bool                  `json:"overQuotaLimit"`
-	ServiceStatus  string                `json:"serviceStatus"`
-	Product        string                `json:"product,omitempty"`
-	TermStart      string                `json:"termStart,omitempty"`
-	TermEnd        string                `json:"termEnd,omitempty"`
-	DaysRemaining  int                   `json:"daysRemaining"`
-	OrderCount     int                   `json:"orderCount"`
-	TotalPaidFen   int64                 `json:"totalPaidFen"`
-	TotalPaidYuan  float64               `json:"totalPaidYuan"`
-	TotalCostFen   int64                 `json:"totalCostFen"`
-	TotalCostYuan  float64               `json:"totalCostYuan"`
-	CurrentOrder   *agentOrderView       `json:"currentOrder,omitempty"`
-	Orders         []agentOrderView      `json:"orders"`
-	Access         agentCustomerAccess   `json:"access"`
-	Client         *agentCustomerClient  `json:"client,omitempty"`
-	DeviceCount    int                   `json:"deviceCount"`
-	Devices        []agentCustomerDevice `json:"devices"`
-	Usage          agentCustomerUsage    `json:"usage"`
-	lastActivityMS int64
+	ID                  string                `json:"id"`
+	StableID            string                `json:"stableId"`
+	Email               string                `json:"email"`
+	Salutation          string                `json:"salutation,omitempty"`
+	Contact             string                `json:"contact,omitempty"`
+	DisplayName         string                `json:"displayName"`
+	Alias               string                `json:"alias,omitempty"`
+	Family              string                `json:"family,omitempty"`
+	Assigned            bool                  `json:"assigned"`
+	Exempt              bool                  `json:"exempt"`
+	Source              string                `json:"source"`
+	Intent              string                `json:"intent"`
+	Note                string                `json:"note,omitempty"`
+	QuotaLimitX         float64               `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct       float64               `json:"quotaLimitPct,omitempty"`
+	UsageSince          int64                 `json:"usageSince,omitempty"`
+	EffectiveUsageSince int64                 `json:"effectiveUsageSince,omitempty"`
+	OverQuotaLimit      bool                  `json:"overQuotaLimit"`
+	ServiceStatus       string                `json:"serviceStatus"`
+	Product             string                `json:"product,omitempty"`
+	TermStart           string                `json:"termStart,omitempty"`
+	TermEnd             string                `json:"termEnd,omitempty"`
+	DaysRemaining       int                   `json:"daysRemaining"`
+	OrderCount          int                   `json:"orderCount"`
+	TotalPaidFen        int64                 `json:"totalPaidFen"`
+	TotalPaidYuan       float64               `json:"totalPaidYuan"`
+	TotalCostFen        int64                 `json:"totalCostFen"`
+	TotalCostYuan       float64               `json:"totalCostYuan"`
+	CurrentOrder        *agentOrderView       `json:"currentOrder,omitempty"`
+	Orders              []agentOrderView      `json:"orders"`
+	Access              agentCustomerAccess   `json:"access"`
+	Client              *agentCustomerClient  `json:"client,omitempty"`
+	DeviceCount         int                   `json:"deviceCount"`
+	Devices             []agentCustomerDevice `json:"devices"`
+	Usage               agentCustomerUsage    `json:"usage"`
+	lastActivityMS      int64
 }
 
 type agentPoolSummary struct {
@@ -714,24 +716,26 @@ type agentFamilyCard struct {
 }
 
 type agentFamilyMemberRow struct {
-	CustomerID    string                `json:"customerId"`
-	StableID      string                `json:"stableId"`
-	Email         string                `json:"email"`
-	Salutation    string                `json:"salutation,omitempty"`
-	Alias         string                `json:"alias,omitempty"`
-	DisplayName   string                `json:"displayName"`
-	Exempt        bool                  `json:"exempt"`
-	Product       string                `json:"product,omitempty"`
-	TermStart     string                `json:"termStart,omitempty"`
-	TermEnd       string                `json:"termEnd,omitempty"`
-	ServiceStatus string                `json:"serviceStatus"`
-	DaysRemaining int                   `json:"daysRemaining"`
-	QuotaLimitX   float64               `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct float64               `json:"quotaLimitPct,omitempty"`
-	AccessState   string                `json:"accessState"`
-	Client        *agentCustomerClient  `json:"client,omitempty"`
-	DeviceCount   int                   `json:"deviceCount"`
-	Devices       []agentCustomerDevice `json:"devices"`
+	CustomerID          string                `json:"customerId"`
+	StableID            string                `json:"stableId"`
+	Email               string                `json:"email"`
+	Salutation          string                `json:"salutation,omitempty"`
+	Alias               string                `json:"alias,omitempty"`
+	DisplayName         string                `json:"displayName"`
+	Exempt              bool                  `json:"exempt"`
+	Product             string                `json:"product,omitempty"`
+	TermStart           string                `json:"termStart,omitempty"`
+	TermEnd             string                `json:"termEnd,omitempty"`
+	ServiceStatus       string                `json:"serviceStatus"`
+	DaysRemaining       int                   `json:"daysRemaining"`
+	QuotaLimitX         float64               `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct       float64               `json:"quotaLimitPct,omitempty"`
+	UsageSince          int64                 `json:"usageSince,omitempty"`
+	EffectiveUsageSince int64                 `json:"effectiveUsageSince,omitempty"`
+	AccessState         string                `json:"accessState"`
+	Client              *agentCustomerClient  `json:"client,omitempty"`
+	DeviceCount         int                   `json:"deviceCount"`
+	Devices             []agentCustomerDevice `json:"devices"`
 }
 
 type agentPoolDetail struct {
@@ -856,6 +860,7 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 		orders = append(orders, agentOrderView{
 			OrderID:       agentOrderID(c.Email, term.Start),
 			Start:         term.Start,
+			StartAt:       term.StartAt,
 			End:           term.End,
 			Product:       term.Product,
 			Fen:           term.Fen,
@@ -1084,41 +1089,42 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 	}
 
 	return agentCustomerView{
-		ID:             idStr,
-		StableID:       stableID,
-		Email:          emailOut,
-		Salutation:     c.Salutation,
-		Contact:        contactOut,
-		DisplayName:    displayName,
-		Alias:          c.Alias,
-		Family:         c.Family,
-		Assigned:       c.Family != "",
-		Exempt:         c.ViewOnly,
-		Source:         c.Source,
-		Intent:         c.Intent,
-		Note:           c.Note,
-		QuotaLimitX:    c.QuotaLimitX,
-		QuotaLimitPct:  c.QuotaLimitPct,
-		UsageSince:     c.UsageSince,
-		OverQuotaLimit: usageView.OverQuotaLimit,
-		ServiceStatus:  serviceStatus,
-		Product:        product,
-		TermStart:      termStart,
-		TermEnd:        termEnd,
-		DaysRemaining:  daysRemaining,
-		OrderCount:     len(orders),
-		TotalPaidFen:   totalPaidFen,
-		TotalPaidYuan:  fenToYuan(totalPaidFen),
-		TotalCostFen:   totalCostFen,
-		TotalCostYuan:  fenToYuan(totalCostFen),
-		CurrentOrder:   currentOrder,
-		Orders:         orders,
-		Access:         access,
-		Client:         clientView,
-		DeviceCount:    len(devices),
-		Devices:        devices,
-		Usage:          usageView,
-		lastActivityMS: lastActivityMS,
+		ID:                  idStr,
+		StableID:            stableID,
+		Email:               emailOut,
+		Salutation:          c.Salutation,
+		Contact:             contactOut,
+		DisplayName:         displayName,
+		Alias:               c.Alias,
+		Family:              c.Family,
+		Assigned:            c.Family != "",
+		Exempt:              c.ViewOnly,
+		Source:              c.Source,
+		Intent:              c.Intent,
+		Note:                c.Note,
+		QuotaLimitX:         c.QuotaLimitX,
+		QuotaLimitPct:       c.QuotaLimitPct,
+		UsageSince:          c.UsageSince,
+		EffectiveUsageSince: customerEffectiveUsageSince(snap.book, c),
+		OverQuotaLimit:      usageView.OverQuotaLimit,
+		ServiceStatus:       serviceStatus,
+		Product:             product,
+		TermStart:           termStart,
+		TermEnd:             termEnd,
+		DaysRemaining:       daysRemaining,
+		OrderCount:          len(orders),
+		TotalPaidFen:        totalPaidFen,
+		TotalPaidYuan:       fenToYuan(totalPaidFen),
+		TotalCostFen:        totalCostFen,
+		TotalCostYuan:       fenToYuan(totalCostFen),
+		CurrentOrder:        currentOrder,
+		Orders:              orders,
+		Access:              access,
+		Client:              clientView,
+		DeviceCount:         len(devices),
+		Devices:             devices,
+		Usage:               usageView,
+		lastActivityMS:      lastActivityMS,
 	}
 }
 
@@ -1271,24 +1277,26 @@ func (snap agentSnapshot) buildFamilyDetail(name string, expiringDays int, mask 
 		}
 		cv := snap.buildCustomerView(idx, expiringDays, mask, false)
 		memberRows = append(memberRows, agentFamilyMemberRow{
-			CustomerID:    cv.ID,
-			StableID:      cv.StableID,
-			Email:         cv.Email,
-			Salutation:    cv.Salutation,
-			Alias:         cv.Alias,
-			DisplayName:   cv.DisplayName,
-			Exempt:        cv.Exempt,
-			Product:       cv.Product,
-			TermStart:     cv.TermStart,
-			TermEnd:       cv.TermEnd,
-			ServiceStatus: cv.ServiceStatus,
-			DaysRemaining: cv.DaysRemaining,
-			QuotaLimitX:   cv.QuotaLimitX,
-			QuotaLimitPct: cv.QuotaLimitPct,
-			AccessState:   cv.Access.State,
-			Client:        cv.Client,
-			DeviceCount:   cv.DeviceCount,
-			Devices:       cv.Devices,
+			CustomerID:          cv.ID,
+			StableID:            cv.StableID,
+			Email:               cv.Email,
+			Salutation:          cv.Salutation,
+			Alias:               cv.Alias,
+			DisplayName:         cv.DisplayName,
+			Exempt:              cv.Exempt,
+			Product:             cv.Product,
+			TermStart:           cv.TermStart,
+			TermEnd:             cv.TermEnd,
+			ServiceStatus:       cv.ServiceStatus,
+			DaysRemaining:       cv.DaysRemaining,
+			QuotaLimitX:         cv.QuotaLimitX,
+			QuotaLimitPct:       cv.QuotaLimitPct,
+			UsageSince:          cv.UsageSince,
+			EffectiveUsageSince: cv.EffectiveUsageSince,
+			AccessState:         cv.Access.State,
+			Client:              cv.Client,
+			DeviceCount:         cv.DeviceCount,
+			Devices:             cv.Devices,
 		})
 	}
 
@@ -1419,6 +1427,7 @@ func (snap agentSnapshot) buildFinance(monthFilter, familyFilter, productFilter,
 					CustomerName:  custName,
 					Family:        c.Family,
 					Start:         term.Start,
+					StartAt:       term.StartAt,
 					End:           term.End,
 					Product:       term.Product,
 					Fen:           term.Fen,
@@ -2155,6 +2164,9 @@ func validateTermFields(term *Term) error {
 	end, errE := parseDateUTC(term.End)
 	if errS != nil || errE != nil || !end.After(start) {
 		return errors.New("start and end must be valid YYYY-MM-DD dates with end > start")
+	}
+	if err := validateTermStartAt(term.StartAt); err != nil {
+		return err
 	}
 	if term.Fen < 0 || term.Fen > 100000000 {
 		return errors.New("fen must be between 0 and 100000000")
@@ -2955,6 +2967,18 @@ func (manager *Managed) handleAgentUpsertFamily(rw http.ResponseWriter, req *htt
 			writeAgentError(rw, http.StatusInternalServerError, manager.book.Revision, "internal_error", "failed to save family", nil)
 			return
 		}
+		if ownerPtr != nil && normOwner != beforeOwner && manager.service != nil {
+			for _, cust := range book.Customers {
+				if cust.Family != name {
+					continue
+				}
+				effBefore := effectiveUsageSinceFor(cust.Email, beforeOwner, cust.UsageSince, cust.Terms)
+				effAfter := customerEffectiveUsageSince(book, cust)
+				if effAfter > 0 && effAfter > effBefore {
+					_, _ = manager.service.scrubMemberUsageSince(cust.Family, cust.Email, effAfter)
+				}
+			}
+		}
 	}
 
 	body := writeAgentOK(rw, manager.book.Revision, now, map[string]any{
@@ -3088,6 +3112,7 @@ func (manager *Managed) handleAgentDeleteFamily(rw http.ResponseWriter, req *htt
 
 type agentOrderInput struct {
 	Start    string   `json:"start"`
+	StartAt  *int64   `json:"startAt,omitempty"`
 	End      string   `json:"end"`
 	Fen      *int64   `json:"fen,omitempty"`
 	Yuan     *float64 `json:"yuan,omitempty"`
@@ -3109,8 +3134,13 @@ func (in agentOrderInput) toTerm() (Term, error) {
 	if err != nil {
 		return Term{}, err
 	}
+	var startAt int64
+	if in.StartAt != nil {
+		startAt = *in.StartAt
+	}
 	term := Term{
 		Start:    in.Start,
+		StartAt:  startAt,
 		End:      in.End,
 		Fen:      fen,
 		Product:  in.Product,
@@ -3332,19 +3362,21 @@ func (manager *Managed) handleAgentCreateCustomer(rw http.ResponseWriter, req *h
 	newID := strconv.Itoa(len(book.Customers))
 	nextRev := book.Revision + 1
 
+	effSince := customerEffectiveUsageSince(book, newCust)
 	preview := map[string]any{
-		"id":            newID,
-		"stableId":      agentCustomerStableID(email),
-		"email":         email,
-		"salutation":    salutation,
-		"family":        familyName,
-		"alias":         alias,
-		"exempt":        exempt,
-		"quotaLimitX":   limitX,
-		"quotaLimitPct": limitPct,
-		"usageSince":    usageSince,
-		"orderId":       agentOrderID(email, firstTerm.Start),
-		"order":         firstTerm,
+		"id":                  newID,
+		"stableId":            agentCustomerStableID(email),
+		"email":               email,
+		"salutation":          salutation,
+		"family":              familyName,
+		"alias":               alias,
+		"exempt":              exempt,
+		"quotaLimitX":         limitX,
+		"quotaLimitPct":       limitPct,
+		"usageSince":          usageSince,
+		"effectiveUsageSince": effSince,
+		"orderId":             agentOrderID(email, firstTerm.Start),
+		"order":               firstTerm,
 	}
 	diff := map[string]any{
 		"created": true,
@@ -3367,6 +3399,9 @@ func (manager *Managed) handleAgentCreateCustomer(rw http.ResponseWriter, req *h
 	if err := manager.commitBookLocked(book); err != nil {
 		writeAgentError(rw, http.StatusInternalServerError, manager.book.Revision, "internal_error", "failed to save customer", nil)
 		return
+	}
+	if effSince > 0 && newCust.Family != "" && manager.service != nil {
+		_, _ = manager.service.scrubMemberUsageSince(newCust.Family, newCust.Email, effSince)
 	}
 
 	body := writeAgentOK(rw, manager.book.Revision, now, map[string]any{
@@ -3516,6 +3551,7 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 
 	book := cloneDirectory(manager.book)
 	c := &book.Customers[idx]
+	effBefore := customerEffectiveUsageSince(manager.book, *c)
 	diff := map[string]any{}
 	wouldChange := false
 
@@ -3621,26 +3657,34 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 			scrubUsageSince = next
 		}
 	}
+	effAfter := customerEffectiveUsageSince(book, *c)
+	if effAfter != effBefore {
+		diff["effectiveUsageSince"] = map[string]int64{"before": effBefore, "after": effAfter}
+	}
+	if effAfter > scrubUsageSince && (effAfter > effBefore || scrubUsageSince > 0) {
+		scrubUsageSince = effAfter
+	}
 
 	nextRev := book.Revision
 	if wouldChange {
 		nextRev++
 	}
 	summary := map[string]any{
-		"id":            strconv.Itoa(idx + 1),
-		"stableId":      agentCustomerStableID(c.Email),
-		"email":         c.Email,
-		"salutation":    c.Salutation,
-		"contact":       c.Contact,
-		"source":        c.Source,
-		"intent":        c.Intent,
-		"note":          c.Note,
-		"family":        c.Family,
-		"alias":         c.Alias,
-		"exempt":        c.ViewOnly,
-		"quotaLimitX":   c.QuotaLimitX,
-		"quotaLimitPct": c.QuotaLimitPct,
-		"usageSince":    c.UsageSince,
+		"id":                  strconv.Itoa(idx + 1),
+		"stableId":            agentCustomerStableID(c.Email),
+		"email":               c.Email,
+		"salutation":          c.Salutation,
+		"contact":             c.Contact,
+		"source":              c.Source,
+		"intent":              c.Intent,
+		"note":                c.Note,
+		"family":              c.Family,
+		"alias":               c.Alias,
+		"exempt":              c.ViewOnly,
+		"quotaLimitX":         c.QuotaLimitX,
+		"quotaLimitPct":       c.QuotaLimitPct,
+		"usageSince":          c.UsageSince,
+		"effectiveUsageSince": effAfter,
 	}
 
 	if dryRun {
@@ -3888,12 +3932,14 @@ func (manager *Managed) handleAgentAddOrder(rw http.ResponseWriter, req *http.Re
 
 	book := cloneDirectory(manager.book)
 	c := &book.Customers[idx]
+	effBefore := customerEffectiveUsageSince(manager.book, *c)
 	updatedTerms, err := insertTermNonOverlapping(c.Terms, term)
 	if err != nil {
 		writeAgentError(rw, http.StatusBadRequest, manager.book.Revision, "validation_error", err.Error(), nil)
 		return
 	}
 	c.Terms = updatedTerms
+	effAfter := customerEffectiveUsageSince(book, *c)
 	nextRev := book.Revision + 1
 
 	todayDate, _ := time.Parse("2006-01-02", now.Format("2006-01-02"))
@@ -3907,6 +3953,7 @@ func (manager *Managed) handleAgentAddOrder(rw http.ResponseWriter, req *http.Re
 		CustomerID:    strconv.Itoa(idx + 1),
 		Family:        c.Family,
 		Start:         term.Start,
+		StartAt:       term.StartAt,
 		End:           term.End,
 		Product:       term.Product,
 		Fen:           term.Fen,
@@ -3926,6 +3973,9 @@ func (manager *Managed) handleAgentAddOrder(rw http.ResponseWriter, req *http.Re
 		"addedOrder": orderView,
 		"orderCount": map[string]int{"before": len(manager.book.Customers[idx].Terms), "after": len(c.Terms)},
 	}
+	if effAfter != effBefore {
+		diff["effectiveUsageSince"] = map[string]int64{"before": effBefore, "after": effAfter}
+	}
 
 	if dryRun {
 		writeAgentOK(rw, manager.book.Revision, now, map[string]any{
@@ -3943,11 +3993,19 @@ func (manager *Managed) handleAgentAddOrder(rw http.ResponseWriter, req *http.Re
 		writeAgentError(rw, http.StatusInternalServerError, manager.book.Revision, "internal_error", "failed to save order", nil)
 		return
 	}
+	scrubbed := false
+	if effAfter > 0 && effAfter > effBefore && c.Family != "" && manager.service != nil {
+		if didScrub, err := manager.service.scrubMemberUsageSince(c.Family, c.Email, effAfter); err == nil && didScrub {
+			scrubbed = true
+		}
+	}
 
 	body := writeAgentOK(rw, manager.book.Revision, now, map[string]any{
-		"created": true,
-		"diff":    diff,
-		"order":   orderView,
+		"created":             true,
+		"scrubbed":            scrubbed,
+		"effectiveUsageSince": effAfter,
+		"diff":                diff,
+		"order":               orderView,
 	})
 	manager.recordIdempotencyLocked(actionKey, idempKey, payloadHash, http.StatusOK, body, now)
 }
@@ -3968,6 +4026,7 @@ func (manager *Managed) handleAgentPatchOrder(rw http.ResponseWriter, req *http.
 		Currency *string  `json:"currency,omitempty"`
 		PaidAt   *string  `json:"paidAt,omitempty"`
 		Start    *string  `json:"start,omitempty"`
+		StartAt  *int64   `json:"startAt,omitempty"`
 		End      *string  `json:"end,omitempty"`
 		Status   *string  `json:"status,omitempty"`
 		Note     *string  `json:"note,omitempty"`
@@ -3982,7 +4041,7 @@ func (manager *Managed) handleAgentPatchOrder(rw http.ResponseWriter, req *http.
 		return
 	}
 	if input.Product == nil && input.Fen == nil && input.Yuan == nil && input.CostFen == nil && input.CostYuan == nil &&
-		input.Currency == nil && input.PaidAt == nil && input.Start == nil && input.End == nil && input.Status == nil && input.Note == nil {
+		input.Currency == nil && input.PaidAt == nil && input.Start == nil && input.StartAt == nil && input.End == nil && input.Status == nil && input.Note == nil {
 		writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "at least one order field must be provided", nil)
 		return
 	}
@@ -4001,7 +4060,7 @@ func (manager *Managed) handleAgentPatchOrder(rw http.ResponseWriter, req *http.
 	payloadHash := hashAgentPayload(map[string]any{
 		"orderId": orderIDParam, "product": input.Product, "hasFen": hasFen, "fen": newFen,
 		"hasCostFen": hasCostFen, "costFen": newCostFen, "currency": input.Currency,
-		"paidAt": input.PaidAt, "start": input.Start, "end": input.End,
+		"paidAt": input.PaidAt, "start": input.Start, "startAt": input.StartAt, "end": input.End,
 		"status": input.Status, "note": input.Note, "expectedRevision": expectedRev,
 	})
 
@@ -4038,6 +4097,7 @@ func (manager *Managed) handleAgentPatchOrder(rw http.ResponseWriter, req *http.
 
 	book := cloneDirectory(manager.book)
 	c := &book.Customers[ci]
+	effBefore := customerEffectiveUsageSince(manager.book, *c)
 	before := c.Terms[ti]
 	after := before
 
@@ -4058,6 +4118,9 @@ func (manager *Managed) handleAgentPatchOrder(rw http.ResponseWriter, req *http.
 	}
 	if input.Start != nil {
 		after.Start = *input.Start
+	}
+	if input.StartAt != nil {
+		after.StartAt = *input.StartAt
 	}
 	if input.End != nil {
 		after.End = *input.End
@@ -4100,6 +4163,9 @@ func (manager *Managed) handleAgentPatchOrder(rw http.ResponseWriter, req *http.
 	if before.Start != after.Start {
 		diff["start"] = map[string]string{"before": before.Start, "after": after.Start}
 	}
+	if before.StartAt != after.StartAt {
+		diff["startAt"] = map[string]int64{"before": before.StartAt, "after": after.StartAt}
+	}
 	if before.End != after.End {
 		diff["end"] = map[string]string{"before": before.End, "after": after.End}
 	}
@@ -4108,6 +4174,12 @@ func (manager *Managed) handleAgentPatchOrder(rw http.ResponseWriter, req *http.
 	}
 	if before.Note != after.Note {
 		diff["note"] = map[string]string{"before": before.Note, "after": after.Note}
+	}
+	previewCust := *c
+	previewCust.Terms = rebuilt
+	effAfter := customerEffectiveUsageSince(book, previewCust)
+	if effAfter != effBefore {
+		diff["effectiveUsageSince"] = map[string]int64{"before": effBefore, "after": effAfter}
 	}
 
 	nextRev := book.Revision
@@ -4125,6 +4197,7 @@ func (manager *Managed) handleAgentPatchOrder(rw http.ResponseWriter, req *http.
 		CustomerID:    strconv.Itoa(ci + 1),
 		Family:        c.Family,
 		Start:         after.Start,
+		StartAt:       after.StartAt,
 		End:           after.End,
 		Product:       after.Product,
 		Fen:           after.Fen,
@@ -4152,6 +4225,7 @@ func (manager *Managed) handleAgentPatchOrder(rw http.ResponseWriter, req *http.
 		return
 	}
 
+	scrubbed := false
 	if wouldChange {
 		c.Terms = rebuilt
 		book.Revision = nextRev
@@ -4159,12 +4233,19 @@ func (manager *Managed) handleAgentPatchOrder(rw http.ResponseWriter, req *http.
 			writeAgentError(rw, http.StatusInternalServerError, manager.book.Revision, "internal_error", "failed to update order", nil)
 			return
 		}
+		if effAfter > 0 && effAfter > effBefore && c.Family != "" && manager.service != nil {
+			if didScrub, err := manager.service.scrubMemberUsageSince(c.Family, c.Email, effAfter); err == nil && didScrub {
+				scrubbed = true
+			}
+		}
 	}
 
 	body := writeAgentOK(rw, manager.book.Revision, now, map[string]any{
-		"changed": wouldChange,
-		"diff":    diff,
-		"order":   orderView,
+		"changed":             wouldChange,
+		"scrubbed":            scrubbed,
+		"effectiveUsageSince": effAfter,
+		"diff":                diff,
+		"order":               orderView,
 	})
 	manager.recordIdempotencyLocked(actionKey, idempKey, payloadHash, http.StatusOK, body, now)
 }
@@ -4443,7 +4524,8 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		writeAgentError(rw, http.StatusInternalServerError, manager.book.Revision, "internal_error", "failed to issue invite", nil)
 		return
 	}
-	body := writeAgentOK(rw, manager.book.Revision, now, map[string]any{
+	effSince := customerEffectiveUsageSince(manager.book, customer)
+	bodyData := map[string]any{
 		"action":             "issue",
 		"customerId":         strconv.Itoa(idx + 1),
 		"stableId":           agentCustomerStableID(customer.Email),
@@ -4459,7 +4541,11 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		"expiresAtISO":       issued.ExpiresAt.UTC().Format(time.RFC3339),
 		"ttlSeconds":         int(ttl / time.Second),
 		"ttlMinutes":         int(ttl / time.Minute),
-	})
+	}
+	if effSince > 0 {
+		bodyData["effectiveUsageSince"] = effSince
+	}
+	body := writeAgentOK(rw, manager.book.Revision, now, bodyData)
 	inviteIdempTTL := ttl
 	if inviteIdempTTL > agentIdempotencyTTL {
 		inviteIdempTTL = agentIdempotencyTTL
@@ -4785,14 +4871,14 @@ func agentSchemaDocument() map[string]any {
 			{
 				"method":      "POST",
 				"path":        "/v1/agent/customers",
-				"summary":     "Create a customer with initial order; supports unassigned family, displayName/alias, exempt, and soft quota limits",
-				"requestBody": map[string]string{"email": "string (required)", "salutation": "string?", "contact": "string?", "source": "string?", "intent": "string?", "note": "string?", "family": "string? (empty=unassigned)", "displayName": "string?", "exempt": "bool?", "quotaLimitX": "float64?", "quotaLimitPct": "float64?", "usageSince": "int64? (Unix ms cutoff; drops historical buckets ending <= usageSince to prevent pre-join pollution)", "order": "{start, end, fen|yuan, product, costFen|costYuan?, currency?, paidAt?, status?, note?}", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
+				"summary":     "Create a customer with initial order; supports unassigned family, displayName/alias, exempt, soft quota limits, and exact order.startAt cutoff",
+				"requestBody": map[string]string{"email": "string (required)", "salutation": "string?", "contact": "string?", "source": "string?", "intent": "string?", "note": "string?", "family": "string? (empty=unassigned)", "displayName": "string?", "exempt": "bool?", "quotaLimitX": "float64?", "quotaLimitPct": "float64?", "usageSince": "int64? (Unix ms cutoff; effective cutoff is max(usageSince, earliestValidOrderStart))", "order": "{start, startAt?, end, fen|yuan, product, costFen|costYuan?, currency?, paidAt?, status?, note?}", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
 			},
 			{
 				"method":      "PATCH",
 				"path":        "/v1/agent/customers/{id}",
-				"summary":     "Incrementally update only provided customer profile fields (changing family rotates membership and invalidates old invite/upload grant; setting usageSince > 0 immediately scrubs pre-cutoff ledger buckets and quota history)",
-				"requestBody": map[string]string{"salutation": "string?", "contact": "string?", "source": "string?", "intent": "string?", "note": "string?", "family": "string?", "displayName": "string?", "exempt": "bool?", "quotaLimitX": "float64?", "quotaLimitPct": "float64?", "usageSince": "int64? (Unix ms cutoff; 0 clears; >0 truncates pre-join buckets & scrubs persisted dirty history)", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
+				"summary":     "Incrementally update only provided customer profile fields (changing family rotates membership and invalidates old invite/upload grant; advancing effectiveUsageSince immediately scrubs pre-cutoff ledger buckets and quota history)",
+				"requestBody": map[string]string{"salutation": "string?", "contact": "string?", "source": "string?", "intent": "string?", "note": "string?", "family": "string?", "displayName": "string?", "exempt": "bool?", "quotaLimitX": "float64?", "quotaLimitPct": "float64?", "usageSince": "int64? (Unix ms cutoff; 0 clears explicit cutoff while order start cutoff still applies for non-owners)", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
 			},
 			{
 				"method":      "POST",
@@ -4803,14 +4889,14 @@ func agentSchemaDocument() map[string]any {
 			{
 				"method":      "POST",
 				"path":        "/v1/agent/customers/{id}/orders",
-				"summary":     "Add or renew an order for a customer (enforces non-overlapping periods and amount bounds)",
-				"requestBody": map[string]string{"start": "YYYY-MM-DD", "end": "YYYY-MM-DD", "fen": "int64? (or yuan)", "costFen": "int64? (or costYuan)", "currency": "string?", "paidAt": "YYYY-MM-DD?", "status": "paid|pending|unpaid|refunded?", "product": "string?", "note": "string?", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
+				"summary":     "Add or renew an order for a customer (enforces non-overlapping periods and amount bounds; optional startAt in Unix ms)",
+				"requestBody": map[string]string{"start": "YYYY-MM-DD", "startAt": "int64? (optional Unix ms exact service start time; 0/omitted falls back to start 00:00 Asia/Shanghai)", "end": "YYYY-MM-DD", "fen": "int64? (or yuan)", "costFen": "int64? (or costYuan)", "currency": "string?", "paidAt": "YYYY-MM-DD?", "status": "paid|pending|unpaid|refunded?", "product": "string?", "note": "string?", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
 			},
 			{
 				"method":      "PATCH",
 				"path":        "/v1/agent/orders/{orderId}",
-				"summary":     "Patch fields on an existing order and re-verify non-overlapping date boundaries",
-				"requestBody": map[string]string{"product": "string?", "fen": "int64? (or yuan)", "costFen": "int64? (or costYuan)", "currency": "string?", "paidAt": "YYYY-MM-DD?", "start": "YYYY-MM-DD?", "end": "YYYY-MM-DD?", "status": "string?", "note": "string?", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
+				"summary":     "Patch fields on an existing order, re-verify non-overlapping date boundaries, and auto-scrub pre-cutoff buckets when effectiveUsageSince advances",
+				"requestBody": map[string]string{"product": "string?", "fen": "int64? (or yuan)", "costFen": "int64? (or costYuan)", "currency": "string?", "paidAt": "YYYY-MM-DD?", "start": "YYYY-MM-DD?", "startAt": "int64? (optional Unix ms exact start time; 0 clears back to start date 00:00)", "end": "YYYY-MM-DD?", "status": "string?", "note": "string?", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
 			},
 			{
 				"method":  "POST",

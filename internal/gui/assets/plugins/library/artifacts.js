@@ -594,6 +594,25 @@ function artifactsPage() {
       return Number.isFinite(value) ? value : 0;
     };
     const stamp = at => at ? new Date(at).toLocaleString("zh-CN", {month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit"}) : "";
+    const shortDateTime = at => {
+      if (!at) return "";
+      const dt = new Date(at);
+      const pad2 = n => String(n).padStart(2, "0");
+      return `${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+    };
+    const toDateTimeLocal = ms => {
+      if (!(ms > 0)) return "";
+      const dt = new Date(ms);
+      if (Number.isNaN(dt.getTime())) return "";
+      const pad2 = n => String(n).padStart(2, "0");
+      return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}T${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+    };
+    const fromDateTimeLocal = raw => {
+      const s = String(raw || "").trim();
+      if (!s) return 0;
+      const ms = Date.parse(s);
+      return Number.isFinite(ms) && ms > 0 ? ms : 0;
+    };
     const ttlLabel = mins => {
       const m = Number(mins) || 15;
       return m >= 60 && m % 60 === 0 ? `${m / 60} 小时` : `${m} 分钟`;
@@ -706,6 +725,7 @@ function artifactsPage() {
       fields.note.value = customer?.note || "";
       fields.price.value = term ? (term.fen / 100).toFixed(2) : "";
       fields.start.value = action === "renew" ? term.end : term?.start || today();
+      if (fields.startAt) fields.startAt.value = action !== "renew" && term?.startAt > 0 ? toDateTimeLocal(term.startAt) : "";
       fields.days.value = term ? daysBetween(term.start, term.end) : 30;
       fields.end.value = advance(fields.start.value, Number(fields.days.value));
       find(".fd-title").textContent = {add:"新增客户与订单", edit:"编辑订单", renew:"登记续费", profile:"编辑客户"}[action];
@@ -717,7 +737,8 @@ function artifactsPage() {
       for (const item of [...(customer?.terms || [])].reverse()) {
         const line = el("div", "fd-history-row");
         line.append(el("b", "", item.product || "产品待补录"));
-        line.append(el("span", "", `${item.start} → ${item.end} · ${daysBetween(item.start, item.end)} 天`));
+        const exactSuffix = item.startAt > 0 ? `（自 ${shortDateTime(item.startAt)}）` : "";
+        line.append(el("span", "", `${item.start}${exactSuffix} → ${item.end} · ${daysBetween(item.start, item.end)} 天`));
         line.append(el("strong", "", yuan(item.fen)));
         history.append(line);
       }
@@ -885,7 +906,8 @@ function artifactsPage() {
         const customerCell = cell("", "", "fd-customer");
         customerCell.append(el("b", "", name(customer)));
         if (name(customer) !== email) customerCell.append(el("small", "", email));
-        if (customer.quotaLimitX > 0 || customer.quotaLimitPct > 0 || customer.usageSince > 0) {
+        const effSince = book.effectiveUsageSince?.[email] || customer.usageSince || 0;
+        if (customer.quotaLimitX > 0 || customer.quotaLimitPct > 0 || effSince > 0) {
           const limWrap = el("div", "fd-tags");
           if (customer.quotaLimitX > 0 || customer.quotaLimitPct > 0) {
             const limLabel = customer.quotaLimitX > 0
@@ -893,18 +915,22 @@ function artifactsPage() {
               : `上限 ${+customer.quotaLimitPct.toFixed(1)}%`;
             limWrap.append(el("span", "fd-tag fd-limit-tag", limLabel));
           }
-          if (customer.usageSince > 0) {
-            const dt = new Date(customer.usageSince);
-            const pad2 = n => String(n).padStart(2, "0");
-            const sinceText = `起算 ${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
-            limWrap.append(el("span", "fd-tag", sinceText));
+          if (effSince > 0) {
+            const tag = el("span", "fd-tag", `用量自 ${shortDateTime(effSince)} 起计`);
+            tag.title = customer.usageSince > 0 && customer.usageSince >= effSince
+              ? "手动设置的防串账起算时间（更早分桶自动忽略）"
+              : "根据订单开始时间自动生效的防串账起算时间（更早分桶自动忽略）";
+            limWrap.append(tag);
           }
           customerCell.append(limWrap);
         }
         cell("").append(badge(groupName(customer), customer.family ? "fd-family" : "fd-muted"));
         if (mode === "orders") {
           cell(productName(term));
-          cell(term.start, `${daysBetween(term.start, term.end)} 天`);
+          const startDetail = term.startAt > 0
+            ? `自 ${shortDateTime(term.startAt)} · ${daysBetween(term.start, term.end)} 天`
+            : `${daysBetween(term.start, term.end)} 天`;
+          cell(term.start, startDetail);
           cell(term.end);
           cell(yuan(term.fen));
           const status = orderState(term);
@@ -1216,11 +1242,17 @@ function artifactsPage() {
       const limUnit = fields.quotaLimitUnit ? fields.quotaLimitUnit.value : "x";
       const quotaLimitX = limNum > 0 && limUnit === "x" ? limNum : 0;
       const quotaLimitPct = limNum > 0 && limUnit === "pct" ? Math.min(100, limNum) : 0;
-      send({action:editor.dataset.action,email:fields.email.value.trim(),source:fields.source.value.trim(),intent:fields.intent.value,
+      const action = editor.dataset.action;
+      const startAtVal = fields.startAt && !fields.startAt.disabled ? fromDateTimeLocal(fields.startAt.value) : 0;
+      const termPayload = {start:fields.start.value,end:fields.end.value,fen:Math.round(Number(fields.price.value)*100),product:fields.product.value.trim()};
+      if (startAtVal > 0) termPayload.startAt = startAtVal;
+      const reqPayload = {action,email:fields.email.value.trim(),source:fields.source.value.trim(),intent:fields.intent.value,
         family:editorFamily.dataset.value,alias:fields.alias.value.trim(),viewOnly:fields.viewOnly.checked,
         quotaLimitX, quotaLimitPct,
         salutation:fields.salutation.value.trim(),contact:fields.contact.value.trim(),orderStart:editor.dataset.orderStart,
-        note:fields.note.value.trim(),term:{start:fields.start.value,end:fields.end.value,fen:Math.round(Number(fields.price.value)*100),product:fields.product.value.trim()}});
+        note:fields.note.value.trim(),term:termPayload};
+      if (action !== "profile") reqPayload.startAt = startAtVal;
+      send(reqPayload);
     };
   }
 
@@ -1313,6 +1345,7 @@ function artifactsPage() {
           <datalist id="fdSources"><option>闲鱼</option><option>小红书</option><option>微信</option><option>朋友推荐</option></datalist>
           <label class="fd-term-field">本期价格（元）<input type="number" name="price" min="0" max="1000000" step="0.01" required></label>
           <label class="fd-term-field">开始日期<input name="start" type="date" required></label>
+          <label class="fd-term-field">服务开始时间（精确到分钟，可选，用于防入组前串账）<input name="startAt" type="datetime-local"></label>
           <label class="fd-term-field">周期（天）<input name="days" type="number" min="1" max="36500" required></label>
           <label class="fd-term-field">到期日（不含当天）<input name="end" type="date" required></label>
           <fieldset class="fd-intent fd-profile-field fd-private-field">

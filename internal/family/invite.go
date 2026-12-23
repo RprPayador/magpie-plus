@@ -697,7 +697,14 @@ func (srv *Server) redeem(rw http.ResponseWriter, records map[string]authorizati
 			slot.Upload, slot.Exchange, slot.Expires = digest(key), "", 0
 			slot.RedeemedAt = now.UnixMilli()
 			if history && slot.History && !access.viewOnly {
-				slot.Permit.HistoryFrom = slot.Permit.From - weekMS
+				var person memberSpec
+				for _, m := range access.group.Members {
+					if m.Name == access.writer {
+						person = m
+						break
+					}
+				}
+				slot.Permit.HistoryFrom = permitHistoryFromMS(access.group, person, slots, i)
 			}
 			slot.History = false
 			record.setDevices(slots)

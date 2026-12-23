@@ -425,7 +425,7 @@ func TestMultiDeviceConcurrentMergingAndAntiRollback(t *testing.T) {
 	const email = "dual-pc@example.invalid"
 	rw, _ = env.do(http.MethodPost, "/v1/agent/customers", map[string]any{
 		"email": email, "salutation": "双机用户", "displayName": "双机用户", "family": "Ultra-Merge",
-		"order": map[string]any{"start": "2026-12-21", "end": "2027-01-21", "fen": 19900, "product": "Ultra"},
+		"order": map[string]any{"start": "2026-12-01", "end": "2027-01-21", "fen": 19900, "product": "Ultra"},
 	}, nil, true)
 	if rw.Code != http.StatusOK {
 		t.Fatalf("create customer failed: %d", rw.Code)

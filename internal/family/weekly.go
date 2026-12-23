@@ -764,7 +764,7 @@ func (past archive) summary(group *group) Closed {
 		if member.ViewOnly {
 			continue
 		}
-		if member.UsageSince > 0 && past.End <= member.UsageSince {
+		if effSince := memberEffectiveUsageSince(group, member); effSince > 0 && past.End <= effSince {
 			continue
 		}
 		entry, found := past.Entries[digest(member.Name)]
@@ -818,17 +818,18 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 			continue
 		}
 		var devs map[string]sample
+		effSince := memberEffectiveUsageSince(group, person)
 		if found {
 			rawDevs := cycle.memberDevices(memberKey)
-			if person.UsageSince > 0 && len(rawDevs) > 0 {
+			if effSince > 0 && len(rawDevs) > 0 {
 				devs = make(map[string]sample, len(rawDevs))
 				for devID, devSample := range rawDevs {
-					cs, _ := clipSampleUsageSince(devSample, person.UsageSince)
+					cs, _ := clipSampleUsageSince(devSample, effSince)
 					devs[devID] = cs
 				}
 				entry = mergeDeviceSamples(devs)
-			} else if person.UsageSince > 0 {
-				entry, _ = clipSampleUsageSince(entry, person.UsageSince)
+			} else if effSince > 0 {
+				entry, _ = clipSampleUsageSince(entry, effSince)
 				devs = rawDevs
 			} else {
 				devs = rawDevs

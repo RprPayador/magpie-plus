@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 
 type Term struct {
 	Start    string `json:"start"`
+	StartAt  int64  `json:"startAt,omitempty"`
 	End      string `json:"end"`
 	Fen      int64  `json:"fen"`
 	Product  string `json:"product,omitempty"`
@@ -50,14 +52,17 @@ type Customer struct {
 }
 
 func (customer Customer) person() memberSpec {
+	orderStartMS, orderStartExact := earliestValidOrderStart(customer.Terms)
 	return memberSpec{
-		Name:          customer.Email,
-		Alias:         customer.Alias,
-		ViewOnly:      customer.ViewOnly,
-		Membership:    customer.Membership,
-		QuotaLimitX:   customer.QuotaLimitX,
-		QuotaLimitPct: customer.QuotaLimitPct,
-		UsageSince:    customer.UsageSince,
+		Name:            customer.Email,
+		Alias:           customer.Alias,
+		ViewOnly:        customer.ViewOnly,
+		Membership:      customer.Membership,
+		QuotaLimitX:     customer.QuotaLimitX,
+		QuotaLimitPct:   customer.QuotaLimitPct,
+		UsageSince:      customer.UsageSince,
+		OrderStartMS:    orderStartMS,
+		OrderStartExact: orderStartExact,
 	}
 }
 
@@ -94,6 +99,7 @@ type AdminRequest struct {
 	QuotaLimitX     *float64                       `json:"quotaLimitX,omitempty"`
 	QuotaLimitPct   *float64                       `json:"quotaLimitPct,omitempty"`
 	UsageSince      *int64                         `json:"usageSince,omitempty"`
+	StartAt         *int64                         `json:"startAt,omitempty"`
 	OwnerEmail      *string                        `json:"ownerEmail,omitempty"`
 	QuotaSnapshots  []QuotaSnapshot                `json:"quotaSnapshots,omitempty"`
 	RefreshStatuses map[string]FamilyRefreshStatus `json:"refreshStatuses,omitempty"`
@@ -136,21 +142,22 @@ type AdminDeviceStatus struct {
 
 type AdminResult struct {
 	directory
-	Invite             string                         `json:"invite,omitempty"`
-	ExpiresAt          int64                          `json:"expiresAt,omitempty"`
-	TTLMinutes         int                            `json:"ttlMinutes,omitempty"`
-	DeviceID           string                         `json:"deviceId,omitempty"`
-	DeviceLabel        string                         `json:"deviceLabel,omitempty"`
-	Mode               string                         `json:"mode,omitempty"`
-	ActiveDeviceCount  int                            `json:"activeDeviceCount,omitempty"`
-	Access             map[string]string              `json:"access"`
-	Until              map[string]int64               `json:"until"`
-	Policy             PolicyStatus                   `json:"policy"`
-	Clients            map[string]ClientStatus        `json:"clients"`
-	Devices            map[string][]AdminDeviceStatus `json:"devices,omitempty"`
-	RefreshRequestedAt int64                          `json:"refreshRequestedAt,omitempty"`
-	RefreshCompletedAt int64                          `json:"refreshCompletedAt,omitempty"`
-	RefreshStatuses    map[string]FamilyRefreshStatus `json:"refreshStatuses,omitempty"`
+	Invite              string                         `json:"invite,omitempty"`
+	ExpiresAt           int64                          `json:"expiresAt,omitempty"`
+	TTLMinutes          int                            `json:"ttlMinutes,omitempty"`
+	DeviceID            string                         `json:"deviceId,omitempty"`
+	DeviceLabel         string                         `json:"deviceLabel,omitempty"`
+	Mode                string                         `json:"mode,omitempty"`
+	ActiveDeviceCount   int                            `json:"activeDeviceCount,omitempty"`
+	Access              map[string]string              `json:"access"`
+	Until               map[string]int64               `json:"until"`
+	EffectiveUsageSince map[string]int64               `json:"effectiveUsageSince,omitempty"`
+	Policy              PolicyStatus                   `json:"policy"`
+	Clients             map[string]ClientStatus        `json:"clients"`
+	Devices             map[string][]AdminDeviceStatus `json:"devices,omitempty"`
+	RefreshRequestedAt  int64                          `json:"refreshRequestedAt,omitempty"`
+	RefreshCompletedAt  int64                          `json:"refreshCompletedAt,omitempty"`
+	RefreshStatuses     map[string]FamilyRefreshStatus `json:"refreshStatuses,omitempty"`
 }
 
 type AdminReports struct {
@@ -276,6 +283,9 @@ func (manager *Managed) build(book directory) (*Server, error) {
 	service.agentHandler = manager.serveAgent
 	if manager.limiter != nil {
 		service.limiter = manager.limiter
+	}
+	if manager.service != nil && manager.service.Now != nil {
+		service.Now = manager.service.Now
 	}
 	service.releasePublicKey = manager.releasePublicKey
 	return service, nil
@@ -795,7 +805,8 @@ func (manager *Managed) legacyRequest(input *AdminRequest) bool {
 		input.Mode != "" || input.ReplaceExisting || input.DeviceID != "" || input.DeviceLabel != "" || input.Term.Product != "" ||
 		input.IntervalSeconds != 0 || input.AutoUpgrade != nil || input.Client != "" || input.Version != "" || len(input.Selections) != 0 ||
 		input.OwnerEmail != nil || len(input.QuotaSnapshots) != 0 || len(input.RefreshStatuses) != 0 ||
-		input.QuotaLimitX != nil || input.QuotaLimitPct != nil || input.UsageSince != nil {
+		input.QuotaLimitX != nil || input.QuotaLimitPct != nil || input.UsageSince != nil ||
+		input.StartAt != nil || input.Term.StartAt != 0 {
 		return false
 	}
 	switch input.Action {
@@ -1062,10 +1073,14 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			return result, errUnavailable
 		}
 	case "create", "add", "edit", "renew", "profile", "capacity", "delete-family", "family-owner", "set-member-limit":
+		type scrubTarget struct {
+			family     string
+			email      string
+			usageSince int64
+		}
 		var deletedFamily string
 		var revokedOldPersonID string
-		var scrubFamily, scrubEmail string
-		var scrubUsageSince int64
+		var scrubTargets []scrubTarget
 		if input.Action == "set-member-limit" {
 			if index < 0 || (input.QuotaLimitX == nil && input.QuotaLimitPct == nil) {
 				return result, ErrDenied
@@ -1143,6 +1158,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			if owner != "" && (!validName(owner) || identityTag("validate", owner) == "") {
 				return result, ErrDenied
 			}
+			prevBook := manager.book
 			nextOwners := make(map[string]string, len(book.Owners)+1)
 			for k, v := range book.Owners {
 				nextOwners[k] = v
@@ -1156,6 +1172,16 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				book.Owners = nil
 			} else {
 				book.Owners = nextOwners
+			}
+			for _, cust := range book.Customers {
+				if cust.Family != input.Name {
+					continue
+				}
+				effBefore := customerEffectiveUsageSince(prevBook, cust)
+				effAfter := customerEffectiveUsageSince(book, cust)
+				if effAfter > 0 && effAfter > effBefore {
+					scrubTargets = append(scrubTargets, scrubTarget{family: cust.Family, email: cust.Email, usageSince: effAfter})
+				}
 			}
 		} else if input.Action == "create" {
 			if !validName(input.Name) || slices.Contains(book.Families, input.Name) {
@@ -1191,6 +1217,20 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				(index < 0) != (input.Action == "add") || index < 0 && len(book.Customers) >= 1024 {
 				return result, ErrDenied
 			}
+			if input.StartAt != nil {
+				if err := validateTermStartAt(*input.StartAt); err != nil {
+					return result, fmt.Errorf("%w: %s", errValidation, err.Error())
+				}
+			}
+			if err := validateTermStartAt(term.StartAt); err != nil {
+				return result, fmt.Errorf("%w: %s", errValidation, err.Error())
+			}
+			var effBefore, oldUsageSince int64
+			familyChanged := false
+			if index >= 0 {
+				effBefore = customerEffectiveUsageSince(manager.book, manager.book.Customers[index])
+				oldUsageSince = manager.book.Customers[index].UsageSince
+			}
 			book.Customers = append([]Customer(nil), book.Customers...)
 			if index < 0 {
 				index = len(book.Customers)
@@ -1209,6 +1249,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 					revokedOldPersonID = customer.person().id(customer.Family)
 				}
 				customer.Family, customer.Membership = *input.Family, randomKey()
+				familyChanged = true
 			}
 			if input.Alias != nil {
 				if *input.Alias != "" && (!validName(*input.Alias) || strings.ContainsRune(*input.Alias, '@')) {
@@ -1231,20 +1272,20 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				}
 				customer.QuotaLimitPct = math.Round(*input.QuotaLimitPct*100) / 100
 			}
+			explicitUsageChanged := false
 			if input.UsageSince != nil {
 				if *input.UsageSince < 0 {
 					return result, ErrDenied
 				}
 				if *input.UsageSince != customer.UsageSince {
 					customer.UsageSince = *input.UsageSince
-					if customer.UsageSince > 0 && customer.Family != "" {
-						scrubFamily = customer.Family
-						scrubEmail = customer.Email
-						scrubUsageSince = customer.UsageSince
-					}
+					explicitUsageChanged = true
 				}
 			}
 			if input.Action != "profile" {
+				if input.StartAt != nil {
+					term.StartAt = *input.StartAt
+				}
 				terms := slices.Clone(customer.Terms)
 				position := len(terms)
 				if input.Action == "edit" {
@@ -1256,6 +1297,9 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 						return result, ErrDenied
 					}
 					prev := terms[position]
+					if input.StartAt == nil && term.StartAt == 0 {
+						term.StartAt = prev.StartAt
+					}
 					if term.CostFen == 0 {
 						term.CostFen = prev.CostFen
 					}
@@ -1279,6 +1323,11 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				}
 				customer.Terms = slices.Insert(terms, position, term)
 			}
+			effAfter := customerEffectiveUsageSince(book, *customer)
+			if effAfter > 0 && customer.Family != "" &&
+				(effAfter > effBefore || (explicitUsageChanged && customer.UsageSince > 0 && customer.UsageSince != oldUsageSince) || familyChanged) {
+				scrubTargets = append(scrubTargets, scrubTarget{family: customer.Family, email: customer.Email, usageSince: effAfter})
+			}
 		}
 		book.Revision++
 		service, err := manager.build(book)
@@ -1290,8 +1339,10 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			return result, errUnavailable
 		}
 		manager.book, manager.service = book, service
-		if scrubUsageSince > 0 && scrubFamily != "" && scrubEmail != "" && manager.service != nil {
-			_, _ = manager.service.scrubMemberUsageSince(scrubFamily, scrubEmail, scrubUsageSince)
+		if manager.service != nil {
+			for _, st := range scrubTargets {
+				_, _ = manager.service.scrubMemberUsageSince(st.family, st.email, st.usageSince)
+			}
 		}
 		if revokedOldPersonID != "" {
 			if svc := manager.service; svc != nil {
@@ -1363,6 +1414,15 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 	}
 	result.directory = manager.book
 	result.Capacities = nil
+	effMap := map[string]int64{}
+	for _, customer := range book.Customers {
+		if eff := customerEffectiveUsageSince(book, customer); eff > 0 {
+			effMap[customer.Email] = eff
+		}
+	}
+	if len(effMap) > 0 {
+		result.EffectiveUsageSince = effMap
+	}
 	if rState, rErr := readQuotaRefreshState(manager.dir); rErr == nil {
 		result.RefreshRequestedAt = rState.RequestedAt
 		result.RefreshCompletedAt = rState.CompletedAt
