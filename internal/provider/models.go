@@ -4042,18 +4042,112 @@ func effortBase(l string) (string, bool) {
 
 // geminiCodenameBase reports whether last is a Gemini 4 codename spelled
 // without the "4" (gemini-helium, gemini-neon, gemini-carbon, gemini-argon,
-// gemini-hydrogen), optionally followed by -trial or -tiered. Antigravity's
-// `agy models` lists gemini-helium-high/xhigh/medium/low without a digit.
+// gemini-hydrogen), optionally followed by -trial, -tiered, or Google A/B
+// experiment suffixes. Antigravity's `agy models` lists
+// gemini-helium-high/xhigh/medium/low without a digit.
 func geminiCodenameBase(last string) bool {
 	if !strings.HasPrefix(last, "gemini-") {
 		return false
 	}
-	stem := strings.TrimSuffix(strings.TrimSuffix(last, "-trial"), "-tiered")
+	stem := last
+	for range 6 {
+		before := stem
+		stem = strings.TrimSuffix(stem, "-trial")
+		stem = strings.TrimSuffix(stem, "-tiered")
+		if b, ok := stripGeminiExperimentOnce(stem); ok {
+			stem = b
+		}
+		if stem == before {
+			break
+		}
+	}
 	switch stem {
 	case "gemini-helium", "gemini-neon", "gemini-carbon", "gemini-argon", "gemini-hydrogen":
 		return true
 	}
 	return false
+}
+
+func isASCIIAlphaNum(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isGeminiExperimentWord(w string) bool {
+	switch w {
+	case "control", "treatment", "baseline", "canary", "experiment", "shadow", "variant":
+		return true
+	}
+	return false
+}
+
+// stripGeminiExperimentOnce strips one trailing Google A/B experiment group
+// suffix from a lower-cased gemini-* model id (with or without a route
+// prefix): -<word> or -<word>-<alnum> where <word> is control, treatment,
+// baseline, canary, experiment, shadow, or variant. Exact -exp- model ids
+// such as gemini-2.0-pro-exp-02-05 are left untouched.
+func stripGeminiExperimentOnce(l string) (string, bool) {
+	slash := strings.LastIndexByte(l, '/')
+	last := l[slash+1:]
+	if !strings.HasPrefix(last, "gemini-") {
+		return l, false
+	}
+	i := strings.LastIndexByte(l, '-')
+	if i <= slash+len("gemini-") {
+		return l, false
+	}
+	tail := l[i+1:]
+	if isGeminiExperimentWord(tail) {
+		return l[:i], true
+	}
+	if isASCIIAlphaNum(tail) {
+		j := strings.LastIndexByte(l[:i], '-')
+		if j > slash+len("gemini-") && isGeminiExperimentWord(l[j+1:i]) {
+			return l[:j], true
+		}
+	}
+	return l, false
+}
+
+// geminiVariantBase iteratively strips effort, -tiered, -trial, and Google
+// A/B experiment suffixes from a lower-cased gemini-* id in any order,
+// returning the underlying model id when at least one suffix was removed.
+func geminiVariantBase(l string) (string, bool) {
+	slash := strings.LastIndexByte(l, '/')
+	if !strings.HasPrefix(l[slash+1:], "gemini-") {
+		return "", false
+	}
+	s := l
+	for range 6 {
+		before := s
+		if b, ok := effortBase(s); ok {
+			s = b
+		}
+		if b, ok := strings.CutSuffix(s, "-tiered"); ok && len(b) > slash+len("gemini-") {
+			s = b
+		}
+		if b, ok := strings.CutSuffix(s, "-trial"); ok && len(b) > slash+len("gemini-") {
+			s = b
+		}
+		if b, ok := stripGeminiExperimentOnce(s); ok {
+			s = b
+		}
+		if s == before {
+			break
+		}
+	}
+	if s == l {
+		return "", false
+	}
+	return s, true
 }
 
 // grokWindow is a Grok id offered at a context window of its own
@@ -4119,8 +4213,19 @@ func pricedNamesTo(dst []string, model string) []string {
 			out = append(out, b)
 		}
 	}
+	if base, ok := geminiVariantBase(l); ok {
+		if !slices.Contains(out, base) {
+			out = append(out, base)
+		}
+		if m, ok := antigravityRole(base); ok && !slices.Contains(out, m) {
+			out = append(out, m)
+			out = appendGeminiAliases(out, m)
+		}
+	}
 	if m, ok := antigravityRole(l); ok {
-		out = append(out, m)
+		if !slices.Contains(out, m) {
+			out = append(out, m)
+		}
 		out = appendGeminiAliases(out, m)
 	}
 	out = appendGeminiAliases(out, l)
@@ -4128,22 +4233,27 @@ func pricedNamesTo(dst []string, model string) []string {
 }
 
 // appendGeminiAliases appends documented Gemini codename and preview aliases
-// for l (stripping route prefixes, efforts, -trial and -tiered): e.g.
-// gemini-4-helium <-> gemini-helium, gemini-neon -> gemini-4-neon,
-// gemini-3.1-pro -> gemini-3.1-pro-preview, gemini-3-flash -> gemini-3-flash-preview.
+// for l (stripping route prefixes, efforts, -trial, -tiered, and A/B
+// experiment suffixes): e.g. gemini-4-helium <-> gemini-helium,
+// gemini-neon -> gemini-4-neon, gemini-3.1-pro -> gemini-3.1-pro-preview,
+// gemini-3-flash -> gemini-3-flash-preview.
 func appendGeminiAliases(out []string, l string) []string {
 	last := l[strings.LastIndexByte(l, '/')+1:]
 	if !strings.HasPrefix(last, "gemini-") {
 		return out
 	}
 	base := last
-	if b, ok := effortBase(base); ok {
+	if b, ok := geminiVariantBase(base); ok {
 		base = b
-	}
-	if b, ok := geminiTrialBase(base); ok {
-		base = b
-		if b2, ok := effortBase(base); ok {
-			base = b2
+	} else {
+		if b, ok := effortBase(base); ok {
+			base = b
+		}
+		if b, ok := geminiTrialBase(base); ok {
+			base = b
+			if b2, ok := effortBase(base); ok {
+				base = b2
+			}
 		}
 	}
 	add := func(id string) {

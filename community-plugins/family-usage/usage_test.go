@@ -324,6 +324,18 @@ func TestBundledPricesNormalizationAndZeroCostProtection(test *testing.T) {
 		"claude-opus-5-6-high":               "claude-opus-5-6",
 		"gpt-oss-120b-medium":                "gpt-oss-120b",
 		"Gemini 4 Neon (XHigh)":              "gemini-4-neon",
+		"gemini-4-neon-control":              "gemini-4-neon",
+		"gemini-4-neon-control-high":         "gemini-4-neon",
+		"gemini-4-neon-high-control":         "gemini-4-neon",
+		"gemini-4-neon-tiered-control":       "gemini-4-neon",
+		"gemini-4-neon-treatment-a":          "gemini-4-neon",
+		"gemini-4-neon-variant-1":            "gemini-4-neon",
+		"gemini-4-neon-control-v2":           "gemini-4-neon",
+		"gemini-4-carbon-treatment":          "gemini-4-carbon",
+		"gemini-4-helium-canary":             "gemini-4-helium",
+		"gemini-4-hydrogen-baseline":         "gemini-4-hydrogen",
+		"gemini-3.5-flash-lite":              "gemini-3.5-flash-lite",
+		"gemini-3.5-flash-lite-control":      "gemini-3.5-flash-lite",
 	} {
 		if got := familyID(raw); got != wantFamily {
 			test.Errorf("familyID(%q) = %q, want %q", raw, got, wantFamily)
@@ -333,6 +345,9 @@ func TestBundledPricesNormalizationAndZeroCostProtection(test *testing.T) {
 		if !ok || b.Unpriced != 0 || b.total() <= 0 {
 			test.Errorf("expected %q priced via bundled catalog, got ok=%v bill=%+v", raw, ok, b)
 		}
+	}
+	if got := familyID("gemini-2.0-pro-exp-02-05"); got != "gemini-2.0-pro-exp-02-05" {
+		test.Errorf("familyID(gemini-2.0-pro-exp-02-05) = %q, want exact key preserved", got)
 	}
 	var unknown amount
 	_, ok := unknown.addPart(call{Model: "gemini-brand-new-unknown", tokens: tokens{Input: 1000, Output: 500}}, prices)

@@ -48,14 +48,15 @@ func lazyPattern(pattern string) func() *regexp.Regexp {
 }
 
 var (
-	processName  = lazyPattern(`^(?:acp-server-\d{8}_\d{6}-\d+|cli-\d{8}_\d{6})\.log$`)
-	consumer     = lazyPattern(`^I\d{4} \d\d:\d\d:\d\d\.\d+\s+(\d+) server_oauth\.go:\d+\] applyAuthResult: email=([^,\s]+), authMethod=consumer, quotaProject=$`)
-	direct       = lazyPattern(`^I(\d{4} \d\d:\d\d:\d\d\.\d+)\s+(\d+) http_helpers\.go:\d+\] URL: https://(?:daily-)?cloudcode-pa\.googleapis\.com/v1internal:(?:streamGenerateContent\?alt=sse|generateContent) Trace: [\w-]+ ResponseID: ([\w-]{12,128})$`)
-	deployment   = lazyPattern(`^(gemini-.+)-[a-z]$`)
-	effort       = lazyPattern(`-(?:extra-high|extra-low|minimal|low|medium|high|xhigh|none|thinking)$`)
-	displayParen = lazyPattern(`\s*\([^)]*\)\s*$`)
-	spaceGaps    = lazyPattern(`[\s_]+`)
-	claudeDot    = lazyPattern(`^(claude-[a-z]+-\d+)\.(\d+.*)$`)
+	processName      = lazyPattern(`^(?:acp-server-\d{8}_\d{6}-\d+|cli-\d{8}_\d{6})\.log$`)
+	consumer         = lazyPattern(`^I\d{4} \d\d:\d\d:\d\d\.\d+\s+(\d+) server_oauth\.go:\d+\] applyAuthResult: email=([^,\s]+), authMethod=consumer, quotaProject=$`)
+	direct           = lazyPattern(`^I(\d{4} \d\d:\d\d:\d\d\.\d+)\s+(\d+) http_helpers\.go:\d+\] URL: https://(?:daily-)?cloudcode-pa\.googleapis\.com/v1internal:(?:streamGenerateContent\?alt=sse|generateContent) Trace: [\w-]+ ResponseID: ([\w-]{12,128})$`)
+	deployment       = lazyPattern(`^(gemini-.+)-[a-z]$`)
+	effort           = lazyPattern(`-(?:extra-high|extra-low|minimal|low|medium|high|xhigh|none|thinking)$`)
+	geminiExperiment = lazyPattern(`^(gemini-.+)-(?:control|treatment|baseline|canary|experiment|shadow|variant)(?:-[a-z0-9]+)?$`)
+	displayParen     = lazyPattern(`\s*\([^)]*\)\s*$`)
+	spaceGaps        = lazyPattern(`[\s_]+`)
+	claudeDot        = lazyPattern(`^(claude-[a-z]+-\d+)\.(\d+.*)$`)
 )
 
 var agyRoleAliases = map[string]string{
@@ -118,12 +119,13 @@ func familyID(model string) string {
 		}
 	}
 	s = deployment().ReplaceAllString(s, "$1")
-	for range 4 {
+	for range 6 {
 		before := s
 		s = effort().ReplaceAllString(s, "")
 		if strings.HasPrefix(s, "gemini-") {
 			s = strings.TrimSuffix(s, "-tiered")
 			s = strings.TrimSuffix(s, "-trial")
+			s = geminiExperiment().ReplaceAllString(s, "$1")
 		}
 		if s == before {
 			break

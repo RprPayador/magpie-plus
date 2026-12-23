@@ -11,6 +11,7 @@ import (
 var (
 	agyDeploymentRe = lazyre.New(`^(gemini-.+)-[a-z]$`)
 	agyEffortRe     = lazyre.New(`-(?:extra-high|extra-low|minimal|low|medium|high|xhigh|none|thinking)$`)
+	agyExperimentRe = lazyre.New(`^(gemini-.+)-(?:control|treatment|baseline|canary|experiment|shadow|variant)(?:-[a-z0-9]+)?$`)
 	agyDisplayParen = lazyre.New(`\s*\([^)]*\)\s*$`)
 	agySpaceGaps    = lazyre.New(`[\s_]+`)
 	agyClaudeDotRe  = lazyre.New(`^(claude-[a-z]+-\d+)\.(\d+.*)$`)
@@ -92,14 +93,16 @@ func NormalizeAgyModel(raw string) string {
 	}
 	// Strip single-letter Google deployment suffix ("gemini-3.8-flash-n").
 	s = agyDeploymentRe.ReplaceAllString(s, "$1")
-	// Strip effort / thinking suffixes iteratively, and Gemini -tiered/-trial
-	// suffixes in either order ("gemini-4-hydrogen-tiered-high" or "...-high-tiered").
-	for range 4 {
+	// Strip effort / thinking suffixes iteratively, along with Gemini
+	// -tiered/-trial and Google A/B experiment group suffixes in any order
+	// (e.g. "gemini-4-neon-control-high", "gemini-4-neon-tiered-control").
+	for range 6 {
 		before := s
 		s = agyEffortRe.ReplaceAllString(s, "")
 		if strings.HasPrefix(s, "gemini-") {
 			s = strings.TrimSuffix(s, "-tiered")
 			s = strings.TrimSuffix(s, "-trial")
+			s = agyExperimentRe.ReplaceAllString(s, "$1")
 		}
 		if s == before {
 			break
@@ -304,7 +307,14 @@ var agyFallbackPrices = map[string]catalog.Price{
 // AgyFallbackPrice returns the bundled fallback API list price for an AGY call
 // when the live catalog has no entry (or lacks a required rate component).
 func AgyFallbackPrice(model string) (catalog.Price, bool) {
-	norm := NormalizeAgyModel(model)
+	raw := strings.ToLower(strings.TrimSpace(model))
+	if raw == "" {
+		return catalog.Price{}, false
+	}
+	if pr, ok := agyFallbackPrices[raw]; ok {
+		return provider.AgyPriced(raw, pr), true
+	}
+	norm := NormalizeAgyModel(raw)
 	if norm == "" {
 		return catalog.Price{}, false
 	}

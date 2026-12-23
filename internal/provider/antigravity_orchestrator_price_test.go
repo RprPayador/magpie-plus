@@ -232,6 +232,77 @@ func TestGeminiHeliumAndNonPreviewAliasesPriced(t *testing.T) {
 	}
 }
 
+func TestGeminiExperimentSuffixesPriced(t *testing.T) {
+	t.Cleanup(AntigravityBuiltinForTest())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	os.MkdirAll(filepath.Dir(catalog.CachePath()), 0o755)
+	os.WriteFile(catalog.CachePath(), []byte(`{
+	  "google":{"id":"google","models":{
+	    "gemini-4-neon":{"id":"gemini-4-neon","cost":{"input":3,"output":15,"cache_read":0.15}},
+	    "gemini-4-carbon":{"id":"gemini-4-carbon","cost":{"input":2,"output":10,"cache_read":0.1}},
+	    "gemini-4-argon":{"id":"gemini-4-argon","cost":{"input":4,"output":20,"cache_read":0.2}},
+	    "gemini-helium":{"id":"gemini-helium","cost":{"input":1.5,"output":7.5,"cache_read":0.075}},
+	    "gemini-4-hydrogen":{"id":"gemini-4-hydrogen","cost":{"input":1.5,"output":7.5,"cache_read":0.075}},
+	    "gemini-3.5-flash-lite":{"id":"gemini-3.5-flash-lite","cost":{"input":0.3,"output":2.5,"cache_read":0.03}},
+	    "gemini-2.0-pro-exp-02-05":{"id":"gemini-2.0-pro-exp-02-05","cost":{"input":1.25,"output":5,"cache_read":0.3125}}}},
+	  "anthropic":{"id":"anthropic","models":{
+	    "claude-opus-5-5":{"id":"claude-opus-5-5","cost":{"input":4,"output":20,"cache_read":0.2}}}}}`), 0o644)
+	catalog.Reset()
+	t.Cleanup(catalog.Reset)
+
+	neon := catalog.Price{Input: 3, Output: 15, CacheRead: 0.15}
+	carbonPromo := catalog.Price{Input: 2, Output: 10, CacheRead: 0.1}
+	carbonOrig := catalog.Price{Input: 4, Output: 20, CacheRead: 0.2}
+	helium := catalog.Price{Input: 1.5, Output: 7.5, CacheRead: 0.075}
+	hydrogen := catalog.Price{Input: 1.5, Output: 7.5, CacheRead: 0.075}
+	flashLite := catalog.Price{Input: 0.3, Output: 2.5, CacheRead: 0.03}
+	exp0205 := catalog.Price{Input: 1.25, Output: 5, CacheRead: 0.3125}
+
+	for id, want := range map[string]catalog.Price{
+		"gemini-4-neon-control":             neon,
+		"gemini-4-neon-control-high":        neon,
+		"gemini-4-neon-high-control":        neon,
+		"gemini-4-neon-tiered-control":      neon,
+		"gemini-4-neon-control-tiered":      neon,
+		"gemini-4-neon-treatment-a":         neon,
+		"gemini-4-neon-variant-1":           neon,
+		"gemini-4-neon-control-v2":          neon,
+		"gemini-4-neon-shadow":              neon,
+		"gemini-4-neon-experiment":          neon,
+		"agy-cli/gemini-4-neon-control":     neon,
+		"gemini-4-carbon-treatment":         carbonPromo,
+		"agy-cli/gemini-4-carbon-treatment": carbonOrig,
+		"gemini-4-helium-canary":            helium,
+		"gemini-helium-canary-high":         helium,
+		"gemini-4-hydrogen-baseline":        hydrogen,
+		"gemini-3.5-flash-lite":             flashLite,
+		"gemini-3.5-flash-lite-control":     flashLite,
+		"gemini-2.0-pro-exp-02-05":          exp0205,
+	} {
+		pr, ok := MakerPrice(id)
+		if !ok || !samePrice(pr, want) {
+			t.Errorf("MakerPrice(%q) = %+v, %v; want %+v", id, pr, ok, want)
+		}
+	}
+	if got := PricedName("gemini-2.0-pro-exp-02-05"); got != "gemini-2.0-pro-exp-02-05" {
+		t.Errorf("PricedName(gemini-2.0-pro-exp-02-05) = %q, want exact key preserved", got)
+	}
+	ag := Provider{ID: "antigravity", Name: "Antigravity"}
+	if pr, ok := ag.ListPrice("gemini-4-carbon-treatment"); !ok || !samePrice(pr, carbonOrig) {
+		t.Errorf("antigravity ListPrice(gemini-4-carbon-treatment) = %+v, %v; want original %+v", pr, ok, carbonOrig)
+	}
+	// Experiment suffix stripping is strictly scoped to gemini-* models.
+	for _, unpriced := range []string{"claude-opus-5-5-control", "gemini-control", "gemini-control-a"} {
+		if pr, ok := MakerPrice(unpriced); ok {
+			t.Errorf("MakerPrice(%q) = %+v; want unpriced", unpriced, pr)
+		}
+	}
+}
+
 func mustPrice(t *testing.T, p Provider, id string) catalog.Price {
 	t.Helper()
 	pr, ok := p.ListPrice(id)
