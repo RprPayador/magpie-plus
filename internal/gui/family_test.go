@@ -736,3 +736,133 @@ func TestFamilyPageAlwaysRendersEstimateWithBiasMeta(t *testing.T) {
 		}
 	}
 }
+
+func TestFamilyPageCarbon25xCounter(t *testing.T) {
+	for _, want := range []string{
+		"carbon-temp-note",
+		"isCarbonModelName",
+		"calcPoolCarbonTemp",
+		"calcMemberCarbonTemp",
+		"Carbon 2.5× 整窗 ",
+		"含 Carbon 2.5× 折算 ",
+	} {
+		if !strings.Contains(familyPage, want) {
+			t.Fatalf("family.html missing expected Carbon 2.5x symbol %q", want)
+		}
+	}
+	node, err := proc.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	start := strings.Index(familyPage, "<script>")
+	end := strings.LastIndex(familyPage, "</script>")
+	if start < 0 || end <= start {
+		t.Fatal("could not locate inline script in family.html")
+	}
+	scriptBody := familyPage[start+len("<script>") : end]
+	// Replace __REPORT__ placeholder with a harmless dummy payload so vm.Script
+	// parses the full script cleanly and we can invoke the real helpers directly.
+	const harness = `
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const src = fs.readFileSync(0, "utf8");
+
+function loadHelpers(payloadObj) {
+  const code = src
+    .replace("__REPORT__", JSON.stringify(payloadObj))
+    .replace(/\nif \(payload\.error === "denied"\)[\s\S]*$/, "\nglobalThis.__exports = { isCarbonModelName, amountCarbonUsd, poolCarbonUsd, formatCarbonEst, calcPoolCarbonTemp, calcMemberCarbonTemp };\n");
+  const noopEl = () => ({
+    append() {}, replaceChildren() {}, setAttribute() {}, remove() {},
+    addEventListener() {}, querySelectorAll() { return []; }, style: {}, dataset: {}, children: [],
+  });
+  const ctx = {
+    document: { querySelector: () => noopEl(), createElement: noopEl, createElementNS: noopEl, documentElement: { dataset: {} } },
+    window: { addEventListener() {} },
+    parent: { postMessage() {} },
+    navigator: {},
+    performance: { now: () => 0 },
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    Intl, Math, Number, String, Array, Object, Map, Set, Date, JSON, RegExp, Error,
+  };
+  vm.runInNewContext(code, ctx);
+  return ctx.__exports;
+}
+
+const adminH = loadHelpers({ reports: [] });
+assert.equal(adminH.isCarbonModelName("gemini-4-carbon"), true);
+assert.equal(adminH.isCarbonModelName("Gemini-4-Carbon-High"), true);
+assert.equal(adminH.isCarbonModelName("gemini-4-neon"), false);
+assert.equal(adminH.isCarbonModelName("gemini-4-carbon2"), false);
+
+// Admin pool (live_total): Ultra-095 shape
+const pool = {
+  name: "Gemini",
+  used: 35.4628,
+  total: {
+    input: 200, output: 400, cache: 31.1396,
+    models: [
+      { model: "gemini-4-neon", input: 150, output: 330, cache: 20.561 },
+      { model: "gemini-4-carbon", input: 10, output: 30, cache: 3.5416 },
+    ],
+  },
+  audit: { capacityX: 20 },
+  members: [
+    { name: "m1", input: 10, output: 20, cache: 1.3106, models: [{ model: "gemini-4-carbon", input: 10, output: 20, cache: 1.1005 }] },
+    { name: "m2", input: 150, output: 330, cache: 6.1124, models: [{ model: "gemini-4-neon", input: 150, output: 330, cache: 6.1124 }] },
+  ],
+};
+const pc = adminH.calcPoolCarbonTemp(pool, { basis: "live_total", value: 1779.72 });
+assert.ok(pc);
+assert.ok(Math.abs(pc.carbonUSD - 43.5416) < 1e-6);
+assert.ok(Math.abs(pc.extraUSD - 65.3124) < 1e-6);
+assert.ok(Math.abs(pc.adjTotalUSD - 696.452) < 1e-4);
+assert.ok(Math.abs(pc.adjEstimate - 696.452 / 0.354628) < 1e-4);
+assert.equal(adminH.formatCarbonEst(pc.adjEstimate), "$1,964");
+
+const mc1 = adminH.calcMemberCarbonTemp(pool.members[0], pool, pc);
+assert.ok(mc1);
+assert.ok(Math.abs(mc1.adjMemberUSD - (31.3106 + 31.1005 * 1.5)) < 1e-4);
+assert.ok(Math.abs(mc1.adjMemberX - (mc1.adjMemberUSD / pc.adjEstimate) * 20) < 1e-4);
+assert.equal(adminH.calcMemberCarbonTemp(pool.members[1], pool, pc), null);
+
+// Admin pool (aligned atRead cutoff): extraUSD scales proportionally with atRead/totalUSD
+const atReadPool = {
+  name: "Gemini",
+  used: 50,
+  atRead: 50,
+  total: {
+    input: 40, output: 50, cache: 10,
+    models: [{ model: "gemini-4-carbon-high", input: 8, output: 10, cache: 2 }],
+  },
+  audit: { capacityX: 20 },
+  members: [],
+};
+const pcRead = adminH.calcPoolCarbonTemp(atReadPool, { basis: "live_at_read", value: 100 });
+assert.ok(pcRead);
+assert.ok(Math.abs(pcRead.adjBaseUSD - 65) < 1e-6);
+assert.ok(Math.abs(pcRead.adjEstimate - 130) < 1e-6);
+
+// Zero-carbon pool stays completely clean
+const cleanPool = {
+  name: "Gemini",
+  used: 40,
+  total: { input: 20, output: 20, cache: 0, models: [{ model: "gemini-4-neon", input: 20, output: 20, cache: 0 }] },
+  members: [],
+};
+assert.equal(adminH.calcPoolCarbonTemp(cleanPool, { basis: "live_total", value: 100 }), null);
+
+// Non-admin viewer never sees temporary Carbon 2.5x counter
+const viewerH = loadHelpers({ group: "Ultra-095", pools: [pool] });
+assert.equal(viewerH.calcPoolCarbonTemp(pool, { basis: "live_total", value: 1779.72 }), null);
+assert.equal(viewerH.calcMemberCarbonTemp(pool.members[0], pool, pc), null);
+`
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := proc.CommandContext(ctx, node, "-e", harness)
+	cmd.Stdin = strings.NewReader(scriptBody)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("family.html Carbon 2.5x harness failed: %v\n%s", err, out)
+	}
+}
