@@ -121,9 +121,9 @@ func NormalizeAgyModel(raw string) string {
 // for Antigravity / Gemini / Claude / GPT models (aligned with models.dev live
 // catalog as of 2026-12-23 and Antigravity's original pricing rules).
 var agyFallbackPrices = map[string]catalog.Price{
-	// Gemini 4 family (Carbon & Argon at Antigravity original $4/$20/$0.20)
+	// Gemini 4 family (Carbon at $12/$60/$0.60; Argon at Antigravity original $4/$20/$0.20)
 	"gemini-4-neon":     {Input: 3, Output: 15, CacheRead: 0.15},
-	"gemini-4-carbon":   {Input: 4, Output: 20, CacheRead: 0.2},
+	"gemini-4-carbon":   {Input: 12, Output: 60, CacheRead: 0.6},
 	"gemini-4-argon":    {Input: 4, Output: 20, CacheRead: 0.2},
 	"gemini-4-helium":   {Input: 1.5, Output: 7.5, CacheRead: 0.075},
 	"gemini-helium":     {Input: 1.5, Output: 7.5, CacheRead: 0.075},
@@ -320,6 +320,9 @@ func AgyFallbackPrice(model string) (catalog.Price, bool) {
 	}
 	if pr, ok := agyFallbackPrices[norm]; ok {
 		return provider.AgyPriced(norm, pr), true
+	}
+	if strings.HasPrefix(norm, "gemini-4-carbon-") {
+		return provider.AgyPriced(norm, agyFallbackPrices["gemini-4-carbon"]), true
 	}
 	if strings.HasPrefix(norm, "claude-mythos-") {
 		fable := "claude-fable-" + strings.TrimPrefix(norm, "claude-mythos-")

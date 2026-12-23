@@ -41,10 +41,10 @@ var publicTokenRates = map[string]tokenRate{
 	"gemini-4-helium":                    {1.5, 7.5, 0.075},
 	"gemini-helium":                      {1.5, 7.5, 0.075},
 	"gemini-4-hydrogen":                  {1.5, 7.5, 0.075},
-	"gemini-4-carbon":                    {4.0, 20.0, 0.20},
+	"gemini-4-carbon":                    {12.0, 60.0, 0.60},
 	"gemini-4-argon":                     {4.0, 20.0, 0.20},
-	"gemini-pro-orchestrator":            {4.0, 20.0, 0.20},
-	"gemini-pro-orchestrator-carbon":     {4.0, 20.0, 0.20},
+	"gemini-pro-orchestrator":            {12.0, 60.0, 0.60},
+	"gemini-pro-orchestrator-carbon":     {12.0, 60.0, 0.60},
 	"gemini-pro-orchestrator-argon":      {4.0, 20.0, 0.20},
 	"gemini-pro-orchestrator-g1-pro":     {4.0, 20.0, 0.20},
 	"gemini-pro-orchestrator-neon":       {3.0, 15.0, 0.15},
@@ -134,7 +134,9 @@ func lookupTokenRate(model, poolName string) tokenRate {
 		return tokenRate{3.0, 15.0, 0.15}
 	case strings.Contains(key, "helium"), strings.Contains(key, "hydrogen"), strings.Contains(key, "worker-agy"):
 		return tokenRate{1.5, 7.5, 0.075}
-	case strings.Contains(key, "carbon"), strings.Contains(key, "argon"), strings.Contains(key, "orchestrator"):
+	case strings.Contains(key, "carbon"):
+		return tokenRate{12.0, 60.0, 0.60}
+	case strings.Contains(key, "argon"), strings.Contains(key, "orchestrator"):
 		return tokenRate{4.0, 20.0, 0.20}
 	case strings.Contains(key, "opus"):
 		return tokenRate{5.0, 25.0, 0.50}

@@ -20,7 +20,7 @@ import (
 // introductory price. Only Antigravity's route: the Gemini API key, Vertex
 // and OpenRouter charge what their own pages list.
 var antigravityOriginal = map[string]catalog.Price{
-	"gemini-4-carbon": {Input: 4, Output: 20, CacheRead: 0.2},
+	"gemini-4-carbon": {Input: 12, Output: 60, CacheRead: 0.6},
 	"gemini-4-argon":  {Input: 4, Output: 20, CacheRead: 0.2},
 }
 
@@ -35,6 +35,13 @@ func atLeastOriginal(model string, pr catalog.Price) catalog.Price {
 		if !ok {
 			continue
 		}
+		pr.Input = max(pr.Input, o.Input)
+		pr.Output = max(pr.Output, o.Output)
+		pr.CacheRead = max(pr.CacheRead, o.CacheRead)
+		return pr
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "gemini-4-carbon-") {
+		o := antigravityOriginal["gemini-4-carbon"]
 		pr.Input = max(pr.Input, o.Input)
 		pr.Output = max(pr.Output, o.Output)
 		pr.CacheRead = max(pr.CacheRead, o.CacheRead)

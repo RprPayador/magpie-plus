@@ -138,7 +138,8 @@ func TestAntigravityCountsCarbonAtOriginalPrice(t *testing.T) {
 	catalog.Reset()
 	t.Cleanup(catalog.Reset)
 
-	orig := catalog.Price{Input: 4, Output: 20, CacheRead: 0.2}
+	carbonOrig := catalog.Price{Input: 12, Output: 60, CacheRead: 0.6}
+	argonOrig := catalog.Price{Input: 4, Output: 20, CacheRead: 0.2}
 	promo := catalog.Price{Input: 2, Output: 10, CacheRead: 0.1}
 	same := func(a, b catalog.Price) bool {
 		return a.Input == b.Input && a.Output == b.Output && a.CacheRead == b.CacheRead
@@ -148,11 +149,11 @@ func TestAntigravityCountsCarbonAtOriginalPrice(t *testing.T) {
 	other := Provider{ID: "some-relay", Name: "Relay"}
 	for _, id := range []string{"gemini-4-carbon", "gemini-4-carbon-high", "agy-cli/gemini-4-carbon-high"} {
 		for name, p := range map[string]Provider{"antigravity": ag, "agy-cli": agy} {
-			if pr, ok := p.ListPrice(id); !ok || !same(pr, orig) {
-				t.Errorf("%s ListPrice(%q) = %+v, %v; want the original %+v", name, id, pr, ok, orig)
+			if pr, ok := p.ListPrice(id); !ok || !same(pr, carbonOrig) {
+				t.Errorf("%s ListPrice(%q) = %+v, %v; want carbon %+v", name, id, pr, ok, carbonOrig)
 			}
-			if pr, ok, _ := p.listPrice(id); !ok || !same(pr, orig) {
-				t.Errorf("%s listPrice(%q) = %+v, %v; want the original", name, id, pr, ok)
+			if pr, ok, _ := p.listPrice(id); !ok || !same(pr, carbonOrig) {
+				t.Errorf("%s listPrice(%q) = %+v, %v; want carbon %+v", name, id, pr, ok, carbonOrig)
 			}
 		}
 	}
@@ -167,19 +168,20 @@ func TestAntigravityCountsCarbonAtOriginalPrice(t *testing.T) {
 	}
 	// Antigravity's own route and role ids are its alone
 	for _, id := range []string{"agy-cli/gemini-4-carbon-high", "antigravity/gemini-4-carbon", "gemini-pro-orchestrator-carbon", "gemini-pro-orchestrator"} {
-		if pr, ok := MakerPrice(id); !ok || !same(pr, orig) {
-			t.Errorf("MakerPrice(%q) = %+v, %v; want the original %+v", id, pr, ok, orig)
+		if pr, ok := MakerPrice(id); !ok || !same(pr, carbonOrig) {
+			t.Errorf("MakerPrice(%q) = %+v, %v; want carbon %+v", id, pr, ok, carbonOrig)
 		}
 	}
-	// the record of an Antigravity call, whichever the model's route
-	if pr := AgyPriced("gemini-4-carbon-high", promo); !same(pr, orig) {
-		t.Errorf("AgyPriced(carbon) = %+v, want %+v", pr, orig)
+	// the record of an Antigravity call, whichever the model's route (including any gemini-4-carbon-* suffix)
+	for _, id := range []string{"gemini-4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-preview"} {
+		if pr := AgyPriced(id, promo); !same(pr, carbonOrig) {
+			t.Errorf("AgyPriced(%q) = %+v, want %+v", id, pr, carbonOrig)
+		}
 	}
-	// Neon and Hydrogen have no introductory price, and the catalog's own
-	// original is not raised
+	// Neon, Hydrogen, and Argon keep their unchanged prices
 	for id, w := range map[string]catalog.Price{
 		"gemini-4-neon": {Input: 3, Output: 15, CacheRead: 0.15}, "gemini-4-hydrogen": {Input: 1.5, Output: 7.5, CacheRead: 0.075},
-		"gemini-4-argon": orig,
+		"gemini-4-argon": argonOrig,
 	} {
 		for name, p := range map[string]Provider{"antigravity": ag, "agy-cli": agy, "relay": other} {
 			if pr, ok := p.ListPrice(id); !ok || !same(pr, w) {
@@ -256,7 +258,7 @@ func TestGeminiExperimentSuffixesPriced(t *testing.T) {
 
 	neon := catalog.Price{Input: 3, Output: 15, CacheRead: 0.15}
 	carbonPromo := catalog.Price{Input: 2, Output: 10, CacheRead: 0.1}
-	carbonOrig := catalog.Price{Input: 4, Output: 20, CacheRead: 0.2}
+	carbonOrig := catalog.Price{Input: 12, Output: 60, CacheRead: 0.6}
 	helium := catalog.Price{Input: 1.5, Output: 7.5, CacheRead: 0.075}
 	hydrogen := catalog.Price{Input: 1.5, Output: 7.5, CacheRead: 0.075}
 	flashLite := catalog.Price{Input: 0.3, Output: 2.5, CacheRead: 0.03}
