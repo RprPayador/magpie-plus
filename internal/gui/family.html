@@ -1347,6 +1347,19 @@ section.card.pad {
   gap: 3px;
   margin-top: 1px;
 }
+.mem-models-toggle {
+  justify-self: start;
+  border: 0;
+  background: none;
+  padding: 2px 0 0;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--tone-3);
+  cursor: pointer;
+}
+.mem-models-toggle:hover {
+  text-decoration: underline;
+}
 .mem-model-line {
   display: grid;
   grid-template-columns: 6px minmax(0, 1fr) auto auto;
@@ -4774,6 +4787,9 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
   seg.firstChild?.click();
 }
 
+const expandedMemberModels = new Set();
+const MEMBER_MODELS_PREVIEW_LIMIT = 8;
+
 function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
   const { estimates = new Map(), showGroupBadge = false, memberColor = "" } = options;
   const panel = add(parent, "div", "", "mem-panel");
@@ -4946,8 +4962,17 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
   if (mModels.length) {
     const mBox = add(k4, "div", "", "mem-models-mini");
     const mSum = mModels.reduce((s, r) => s + r.cost, 0);
-    for (const [idx, item] of mModels.slice(0, 3).entries()) {
+    const memberExpandKey = `${report.group || ""}:${pool.name || ""}:${m.name || displayName}`;
+    const hasMoreModels = mModels.length > MEMBER_MODELS_PREVIEW_LIMIT;
+    const isExpanded = expandedMemberModels.has(memberExpandKey);
+    const extraCount = mModels.length - MEMBER_MODELS_PREVIEW_LIMIT;
+    for (const [idx, item] of mModels.entries()) {
+      const extra = hasMoreModels && idx >= MEMBER_MODELS_PREVIEW_LIMIT;
       const line = add(mBox, "div", "", "mem-model-line");
+      if (extra) {
+        line.dataset.extraModel = "1";
+        if (!isExpanded) line.hidden = true;
+      }
       add(line, "i").style.background = item.cost > 0 ? seriesTones[idx % seriesTones.length] : "var(--warn)";
       const nm = add(line, "span", item.model, "mm-name");
       nm.title = item.unnamed ? "旧版客户端或空模型字段，未上报具体模型名" : item.model;
@@ -4959,7 +4984,19 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
         add(line, "small", item.unnamed ? "旧版" : "$0");
       }
     }
-    if (mModels.length > 3) add(k4, "div", `另有 ${mModels.length - 3} 个模型`, "mem-kpi-sub");
+    if (hasMoreModels) {
+      const toggleBtn = add(k4, "button", isExpanded ? "收起其余模型" : `展开其余 ${extraCount} 个模型`, "mem-models-toggle");
+      toggleBtn.type = "button";
+      toggleBtn.setAttribute("aria-expanded", isExpanded ? "true" : "false");
+      toggleBtn.addEventListener("click", () => {
+        const nextExpanded = !expandedMemberModels.has(memberExpandKey);
+        if (nextExpanded) expandedMemberModels.add(memberExpandKey);
+        else expandedMemberModels.delete(memberExpandKey);
+        for (const el of mBox.querySelectorAll("[data-extra-model]")) el.hidden = !nextExpanded;
+        toggleBtn.textContent = nextExpanded ? "收起其余模型" : `展开其余 ${extraCount} 个模型`;
+        toggleBtn.setAttribute("aria-expanded", nextExpanded ? "true" : "false");
+      });
+    }
   } else {
     add(k4, "div", "未携带模型细分", "mem-kpi-sub");
   }

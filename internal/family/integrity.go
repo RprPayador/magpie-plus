@@ -77,6 +77,42 @@ func verifyReleaseSignature(pub ed25519.PublicKey, rel updateRelease) bool {
 	return ed25519.Verify(pub, msg, sig)
 }
 
+func verifyNewerOfficialReleaseSignature(pub ed25519.PublicKey, allowlist officialAllowlist, platform string, currentRel updateRelease, manifestHash, manifestSigHex string) (updateRelease, bool) {
+	if len(pub) != ed25519.PublicKeySize {
+		return updateRelease{}, false
+	}
+	sig, err := hex.DecodeString(strings.TrimSpace(manifestSigHex))
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return updateRelease{}, false
+	}
+	mh := strings.TrimSpace(manifestHash)
+	sizeStr, hasRelPrefix := strings.CutPrefix(mh, "release:")
+	var claimedSize int64
+	if hasRelPrefix {
+		sz, err := strconv.ParseInt(sizeStr, 10, 64)
+		if err != nil || sz <= 0 {
+			return updateRelease{}, false
+		}
+		claimedSize = sz
+	} else if mh != "" {
+		// Only accept empty or "release:<size>" manifest hashes from a staged hot-update race.
+		return updateRelease{}, false
+	}
+	for _, candidate := range allowlist.byPlatformHash[platform] {
+		if compareUpdateVersions(candidate.Version, currentRel.Version) <= 0 {
+			continue
+		}
+		if hasRelPrefix && candidate.Size != claimedSize {
+			continue
+		}
+		msg := releaseSignMessageFor(candidate.effectivePlatform(), candidate.Client, candidate.Version, candidate.Size, candidate.SHA256)
+		if ed25519.Verify(pub, msg, sig) {
+			return candidate, true
+		}
+	}
+	return updateRelease{}, false
+}
+
 func verifyManifestOrReleaseSignature(pub ed25519.PublicKey, rel updateRelease, manifestHash, manifestSigHex string) bool {
 	if len(pub) != ed25519.PublicKeySize {
 		return false
@@ -389,6 +425,21 @@ func (srv *Server) evaluateClientIntegrity(req *http.Request, hello *clientHello
 			}
 		}
 		if !verifyManifestOrReleaseSignature(allowlist.pub, rel, hdrManifestHash, hdrManifestSig) {
+			if newerRel, okNewer := verifyNewerOfficialReleaseSignature(allowlist.pub, allowlist, effectivePlatform, rel, hdrManifestHash, hdrManifestSig); okNewer {
+				// Staged hot-update race: an older official process read a newly overwritten
+				// plugin-updates/agy.json and sent a valid official Ed25519 release signature
+				// for a newer same-platform release. Allow read-only requests without flagging
+				// tampered or incrementing IntegrityRejectCount.
+				isReadOnly := req.URL.Path == "/v1/check" || req.URL.Path == "/v1/policy"
+				return integrityVerdict{
+					Allowed:         isReadOnly,
+					Status:          integrityStatusLegacy,
+					Reason:          fmt.Sprintf("正在过渡至新版本 v%s，重新打开面板即可切换", newerRel.Version),
+					ObservedHash:    hdrHash,
+					ObservedVersion: rel.Version,
+					ShouldRecord:    true,
+				}
+			}
 			return integrityVerdict{
 				Allowed:         false,
 				Status:          integrityStatusTampered,

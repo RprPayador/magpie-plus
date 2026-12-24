@@ -82,12 +82,27 @@ func updateBinaryFile(version, platform string) string {
 	return version + "-" + platform
 }
 
+func updateBundleFile(version, platform string) string {
+	if effectiveUpdatePlatform(platform) == defaultUpdatePlatform {
+		return version + ".zip"
+	}
+	return version + "-" + platform + ".zip"
+}
+
 func updateDownloadFilename(platform string) string {
 	plat := effectiveUpdatePlatform(platform)
 	if plat == defaultUpdatePlatform {
 		return "family-plugin.exe"
 	}
 	return "family-plugin-" + plat
+}
+
+func updateBundleFilename(version, platform string) string {
+	plat := effectiveUpdatePlatform(platform)
+	if plat == defaultUpdatePlatform {
+		return "agy-usage-" + version + ".zip"
+	}
+	return "agy-usage-" + version + "-" + plat + ".zip"
 }
 
 type updateRelease struct {
@@ -548,6 +563,18 @@ func (srv *Server) openUpdate(rw http.ResponseWriter, req *http.Request) (*os.Fi
 		return nil, time.Time{}, ""
 	}
 	if offer := policy.offerSlot(id, slot); offer != nil {
+		if strings.Contains(req.Header.Get("Accept"), "application/zip") {
+			bundlePath := filepath.Join(srv.dir, "updates", offer.Client, updateBundleFile(offer.Version, platform))
+			if file, err := os.Open(bundlePath); err == nil {
+				info, err := file.Stat()
+				if err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxUpdateSize {
+					rw.Header().Set("X-Magpie-Update-Version", offer.Version)
+					rw.Header().Set("Content-Type", "application/zip")
+					return file, info.ModTime(), updateBundleFilename(offer.Version, platform)
+				}
+				file.Close()
+			}
+		}
 		path := filepath.Join(srv.dir, "updates", offer.Client, updateBinaryFile(offer.Version, platform))
 		if file, err := os.Open(path); err == nil {
 			info, err := file.Stat()
@@ -570,7 +597,9 @@ func sendUpdate(rw http.ResponseWriter, req *http.Request, file *os.File, modifi
 	if filename == "" {
 		filename = updateDownloadFilename(defaultUpdatePlatform)
 	}
-	rw.Header().Set("Content-Type", "application/octet-stream")
+	if rw.Header().Get("Content-Type") == "" {
+		rw.Header().Set("Content-Type", "application/octet-stream")
+	}
 	_ = http.NewResponseController(rw).SetWriteDeadline(time.Now().Add(time.Minute))
 	http.ServeContent(rw, req, filename, modified, file)
 }

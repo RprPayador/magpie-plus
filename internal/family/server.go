@@ -283,7 +283,11 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 				}
 			}
 			if !verdict.Allowed {
-				rw.Header().Set(hdrIntegrityResult, "rejected")
+				if verdict.Status == integrityStatusTampered {
+					rw.Header().Set(hdrIntegrityResult, "rejected")
+				} else {
+					rw.Header().Set(hdrIntegrityResult, "transitioning")
+				}
 				rw.WriteHeader(http.StatusForbidden)
 				return
 			}

@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -314,5 +316,320 @@ func TestProxiedHeaderlessAgyStillHardRejected(t *testing.T) {
 	}
 	if slot.IntegrityRejectCount != len(proxyCases)*2 {
 		t.Fatalf("slot IntegrityRejectCount = %d, want %d", slot.IntegrityRejectCount, len(proxyCases)*2)
+	}
+}
+
+func TestStagedHotUpdateTransitionRaceNotTampered(t *testing.T) {
+	dir := t.TempDir()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.SetReleasePublicKey(hex.EncodeToString(pub))
+
+	rel0416 := writeSignedReleaseFixture(t, dir, "0.4.16", []byte("official-agy-0.4.16-win"), priv)
+	rel0417 := writeSignedReleaseFixture(t, dir, "0.4.17", []byte("official-agy-0.4.17-win"), priv)
+	rel0418 := writeSignedReleaseFixture(t, dir, "0.4.18", []byte("official-agy-0.4.18-win"), priv)
+	relMac0417 := writeSignedPlatformReleaseFixture(t, dir, "0.4.17", "darwin-arm64", []byte("official-agy-0.4.17-mac"), priv)
+
+	now := time.Date(2026, 12, 24, 13, 0, 0, 0, time.UTC)
+	adminCall := func(body string) AdminResult {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/admin", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:50001"
+		req.Header.Set("Authorization", "Bearer "+manager.key)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", adminMediaType)
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("admin call failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var out AdminResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	adminCall(`{"action":"create","name":"Family-Race","revision":0}`)
+	emails := []string{
+		"race@example.invalid",
+		"forged@example.invalid",
+		"badhash@example.invalid",
+		"downgrade@example.invalid",
+		"crossplat@example.invalid",
+		"badsize@example.invalid",
+		"ok0418@example.invalid",
+	}
+	for i, email := range emails {
+		adminCall(`{"action":"add","email":"` + email + `","source":"direct","intent":"renew","revision":` + string(rune('1'+i)) + `,"term":{"start":"2026-12-01","end":"2027-01-01","fen":1000,"product":"Ultra"}}`)
+	}
+	manager.service.Now = func() time.Time { return now }
+
+	redeem := func(email string, idx int) redemption {
+		t.Helper()
+		inv := adminCall(`{"action":"invite","email":"` + email + `","revision":8}`)
+		proof := identityTag(inv.Invite[:64], email)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/redeem", nil)
+		req.RemoteAddr = "127.0.0.1:50001"
+		req.Header.Set("Authorization", "Bearer "+proof)
+		req.Header.Set(edgeProxyHeader, edgeMemberProxy)
+		req.Header.Set("X-Real-IP", "198.51.100."+strconvFormatInt(int64(10+idx)))
+		req.Header.Set("X-Forwarded-For", "198.51.100."+strconvFormatInt(int64(10+idx)))
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("redeem %s failed: %d", email, rec.Code)
+		}
+		var out redemption
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	postReq := func(path, token string, body any, hdrs map[string]string) *httptest.ResponseRecorder {
+		var raw []byte
+		if body != nil {
+			raw, _ = json.Marshal(body)
+		}
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496"+path, bytes.NewReader(raw))
+		req.RemoteAddr = "127.0.0.1:50001"
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set(edgeProxyHeader, edgeMemberProxy)
+		req.Header.Set("X-Real-IP", "198.51.100.77")
+		req.Header.Set("X-Forwarded-For", "198.51.100.77")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Old official 0.4.16 binary hash + genuine official 0.4.17 release signature -> transitioning legacy, no tampered, no reject count.
+	rRace := redeem("race@example.invalid", 1)
+	raceHdrs := map[string]string{
+		hdrClientVersion:      "0.4.16",
+		hdrClientHash:         rel0416.SHA256,
+		hdrClientManifestHash: "release:" + string(rune('0')), // overwritten below
+		hdrClientManifestSig:  rel0417.Signature,
+	}
+	raceHdrs[hdrClientManifestHash] = "release:" + strconvFormatInt(rel0417.Size)
+	if rec := postReq("/v1/check", rRace.Upload, nil, raceHdrs); rec.Code != http.StatusOK {
+		t.Fatalf("race /v1/check got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	okTrue := true
+	if rec := postReq("/v1/policy", rRace.Upload, clientHello{Client: "agy", Version: "0.4.16", State: "view-only", BinaryHash: rel0416.SHA256, ManifestOK: &okTrue}, raceHdrs); rec.Code != http.StatusOK {
+		t.Fatalf("race /v1/policy got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	// Write endpoint (/v1/usage) stays blocked with "transitioning" (NOT "rejected"), zero tampered flag or reject count.
+	if rec := postReq("/v1/usage", rRace.Upload, makeIntegrityTestSnapshot(now, rRace.Permit), raceHdrs); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "transitioning" {
+		t.Fatalf("race /v1/usage got %d hdr=%q, want 403/transitioning", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	// Empty hdrManifestHash with valid newer release signature also stays transitioning legacy.
+	raceEmptyHash := map[string]string{
+		hdrClientVersion:     "0.4.16",
+		hdrClientHash:        rel0416.SHA256,
+		hdrClientManifestSig: rel0417.Signature,
+	}
+	if rec := postReq("/v1/check", rRace.Upload, nil, raceEmptyHash); rec.Code != http.StatusOK {
+		t.Fatalf("race empty manifestHash /v1/check got %d, want 200", rec.Code)
+	}
+
+	// 2. Old official 0.4.16 hash + forged signature -> still 403 tampered.
+	rForged := redeem("forged@example.invalid", 2)
+	forgedHdrs := map[string]string{
+		hdrClientVersion:      "0.4.16",
+		hdrClientHash:         rel0416.SHA256,
+		hdrClientManifestHash: "release:" + strconvFormatInt(rel0417.Size),
+		hdrClientManifestSig:  strings.Repeat("a", 128),
+	}
+	if rec := postReq("/v1/check", rForged.Upload, nil, forgedHdrs); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("forged sig got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+
+	// 3. Tampered hash + real official 0.4.17 signature -> still 403 tampered.
+	rBadHash := redeem("badhash@example.invalid", 3)
+	badHashHdrs := map[string]string{
+		hdrClientVersion:      "0.4.16",
+		hdrClientHash:         strings.Repeat("d", 64),
+		hdrClientManifestHash: "release:" + strconvFormatInt(rel0417.Size),
+		hdrClientManifestSig:  rel0417.Signature,
+	}
+	if rec := postReq("/v1/check", rBadHash.Upload, nil, badHashHdrs); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("tampered hash + real 0.4.17 sig got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+
+	// 4. Downgrade: official 0.4.17 hash + real 0.4.16 signature -> still 403 tampered.
+	rDown := redeem("downgrade@example.invalid", 4)
+	downHdrs := map[string]string{
+		hdrClientVersion:      "0.4.17",
+		hdrClientHash:         rel0417.SHA256,
+		hdrClientManifestHash: "release:" + strconvFormatInt(rel0416.Size),
+		hdrClientManifestSig:  rel0416.Signature,
+	}
+	if rec := postReq("/v1/check", rDown.Upload, nil, downHdrs); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("downgrade sig mismatch got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+
+	// 5. Cross-platform: Windows 0.4.16 hash + macOS 0.4.17 signature -> still 403 tampered.
+	rCross := redeem("crossplat@example.invalid", 5)
+	crossHdrs := map[string]string{
+		hdrClientVersion:      "0.4.16",
+		hdrClientPlatform:     "windows-amd64",
+		hdrClientHash:         rel0416.SHA256,
+		hdrClientManifestHash: "release:" + strconvFormatInt(relMac0417.Size),
+		hdrClientManifestSig:  relMac0417.Signature,
+	}
+	if rec := postReq("/v1/check", rCross.Upload, nil, crossHdrs); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("cross-platform sig mismatch got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+
+	// 6. Mismatched release:<size> with valid newer sig -> still 403 tampered.
+	rBadSize := redeem("badsize@example.invalid", 6)
+	badSizeHdrs := map[string]string{
+		hdrClientVersion:      "0.4.16",
+		hdrClientHash:         rel0416.SHA256,
+		hdrClientManifestHash: "release:999999",
+		hdrClientManifestSig:  rel0417.Signature,
+	}
+	if rec := postReq("/v1/check", rBadSize.Upload, nil, badSizeHdrs); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("bad release size got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+
+	// 7. Normal official 0.4.18 -> verified.
+	rOk := redeem("ok0418@example.invalid", 7)
+	okHdrs := map[string]string{
+		hdrClientVersion:      "0.4.18",
+		hdrClientHash:         rel0418.SHA256,
+		hdrClientManifestHash: "release:" + strconvFormatInt(rel0418.Size),
+		hdrClientManifestSig:  rel0418.Signature,
+	}
+	if rec := postReq("/v1/check", rOk.Upload, nil, okHdrs); rec.Code != http.StatusOK {
+		t.Fatalf("normal 0.4.18 /v1/check got %d, want 200", rec.Code)
+	}
+	if rec := postReq("/v1/usage", rOk.Upload, makeIntegrityTestSnapshot(now, rOk.Permit), okHdrs); rec.Code != http.StatusNoContent {
+		t.Fatalf("normal 0.4.18 /v1/usage got %d, want 204", rec.Code)
+	}
+
+	list := adminCall(`{"action":"list"}`)
+	if c := list.Clients["race@example.invalid"]; c.IntegrityStatus != integrityStatusLegacy || c.IntegrityRejectCount != 0 || !strings.Contains(c.IntegrityReason, "正在过渡至新版本") {
+		t.Fatalf("race client = %+v, want legacy/0 rejects/transition reason", c)
+	}
+	for _, em := range []string{"forged@example.invalid", "badhash@example.invalid", "downgrade@example.invalid", "crossplat@example.invalid", "badsize@example.invalid"} {
+		if c := list.Clients[em]; c.IntegrityStatus != integrityStatusTampered || c.IntegrityRejectCount < 1 {
+			t.Fatalf("%s = %+v, want tampered with rejectCount>=1", em, c)
+		}
+	}
+	if c := list.Clients["ok0418@example.invalid"]; c.IntegrityStatus != integrityStatusVerified || c.IntegrityRejectCount != 0 {
+		t.Fatalf("ok0418 client = %+v, want verified/0 rejects", c)
+	}
+}
+
+func strconvFormatInt(v int64) string {
+	return json.Number(strings.TrimSpace(string(mustJSONInt(v)))).String()
+}
+
+func mustJSONInt(v int64) []byte {
+	b, _ := json.Marshal(v)
+	return b
+}
+
+func TestUpdateBundleNegotiation(t *testing.T) {
+	dir := t.TempDir()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.SetReleasePublicKey(hex.EncodeToString(pub))
+	binData := []byte("official-agy-0.4.18-bin")
+	_ = writeSignedReleaseFixture(t, dir, "0.4.5", []byte("official-agy-0.4.5-bin"), priv)
+	_ = writeSignedReleaseFixture(t, dir, "0.4.18", binData, priv)
+
+	adminCall := func(body string) AdminResult {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/admin", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:50001"
+		req.Header.Set("Authorization", "Bearer "+manager.key)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", adminMediaType)
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("admin call failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var out AdminResult
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+	adminCall(`{"action":"create","name":"Family-Zip","revision":0}`)
+	adminCall(`{"action":"add","email":"u@example.invalid","source":"direct","intent":"renew","revision":1,"term":{"start":"2026-12-01","end":"2027-01-01","fen":1000,"product":"Ultra"}}`)
+	inv := adminCall(`{"action":"invite","email":"u@example.invalid","revision":2}`)
+	proof := identityTag(inv.Invite[:64], "u@example.invalid")
+	rReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/redeem", nil)
+	rReq.RemoteAddr = "127.0.0.1:50001"
+	rReq.Header.Set("Authorization", "Bearer "+proof)
+	rRec := httptest.NewRecorder()
+	manager.ServeHTTP(rRec, rReq)
+	var redeemed redemption
+	_ = json.Unmarshal(rRec.Body.Bytes(), &redeemed)
+
+	// Record client version 0.4.17 (legacy-ish or mock).
+	polReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/policy", strings.NewReader(`{"client":"agy","version":"0.4.5","state":"sent"}`))
+	polReq.RemoteAddr = "127.0.0.1:50001"
+	polReq.Header.Set("Authorization", "Bearer "+redeemed.Upload)
+	polReq.Header.Set("Content-Type", "application/json")
+	polRec := httptest.NewRecorder()
+	manager.ServeHTTP(polRec, polReq)
+	if polRec.Code != http.StatusOK {
+		t.Fatalf("policy got %d", polRec.Code)
+	}
+
+	// Without .zip present, Accept: application/zip falls back to raw binary.
+	req1 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3496/v1/update", nil)
+	req1.RemoteAddr = "127.0.0.1:50001"
+	req1.Header.Set("Authorization", "Bearer "+redeemed.Upload)
+	req1.Header.Set("Accept", "application/zip, application/octet-stream")
+	rec1 := httptest.NewRecorder()
+	manager.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK || rec1.Header().Get("Content-Type") != "application/octet-stream" || !bytes.Equal(rec1.Body.Bytes(), binData) {
+		t.Fatalf("fallback raw update got %d ct=%q len=%d", rec1.Code, rec1.Header().Get("Content-Type"), rec1.Body.Len())
+	}
+
+	// With .zip present, Accept: application/zip returns application/zip, while default returns raw exe.
+	zipPayload := []byte("PK\x03\x04fake-signed-zip-bytes")
+	if err := os.WriteFile(filepath.Join(dir, "updates", "agy", "0.4.18.zip"), zipPayload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3496/v1/update", nil)
+	req2.RemoteAddr = "127.0.0.1:50001"
+	req2.Header.Set("Authorization", "Bearer "+redeemed.Upload)
+	req2.Header.Set("Accept", "application/zip, application/octet-stream")
+	rec2 := httptest.NewRecorder()
+	manager.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || rec2.Header().Get("Content-Type") != "application/zip" || !bytes.Equal(rec2.Body.Bytes(), zipPayload) {
+		t.Fatalf("bundle update got %d ct=%q", rec2.Code, rec2.Header().Get("Content-Type"))
+	}
+
+	req3 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3496/v1/update", nil)
+	req3.RemoteAddr = "127.0.0.1:50001"
+	req3.Header.Set("Authorization", "Bearer "+redeemed.Upload)
+	rec3 := httptest.NewRecorder()
+	manager.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK || rec3.Header().Get("Content-Type") != "application/octet-stream" || !bytes.Equal(rec3.Body.Bytes(), binData) {
+		t.Fatalf("default raw update got %d ct=%q", rec3.Code, rec3.Header().Get("Content-Type"))
 	}
 }
