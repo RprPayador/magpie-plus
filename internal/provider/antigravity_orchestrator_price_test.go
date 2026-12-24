@@ -138,7 +138,7 @@ func TestAntigravityCountsCarbonAtOriginalPrice(t *testing.T) {
 	catalog.Reset()
 	t.Cleanup(catalog.Reset)
 
-	carbonOrig := catalog.Price{Input: 12, Output: 60, CacheRead: 0.6}
+	carbonOrig := catalog.Price{Input: 10, Output: 50, CacheRead: 0.5}
 	argonOrig := catalog.Price{Input: 4, Output: 20, CacheRead: 0.2}
 	promo := catalog.Price{Input: 2, Output: 10, CacheRead: 0.1}
 	same := func(a, b catalog.Price) bool {
@@ -258,7 +258,7 @@ func TestGeminiExperimentSuffixesPriced(t *testing.T) {
 
 	neon := catalog.Price{Input: 3, Output: 15, CacheRead: 0.15}
 	carbonPromo := catalog.Price{Input: 2, Output: 10, CacheRead: 0.1}
-	carbonOrig := catalog.Price{Input: 12, Output: 60, CacheRead: 0.6}
+	carbonOrig := catalog.Price{Input: 10, Output: 50, CacheRead: 0.5}
 	helium := catalog.Price{Input: 1.5, Output: 7.5, CacheRead: 0.075}
 	hydrogen := catalog.Price{Input: 1.5, Output: 7.5, CacheRead: 0.075}
 	flashLite := catalog.Price{Input: 0.3, Output: 2.5, CacheRead: 0.03}

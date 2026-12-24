@@ -19,9 +19,30 @@ import (
 // give. Gemini 4 Neon ($3 / $15) and Hydrogen ($1.50 / $7.50) have no
 // introductory price. Only Antigravity's route: the Gemini API key, Vertex
 // and OpenRouter charge what their own pages list.
+//
+// Calibrated 2026-12-24 against the Gemini pool's official weekly used%
+// (Ultra family, idle-anchored blocks and a replay of the full-window
+// estimate): Carbon draws about 2.5x its $4 / $20 original ($10 / $50 /
+// $0.50).
 var antigravityOriginal = map[string]catalog.Price{
-	"gemini-4-carbon": {Input: 12, Output: 60, CacheRead: 0.6},
+	"gemini-4-carbon": {Input: 10, Output: 50, CacheRead: 0.5},
 	"gemini-4-argon":  {Input: 4, Output: 20, CacheRead: 0.2},
+}
+
+// originalFamilies are the Gemini 4 models whose every suffixed id
+// (gemini-4-carbon-high, gemini-4-carbon-control) Antigravity counts at the
+// model's original price.
+var originalFamilies = []string{"gemini-4-carbon"}
+
+// originalFamily is the model of originalFamilies a suffixed id is of.
+func originalFamily(model string) (string, bool) {
+	l := strings.ToLower(strings.TrimSpace(model))
+	for _, f := range originalFamilies {
+		if len(l) > len(f) && l[len(f)] == '-' && strings.HasPrefix(l, f) {
+			return f, true
+		}
+	}
+	return "", false
 }
 
 // atLeastOriginal is pr with no field under Antigravity's original price of
@@ -40,8 +61,8 @@ func atLeastOriginal(model string, pr catalog.Price) catalog.Price {
 		pr.CacheRead = max(pr.CacheRead, o.CacheRead)
 		return pr
 	}
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "gemini-4-carbon-") {
-		o := antigravityOriginal["gemini-4-carbon"]
+	if f, ok := originalFamily(model); ok {
+		o := antigravityOriginal[f]
 		pr.Input = max(pr.Input, o.Input)
 		pr.Output = max(pr.Output, o.Output)
 		pr.CacheRead = max(pr.CacheRead, o.CacheRead)

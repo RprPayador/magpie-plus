@@ -137,6 +137,7 @@ func mergeOfficialQuotaObservations(dir, group string, pool *Pool, memberObs []Q
 	if dir == "" || group == "" || pool == nil {
 		return memberObs
 	}
+	annotateActiveReserve(dir, group, pool)
 	raw, err := readOfficialQuotaHistory(officialQuotaPath(dir, group, pool.Name))
 	if err != nil || len(raw) == 0 {
 		return memberObs

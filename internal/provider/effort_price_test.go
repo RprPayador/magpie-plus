@@ -132,7 +132,8 @@ func TestGeminiTrialIDPricedAsItsModel(t *testing.T) {
 			pr, ok := price(id)
 			in, out, cr := 2.0, 10.0, 0.1
 			if name == "antigravity ListPrice" { // Antigravity counts Carbon and Argon at the original price
-				in, out, cr = 4, 20, 0.2
+				o := antigravityOriginal[base]
+				in, out, cr = o.Input, o.Output, o.CacheRead
 			}
 			if !ok || pr.Input != in || pr.Output != out || pr.CacheRead != cr {
 				t.Errorf("%s(%q) = %+v, %v; want %s's $%v/$%v", name, id, pr, ok, base, in, out)

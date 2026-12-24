@@ -303,8 +303,8 @@ func TestOverlapAndPrices(test *testing.T) {
 	}
 	one.Model = "gemini-4-carbon"
 	bill.add(one, catalog{"gemini-4-carbon": {rate: rate{Input: 2, Read: .1, Output: 10}}})
-	if math.Abs(bill.total()-.002424) > 1e-9 {
-		test.Fatalf("missing native AGY carbon 3x price floor: got %v, want 0.002424", bill.total())
+	if math.Abs(bill.total()-.00202) > 1e-9 {
+		test.Fatalf("missing native AGY carbon 2.5x price floor: got %v, want 0.00202", bill.total())
 	}
 	var argonBill amount
 	argonCall := one
@@ -316,8 +316,13 @@ func TestOverlapAndPrices(test *testing.T) {
 	bundled := loadPrices(test.TempDir())
 	for _, variant := range []string{"gemini-4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-treatment", "gemini-4-carbon-preview"} {
 		r := bundled.forCall(call{Model: variant})
-		if r.Input != 12 || r.Output != 60 || r.Read != 0.6 {
-			test.Fatalf("bundled %q rate = %+v, want 12/60/0.6", variant, r)
+		if r.Input != 10 || r.Output != 50 || r.Read != 0.5 {
+			test.Fatalf("bundled %q rate = %+v, want 10/50/0.5", variant, r)
+		}
+	}
+	for _, variant := range []string{"gemini-4-helium", "gemini-helium", "gemini-4-helium-high", "gemini-4-hydrogen", "gemini-4-hydrogen-tiered-high"} {
+		if r := bundled.forCall(call{Model: variant}); r.Input != 1.5 || r.Output != 7.5 || r.Read != 0.075 {
+			test.Fatalf("bundled %q rate = %+v, want 1.5/7.5/0.075 (unchanged)", variant, r)
 		}
 	}
 	if r := bundled.forCall(call{Model: "gemini-4-argon"}); r.Input != 4 || r.Output != 20 || r.Read != 0.2 {

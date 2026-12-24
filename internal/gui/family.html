@@ -2236,7 +2236,7 @@ const publicTokenRates = {
   "gemini-4-helium": [1.5, 7.5, 0.075],
   "gemini-helium": [1.5, 7.5, 0.075],
   "gemini-4-hydrogen": [1.5, 7.5, 0.075],
-  "gemini-4-carbon": [12, 60, 0.6],
+  "gemini-4-carbon": [10, 50, 0.5],
   "gemini-4-argon": [4, 20, 0.2],
   "gemini-3.1-pro-preview": [2, 12, 0.2],
   "gemini-3.5-flash": [1.5, 9, 0.15],
@@ -2259,7 +2259,7 @@ function lookupTokenRate(model, poolName) {
   }
   if (key.includes("neon")) return [3, 15, 0.15];
   if (key.includes("helium") || key.includes("hydrogen")) return [1.5, 7.5, 0.075];
-  if (key.includes("carbon")) return [12, 60, 0.6];
+  if (key.includes("carbon")) return [10, 50, 0.5];
   if (key.includes("argon")) return [4, 20, 0.2];
   if (key.includes("opus")) return [5, 25, 0.5];
   if (key.includes("sonnet")) return [3, 15, 0.3];

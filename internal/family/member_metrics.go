@@ -41,10 +41,10 @@ var publicTokenRates = map[string]tokenRate{
 	"gemini-4-helium":                    {1.5, 7.5, 0.075},
 	"gemini-helium":                      {1.5, 7.5, 0.075},
 	"gemini-4-hydrogen":                  {1.5, 7.5, 0.075},
-	"gemini-4-carbon":                    {12.0, 60.0, 0.60},
+	"gemini-4-carbon":                    {10.0, 50.0, 0.50},
 	"gemini-4-argon":                     {4.0, 20.0, 0.20},
-	"gemini-pro-orchestrator":            {12.0, 60.0, 0.60},
-	"gemini-pro-orchestrator-carbon":     {12.0, 60.0, 0.60},
+	"gemini-pro-orchestrator":            {10.0, 50.0, 0.50},
+	"gemini-pro-orchestrator-carbon":     {10.0, 50.0, 0.50},
 	"gemini-pro-orchestrator-argon":      {4.0, 20.0, 0.20},
 	"gemini-pro-orchestrator-g1-pro":     {4.0, 20.0, 0.20},
 	"gemini-pro-orchestrator-neon":       {3.0, 15.0, 0.15},
@@ -135,7 +135,7 @@ func lookupTokenRate(model, poolName string) tokenRate {
 	case strings.Contains(key, "helium"), strings.Contains(key, "hydrogen"), strings.Contains(key, "worker-agy"):
 		return tokenRate{1.5, 7.5, 0.075}
 	case strings.Contains(key, "carbon"):
-		return tokenRate{12.0, 60.0, 0.60}
+		return tokenRate{10.0, 50.0, 0.50}
 	case strings.Contains(key, "argon"), strings.Contains(key, "orchestrator"):
 		return tokenRate{4.0, 20.0, 0.20}
 	case strings.Contains(key, "opus"):
@@ -324,6 +324,9 @@ func (srv *Server) alignedMemberUSDAtRead(group string, pool *Pool, member Membe
 func (srv *Server) populatePoolAlignment(group string, pool *Pool) {
 	if pool == nil {
 		return
+	}
+	if srv != nil && srv.dir != "" {
+		annotateActiveReserve(srv.dir, group, pool)
 	}
 	if pool.Used != nil && pool.Read > 0 {
 		pool.QuotaReadAt = pool.Read / 1000
@@ -660,6 +663,19 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 	if pool.Used != nil && !math.IsNaN(*pool.Used) && !math.IsInf(*pool.Used, 0) {
 		used = *pool.Used
 	}
+	// Open active-window reservations inflate used% for a while and are
+	// handed back later; the estimate divides by the used% without them.
+	rawUsed, reserve := used, 0.0
+	if r := pool.activeReserve; r > 0 && used-r >= minReservedUsedLeft {
+		reserve = r
+		used -= r
+	}
+	withReserve := func(res estimateResult, spend float64) estimateResult {
+		if reserve > 0 && res.Value > 0 && rawUsed > 0 {
+			res.Note = reservedNote(res.Note, reserve, roundMoney2(spend/(rawUsed/100.0)))
+		}
+		return res
+	}
 	atRead := pool.AtRead
 	totalUSD := pool.Total.USD()
 	isRecovered := pool.Reason == "recovered"
@@ -671,17 +687,17 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 	// Tier 1: aligned (exact real-time aligned reading, complete coverage, no recovery/lag).
 	if used > 0 && used <= 100 && atRead > 0 && !behind && !isRecovered && !incomplete {
 		val := pool.Estimate
-		if val <= 0 || pool.EstimateBasis != "" {
+		if val <= 0 || pool.EstimateBasis != "" || reserve > 0 {
 			val = roundMoney2(atRead / (used / 100.0))
 		}
 		if val > 0 {
 			bias, note := classifyEstimateBiasWithBaseline(pool, EstimateBasisAligned, val, baselineEst, hasPrejoin)
-			return estimateResult{
+			return withReserve(estimateResult{
 				Value: val,
 				Basis: EstimateBasisAligned,
 				Bias:  bias,
 				Note:  note,
-			}
+			}, atRead)
 		}
 	}
 
@@ -689,12 +705,12 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 	if used > 0 && used <= 100 && atRead > 0 && !(isRecovered && used < 1) {
 		if val := roundMoney2(atRead / (used / 100.0)); val > 0 {
 			bias, note := classifyEstimateBiasWithBaseline(pool, EstimateBasisLiveAtRead, val, baselineEst, hasPrejoin)
-			return estimateResult{
+			return withReserve(estimateResult{
 				Value: val,
 				Basis: EstimateBasisLiveAtRead,
 				Bias:  bias,
 				Note:  note,
-			}
+			}, atRead)
 		}
 	}
 
@@ -702,12 +718,12 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 	if used > 0 && used <= 100 && atRead <= 0 && totalUSD > 0 && !(isRecovered && used < 1) {
 		if val := roundMoney2(totalUSD / (used / 100.0)); val > 0 {
 			bias, note := classifyEstimateBiasWithBaseline(pool, EstimateBasisLiveTotal, val, baselineEst, hasPrejoin)
-			return estimateResult{
+			return withReserve(estimateResult{
 				Value: val,
 				Basis: EstimateBasisLiveTotal,
 				Bias:  bias,
 				Note:  note,
-			}
+			}, totalUSD)
 		}
 	}
 

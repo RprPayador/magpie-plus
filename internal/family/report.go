@@ -375,6 +375,12 @@ type Pool struct {
 	Audit            *QuotaAudit        `json:"audit,omitempty"`
 	Observations     []QuotaObservation `json:"observations,omitempty"`
 	UsageTimeline    []MemberPoint      `json:"usageTimeline,omitempty"`
+
+	// activeReserve is the weekly used% points of open active-window
+	// reservations on the newest official reading (annotateActiveReserve),
+	// taken off Used for the full-window estimate. Never serialized: older
+	// clients decode reports strictly.
+	activeReserve float64
 }
 
 type Report struct {

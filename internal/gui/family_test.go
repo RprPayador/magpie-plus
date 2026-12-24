@@ -730,7 +730,9 @@ func TestFamilyPageAlwaysRendersEstimateWithBiasMeta(t *testing.T) {
 		"unpriced_gap",
 		"audit-banner",
 		"family:theme",
-		`"gemini-4-carbon": [12, 60, 0.6]`,
+		`"gemini-4-carbon": [10, 50, 0.5]`,
+		`"gemini-4-helium": [1.5, 7.5, 0.075]`,
+		`"gemini-4-hydrogen": [1.5, 7.5, 0.075]`,
 		`"gemini-4-argon": [4, 20, 0.2]`,
 	} {
 		if !strings.Contains(familyPage, want) {
