@@ -25,6 +25,7 @@ type QuotaInput struct {
 	Observations    []QuotaObservation
 	History         []Closed
 	MemberJoinAt    map[string]int64
+	reserve         reserveEstimate
 }
 
 type QuotaPoint struct {

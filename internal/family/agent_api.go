@@ -463,7 +463,9 @@ func (manager *Managed) collectAgentSnapshot() (agentSnapshot, error) {
 				qIn := service.quotaInput(report.Group, pool, book.Capacities[report.Group][pool.Name], interval)
 				obs := mergeOfficialQuotaObservations(dir, report.Group, pool, quotaObservations(qIn))
 				pool.Observations = obs
+				annotateActiveReserve(dir, report.Group, pool)
 				qIn.Observations = obs
+				qIn.reserve = pool.reserve
 				qIn.Owner = book.Owners[report.Group]
 				qIn.MemberJoinAt = joinAt
 				inputs = append(inputs, qIn)
@@ -1724,6 +1726,22 @@ func (snap agentSnapshot) buildAlerts(expiringDays int, mask bool) []agentAlert 
 			if pool.Audit != nil {
 				for _, sig := range pool.Audit.Signals {
 					switch sig.Kind {
+					case "leak_risk":
+						alerts = append(alerts, agentAlert{
+							Severity:        "high",
+							Code:            "leak_risk",
+							Family:          fam,
+							Summary:         fmt.Sprintf("家庭组 %s（%s）疑似漏报或反代分流：%s", fam, pool.Name, sig.Detail),
+							SuggestedAction: "排查是否有成员设备未上报/停用插件、存在未统计的客户端或反代分流；切勿将其按活跃预扣剔除",
+							Details: map[string]any{
+								"pool":         pool.Name,
+								"signalKind":   sig.Kind,
+								"detail":       sig.Detail,
+								"estimate":     pool.Estimate,
+								"estimateBias": pool.EstimateBias,
+								"estimateNote": pool.EstimateNote,
+							},
+						})
 					case "prejoin_pollution":
 						cust := customerByEmail[strings.ToLower(strings.TrimSpace(sig.Member))]
 						action := "核查疑似成员入组时间，并通过 PATCH /v1/agent/customers/{id} 设置 usageSince 截断入组前历史脏桶"

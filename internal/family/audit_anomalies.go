@@ -327,7 +327,19 @@ func (audit *QuotaAudit) applyStructuredAnomalies(input QuotaInput) {
 	var highSignals []QuotaSignal
 	var otherSignals []QuotaSignal
 
+	// 0. leak_risk: real consumption (ΔsessionUsed ≈ 4·Δused) exceeded reported USD
+	// under clean rest anchor — never mask this as an active-window reservation.
+	if input.reserve.leakSuspect && input.reserve.leakDetail != "" {
+		highSignals = append(highSignals, QuotaSignal{
+			Kind:   "leak_risk",
+			Detail: input.reserve.leakDetail,
+		})
+	}
+
 	// 1. estimate_anomaly: current full-window estimate deviates >+30% or <-25% from steady baseline.
+	if input.reserve.fRest > 0 && input.reserve.restCount >= 1 && baselineEst == 0 {
+		baselineEst = input.reserve.fRest
+	}
 	if baselineEst > 0 && currentEst > 0 {
 		ratio := (currentEst - baselineEst) / baselineEst
 		if ratio > 0.30 {

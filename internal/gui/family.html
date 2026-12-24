@@ -2098,6 +2098,7 @@ const issueLabels = {
 };
 const auditLabels = { ok: "未见异常", review: "待核查", warning: "异常告警", anomaly: "异常告警", learning: "样本学习中", limited: "样本不足" };
 const auditSignalMeta = {
+  leak_risk: { label: "疑似漏报", tone: "danger" },
   estimate_anomaly: { label: "估值异常", tone: "danger" },
   prejoin_pollution: { label: "疑似串账", tone: "danger" },
   unpriced_gap: { label: "未定价缺口", tone: "warn" },
@@ -2107,7 +2108,7 @@ const auditSignalMeta = {
   gap: { label: "额度差额", tone: "warn" },
   coverage: { label: "覆盖说明", tone: "" }
 };
-const isHighSeveritySignal = sig => sig && (sig.kind === "estimate_anomaly" || sig.kind === "prejoin_pollution");
+const isHighSeveritySignal = sig => sig && (sig.kind === "leak_risk" || sig.kind === "estimate_anomaly" || sig.kind === "prejoin_pollution");
 const hasHighSeverityAudit = audit => Array.isArray(audit?.signals) && audit.signals.some(isHighSeveritySignal);
 function auditSignalMemberLabel(pool, rawMember) {
   if (!rawMember) return "";

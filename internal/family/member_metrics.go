@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"math"
 	"slices"
@@ -666,13 +667,25 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 	// Open active-window reservations inflate used% for a while and are
 	// handed back later; the estimate divides by the used% without them.
 	rawUsed, reserve := used, 0.0
-	if r := pool.activeReserve; r > 0 && used-r >= minReservedUsedLeft {
-		reserve = r
-		used -= r
+	resMeta := pool.reserve
+	if r := pool.activeReserve; r > 0 && resMeta.total == 0 {
+		resMeta.total = r
+		resMeta.same = r
+	}
+	if !resMeta.leakSuspect && resMeta.total > 0 && used-resMeta.total >= minReservedUsedLeft {
+		reserve = resMeta.total
+		used -= reserve
 	}
 	withReserve := func(res estimateResult, spend float64) estimateResult {
+		if resMeta.leakSuspect && resMeta.leakGapUSD > 0 {
+			res.Bias = EstimateBiasLow
+			res.Note = fmt.Sprintf("可能偏低 · 疑似漏报/未上报（缺口约 $%.0f）", resMeta.leakGapUSD)
+			return res
+		}
 		if reserve > 0 && res.Value > 0 && rawUsed > 0 {
-			res.Note = reservedNote(res.Note, reserve, roundMoney2(spend/(rawUsed/100.0)))
+			meta := resMeta
+			meta.total = reserve
+			res.Note = reservedNote(res.Note, meta, roundMoney2(spend/(rawUsed/100.0)))
 		}
 		return res
 	}
@@ -682,12 +695,15 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 	incomplete := poolHasIncompleteOrMissing(pool)
 	behind := pool.QuotaBehindUsage
 	baselineEst, _ := poolCycleBaselineEstimate(pool)
+	if resMeta.fRest > 0 && resMeta.restCount >= 1 {
+		baselineEst = resMeta.fRest
+	}
 	hasPrejoin := poolHasPrejoinSuspect(pool, baselineEst)
 
 	// Tier 1: aligned (exact real-time aligned reading, complete coverage, no recovery/lag).
 	if used > 0 && used <= 100 && atRead > 0 && !behind && !isRecovered && !incomplete {
 		val := pool.Estimate
-		if val <= 0 || pool.EstimateBasis != "" || reserve > 0 {
+		if val <= 0 || pool.EstimateBasis != "" || reserve > 0 || resMeta.leakSuspect {
 			val = roundMoney2(atRead / (used / 100.0))
 		}
 		if val > 0 {

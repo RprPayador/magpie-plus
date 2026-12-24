@@ -599,7 +599,9 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 					qIn := service.quotaInput(report.Group, pool, book.Capacities[report.Group][pool.Name], interval)
 					obs := mergeOfficialQuotaObservations(manager.dir, report.Group, pool, quotaObservations(qIn))
 					pool.Observations = obs
+					annotateActiveReserve(manager.dir, report.Group, pool)
 					qIn.Observations = obs
+					qIn.reserve = pool.reserve
 					qIn.Owner = book.Owners[report.Group]
 					qIn.MemberJoinAt = joinAt
 					inputs = append(inputs, qIn)

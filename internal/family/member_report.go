@@ -159,7 +159,9 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 			qIn := srv.quotaInput(full.Group, pool, srv.capacities[full.Group][pool.Name], interval)
 			obs := mergeOfficialQuotaObservations(srv.dir, full.Group, pool, quotaObservations(qIn))
 			pool.Observations = obs
+			annotateActiveReserve(srv.dir, full.Group, pool)
 			qIn.Observations = obs
+			qIn.reserve = pool.reserve
 			qIn.Owner = access.group.Owner
 			qIn.MemberJoinAt = joinAt
 			inputs = append(inputs, qIn)
@@ -189,7 +191,9 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 					pool.Observations = obs
 				}
 				if len(joinAt) > 0 {
+					annotateActiveReserve(srv.dir, full.Group, pool)
 					qIn.Observations = pool.Observations
+					qIn.reserve = pool.reserve
 					qIn.Owner = access.group.Owner
 					qIn.MemberJoinAt = joinAt
 					auditList := analyzeQuota([]QuotaInput{qIn})

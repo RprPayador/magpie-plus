@@ -381,6 +381,7 @@ type Pool struct {
 	// taken off Used for the full-window estimate. Never serialized: older
 	// clients decode reports strictly.
 	activeReserve float64
+	reserve       reserveEstimate
 }
 
 type Report struct {
