@@ -362,3 +362,202 @@ func TestClassifyConsistency(t *testing.T) {
 		t.Fatalf("strong_deviation: got %q", got)
 	}
 }
+
+// TestLeakRiskNoFalsePositiveOnStaleObsWithRealBuckets reproduces the
+// 2026-12-24 19:33 -> 21:37 Ultra false positive (Item #168) using strictly
+// anonymized readings: pool.Observations froze at $932.78 (and had an inflated
+// rest anchor $868.41), while member 30-min buckets cleanly recorded real spend
+// (+$31.27 tail-lagged / +$34.89 full). Must produce zero leak_risk alarms.
+func TestLeakRiskNoFalsePositiveOnStaleObsWithRealBuckets(t *testing.T) {
+	sr5 := bjtMS(12, 24, 19, 31)
+	sr6 := bjtMS(12, 25, 0, 31)
+	samples := []officialQuotaSample{
+		// Clean rest anchor at 09:32 (38.4267%, sessionUsed=0%)
+		{Pool: "Gemini", Reset: testCycleReset, Read: bjtMS(12, 24, 9, 32), Used: 38.4267, SessionUsed: f64(0.0), SessionReset: bjtMS(12, 24, 14, 31), Source: vpsQuotaSource},
+		// Closing sr5 sample at 19:25
+		{Pool: "Gemini", Reset: testCycleReset, Read: bjtMS(12, 24, 19, 25), Used: 42.0198, SessionUsed: f64(11.1074), SessionReset: sr5, Source: vpsQuotaSource},
+		// sr6 window: 19:33 -> 19:46 (+1.02% / +0.41% precharge step) -> 21:37 (du=+2.15%, ds=+6.21%)
+		{Pool: "Gemini", Reset: testCycleReset, Read: bjtMS(12, 24, 19, 33), Used: 42.0808, SessionUsed: f64(1.2256), SessionReset: sr6, Source: vpsQuotaSource},
+		{Pool: "Gemini", Reset: testCycleReset, Read: bjtMS(12, 24, 19, 46), Used: 43.0979, SessionUsed: f64(1.6378), SessionReset: sr6, Source: vpsQuotaSource},
+		{Pool: "Gemini", Reset: testCycleReset, Read: bjtMS(12, 24, 20, 4), Used: 43.1390, SessionUsed: f64(2.0476), SessionReset: sr6, Source: vpsQuotaSource},
+		{Pool: "Gemini", Reset: testCycleReset, Read: bjtMS(12, 24, 20, 19), Used: 43.2154, SessionUsed: f64(2.3533), SessionReset: sr6, Source: vpsQuotaSource},
+		{Pool: "Gemini", Reset: testCycleReset, Read: bjtMS(12, 24, 20, 24), Used: 43.2438, SessionUsed: f64(2.4668), SessionReset: sr6, Source: vpsQuotaSource},
+		{Pool: "Gemini", Reset: testCycleReset, Read: bjtMS(12, 24, 20, 39), Used: 43.3420, SessionUsed: f64(3.8596), SessionReset: sr6, Source: vpsQuotaSource},
+		{Pool: "Gemini", Reset: testCycleReset, Read: bjtMS(12, 24, 20, 55), Used: 43.6538, SessionUsed: f64(5.1071), SessionReset: sr6, Source: vpsQuotaSource},
+		{Pool: "Gemini", Reset: testCycleReset, Read: bjtMS(12, 24, 21, 11), Used: 44.0020, SessionUsed: f64(6.4998), SessionReset: sr6, Source: vpsQuotaSource},
+		{Pool: "Gemini", Reset: testCycleReset, Read: bjtMS(12, 24, 21, 26), Used: 44.1399, SessionUsed: f64(7.0513), SessionReset: sr6, Source: vpsQuotaSource},
+		{Pool: "Gemini", Reset: testCycleReset, Read: bjtMS(12, 24, 21, 37), Used: 44.2355, SessionUsed: f64(7.4336), SessionReset: sr6, Source: vpsQuotaSource},
+	}
+
+	// Poisoned Observations: inflated rest USD ($868.41 -> $2260) and frozen tail at $932.78.
+	staleObs := []QuotaObservation{
+		{At: bjtMS(12, 24, 9, 32), Used: 38.4267, USD: f64(868.41)},
+		{At: bjtMS(12, 24, 19, 34), Used: 42.4746, USD: f64(931.73)},
+		{At: bjtMS(12, 24, 19, 50), Used: 42.5185, USD: f64(932.78)},
+		{At: bjtMS(12, 24, 20, 11), Used: 42.5599, USD: f64(932.78)},
+		{At: bjtMS(12, 24, 21, 37), Used: 44.2355, USD: f64(932.78)},
+	}
+
+	bSec := func(h, m int) int64 { return bjtMS(12, 24, h, m) / 1000 }
+	membersWithBuckets := func(tailAmt float64) []Member {
+		// Split across two active members so reserve logic stays enabled.
+		return []Member{
+			{
+				Name: "m1", At: bjtMS(12, 24, 21, 45),
+				Amount: Amount{Input: 842.40 + 80.55 + 5.88 + 7.69 + 15.25 + tailAmt},
+				buckets: []UsageBucket{
+					{At: bSec(9, 0), Input: 842.40},
+					{At: bSec(19, 0), Input: 80.55},
+					{At: bSec(19, 30), Input: 5.88},
+					{At: bSec(20, 0), Input: 7.69},
+					{At: bSec(20, 30), Input: 15.25},
+					{At: bSec(21, 0), Input: tailAmt},
+				},
+			},
+			{Name: "m2", At: bjtMS(12, 24, 21, 45), Amount: Amount{Input: 0.01}, buckets: []UsageBucket{{At: bSec(9, 0), Input: 0.01}}},
+		}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		tailAmt float64 // makes 19:30 -> 21:30 delta = 5.88+7.69+15.25+tailAmt
+	}{
+		{"tail_lag_31_27", 2.45}, // delta = $31.27 (matches real ~$2.53 tail lag)
+		{"full_34_89", 6.07},     // delta = $34.89 (matches full settled bucket sum)
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := Pool{
+				Name: "Gemini", Start: bjtMS(12, 20, 17, 37), Reset: testCycleReset,
+				Read: bjtMS(12, 24, 21, 46), Used: f64(43.8285),
+				AtRead: 954.23 + tc.tailAmt, Coverage: "complete",
+				Members: membersWithBuckets(tc.tailAmt), Observations: staleObs,
+			}
+			res := analyzeReserve(samples, &pool)
+			if res.leakSuspect {
+				t.Fatalf("false leak_risk fired with stale obs + real buckets: %+v", res)
+			}
+			if res.fRest < 2180 || res.fRest > 2210 {
+				t.Fatalf("expected bucket-anchored fRest ~$2192 (not stale obs $2260), got %.2f", res.fRest)
+			}
+			pool.reserve = res
+			pool.activeReserve = res.total
+			est := (*Server)(nil).resolvePoolEstimateLocal("", &pool)
+			if strings.Contains(est.Note, "疑似漏报") || est.Bias == EstimateBiasLow {
+				t.Fatalf("unexpected low-bias leak note: %+v", est)
+			}
+		})
+	}
+
+	// Also verify UsageTimeline-only pool (no unexported member.buckets) avoids the false positive.
+	t.Run("usage_timeline_only", func(t *testing.T) {
+		pool := Pool{
+			Name: "Gemini", Start: bjtMS(12, 20, 17, 37), Reset: testCycleReset,
+			Read: bjtMS(12, 24, 21, 46), Used: f64(43.8285),
+			AtRead: 957.84, Coverage: "complete",
+			Members: makeSpenders(), Observations: staleObs,
+			UsageTimeline: []MemberPoint{
+				{At: bjtMS(12, 24, 9, 30), USD: 842.40},
+				{At: bjtMS(12, 24, 19, 30), USD: 922.95},
+				{At: bjtMS(12, 24, 20, 0), USD: 928.83},
+				{At: bjtMS(12, 24, 20, 30), USD: 936.52},
+				{At: bjtMS(12, 24, 21, 0), USD: 951.77},
+				{At: bjtMS(12, 24, 21, 30), USD: 957.84},
+			},
+		}
+		res := analyzeReserve(samples, &pool)
+		if res.leakSuspect {
+			t.Fatalf("false leak_risk fired with UsageTimeline: %+v", res)
+		}
+	})
+}
+
+func TestBucketCumulativeUSDAlignmentAndFallback(t *testing.T) {
+	bSec := func(h, m int) int64 { return bjtMS(12, 24, h, m) / 1000 }
+	pool := &Pool{
+		Name: "Gemini", Start: bjtMS(12, 24, 18, 0), Reset: testCycleReset, Read: bjtMS(12, 24, 20, 0),
+		Members: []Member{
+			{
+				Name: "m1", At: bjtMS(12, 24, 19, 50), Amount: Amount{Input: 16},
+				buckets: []UsageBucket{
+					{At: bSec(19, 0), Input: 10}, // [19:00, 19:30)
+					{At: bSec(19, 30), Input: 6}, // [19:30, 19:50] (clamped to tailAt)
+				},
+			},
+			// Exempt member must be ignored.
+			{
+				Name: "ex", Coverage: "exempt", At: bjtMS(12, 24, 19, 50), Amount: Amount{Input: 999},
+				buckets: []UsageBucket{{At: bSec(19, 0), Input: 999}},
+			},
+		},
+		// Stale observations must NOT be used when buckets exist.
+		Observations: []QuotaObservation{{At: bjtMS(12, 24, 19, 30), Used: 10, USD: f64(500)}},
+	}
+
+	// Just before 19:30 boundary: 29/30 of $10 = $9.67 (not $0 cliff).
+	uBefore, ok := bucketCumulativeUSD(pool, bjtMS(12, 24, 19, 29))
+	if !ok || math.Abs(uBefore-10.0*(29.0/30.0)) > 0.01 {
+		t.Fatalf("at 19:29 got (%v, %v), want ~%.4f", uBefore, ok, 10.0*(29.0/30.0))
+	}
+	// Exact boundary 19:30: $10.00.
+	uBound, ok := bucketCumulativeUSD(pool, bjtMS(12, 24, 19, 30))
+	if !ok || math.Abs(uBound-10.0) > 1e-6 {
+		t.Fatalf("at 19:30 got (%v, %v), want 10.0", uBound, ok)
+	}
+	// 10 min into clamped [19:30, 19:50] bucket: $10 + $3 = $13.
+	uMid, ok := bucketCumulativeUSD(pool, bjtMS(12, 24, 19, 40))
+	if !ok || math.Abs(uMid-13.0) > 1e-6 {
+		t.Fatalf("at 19:40 got (%v, %v), want 13.0", uMid, ok)
+	}
+	// After tailAt: full $16.00.
+	uEnd, ok := bucketCumulativeUSD(pool, bjtMS(12, 24, 20, 0))
+	if !ok || math.Abs(uEnd-16.0) > 1e-6 {
+		t.Fatalf("at 20:00 got (%v, %v), want 16.0", uEnd, ok)
+	}
+
+	// Fallback to Observations only when both buckets and UsageTimeline are absent.
+	obsOnly := &Pool{
+		Name: "Gemini", Start: bjtMS(12, 24, 18, 0), Reset: testCycleReset,
+		Observations: []QuotaObservation{{At: bjtMS(12, 24, 19, 30), Used: 10, USD: f64(500)}},
+	}
+	uFallback, ok := bucketCumulativeUSD(obsOnly, bjtMS(12, 24, 19, 35))
+	if !ok || math.Abs(uFallback-500.0) > 1e-6 {
+		t.Fatalf("obs fallback got (%v, %v), want 500.0", uFallback, ok)
+	}
+}
+
+func TestDetectLeakRiskTightenedWithRealUsedDelta(t *testing.T) {
+	sr := bjtMS(12, 24, 23, 0)
+	t0 := bjtMS(12, 24, 18, 0)
+	samples := []officialQuotaSample{
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 20.0, SessionUsed: f64(0.0), SessionReset: sr},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 15*60000, Used: 20.0, SessionUsed: f64(0.0), SessionReset: sr},
+		// Mixed +1% reservation + real +1.05% spend: du=2.05%, ds=5.20% -> realUsedDelta=1.30% < 1.5%.
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 30*60000, Used: 22.05, SessionUsed: f64(5.20), SessionReset: sr},
+	}
+	flatObs := []QuotaObservation{
+		{At: t0, Used: 20.0, USD: f64(440.0)},
+		{At: t0 + 30*60000, Used: 22.05, USD: f64(440.0)},
+	}
+	if suspect, _, _, _, msg := detectLeakRisk(samples, flatObs, 2200.0, 0); suspect {
+		t.Fatalf("mixed precharge with realUsedDelta=1.30%% falsely flagged: %s", msg)
+	}
+
+	// Real 3% leak backed by buckets (dUSD=$0 while du=+3%, ds=+12%) must still fire with 0 reserve.
+	leakSamples := []officialQuotaSample{
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 20.0, SessionUsed: f64(0.0), SessionReset: sr},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 15*60000, Used: 20.0, SessionUsed: f64(0.0), SessionReset: sr},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 30*60000, Used: 23.0, SessionUsed: f64(12.0), SessionReset: sr},
+	}
+	bPool := Pool{
+		Name: "Gemini", Start: bjtMS(12, 24, 10, 0), Reset: testCycleReset,
+		Read: t0 + 30*60000, Used: f64(23.0), AtRead: 440.0, Coverage: "complete",
+		Members: []Member{
+			{Name: "m1", At: t0 + 30*60000, Amount: Amount{Input: 400}, buckets: []UsageBucket{{At: bjtMS(12, 24, 12, 0) / 1000, Input: 400}}},
+			{Name: "m2", At: t0 + 30*60000, Amount: Amount{Input: 40}, buckets: []UsageBucket{{At: bjtMS(12, 24, 12, 0) / 1000, Input: 40}}},
+		},
+	}
+	res := analyzeReserve(leakSamples, &bPool)
+	if res.total != 0 || !res.leakSuspect || res.leakGapUSD < 60 || res.leakGapUSD > 72 {
+		t.Fatalf("bucket-backed real 3%% leak failed: %+v", res)
+	}
+}

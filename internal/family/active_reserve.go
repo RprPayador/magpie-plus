@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -93,29 +94,21 @@ type sampleReserveState struct {
 	sessCount   int
 }
 
-// buildReserveTimeline scans official quota samples chronologically across
-// 5h sessionReset boundaries, neutralizing session-only +1 precharges (Layer 1)
-// and tracking cross-window carried reservations (Layer 2).
-func buildReserveTimeline(samples []officialQuotaSample, obs []QuotaObservation, fRest float64) []sampleReserveState {
-	valid := make([]officialQuotaSample, 0, len(samples))
-	for _, s := range samples {
-		if s.SessionUsed == nil || s.SessionReset <= 0 || !validPercent(s.SessionUsed) {
-			continue
-		}
-		if !(s.Used >= 0 && s.Used <= 100) || s.Read <= 0 {
-			continue
-		}
-		valid = append(valid, s)
-	}
-	if len(valid) == 0 {
-		return nil
-	}
-	slices.SortStableFunc(valid, func(a, b officialQuotaSample) int {
-		return cmp.Compare(a.Read, b.Read)
-	})
+type usdTimelinePoint struct {
+	at  int64
+	usd float64
+}
 
-	usdNear := func(at int64) (float64, bool) {
-		if len(obs) == 0 {
+type poolUSDLookup struct {
+	points       []usdTimelinePoint
+	fromBuckets  bool
+	cycleStartMS int64
+	obs          []QuotaObservation
+}
+
+func obsUSDLookup(obs []QuotaObservation) func(int64) (float64, bool) {
+	return func(at int64) (float64, bool) {
+		if len(obs) == 0 || at <= 0 {
 			return 0, false
 		}
 		bestDiff := int64(20 * 60 * 1000)
@@ -136,6 +129,208 @@ func buildReserveTimeline(samples []officialQuotaSample, obs []QuotaObservation,
 			}
 		}
 		return bestUSD, found
+	}
+}
+
+// newPoolUSDLookup builds a cumulative USD lookup anchored to exact 30-minute
+// member buckets (Priority 1) or pool.UsageTimeline (Priority 2), falling back
+// to pool.Observations (Priority 3) only when no bucket timeline is available.
+func newPoolUSDLookup(pool *Pool) poolUSDLookup {
+	if pool == nil {
+		return poolUSDLookup{}
+	}
+	cycleStart := pool.Start
+	if cycleStart == 0 && pool.Reset > 0 {
+		cycleStart = pool.Reset - weekMS
+	}
+	minAt := int64(0)
+	if cycleStart > 0 {
+		minAt = cycleStart/1000 - BucketSeconds
+	}
+
+	merged := map[int64]float64{}
+	var tailAt int64
+	hasAnyBuckets := false
+	allSpendingHaveBuckets := true
+	for _, m := range pool.Members {
+		if m.Coverage == "exempt" {
+			continue
+		}
+		if len(m.buckets) > 0 {
+			hasAnyBuckets = true
+			if m.At > tailAt {
+				tailAt = m.At
+			}
+			for _, b := range m.buckets {
+				if b.At <= 0 || (minAt > 0 && b.At < minAt) || (pool.Reset > 0 && b.At*1000 >= pool.Reset) {
+					continue
+				}
+				if u := b.USD(); u > 0 {
+					merged[b.At] += u
+				}
+			}
+		} else if m.USD() > 0 {
+			allSpendingHaveBuckets = false
+		}
+	}
+
+	if hasAnyBuckets && len(merged) > 0 {
+		ats := slices.Sorted(maps.Keys(merged))
+		pts := make([]usdTimelinePoint, 0, len(ats)*2+2)
+		if cycleStart > 0 {
+			pts = append(pts, usdTimelinePoint{at: cycleStart, usd: 0})
+		}
+		var cum float64
+		for _, sec := range ats {
+			amt := merged[sec]
+			if amt <= 0 {
+				continue
+			}
+			bStart := sec * 1000
+			if cycleStart > 0 && bStart < cycleStart {
+				bStart = cycleStart
+			}
+			bEnd := (sec + BucketSeconds) * 1000
+			if pool.Reset > 0 && bEnd > pool.Reset {
+				bEnd = pool.Reset
+			}
+			if tailAt > 0 && bEnd > tailAt && bStart <= tailAt {
+				bEnd = max(bStart, tailAt)
+			}
+			if bEnd <= bStart {
+				bEnd = bStart + 1000
+			}
+			if len(pts) == 0 || bStart > pts[len(pts)-1].at {
+				pts = append(pts, usdTimelinePoint{at: bStart, usd: cum})
+			}
+			cum += amt
+			if len(pts) > 0 && bEnd == pts[len(pts)-1].at {
+				pts[len(pts)-1].usd = cum
+			} else {
+				pts = append(pts, usdTimelinePoint{at: bEnd, usd: cum})
+			}
+		}
+		if allSpendingHaveBuckets && pool.Total.USD() > cum+0.005 && len(pts) > 0 {
+			finalAt := max(pts[len(pts)-1].at, tailAt, pool.Read)
+			if pool.Reset > 0 && finalAt >= pool.Reset {
+				finalAt = pts[len(pts)-1].at
+			}
+			if finalAt == pts[len(pts)-1].at {
+				pts[len(pts)-1].usd = pool.Total.USD()
+			} else {
+				pts = append(pts, usdTimelinePoint{at: finalAt, usd: pool.Total.USD()})
+			}
+		}
+		if len(pts) > 0 && pts[len(pts)-1].usd > 0 {
+			return poolUSDLookup{
+				points:       pts,
+				fromBuckets:  true,
+				cycleStartMS: cycleStart,
+				obs:          pool.Observations,
+			}
+		}
+	}
+
+	if len(pool.UsageTimeline) > 0 {
+		pts := make([]usdTimelinePoint, 0, len(pool.UsageTimeline))
+		for _, pt := range pool.UsageTimeline {
+			if pt.At <= 0 {
+				continue
+			}
+			pts = append(pts, usdTimelinePoint{at: pt.At, usd: pt.USD})
+		}
+		slices.SortStableFunc(pts, func(a, b usdTimelinePoint) int {
+			return cmp.Compare(a.at, b.at)
+		})
+		if len(pts) > 0 && pts[len(pts)-1].usd > 0 {
+			return poolUSDLookup{
+				points:       pts,
+				fromBuckets:  true,
+				cycleStartMS: cycleStart,
+				obs:          pool.Observations,
+			}
+		}
+	}
+
+	return poolUSDLookup{
+		cycleStartMS: cycleStart,
+		obs:          pool.Observations,
+	}
+}
+
+func (p poolUSDLookup) at(atMS int64) (float64, bool) {
+	if p.fromBuckets && len(p.points) > 0 {
+		if atMS <= 0 {
+			return 0, false
+		}
+		if p.cycleStartMS > 0 && atMS < p.cycleStartMS {
+			return 0, false
+		}
+		if atMS < p.points[0].at {
+			if p.cycleStartMS > 0 && atMS >= p.cycleStartMS {
+				return 0, true
+			}
+			return 0, false
+		}
+		last := p.points[len(p.points)-1]
+		if atMS >= last.at {
+			return last.usd, true
+		}
+		lo, hi := 0, len(p.points)-1
+		for lo+1 < hi {
+			mid := (lo + hi) / 2
+			if p.points[mid].at <= atMS {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		a, b := p.points[lo], p.points[hi]
+		if b.at <= a.at {
+			return b.usd, true
+		}
+		frac := float64(atMS-a.at) / float64(b.at-a.at)
+		return a.usd + (b.usd-a.usd)*frac, true
+	}
+	return obsUSDLookup(p.obs)(atMS)
+}
+
+// bucketCumulativeUSD returns the pool's cumulative USD at atMS using exact
+// 30-minute member buckets (linearly interpolated across each bucket span so
+// cross-boundary intervals neither drop nor double-count spend), then
+// pool.UsageTimeline, and falls back to pool.Observations only when no bucket
+// timeline exists.
+func bucketCumulativeUSD(pool *Pool, atMS int64) (float64, bool) {
+	return newPoolUSDLookup(pool).at(atMS)
+}
+
+// buildReserveTimeline scans official quota samples chronologically across
+// 5h sessionReset boundaries, neutralizing session-only +1 precharges (Layer 1)
+// and tracking cross-window carried reservations (Layer 2).
+func buildReserveTimeline(samples []officialQuotaSample, obs []QuotaObservation, fRest float64) []sampleReserveState {
+	return buildReserveTimelineWithUSD(samples, obsUSDLookup(obs), fRest)
+}
+
+func buildReserveTimelineWithUSD(samples []officialQuotaSample, usdAt func(int64) (float64, bool), fRest float64) []sampleReserveState {
+	valid := make([]officialQuotaSample, 0, len(samples))
+	for _, s := range samples {
+		if s.SessionUsed == nil || s.SessionReset <= 0 || !validPercent(s.SessionUsed) {
+			continue
+		}
+		if !(s.Used >= 0 && s.Used <= 100) || s.Read <= 0 {
+			continue
+		}
+		valid = append(valid, s)
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	slices.SortStableFunc(valid, func(a, b officialQuotaSample) int {
+		return cmp.Compare(a.Read, b.Read)
+	})
+
+	if usdAt == nil {
+		usdAt = func(int64) (float64, bool) { return 0, false }
 	}
 
 	out := make([]sampleReserveState, 0, len(valid))
@@ -177,15 +372,15 @@ func buildReserveTimeline(samples []officialQuotaSample, obs []QuotaObservation,
 					if carryFromRead == 0 {
 						carryFromRead = prev.Read
 						carryFromUsed = prev.Used
-						carryFromUSD, carryHasFromUSD = usdNear(prev.Read)
+						carryFromUSD, carryHasFromUSD = usdAt(prev.Read)
 					}
 				}
 				// Cross-window +1% jump with low sessionUsed (not 4x real spend)
 				// and unexplained by ΔtotalUSD.
 				if duCross >= 0.85 && duCross <= 1.25 && *cur.SessionUsed <= 1.50 {
 					implied := 0.0
-					u0, ok0 := usdNear(prev.Read)
-					u1, ok1 := usdNear(cur.Read)
+					u0, ok0 := usdAt(prev.Read)
+					u1, ok1 := usdAt(cur.Read)
 					if ok0 && ok1 && u1 >= u0 && fRest > 0 {
 						implied = (u1 - u0) / fRest * 100.0
 					}
@@ -268,7 +463,7 @@ func buildReserveTimeline(samples []officialQuotaSample, obs []QuotaObservation,
 			// Layer 2 release: real spend ΔtotalUSD absorbed the carried reservation
 			// while weekly used% barely rose.
 			if carry > 0 && carryHasFromUSD && fRest > 0 {
-				if uCur, ok := usdNear(cur.Read); ok && uCur > carryFromUSD {
+				if uCur, ok := usdAt(cur.Read); ok && uCur > carryFromUSD {
 					impliedRise := (uCur - carryFromUSD) / fRest * 100.0
 					actualRise := max(0, cur.Used-carryFromUsed)
 					absorbed := max(0, impliedRise-actualRise)
@@ -392,7 +587,11 @@ func activeReserveMembers(pool *Pool) int {
 }
 
 func computeRestAnchor(obs []QuotaObservation, states []sampleReserveState, pool *Pool) (float64, int) {
-	if len(obs) == 0 || len(states) == 0 {
+	return computeRestAnchorWithUSD(obs, states, pool, newPoolUSDLookup(pool))
+}
+
+func computeRestAnchorWithUSD(obs []QuotaObservation, states []sampleReserveState, pool *Pool, usdLookup poolUSDLookup) (float64, int) {
+	if len(states) == 0 || (!usdLookup.fromBuckets && len(obs) == 0) {
 		return 0, 0
 	}
 	cycleStart := int64(0)
@@ -437,29 +636,56 @@ func computeRestAnchor(obs []QuotaObservation, states []sampleReserveState, pool
 
 	var ests []float64
 	var recentEsts []float64
-	latestAt := obs[len(obs)-1].At
-	for _, o := range obs {
-		if o.USD == nil || *o.USD <= 0 || o.Used < 2.0 || o.Used > 100 {
-			continue
+	if usdLookup.fromBuckets {
+		latestAt := states[len(states)-1].read
+		for _, st := range states {
+			if st.sessionUsed > restMaxSessionUsed || st.total > 0 || st.used < 2.0 || st.used > 100 {
+				continue
+			}
+			if cycleStart > 0 && st.read > 0 && st.read < cycleStart {
+				continue
+			}
+			usd, ok := usdLookup.at(st.read)
+			if !ok || usd <= 0 {
+				continue
+			}
+			if maxNonLateMemberUSD > 20 && curUsed >= 5 && st.used >= curUsed*0.50 && usd < maxNonLateMemberUSD*0.15 {
+				continue
+			}
+			v := usd / (st.used / 100.0)
+			if v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+				continue
+			}
+			ests = append(ests, v)
+			if latestAt-st.read <= int64(36*60*60*1000) {
+				recentEsts = append(recentEsts, v)
+			}
 		}
-		if cycleStart > 0 && o.At > 0 && o.At < cycleStart {
-			continue
-		}
-		// Reject provably partial-coverage early points (same guard as poolCycleBaselineEstimateFromData).
-		if maxNonLateMemberUSD > 20 && curUsed >= 5 && o.Used >= curUsed*0.50 && *o.USD < maxNonLateMemberUSD*0.15 {
-			continue
-		}
-		st, ok := matchState(o.At)
-		if !ok || st.sessionUsed > restMaxSessionUsed || st.total > 0 {
-			continue
-		}
-		v := *o.USD / (o.Used / 100.0)
-		if v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
-			continue
-		}
-		ests = append(ests, v)
-		if latestAt-o.At <= int64(36*60*60*1000) {
-			recentEsts = append(recentEsts, v)
+	} else {
+		latestAt := obs[len(obs)-1].At
+		for _, o := range obs {
+			if o.USD == nil || *o.USD <= 0 || o.Used < 2.0 || o.Used > 100 {
+				continue
+			}
+			if cycleStart > 0 && o.At > 0 && o.At < cycleStart {
+				continue
+			}
+			// Reject provably partial-coverage early points (same guard as poolCycleBaselineEstimateFromData).
+			if maxNonLateMemberUSD > 20 && curUsed >= 5 && o.Used >= curUsed*0.50 && *o.USD < maxNonLateMemberUSD*0.15 {
+				continue
+			}
+			st, ok := matchState(o.At)
+			if !ok || st.sessionUsed > restMaxSessionUsed || st.total > 0 {
+				continue
+			}
+			v := *o.USD / (o.Used / 100.0)
+			if v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+				continue
+			}
+			ests = append(ests, v)
+			if latestAt-o.At <= int64(36*60*60*1000) {
+				recentEsts = append(recentEsts, v)
+			}
 		}
 	}
 	if len(recentEsts) >= 2 {
@@ -472,7 +698,11 @@ func computeRestAnchor(obs []QuotaObservation, states []sampleReserveState, pool
 }
 
 func computeIncrementalSlope(obs []QuotaObservation, states []sampleReserveState) (fSlope, hours, deltaUsed float64) {
-	if len(obs) < 2 {
+	return computeIncrementalSlopeWithUSD(obs, states, poolUSDLookup{obs: obs})
+}
+
+func computeIncrementalSlopeWithUSD(obs []QuotaObservation, states []sampleReserveState, usdLookup poolUSDLookup) (fSlope, hours, deltaUsed float64) {
+	if (!usdLookup.fromBuckets && len(obs) < 2) || (usdLookup.fromBuckets && len(states) < 2) {
 		return 0, 0, 0
 	}
 	matchState := func(at int64) (sampleReserveState, bool) {
@@ -498,26 +728,45 @@ func computeIncrementalSlope(obs []QuotaObservation, states []sampleReserveState
 		usedClean float64
 		cleanZero bool
 	}
-	pts := make([]cleanPt, 0, len(obs))
-	for _, o := range obs {
-		if o.USD == nil || *o.USD <= 0 || o.At <= 0 || o.Used <= 0 || o.Used > 100 {
-			continue
-		}
-		reserve := 0.0
-		cleanZero := false
-		if len(states) > 0 {
-			st, ok := matchState(o.At)
-			if !ok {
+	var pts []cleanPt
+	if usdLookup.fromBuckets && len(states) > 0 {
+		pts = make([]cleanPt, 0, len(states))
+		for _, st := range states {
+			if st.read <= 0 || st.used <= 0 || st.used > 100 {
 				continue
 			}
-			reserve = st.total
-			cleanZero = st.total == 0
+			usd, ok := usdLookup.at(st.read)
+			if !ok || usd <= 0 {
+				continue
+			}
+			uc := st.used - st.total
+			if uc <= 0 {
+				continue
+			}
+			pts = append(pts, cleanPt{at: st.read, usd: usd, usedClean: uc, cleanZero: st.total == 0})
 		}
-		uc := o.Used - reserve
-		if uc <= 0 {
-			continue
+	} else {
+		pts = make([]cleanPt, 0, len(obs))
+		for _, o := range obs {
+			if o.USD == nil || *o.USD <= 0 || o.At <= 0 || o.Used <= 0 || o.Used > 100 {
+				continue
+			}
+			reserve := 0.0
+			cleanZero := false
+			if len(states) > 0 {
+				st, ok := matchState(o.At)
+				if !ok {
+					continue
+				}
+				reserve = st.total
+				cleanZero = st.total == 0
+			}
+			uc := o.Used - reserve
+			if uc <= 0 {
+				continue
+			}
+			pts = append(pts, cleanPt{at: o.At, usd: *o.USD, usedClean: uc, cleanZero: cleanZero})
 		}
-		pts = append(pts, cleanPt{at: o.At, usd: *o.USD, usedClean: uc, cleanZero: cleanZero})
 	}
 	if len(pts) < 2 {
 		return 0, 0, 0
@@ -622,7 +871,11 @@ func classifyConsistency(fRest, fSlope, fLiveClean float64) string {
 // exceeding what ΔtotalUSD can explain under fRest. When triggered, we never
 // deduct reservations and instead report a leak/unreport/proxy risk signal.
 func detectLeakRisk(samples []officialQuotaSample, obs []QuotaObservation, fRest, currentReserve float64) (suspect bool, excessUsed, dSess, gapUSD float64, detail string) {
-	if fRest <= 0 || len(samples) < 2 {
+	return detectLeakRiskWithUSD(samples, obsUSDLookup(obs), fRest, currentReserve)
+}
+
+func detectLeakRiskWithUSD(samples []officialQuotaSample, usdAt func(int64) (float64, bool), fRest, currentReserve float64) (suspect bool, excessUsed, dSess, gapUSD float64, detail string) {
+	if fRest <= 0 || len(samples) < 2 || usdAt == nil {
 		return false, 0, 0, 0, ""
 	}
 	valid := make([]officialQuotaSample, 0, len(samples))
@@ -637,30 +890,10 @@ func detectLeakRisk(samples []officialQuotaSample, obs []QuotaObservation, fRest
 	slices.SortStableFunc(valid, func(a, b officialQuotaSample) int {
 		return cmp.Compare(a.Read, b.Read)
 	})
-	usdNear := func(at int64) (float64, bool) {
-		bestDiff := int64(20 * 60 * 1000)
-		bestUSD := 0.0
-		found := false
-		for _, o := range obs {
-			if o.USD == nil || *o.USD <= 0 || o.At <= 0 {
-				continue
-			}
-			diff := o.At - at
-			if diff < 0 {
-				diff = -diff
-			}
-			if diff <= bestDiff {
-				bestDiff = diff
-				bestUSD = *o.USD
-				found = true
-			}
-		}
-		return bestUSD, found
-	}
 
 	cur := valid[len(valid)-1]
 	// Only check inside the newest session window where ΔsessionUsed is comparable.
-	u1, ok1 := usdNear(cur.Read)
+	u1, ok1 := usdAt(cur.Read)
 	for i := len(valid) - 2; i >= 0; i-- {
 		prev := valid[i]
 		if prev.SessionReset != cur.SessionReset {
@@ -676,18 +909,23 @@ func detectLeakRisk(samples []officialQuotaSample, obs []QuotaObservation, fRest
 		if math.Abs(ds-expectedDS) > max(1.0, 0.35*expectedDS) {
 			continue
 		}
-		u0, ok0 := usdNear(prev.Read)
+		u0, ok0 := usdAt(prev.Read)
 		implied := 0.0
 		if ok0 && ok1 && u1 >= u0 {
 			implied = (u1 - u0) / fRest * 100.0
 		} else if !ok0 || !ok1 {
 			continue
 		}
-		excess := du - implied
-		// Only flag if excess isn't just explained by known open reservations.
-		if excess >= leakMinExcessUsed && excess > currentReserve+0.75 {
+		realUsedDelta := ds / sessionScale
+		duExcess := du - implied
+		realExcess := realUsedDelta - implied
+		// Require BOTH raw weekly delta and reservation-free real spend delta
+		// (ΔsessionUsed / 4) to exceed implied USD by leakMinExcessUsed so mixed
+		// precharge remainders and short tail lags never trigger false alarms.
+		if realExcess >= leakMinExcessUsed && duExcess >= leakMinExcessUsed && duExcess > currentReserve+0.75 {
+			excess := min(duExcess, realExcess)
 			gap := roundMoney2(excess / 100.0 * fRest)
-			msg := fmt.Sprintf("检测到真实消耗超出已上报金额（Δused +%.2f%%，ΔsessionUsed +%.2f%% ≈ %.1f×，非预扣步阶），疑似漏报/未上报或反代分流，缺口约 $%.0f。", du, ds, ds/du, gap)
+			msg := fmt.Sprintf("检测到真实消耗超出已上报金额（Δused +%.2f%%，ΔsessionUsed +%.2f%% ≈ %.1f×，去押金约 +%.2f%%，已上报约 +%.2f%%，非预扣步阶），疑似漏报/未上报或反代分流，缺口约 $%.0f。", du, ds, ds/du, realUsedDelta, implied, gap)
 			return true, math.Round(excess*100) / 100, math.Round(ds*100) / 100, gap, msg
 		}
 	}
@@ -703,20 +941,21 @@ func analyzeReserve(samples []officialQuotaSample, pool *Pool) reserveEstimate {
 	used := *pool.Used
 	read := pool.Read
 	obs := pool.Observations
+	usdLookup := newPoolUSDLookup(pool)
 
 	// Pass 1: build timeline without fRest to identify clean rest anchors.
-	rawStates := buildReserveTimeline(samples, obs, 0)
+	rawStates := buildReserveTimelineWithUSD(samples, usdLookup.at, 0)
 	if len(rawStates) == 0 {
 		return res
 	}
-	fRest, restCount := computeRestAnchor(obs, rawStates, pool)
+	fRest, restCount := computeRestAnchorWithUSD(obs, rawStates, pool, usdLookup)
 	res.fRest = fRest
 	res.restCount = restCount
 
 	// Pass 2: rebuild timeline with fRest for ΔtotalUSD absorption & cross-window detection.
 	states := rawStates
 	if fRest > 0 {
-		states = buildReserveTimeline(samples, obs, fRest)
+		states = buildReserveTimelineWithUSD(samples, usdLookup.at, fRest)
 	}
 	last := states[len(states)-1]
 	res.officialUsed = last.used
@@ -726,11 +965,11 @@ func analyzeReserve(samples []officialQuotaSample, pool *Pool) reserveEstimate {
 	res.qAdj = last.qAdj
 
 	// Layer 3: incremental slope & consistency.
-	res.fSlope, res.slopeHours, res.slopeDeltaUsed = computeIncrementalSlope(obs, states)
+	res.fSlope, res.slopeHours, res.slopeDeltaUsed = computeIncrementalSlopeWithUSD(obs, states, usdLookup)
 
 	// Layer 4: check for real unrecorded consumption BEFORE applying any reserve deduction.
 	if fRest > 0 && last.read >= read-reserveBridgeSlackMS {
-		suspect, excess, ds, gap, detail := detectLeakRisk(samples, obs, fRest, last.total)
+		suspect, excess, ds, gap, detail := detectLeakRiskWithUSD(samples, usdLookup.at, fRest, last.total)
 		if suspect {
 			res.leakSuspect = true
 			res.leakDeltaUsed = excess
