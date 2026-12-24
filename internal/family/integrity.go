@@ -19,6 +19,7 @@ const (
 	integrityStatusTampered = "tampered"
 
 	hdrClientVersion      = "X-Magpie-Client-Version"
+	hdrClientPlatform     = "X-Magpie-Client-Platform"
 	hdrClientHash         = "X-Magpie-Client-Hash"
 	hdrClientManifestHash = "X-Magpie-Client-Manifest-Hash"
 	hdrClientManifestSig  = "X-Magpie-Client-Manifest-Sig"
@@ -51,8 +52,12 @@ func (srv *Server) effectiveReleasePublicKey() (ed25519.PublicKey, bool) {
 }
 
 func releaseSignMessage(client, version string, size int64, sha256Hex string) []byte {
-	return fmt.Appendf(nil, "magpie-family-plugin/windows-amd64/v1\n%s\n%s\n%d\n%s\n",
-		client, version, size, strings.ToLower(sha256Hex))
+	return releaseSignMessageFor(defaultUpdatePlatform, client, version, size, sha256Hex)
+}
+
+func releaseSignMessageFor(platform, client, version string, size int64, sha256Hex string) []byte {
+	return fmt.Appendf(nil, "magpie-family-plugin/%s/v1\n%s\n%s\n%d\n%s\n",
+		effectiveUpdatePlatform(platform), client, version, size, strings.ToLower(sha256Hex))
 }
 
 func manifestSignMessage(client, version, binarySHA256, manifestHash string) []byte {
@@ -68,7 +73,7 @@ func verifyReleaseSignature(pub ed25519.PublicKey, rel updateRelease) bool {
 	if err != nil || len(sig) != ed25519.SignatureSize {
 		return false
 	}
-	msg := releaseSignMessage(rel.Client, rel.Version, rel.Size, rel.SHA256)
+	msg := releaseSignMessageFor(rel.effectivePlatform(), rel.Client, rel.Version, rel.Size, rel.SHA256)
 	return ed25519.Verify(pub, msg, sig)
 }
 
@@ -88,7 +93,7 @@ func verifyManifestOrReleaseSignature(pub ed25519.PublicKey, rel updateRelease, 
 		if err != nil || sz != rel.Size {
 			return false
 		}
-		msg := releaseSignMessage(rel.Client, rel.Version, rel.Size, rel.SHA256)
+		msg := releaseSignMessageFor(rel.effectivePlatform(), rel.Client, rel.Version, rel.Size, rel.SHA256)
 		return ed25519.Verify(pub, msg, sig)
 	}
 	if !validHex(mh, 64) {
@@ -99,29 +104,42 @@ func verifyManifestOrReleaseSignature(pub ed25519.PublicKey, rel updateRelease, 
 }
 
 type officialAllowlist struct {
-	pub       ed25519.PublicKey
-	byVersion map[string]updateRelease
-	byHash    map[string]updateRelease
+	pub               ed25519.PublicKey
+	byVersionPlatform map[string]map[string]updateRelease
+	byPlatformHash    map[string]map[string]updateRelease
+	byHashAny         map[string]updateRelease
 }
 
 func (srv *Server) buildOfficialAllowlist(policy storedPolicy) officialAllowlist {
 	pub, hasPub := srv.effectiveReleasePublicKey()
 	list := officialAllowlist{
-		pub:       pub,
-		byVersion: map[string]updateRelease{},
-		byHash:    map[string]updateRelease{},
+		pub:               pub,
+		byVersionPlatform: map[string]map[string]updateRelease{},
+		byPlatformHash:    map[string]map[string]updateRelease{},
+		byHashAny:         map[string]updateRelease{},
 	}
 	if !hasPub {
 		return list
 	}
-	for _, rel := range policy.releases["agy"] {
-		if !verifyReleaseSignature(pub, rel) {
-			continue
+	for plat, releases := range policy.releasesByPlatform["agy"] {
+		for _, rel := range releases {
+			if !verifyReleaseSignature(pub, rel) {
+				continue
+			}
+			normHash := strings.ToLower(rel.SHA256)
+			rel.SHA256 = normHash
+			if list.byVersionPlatform[plat] == nil {
+				list.byVersionPlatform[plat] = map[string]updateRelease{}
+			}
+			if list.byPlatformHash[plat] == nil {
+				list.byPlatformHash[plat] = map[string]updateRelease{}
+			}
+			list.byVersionPlatform[plat][rel.Version] = rel
+			list.byPlatformHash[plat][normHash] = rel
+			if _, exists := list.byHashAny[normHash]; !exists {
+				list.byHashAny[normHash] = rel
+			}
 		}
-		normHash := strings.ToLower(rel.SHA256)
-		rel.SHA256 = normHash
-		list.byVersion[rel.Version] = rel
-		list.byHash[normHash] = rel
 	}
 	return list
 }
@@ -177,6 +195,7 @@ func worstIntegrityStatus(slots []deviceAccess) (status, reason, hash, observedV
 //     REJECTED (HTTP 403) and recorded as "tampered".
 func (srv *Server) evaluateClientIntegrity(req *http.Request, hello *clientHello, slot deviceAccess, policy storedPolicy) integrityVerdict {
 	hdrVer := strings.TrimSpace(req.Header.Get(hdrClientVersion))
+	hdrPlatformRaw := strings.TrimSpace(req.Header.Get(hdrClientPlatform))
 	hdrHash := strings.ToLower(strings.TrimSpace(req.Header.Get(hdrClientHash)))
 	hdrManifestHash := strings.TrimSpace(req.Header.Get(hdrClientManifestHash))
 	hdrManifestSig := strings.TrimSpace(req.Header.Get(hdrClientManifestSig))
@@ -199,27 +218,42 @@ func (srv *Server) evaluateClientIntegrity(req *http.Request, hello *clientHello
 		// which stamps X-Magpie-Edge, X-Real-IP, and X-Forwarded-For), so they
 		// stay allowed even when the same slot also runs agy-usage view-only,
 		// without mutating that slot's agy integrity state.
-		if hdrVer == "" && hdrHash == "" && hdrManifestHash == "" && hdrManifestSig == "" {
+		if hdrVer == "" && hdrPlatformRaw == "" && hdrHash == "" && hdrManifestHash == "" && hdrManifestSig == "" {
 			if slot.Client == "magpie" || (slot.Client == "" && slot.PlusVersion != "") || requireDirectLoopback(req) {
 				return integrityVerdict{Allowed: true}
 			}
 		}
 	}
 
+	if hdrPlatformRaw != "" && !validUpdatePlatform(hdrPlatformRaw) {
+		return integrityVerdict{
+			Allowed:         false,
+			Status:          integrityStatusTampered,
+			Reason:          fmt.Sprintf("不支持或非法的客户端平台 %q", hdrPlatformRaw),
+			ObservedHash:    hdrHash,
+			ObservedVersion: hdrVer,
+			ShouldRecord:    true,
+		}
+	}
+	effectivePlatform := slot.effectivePlatform()
+	if hdrPlatformRaw != "" {
+		effectivePlatform = hdrPlatformRaw
+	}
+
 	allowlist := srv.buildOfficialAllowlist(policy)
 
 	// Explicitly reported client-side manifest tampering on /v1/policy.
 	if hello != nil && hello.ManifestOK != nil && !*hello.ManifestOK {
-		// Recovery bridge for the initial 0.4.6 auto-update build (which lacked
+		// Recovery bridge for the initial Windows 0.4.6 auto-update build (which lacked
 		// plugin-updates/ fallback when upgraded from legacy 0.4.5): if a newer
 		// official release is available and the ONLY reported issue is missing
 		// manifest.json on that exact signed 0.4.6 binary hash, allow /v1/policy
 		// to deliver the upgrade (marked legacy until upgraded) while keeping
 		// /v1/usage rejected until the client finishes upgrading.
 		const initial046Hash = "87f9177a85939d61e1ff9c983c9a26362f07a290bb498fbe9aa5c2a9314215a2"
-		if hdrVer == "0.4.6" && hdrHash == initial046Hash &&
+		if effectivePlatform == defaultUpdatePlatform && hdrVer == "0.4.6" && hdrHash == initial046Hash &&
 			len(hello.ManifestIssues) == 1 && hello.ManifestIssues[0] == "manifest.json" &&
-			compareUpdateVersions(policy.latest("agy"), "0.4.6") > 0 {
+			compareUpdateVersions(policy.latestFor("agy", defaultUpdatePlatform), "0.4.6") > 0 {
 			return integrityVerdict{
 				Allowed:         true,
 				Status:          integrityStatusLegacy,
@@ -275,8 +309,8 @@ func (srv *Server) evaluateClientIntegrity(req *http.Request, hello *clientHello
 			}
 		}
 		if validUpdateVersion(effectiveVer) {
-			if len(allowlist.byVersion) > 0 {
-				if _, known := allowlist.byVersion[effectiveVer]; !known {
+			if len(allowlist.byVersionPlatform) > 0 {
+				if _, known := allowlist.byVersionPlatform[effectivePlatform][effectiveVer]; !known {
 					return integrityVerdict{
 						Allowed:         false,
 						Status:          integrityStatusTampered,
@@ -323,8 +357,18 @@ func (srv *Server) evaluateClientIntegrity(req *http.Request, hello *clientHello
 				ShouldRecord:    true,
 			}
 		}
-		rel, okHash := allowlist.byHash[hdrHash]
+		rel, okHash := allowlist.byPlatformHash[effectivePlatform][hdrHash]
 		if !okHash {
+			if otherRel, existsOther := allowlist.byHashAny[hdrHash]; existsOther {
+				return integrityVerdict{
+					Allowed:         false,
+					Status:          integrityStatusTampered,
+					Reason:          fmt.Sprintf("客户端平台 %s 与签名哈希对应平台 %s 不一致", effectivePlatform, otherRel.effectivePlatform()),
+					ObservedHash:    hdrHash,
+					ObservedVersion: effectiveVer,
+					ShouldRecord:    true,
+				}
+			}
 			return integrityVerdict{
 				Allowed:         false,
 				Status:          integrityStatusTampered,
@@ -365,8 +409,8 @@ func (srv *Server) evaluateClientIntegrity(req *http.Request, hello *clientHello
 	}
 
 	// Historical legacy version (< 0.4.6) with no hash headers.
-	if len(allowlist.byVersion) > 0 {
-		if _, known := allowlist.byVersion[effectiveVer]; !known {
+	if len(allowlist.byVersionPlatform) > 0 {
+		if _, known := allowlist.byVersionPlatform[effectivePlatform][effectiveVer]; !known {
 			return integrityVerdict{
 				Allowed:         false,
 				Status:          integrityStatusTampered,

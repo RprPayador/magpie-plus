@@ -15,18 +15,92 @@ import (
 )
 
 const (
-	defaultSyncSeconds = 300
-	minSyncSeconds     = 60
-	maxSyncSeconds     = 3600
-	maxUpdateSize      = 64 << 20
+	defaultSyncSeconds    = 300
+	minSyncSeconds        = 60
+	maxSyncSeconds        = 3600
+	maxUpdateSize         = 64 << 20
+	defaultUpdatePlatform = "windows-amd64"
 )
+
+var validUpdatePlatforms = []string{
+	"windows-amd64",
+	"darwin-arm64",
+	"darwin-amd64",
+}
+
+func validUpdatePlatform(platform string) bool {
+	return slices.Contains(validUpdatePlatforms, platform)
+}
+
+func effectiveUpdatePlatform(platform string) string {
+	if platform == "" {
+		return defaultUpdatePlatform
+	}
+	return platform
+}
+
+func requestUpdatePlatform(req *http.Request) (string, bool) {
+	if req == nil {
+		return defaultUpdatePlatform, true
+	}
+	raw := strings.TrimSpace(req.Header.Get(hdrClientPlatform))
+	if raw == "" {
+		return defaultUpdatePlatform, true
+	}
+	if !validUpdatePlatform(raw) {
+		return "", false
+	}
+	return raw, true
+}
+
+func parseUpdateDescriptorName(name string) (version, platform string, ok bool) {
+	stem, isDescriptor := strings.CutSuffix(name, ".json")
+	if !isDescriptor {
+		return "", "", false
+	}
+	for _, plat := range validUpdatePlatforms {
+		if plat == defaultUpdatePlatform {
+			continue
+		}
+		if ver, found := strings.CutSuffix(stem, "-"+plat); found {
+			if !validUpdateVersion(ver) {
+				return "", "", false
+			}
+			return ver, plat, true
+		}
+	}
+	if !validUpdateVersion(stem) {
+		return "", "", false
+	}
+	return stem, defaultUpdatePlatform, true
+}
+
+func updateBinaryFile(version, platform string) string {
+	if effectiveUpdatePlatform(platform) == defaultUpdatePlatform {
+		return version + ".exe"
+	}
+	return version + "-" + platform
+}
+
+func updateDownloadFilename(platform string) string {
+	plat := effectiveUpdatePlatform(platform)
+	if plat == defaultUpdatePlatform {
+		return "family-plugin.exe"
+	}
+	return "family-plugin-" + plat
+}
 
 type updateRelease struct {
 	Client    string `json:"client"`
 	Version   string `json:"version"`
+	Platform  string `json:"platform,omitempty"`
 	SHA256    string `json:"sha256"`
 	Size      int64  `json:"size"`
 	Signature string `json:"signature"`
+}
+
+func (release updateRelease) effectivePlatform() string {
+	return effectiveUpdatePlatform(release.Platform)
 }
 
 type clientHello struct {
@@ -95,11 +169,12 @@ type policyTarget struct {
 }
 
 type storedPolicy struct {
-	IntervalSeconds int                     `json:"intervalSeconds"`
-	AutoUpgrade     bool                    `json:"autoUpgrade"`
-	Selected        map[string]string       `json:"selected"`
-	Targets         map[string]policyTarget `json:"targets"`
-	releases        map[string][]updateRelease
+	IntervalSeconds    int                     `json:"intervalSeconds"`
+	AutoUpgrade        bool                    `json:"autoUpgrade"`
+	Selected           map[string]string       `json:"selected"`
+	Targets            map[string]policyTarget `json:"targets"`
+	releases           map[string][]updateRelease
+	releasesByPlatform map[string]map[string][]updateRelease
 }
 
 func validUpdateClient(client string) bool {
@@ -144,8 +219,14 @@ func updateSize(path string) int64 {
 }
 
 func (srv *Server) readPolicy() (storedPolicy, error) {
-	policy := storedPolicy{IntervalSeconds: defaultSyncSeconds, AutoUpgrade: true,
-		Selected: map[string]string{}, Targets: map[string]policyTarget{}, releases: map[string][]updateRelease{}}
+	policy := storedPolicy{
+		IntervalSeconds:    defaultSyncSeconds,
+		AutoUpgrade:        true,
+		Selected:           map[string]string{},
+		Targets:            map[string]policyTarget{},
+		releases:           map[string][]updateRelease{},
+		releasesByPlatform: map[string]map[string][]updateRelease{},
+	}
 	raw, err := os.ReadFile(filepath.Join(srv.dir, "policy.json"))
 	if !errors.Is(err, os.ErrNotExist) && (err != nil || decode(raw, &policy) != nil) {
 		return policy, errUnavailable
@@ -163,9 +244,11 @@ func (srv *Server) readPolicy() (storedPolicy, error) {
 		if err != nil {
 			return policy, errUnavailable
 		}
+		byPlat := map[string][]updateRelease{}
+		seenPlatVer := map[string]bool{}
 		for _, entry := range entries {
-			version, isDescriptor := strings.CutSuffix(entry.Name(), ".json")
-			if !isDescriptor || !validUpdateVersion(version) {
+			version, platform, isDescriptor := parseUpdateDescriptorName(entry.Name())
+			if !isDescriptor {
 				continue
 			}
 			path := filepath.Join(dir, entry.Name())
@@ -174,16 +257,38 @@ func (srv *Server) readPolicy() (storedPolicy, error) {
 			}
 			data, err := os.ReadFile(path)
 			var release updateRelease
-			if err != nil || decode(data, &release) != nil || release.Client != client || release.Version != version ||
-				!validHex(release.SHA256, 64) || !validHex(release.Signature, 128) || release.Size <= 0 ||
-				release.Size > maxUpdateSize || updateSize(filepath.Join(dir, version+".exe")) != release.Size {
+			if err != nil || decode(data, &release) != nil || release.Client != client || release.Version != version {
 				continue
 			}
-			policy.releases[client] = append(policy.releases[client], release)
+			if platform == defaultUpdatePlatform {
+				if release.Platform != "" && release.Platform != defaultUpdatePlatform {
+					continue
+				}
+			} else if release.Platform != platform {
+				continue
+			}
+			if !validHex(release.SHA256, 64) || !validHex(release.Signature, 128) || release.Size <= 0 ||
+				release.Size > maxUpdateSize || updateSize(filepath.Join(dir, updateBinaryFile(version, platform))) != release.Size {
+				continue
+			}
+			key := platform + "\x00" + version
+			if seenPlatVer[key] {
+				continue
+			}
+			seenPlatVer[key] = true
+			byPlat[platform] = append(byPlat[platform], release)
 		}
-		slices.SortFunc(policy.releases[client], func(left, right updateRelease) int {
-			return compareUpdateVersions(right.Version, left.Version)
-		})
+		for plat := range byPlat {
+			slices.SortFunc(byPlat[plat], func(left, right updateRelease) int {
+				return compareUpdateVersions(right.Version, left.Version)
+			})
+		}
+		if len(byPlat) > 0 {
+			policy.releasesByPlatform[client] = byPlat
+			if win := byPlat[defaultUpdatePlatform]; len(win) > 0 {
+				policy.releases[client] = append([]updateRelease(nil), win...)
+			}
+		}
 	}
 	return policy, nil
 }
@@ -196,8 +301,9 @@ func (srv *Server) writePolicy(policy storedPolicy) error {
 	return steady.WriteFile(filepath.Join(srv.dir, "policy.json"), data, 0600)
 }
 
-func (policy storedPolicy) release(client, version string) *updateRelease {
-	for _, release := range policy.releases[client] {
+func (policy storedPolicy) releaseFor(client, platform, version string) *updateRelease {
+	plat := effectiveUpdatePlatform(platform)
+	for _, release := range policy.releasesByPlatform[client][plat] {
 		if release.Version == version {
 			return &release
 		}
@@ -205,11 +311,40 @@ func (policy storedPolicy) release(client, version string) *updateRelease {
 	return nil
 }
 
-func (policy storedPolicy) latest(client string) string {
-	if releases := policy.releases[client]; len(releases) != 0 {
+func (policy storedPolicy) release(client, version string) *updateRelease {
+	if rel := policy.releaseFor(client, defaultUpdatePlatform, version); rel != nil {
+		return rel
+	}
+	for _, plat := range validUpdatePlatforms {
+		if plat == defaultUpdatePlatform {
+			continue
+		}
+		if rel := policy.releaseFor(client, plat, version); rel != nil {
+			return rel
+		}
+	}
+	return nil
+}
+
+func (policy storedPolicy) latestFor(client, platform string) string {
+	if releases := policy.releasesByPlatform[client][effectiveUpdatePlatform(platform)]; len(releases) != 0 {
 		return releases[0].Version
 	}
 	return ""
+}
+
+func (policy storedPolicy) latest(client string) string {
+	if win := policy.latestFor(client, defaultUpdatePlatform); win != "" {
+		return win
+	}
+	best := ""
+	for _, plat := range validUpdatePlatforms {
+		cand := policy.latestFor(client, plat)
+		if cand != "" && (best == "" || compareUpdateVersions(cand, best) > 0) {
+			best = cand
+		}
+	}
+	return best
 }
 
 func (policy storedPolicy) selected(client string) string {
@@ -222,7 +357,7 @@ func (policy storedPolicy) selected(client string) string {
 func (policy storedPolicy) manualSlot(id string, slot deviceAccess) bool {
 	target := policy.Targets[id]
 	return target.Client == slot.Client && compareUpdateVersions(target.Version, slot.Version) > 0 &&
-		policy.release(target.Client, target.Version) != nil
+		policy.releaseFor(target.Client, slot.effectivePlatform(), target.Version) != nil
 }
 
 func (policy storedPolicy) targetSlot(id string, slot deviceAccess) string {
@@ -241,7 +376,7 @@ func (policy storedPolicy) offerSlot(id string, slot deviceAccess) *updateReleas
 	if !validUpdateVersion(slot.Version) || compareUpdateVersions(target, slot.Version) <= 0 {
 		return nil
 	}
-	return policy.release(slot.Client, target)
+	return policy.releaseFor(slot.Client, slot.effectivePlatform(), target)
 }
 
 func (policy storedPolicy) manual(id string, record authorization) bool {
@@ -274,11 +409,24 @@ func (policy storedPolicy) offer(id string, record authorization) *updateRelease
 func (policy storedPolicy) status() PolicyStatus {
 	result := PolicyStatus{IntervalSeconds: policy.IntervalSeconds, AutoUpgrade: policy.AutoUpgrade,
 		Releases: map[string][]string{}, Selected: policy.Selected, Latest: map[string]string{}}
-	for client, releases := range policy.releases {
-		for _, release := range releases {
-			result.Releases[client] = append(result.Releases[client], release.Version)
+	for client, byPlat := range policy.releasesByPlatform {
+		seen := map[string]bool{}
+		var versions []string
+		for _, releases := range byPlat {
+			for _, release := range releases {
+				if !seen[release.Version] {
+					seen[release.Version] = true
+					versions = append(versions, release.Version)
+				}
+			}
 		}
-		result.Latest[client] = policy.latest(client)
+		slices.SortFunc(versions, func(left, right string) int {
+			return compareUpdateVersions(right, left)
+		})
+		if len(versions) > 0 {
+			result.Releases[client] = versions
+			result.Latest[client] = policy.latest(client)
+		}
 	}
 	return result
 }
@@ -327,6 +475,15 @@ func (srv *Server) recordHelloDevice(rw http.ResponseWriter, req *http.Request, 
 	} else {
 		verdict.Allowed = true
 	}
+	if verdict.Allowed && !plus && req != nil {
+		if reqPlat, ok := requestUpdatePlatform(req); ok {
+			if reqPlat == defaultUpdatePlatform {
+				slots[targetIdx].Platform = ""
+			} else {
+				slots[targetIdx].Platform = reqPlat
+			}
+		}
+	}
 	record.setDevices(slots)
 	records[id] = record
 	if srv.storeAccess(records) != nil {
@@ -346,12 +503,12 @@ func (srv *Server) recordHelloDevice(rw http.ResponseWriter, req *http.Request, 
 	_ = json.NewEncoder(rw).Encode(result)
 }
 
-func (srv *Server) openUpdate(rw http.ResponseWriter, req *http.Request) (*os.File, time.Time) {
+func (srv *Server) openUpdate(rw http.ResponseWriter, req *http.Request) (*os.File, time.Time, string) {
 	now := srv.Now()
 	clientIP := clientIPFromRequest(req)
 	if srv.limiter != nil && srv.limiter.isBlocked("member-auth", clientIP, memberAuthFailLimitPerMin, now) {
 		writeRateLimited(rw)
-		return nil, time.Time{}
+		return nil, time.Time{}, ""
 	}
 	token, status := requestToken(req)
 	if status != 0 {
@@ -359,12 +516,17 @@ func (srv *Server) openUpdate(rw http.ResponseWriter, req *http.Request) (*os.Fi
 			srv.limiter.recordFailure("member-auth", clientIP, now)
 		}
 		rw.WriteHeader(status)
-		return nil, time.Time{}
+		return nil, time.Time{}, ""
+	}
+	rawPlatform := strings.TrimSpace(req.Header.Get(hdrClientPlatform))
+	if rawPlatform != "" && !validUpdatePlatform(rawPlatform) {
+		rw.WriteHeader(http.StatusBadRequest)
+		return nil, time.Time{}, ""
 	}
 	records, unlock, err := srv.lockAccess()
 	if err != nil {
 		rw.WriteHeader(http.StatusServiceUnavailable)
-		return nil, time.Time{}
+		return nil, time.Time{}, ""
 	}
 	defer unlock()
 	access, id, _, slot := srv.memberAccess(records, token, srv.Now())
@@ -373,34 +535,42 @@ func (srv *Server) openUpdate(rw http.ResponseWriter, req *http.Request) (*os.Fi
 			srv.limiter.recordFailure("member-auth", clientIP, srv.Now())
 		}
 		rw.WriteHeader(http.StatusUnauthorized)
-		return nil, time.Time{}
+		return nil, time.Time{}, ""
+	}
+	platform := slot.effectivePlatform()
+	if rawPlatform != "" {
+		platform = rawPlatform
+		slot.Platform = platform
 	}
 	policy, err := srv.readPolicy()
 	if err != nil {
 		rw.WriteHeader(http.StatusServiceUnavailable)
-		return nil, time.Time{}
+		return nil, time.Time{}, ""
 	}
 	if offer := policy.offerSlot(id, slot); offer != nil {
-		path := filepath.Join(srv.dir, "updates", offer.Client, offer.Version+".exe")
+		path := filepath.Join(srv.dir, "updates", offer.Client, updateBinaryFile(offer.Version, platform))
 		if file, err := os.Open(path); err == nil {
 			info, err := file.Stat()
 			if err == nil && info.Mode().IsRegular() && info.Size() == offer.Size {
 				rw.Header().Set("X-Magpie-Update-Version", offer.Version)
-				return file, info.ModTime()
+				return file, info.ModTime(), updateDownloadFilename(platform)
 			}
 			file.Close()
 		}
 	}
 	rw.WriteHeader(http.StatusNotFound)
-	return nil, time.Time{}
+	return nil, time.Time{}, ""
 }
 
-func sendUpdate(rw http.ResponseWriter, req *http.Request, file *os.File, modified time.Time) {
+func sendUpdate(rw http.ResponseWriter, req *http.Request, file *os.File, modified time.Time, filename string) {
 	if file == nil {
 		return
 	}
 	defer file.Close()
+	if filename == "" {
+		filename = updateDownloadFilename(defaultUpdatePlatform)
+	}
 	rw.Header().Set("Content-Type", "application/octet-stream")
 	_ = http.NewResponseController(rw).SetWriteDeadline(time.Now().Add(time.Minute))
-	http.ServeContent(rw, req, "family-plugin.exe", modified, file)
+	http.ServeContent(rw, req, filename, modified, file)
 }

@@ -168,8 +168,8 @@ func (srv *Server) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	if req.URL.Path == "/v1/update" && req.Method == http.MethodGet {
 		rw.Header().Set("Cache-Control", "no-store")
 		rw.Header().Set("X-Content-Type-Options", "nosniff")
-		file, modified := srv.openUpdate(rw, req)
-		sendUpdate(rw, req, file, modified)
+		file, modified, filename := srv.openUpdate(rw, req)
+		sendUpdate(rw, req, file, modified, filename)
 		return
 	}
 	upload := readUpload(rw, req)

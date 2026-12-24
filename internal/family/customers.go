@@ -707,9 +707,9 @@ func (manager *Managed) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			rw.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		file, modified := service.openUpdate(rw, req)
+		file, modified, filename := service.openUpdate(rw, req)
 		manager.mu.RUnlock()
-		sendUpdate(rw, req, file, modified)
+		sendUpdate(rw, req, file, modified, filename)
 		return
 	}
 	if req.URL.Path != "/v1/admin" {
@@ -1056,12 +1056,12 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			unlock()
 			now := manager.service.Now()
 			eligible := false
-			if policy.release(input.Client, input.Version) != nil {
-				for _, slot := range member.slots() {
-					if slot.isActive(now) && slot.Client == input.Client && compareUpdateVersions(input.Version, slot.Version) > 0 {
-						eligible = true
-						break
-					}
+			for _, slot := range member.slots() {
+				if slot.isActive(now) && slot.Client == input.Client &&
+					compareUpdateVersions(input.Version, slot.Version) > 0 &&
+					policy.releaseFor(input.Client, slot.effectivePlatform(), input.Version) != nil {
+					eligible = true
+					break
 				}
 			}
 			if !eligible {

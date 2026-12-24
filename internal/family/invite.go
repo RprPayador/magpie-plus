@@ -132,6 +132,7 @@ type deviceAccess struct {
 	RedeemedAt               int64  `json:"redeemedAt,omitempty"`
 	Revoked                  bool   `json:"revoked,omitempty"`
 	Client                   string `json:"client,omitempty"`
+	Platform                 string `json:"platform,omitempty"`
 	Version                  string `json:"version,omitempty"`
 	State                    string `json:"state,omitempty"`
 	LastSeen                 int64  `json:"lastSeen,omitempty"`
@@ -149,6 +150,10 @@ type deviceAccess struct {
 
 func (slot deviceAccess) isActive(now time.Time) bool {
 	return !slot.Revoked && slot.Upload != "" && slot.Permit.active(now)
+}
+
+func (slot deviceAccess) effectivePlatform() string {
+	return effectiveUpdatePlatform(slot.Platform)
 }
 
 func (slot deviceAccess) isPending(now time.Time) bool {
