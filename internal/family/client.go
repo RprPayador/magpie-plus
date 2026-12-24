@@ -287,8 +287,56 @@ func Join(ctx context.Context, address, invite, login string) error {
 }
 
 var transport = &http.Client{
-	Timeout:       12 * time.Second,
+	Timeout: 20 * time.Second,
+	Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	},
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+func isTransientStatus(code int) bool {
+	return code == http.StatusBadGateway || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout
+}
+
+func (client Client) getWithRetry(ctx context.Context, path, token string) (*http.Response, error) {
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		res, err := client.request(ctx, http.MethodGet, path, token, nil)
+		if err == nil {
+			if attempt == 0 && isTransientStatus(res.StatusCode) {
+				_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+				res.Body.Close()
+				lastErr = errUnavailable
+			} else {
+				return res, nil
+			}
+		} else {
+			if errors.Is(err, ErrDenied) || ctx.Err() != nil {
+				return nil, err
+			}
+			lastErr = err
+		}
+		if attempt == 0 {
+			timer := time.NewTimer(300 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, errUnavailable
+			case <-timer.C:
+			}
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errUnavailable
 }
 
 func trustedMemberCert(address, encoded string) (*x509.Certificate, error) {
@@ -367,7 +415,7 @@ func (client Client) Upload(ctx context.Context, snap Snapshot) error {
 }
 
 func (client Client) Report(ctx context.Context) (Report, error) {
-	res, err := client.request(ctx, http.MethodGet, "/v1/report", client.view, nil)
+	res, err := client.getWithRetry(ctx, "/v1/report", client.view)
 	if err != nil {
 		return Report{}, err
 	}
@@ -401,7 +449,7 @@ func (client Client) Report(ctx context.Context) (Report, error) {
 
 func (client Client) Reports(ctx context.Context) (AdminReports, error) {
 	var result AdminReports
-	res, err := client.request(ctx, http.MethodGet, "/v1/admin/reports", client.admin, nil)
+	res, err := client.getWithRetry(ctx, "/v1/admin/reports", client.admin)
 	if err != nil {
 		return result, err
 	}

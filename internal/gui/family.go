@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -26,8 +27,8 @@ var familyPage string
 var familyLogin = provider.ActiveAgyLogin
 var familyTray func() (bool, bool)
 var setFamilyTray = autostart.Set
-var familyRefreshWaitWindow = 16 * time.Second
-var familyRefreshPollInterval = 1200 * time.Millisecond
+var familyRefreshWaitWindow = 18 * time.Second
+var familyRefreshPollInterval = 3 * time.Second
 
 type familyOptions struct {
 	Desktop bool  `json:"desktop"`
@@ -576,6 +577,7 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 		case errors.Is(err, family.ErrDenied):
 			data = []byte(`{"error":"denied"}`)
 		case err != nil:
+			log.Printf("gui: family report unavailable (admin=%v): %v", client.CanAdmin(), err)
 			data = []byte(`{"error":"unavailable"}`)
 		default:
 			data, err = json.Marshal(report)
@@ -584,8 +586,9 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 				return
 			}
 		}
+		safeData := strings.ReplaceAll(string(data), "</", `<\/`)
 		writeJSON(rw, map[string]any{
-			"html":   strings.Replace(familyPage, "__REPORT__", string(data), 1),
+			"html":   strings.Replace(familyPage, "__REPORT__", safeData, 1),
 			"report": json.RawMessage(data),
 		})
 	})

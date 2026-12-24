@@ -367,7 +367,7 @@ const formatCountdown = (reset, now) => {
 };
 const useUsd = u => u && parts.every(k => numeric(u[k])) ? u.input + u.output + u.cache : 0;
 
-let busy = false, sending = false, reportLoaded = false, reportAllowed = true;
+let busy = false, sending = false, reportLoaded = false, hasRenderedReport = false, reportAllowed = true;
 
 function preview() {
   const partsVal = get("invite").value.trim().split("#");
@@ -705,6 +705,7 @@ function renderMemberTimeline(host, use, pool, color, limPct, over, now) {
 }
 
 function renderFamilyReport(report) {
+  hasRenderedReport = true;
   reportAllowed = report.uploadAllowed;
   get("familyName").textContent = report.group || "家庭组用量";
   const now = validTime(report.now) ? report.now : Date.now();
@@ -888,6 +889,7 @@ function render(data) {
   if (!data.server) {
     if (reportLoaded) { get("familyPools").replaceChildren(); get("familyTrend").replaceChildren(); get("familyMembers").replaceChildren(); }
     reportLoaded = false;
+    hasRenderedReport = false;
     reportAllowed = true;
     return;
   }
@@ -921,14 +923,20 @@ async function readFamily() {
     const response = await fetch("/member", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: '{"op":"report"}', credentials: "omit", redirect: "error" });
     if (!response.ok) throw Error();
     const report = await response.json();
-    if (report.state) {
+    if (!report || report.state) {
+      const msg = (report && messages[report.state]) || "暂时无法读取家庭报表。";
+      if (hasRenderedReport && report?.state !== "denied") {
+        get("familyState").textContent = `更新失败（暂保留上次数据）· ${msg}`;
+        return;
+      }
+      hasRenderedReport = false;
       get("familyPools").replaceChildren(); get("familyTrend").replaceChildren(); get("familyMembers").replaceChildren();
-      get("familyState").textContent = messages[report.state] || "暂时无法读取家庭报表。";
+      get("familyState").textContent = msg;
       return;
     }
     renderFamilyReport(report);
   } catch {
-    get("familyState").textContent = "暂时无法读取家庭报表。";
+    get("familyState").textContent = hasRenderedReport ? "更新失败（暂保留上次数据），请稍后重试。" : "暂时无法读取家庭报表。";
   }
 }
 

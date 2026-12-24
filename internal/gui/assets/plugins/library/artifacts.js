@@ -94,22 +94,69 @@ function artifactsPage() {
   }
 
   let refreshingQuotas = false;
+  let familyPollFlight = null;
+  let familyReportSeq = 0;
+
+  const isValidFamilyReport = (r) =>
+    !!r && typeof r === "object" && !r.error && (Array.isArray(r.reports) || Array.isArray(r.pools));
+
+  function softUpdateFamilyReport(frame, opts = {}) {
+    const { force = false, fromPoll = true } = opts;
+    if (!frame || !frame.isConnected || activeItem() !== family) return Promise.resolve("skipped");
+    if (!force && fromPoll && familyPollFlight) return familyPollFlight;
+    const seq = ++familyReportSeq;
+    const task = (async () => {
+      try {
+        const page = await api("artifacts/family");
+        if (!frame.isConnected || activeItem() !== family || seq < familyReportSeq) return "stale";
+        if (isValidFamilyReport(page?.report)) {
+          frame.dataset.hasError = "";
+          frame.contentWindow?.postMessage({
+            type: "family:report-update",
+            payload: page.report,
+            fromPoll,
+          }, "*");
+          return "ok";
+        }
+        const errCode = page?.report?.error || "unavailable";
+        frame.contentWindow?.postMessage({
+          type: "family:report-update-error",
+          error: errCode,
+          fromPoll,
+        }, "*");
+        return errCode === "denied" ? "denied" : "error";
+      } catch {
+        if (frame.isConnected && activeItem() === family && seq >= familyReportSeq) {
+          frame.contentWindow?.postMessage({
+            type: "family:report-update-error",
+            error: "unavailable",
+            fromPoll,
+          }, "*");
+        }
+        return "error";
+      }
+    })();
+    if (fromPoll) {
+      familyPollFlight = task;
+      task.finally(() => { if (familyPollFlight === task) familyPollFlight = null; });
+    }
+    return task;
+  }
 
   async function saveCapacity(event) {
     if (!main?.isConnected || main.hidden || event.origin !== "null" || activeItem() !== family) return;
     const frame = main.querySelector("#artStage > #artFrame[sandbox][srcdoc]");
     if (!frame || frame.contentWindow !== event.source) return;
     if (event.data?.type === "family:refresh") {
-      mountFrame(family, true);
+      if (frame.dataset.loaded === "1" && frame.dataset.hasError !== "1") {
+        await softUpdateFamilyReport(frame, { force: true, fromPoll: false });
+      } else {
+        mountFrame(family, true);
+      }
       return;
     }
     if (event.data?.type === "family:poll-report") {
-      try {
-        const page = await api("artifacts/family");
-        if (page?.report && frame.isConnected && activeItem() === family) {
-          frame.contentWindow?.postMessage({ type: "family:report-update", payload: page.report }, "*");
-        }
-      } catch {}
+      await softUpdateFamilyReport(frame, { force: false, fromPoll: true });
       return;
     }
     if (event.data?.type === "family:refresh-quotas" && canAdmin) {
@@ -124,16 +171,9 @@ function artifactsPage() {
         const result = await api("artifacts/family/refresh-all-quotas", {});
         frame.contentWindow?.postMessage({ type: "family:refresh-quotas-result", ...(result || { ok: false }) }, "*");
         if (result?.ok && (result.completed || (!result.remote && !result.cooldown && !result.refreshing)) && frame.isConnected && activeItem() === family) {
-          setTimeout(async () => {
+          setTimeout(() => {
             if (!frame.isConnected || activeItem() !== family) return;
-            try {
-              const page = await api("artifacts/family");
-              if (page?.report && frame.isConnected && activeItem() === family) {
-                frame.contentWindow?.postMessage({ type: "family:report-update", payload: page.report }, "*");
-                return;
-              }
-            } catch {}
-            if (frame.isConnected && activeItem() === family) mountFrame(family, true);
+            softUpdateFamilyReport(frame, { force: true, fromPoll: false });
           }, 350);
         }
       } catch {
@@ -162,15 +202,8 @@ function artifactsPage() {
         if (quotaLimitPct !== undefined) reqBody.quotaLimitPct = quotaLimitPct;
         const result = await api("artifacts/family/admin", {request: reqBody});
         if (result?.revision !== revision + 1) return reject();
-        try {
-          const page = await api("artifacts/family");
-          if (page?.report && frame.isConnected && activeItem() === family) {
-            frame.contentWindow?.postMessage({type: "family:member-limit-result", ok: true, email}, "*");
-            frame.contentWindow?.postMessage({type: "family:report-update", payload: page.report}, "*");
-            return;
-          }
-        } catch {}
-        if (frame.isConnected && activeItem() === family) mountFrame(family, true);
+        frame.contentWindow?.postMessage({type: "family:member-limit-result", ok: true, email}, "*");
+        await softUpdateFamilyReport(frame, { force: true, fromPoll: false });
       } catch {
         reject();
       } finally {
@@ -191,7 +224,8 @@ function artifactsPage() {
         request: {action: "capacity", ledgerOnly: true, name, pool, capacityX, revision},
       });
       if (result?.revision !== revision + 1) return reject();
-      if (frame.isConnected && activeItem() === family) mountFrame(family, true);
+      frame.contentWindow?.postMessage({type: "family:capacity-result", ok: true}, "*");
+      await softUpdateFamilyReport(frame, { force: true, fromPoll: false });
     } catch {
       reject();
     } finally {
@@ -207,30 +241,65 @@ function artifactsPage() {
     if (!stage) return;
     const src = previewSrc(a);
     if (!force && src === frameURL && stage.querySelector("iframe.art-frame")) return;
+    if (a === family) {
+      const existing = stage.querySelector("#artFrame[sandbox][srcdoc]");
+      if (force && existing && existing.dataset.loaded === "1" && existing.dataset.hasError !== "1") {
+        stage.classList.add("loading");
+        softUpdateFamilyReport(existing, { force: true, fromPoll: false }).finally(() => {
+          stage.classList.remove("loading");
+        });
+        return;
+      }
+      frameURL = src;
+      const bar = el("div", "art-loadbar");
+      const f = el("iframe", "art-frame");
+      f.id = "artFrame";
+      f.title = a.title || t("Artifacts");
+      f.setAttribute("sandbox", "allow-scripts");
+      f.setAttribute("referrerpolicy", "no-referrer");
+      stage.classList.add("loading");
+      if (!existing) stage.replaceChildren(bar, f);
+      api("artifacts/family").then((page) => {
+        if (!stage.isConnected || activeItem() !== family) return;
+        if (!page?.html) throw new Error();
+        const hasValid = isValidFamilyReport(page?.report);
+        if (existing && !hasValid && existing.dataset.loaded === "1" && existing.dataset.hasError !== "1") {
+          existing.contentWindow?.postMessage({
+            type: "family:report-update-error",
+            error: page?.report?.error || "unavailable",
+            fromPoll: false,
+          }, "*");
+          return;
+        }
+        const target = existing || f;
+        target.dataset.hasError = hasValid ? "" : "1";
+        target.dataset.loaded = "1";
+        const theme = document.documentElement.dataset.theme;
+        target.srcdoc = (theme === "dark" || theme === "light")
+          ? page.html.replace('<html lang="zh-CN">', `<html lang="zh-CN" data-theme="${theme}">`)
+          : page.html;
+        if (!existing) stage.replaceChildren(bar, target);
+      }).catch(() => {
+        if (!stage.isConnected || activeItem() !== family) return;
+        if (existing && existing.dataset.loaded === "1" && existing.dataset.hasError !== "1") {
+          existing.contentWindow?.postMessage({
+            type: "family:report-update-error",
+            error: "unavailable",
+            fromPoll: false,
+          }, "*");
+          return;
+        }
+        stage.replaceChildren(el("div", "empty-state", t("Family report unavailable. Check viewing access and refresh.")));
+      }).finally(() => {
+        stage.classList.remove("loading");
+      });
+      return;
+    }
     frameURL = src;
     const bar = el("div", "art-loadbar");
     const f = el("iframe", "art-frame");
     f.id = "artFrame";
     f.title = a.title || t("Artifacts");
-    if (a === family) {
-      f.setAttribute("sandbox", "allow-scripts");
-      f.setAttribute("referrerpolicy", "no-referrer");
-      stage.classList.add("loading");
-      stage.replaceChildren(bar, f);
-      api("artifacts/family").then((page) => {
-        if (f.parentNode !== stage) return;
-        if (!page?.html) throw new Error();
-        const theme = document.documentElement.dataset.theme;
-        f.srcdoc = (theme === "dark" || theme === "light")
-          ? page.html.replace('<html lang="zh-CN">', `<html lang="zh-CN" data-theme="${theme}">`)
-          : page.html;
-      }).catch(() => {
-        if (f.parentNode === stage) stage.replaceChildren(el("div", "empty-state", t("Family report unavailable. Check viewing access and refresh.")));
-      }).finally(() => {
-        if (!stage.querySelector("iframe") || f.parentNode === stage) stage.classList.remove("loading");
-      });
-      return;
-    }
     f.setAttribute("allow", "autoplay; clipboard-write; fullscreen; microphone");
     f.setAttribute("referrerpolicy", "no-referrer");
     f.onload = () => stage.classList.remove("loading");

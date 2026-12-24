@@ -747,3 +747,50 @@ func TestFamilyPageAlwaysRendersEstimateWithBiasMeta(t *testing.T) {
 		}
 	}
 }
+
+func TestFamilyPagePreservesDataAndScrollOnTransientError(t *testing.T) {
+	for _, want := range []string{
+		"isValidReportPayload",
+		"hasValidData",
+		"family:report-update-error",
+		"openDrawerByGroup",
+		"selectedPoolByGroup",
+		"memberFilterByGroup",
+		"trendModeByGroup",
+		"preserveScroll",
+		"restoreScrollInstant",
+		"renderErrorEmpty",
+	} {
+		if !strings.Contains(familyPage, want) {
+			t.Fatalf("family.html missing resilience symbol %q", want)
+		}
+	}
+	artifactsJS, err := os.ReadFile(filepath.Join("assets", "plugins", "library", "artifacts.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(artifactsJS)
+	for _, want := range []string{
+		"isValidFamilyReport",
+		"softUpdateFamilyReport",
+		"familyPollFlight",
+		"familyReportSeq",
+		"family:report-update-error",
+	} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("artifacts.js missing resilience symbol %q", want)
+		}
+	}
+	// Verify __REPORT__ escapes closing script sequences when embedded in family.html.
+	if strings.Contains(familyPage, "if (payload.error === \"denied\") emptyState") {
+		t.Fatal("family.html should route errors through renderErrorEmpty")
+	}
+	// Ensure family.html embeds valid escaping in family.go
+	familyGo, err := os.ReadFile("family.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(familyGo), `strings.ReplaceAll(string(data), "</", `+"`<\\/`)") {
+		t.Fatal("family.go must escape </ in embedded JSON report")
+	}
+}

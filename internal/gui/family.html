@@ -2066,7 +2066,8 @@ footer {
 <body><main></main></body>
 <script>
 let payload = __REPORT__;
-const root = document.querySelector("main");
+const mainEl = document.querySelector("main");
+let root = mainEl;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 const fields = [["input", "输入"], ["output", "输出"], ["cache", "缓存"]];
@@ -2853,13 +2854,22 @@ function wholeEstimate(pool, allReports = reports) {
   return { value: null, basis: "", bias: "", note: "", reason: pool?.reason || "no-history" };
 }
 
-let admin = Array.isArray(payload.reports);
-let reports = admin ? payload.reports : [payload];
+const isValidReportPayload = d =>
+  !!d && typeof d === "object" && !d.error && (Array.isArray(d.reports) || Array.isArray(d.pools));
+
+let hasValidData = isValidReportPayload(payload);
+let admin = hasValidData && Array.isArray(payload.reports);
+let reports = !hasValidData ? [] : (admin ? payload.reports : [payload]);
 const pageSize = 25;
 let group = "", poolKey = "", timeRange = "current", search = "", coverage = "", sort = "cost", page = 0, view = "overview";
 let refreshBanner = null;
 let pollTimer = null, pollAttempts = 0;
 const maxPollAttempts = 6;
+let scrollLockRaf = 0;
+const selectedPoolByGroup = new Map();
+const openDrawerByGroup = new Map();
+const memberFilterByGroup = new Map();
+const trendModeByGroup = new Map();
 
 const shownPools = report => (report.pools || []).filter(p => !poolKey || p.name === poolKey);
 const reported = member => member.at > 0 && member.coverage !== "waiting" && member.coverage !== "exempt";
@@ -3045,13 +3055,16 @@ function capacityEditor(target, trigger, report, pool) {
       const controls = [...root.querySelectorAll("button:enabled,select:enabled,input:enabled")];
       for (const control of controls) control.disabled = true;
       feedback.textContent = "正在保存…";
-      saving = () => {
+      const clearSaving = ok => {
         clearTimeout(timeout);
-        for (const control of controls) control.disabled = false;
-        feedback.textContent = "保存失败，请刷新报表后重试";
         saving = null;
+        if (!ok) {
+          for (const control of controls) control.disabled = false;
+          feedback.textContent = "保存失败，请刷新报表后重试";
+        }
       };
-      const timeout = setTimeout(saving, 20000);
+      saving = clearSaving;
+      const timeout = setTimeout(() => clearSaving(false), 20000);
       parent.postMessage({ type: "family:capacity", name: report.group, pool: pool.name, capacityX, revision }, "*");
     };
     input.focus({ preventScroll: true });
@@ -3174,13 +3187,18 @@ function scheduleRefreshPoll(resetCounter = false) {
   if (resetCounter) pollAttempts = 0;
   stopRefreshPoll();
   if (!anyFamilyRefreshing() && refreshBanner?.state !== "running") return;
-  if (pollAttempts >= maxPollAttempts) return;
+  if (pollAttempts >= maxPollAttempts) {
+    if (refreshBanner?.state === "running") {
+      refreshBanner = { state: "warn", text: "后台仍在刷新或暂未返回最新状态，已保留当前数据", retry: true };
+      updateRefreshControls();
+    }
+    return;
+  }
   pollTimer = setTimeout(() => {
     pollTimer = null;
     if (!anyFamilyRefreshing() && refreshBanner?.state !== "running") return;
     pollAttempts++;
     parent.postMessage({ type: "family:poll-report" }, "*");
-    if (pollAttempts < maxPollAttempts) scheduleRefreshPoll(false);
   }, 4000);
 }
 
@@ -3192,14 +3210,64 @@ window.addEventListener("message", event => {
     else delete document.documentElement.dataset.theme;
     return;
   }
-  if (!admin) return;
-  if (event.data.type === "family:capacity-result" && event.data.ok === false) saving?.();
+  if (event.data.type === "family:report-update-error") {
+    const errCode = event.data.error || "unavailable";
+    if (!hasValidData) {
+      stopRefreshPoll();
+      payload = { error: errCode };
+      admin = false;
+      reports = [];
+      renderErrorEmpty(errCode);
+      return;
+    }
+    if (refreshBanner?.state === "running" && !event.data.fromPoll) {
+      stopRefreshPoll();
+      pollAttempts = 0;
+    }
+    refreshBanner = {
+      state: "warn",
+      staleNotice: true,
+      text: errCode === "denied" ? "查看权限已失效，暂保留上次数据" : "更新失败（暂保留上次数据）",
+      retry: errCode !== "denied"
+    };
+    updateRefreshControls();
+    if (event.data.fromPoll && pollAttempts < maxPollAttempts && anyFamilyRefreshing()) {
+      scheduleRefreshPoll(false);
+    }
+    return;
+  }
+  if (!admin && event.data.type !== "family:report-update") return;
+  if (event.data.type === "family:capacity-result") {
+    saving?.(event.data.ok !== false);
+    return;
+  }
   if (event.data.type === "family:member-limit-result") {
     savingLimit?.(!!event.data.ok);
     return;
   }
-  if (event.data.type === "family:report-update" && event.data.payload) {
-    payload = event.data.payload;
+  if (event.data.type === "family:report-update") {
+    const next = event.data.payload;
+    if (!isValidReportPayload(next)) {
+      const errCode = (next && typeof next === "object" && next.error) ? next.error : "unavailable";
+      if (!hasValidData) {
+        stopRefreshPoll();
+        payload = { error: errCode };
+        admin = false;
+        reports = [];
+        renderErrorEmpty(errCode);
+        return;
+      }
+      refreshBanner = {
+        state: "warn",
+        staleNotice: true,
+        text: errCode === "denied" ? "查看权限已失效，暂保留上次数据" : "更新失败（暂保留上次数据）",
+        retry: errCode !== "denied"
+      };
+      updateRefreshControls();
+      return;
+    }
+    payload = next;
+    hasValidData = true;
     admin = Array.isArray(payload.reports);
     reports = admin ? payload.reports : [payload];
     if (!anyFamilyRefreshing()) {
@@ -3207,9 +3275,18 @@ window.addEventListener("message", event => {
       pollAttempts = 0;
       if (refreshBanner?.state === "running") {
         refreshBanner = { state: "good", text: "VPS 美区官方 AGY 额度已同步更新" };
+      } else if (refreshBanner?.staleNotice || refreshBanner?.retry) {
+        refreshBanner = null;
       }
+    } else if (refreshBanner?.staleNotice || refreshBanner?.retry) {
+      refreshBanner = { state: "running", text: "VPS 美区出口正在后台串行刷新，页面将自动更新" };
     }
-    draw();
+    if ((saving || savingLimit) && event.data.fromPoll) {
+      updateRefreshControls();
+      scheduleRefreshPoll(false);
+      return;
+    }
+    draw({ preserveScroll: true });
     scheduleRefreshPoll(false);
     return;
   }
@@ -3230,7 +3307,7 @@ window.addEventListener("message", event => {
     } else if (d.unauthenticated || d.pending) {
       refreshBanner = { state: "warn", text: d.message || "主号尚未在 VPS 授权，当前展示缓存读数" };
     } else {
-      refreshBanner = { state: "warn", text: d.message || "刷新未完成，请稍后重试" };
+      refreshBanner = { state: "warn", text: d.message || "刷新未完成，请稍后重试", retry: true };
     }
     updateRefreshControls();
   }
@@ -3249,10 +3326,25 @@ function updateRefreshControls() {
   if (toast) {
     if (!refreshBanner) {
       toast.hidden = true;
+      toast.replaceChildren();
     } else {
       toast.hidden = false;
       toast.className = "refresh-toast " + (refreshBanner.state === "good" ? "good" : refreshBanner.state === "warn" ? "warn" : "");
-      toast.textContent = refreshBanner.text;
+      toast.replaceChildren(document.createTextNode(refreshBanner.text));
+      if (refreshBanner.retry) {
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "text";
+        retryBtn.textContent = "重试";
+        retryBtn.style.padding = "0 5px";
+        retryBtn.style.fontSize = "11px";
+        retryBtn.onclick = () => {
+          retryBtn.disabled = true;
+          retryBtn.textContent = "重试中…";
+          parent.postMessage({ type: "family:refresh" }, "*");
+        };
+        toast.append(retryBtn);
+      }
     }
   }
 }
@@ -3999,11 +4091,14 @@ function renderAnalyticsRow(parent, report, pool, memberColors) {
       const btn = add(seg, "button", label, "opt");
       btn.type = "button";
       btn.onclick = () => {
+        trendModeByGroup.set(report.group + "\u0000" + pool.name, key);
         for (const b of seg.children) b.setAttribute("aria-pressed", String(b === btn));
         drawMode(key);
       };
     }
-    seg.firstChild?.click();
+    const savedMode = trendModeByGroup.get(report.group + "\u0000" + pool.name);
+    const savedIdx = savedMode ? choices.findIndex(([, k]) => k === savedMode) : -1;
+    (savedIdx >= 0 ? seg.children[savedIdx] : seg.firstChild)?.click();
   }
 
   if (hasModels) {
@@ -5013,7 +5108,7 @@ function renderMemberList(parent, report, pool, memberColors) {
     addDotLegend(right, [["var(--input)", "输入"], ["var(--output)", "输出"], ["var(--cache)", "缓存"]]);
   }
 
-  let memberFilter = "all";
+  let memberFilter = memberFilterByGroup.get(report.group + "\u0000" + pool.name) || "all";
   const bodyBox = add(sec, "div");
   const estimates = new Map((pool.audit?.members || []).map(item => [item.name, item.estimatedX]));
 
@@ -5060,6 +5155,7 @@ function renderMemberList(parent, report, pool, memberColors) {
       b.setAttribute("aria-pressed", String(k === memberFilter));
       b.onclick = () => {
         memberFilter = k;
+        memberFilterByGroup.set(report.group + "\u0000" + pool.name, k);
         for (const x of fSeg.children) x.setAttribute("aria-pressed", String(x === b));
         renderContent();
       };
@@ -5394,18 +5490,25 @@ function renderFamilyBoard(report) {
       btn.onclick = () => {
         if (activeTab === spec.key) {
           activeTab = "";
+          openDrawerByGroup.delete(report.group);
           btn.setAttribute("aria-expanded", "false");
           drawerBody.hidden = true;
           drawerBody.replaceChildren();
           return;
         }
         activeTab = spec.key;
+        openDrawerByGroup.set(report.group, spec.key);
         for (const [b, s] of tabButtons) b.setAttribute("aria-expanded", String(s.key === activeTab));
         drawerBody.replaceChildren();
         spec.render();
         drawerBody.hidden = false;
       };
       tabButtons.push([btn, spec]);
+    }
+    const savedDrawer = openDrawerByGroup.get(report.group);
+    if (savedDrawer) {
+      const match = tabButtons.find(([, s]) => s.key === savedDrawer);
+      if (match) match[0].click();
     }
   };
 
@@ -5416,12 +5519,15 @@ function renderFamilyBoard(report) {
       btn.type = "button";
       btn.setAttribute("aria-label", poolLabel(pool.name));
       btn.onclick = () => {
+        selectedPoolByGroup.set(report.group, pool.name);
         for (const b of seg.children) b.setAttribute("aria-pressed", String(b === btn));
         renderPool(pool);
       };
     }
     right.append(capBtn);
-    seg.firstChild.click();
+    const savedPool = selectedPoolByGroup.get(report.group);
+    const savedIdx = savedPool ? pools.findIndex(p => p.name === savedPool) : -1;
+    (savedIdx >= 0 ? seg.children[savedIdx] : seg.firstChild).click();
   } else {
     add(right, "span", poolLabel(pools[0].name), "usage-source");
     right.append(capBtn);
@@ -5710,46 +5816,120 @@ function emptyState(title, body) {
   if (body) add(box, "p", body, "note");
 }
 
-function draw() {
-  root.replaceChildren();
-  const selected = reports.filter(r => !group || r.group === group);
-  if (!reports.length || payload.setup === "group") {
-    const hdr = add(root, "header", "", "topbar");
-    const br = add(hdr, "div", "", "brand");
-    add(br, "h1", "家庭组用量");
-    emptyState("还没有家庭组", "打开「客户台账 → 客户视图」创建家庭组。");
-    return;
-  }
-
-  renderTopHeaderAndSummary(selected);
-
-  if (view === "overview") {
-    if (admin) {
-      for (const report of selected) renderFamilyBoard(report);
-    } else {
-      const pool = shownPools(payload)[0];
-      if (pool?.start || numeric(pool?.used)) renderFamilyBoard(payload);
-      else emptyState(payload.setup === "members" ? "等待添加成员" : "等待成员首次上报", reasons[pool?.reason] || "");
+function renderErrorEmpty(errCode) {
+  mainEl.replaceChildren();
+  root = mainEl;
+  if (errCode === "denied") {
+    emptyState("没有家庭组查看权限", "请检查本机的查看凭据和家庭组授权。");
+  } else {
+    emptyState("家庭组报表暂不可用", "请检查服务连接后刷新。");
+    const box = mainEl.querySelector(".empty-state");
+    if (box) {
+      const row = add(box, "div");
+      const retry = add(row, "button", "重新加载");
+      retry.type = "button";
+      retry.onclick = () => {
+        retry.disabled = true;
+        retry.textContent = "正在加载…";
+        parent.postMessage({ type: "family:refresh" }, "*");
+      };
     }
-    add(root, "footer", "北京时间 · 剩余额度来自 VPS 美区官方 AGY 直刷或缓存/成员同步 · 金额为 API 美元等值");
-    return;
   }
-  if (view === "members") {
-    renderMembersView(selected);
-    add(root, "footer", "北京时间 · 当前周期 · 成员汇总不包含客户联系与订单金额");
-    return;
-  }
-  if (view === "models") {
-    renderModelsView(selected);
-    add(root, "footer", "北京时间 · 当前周期 · 模型归类来自成员本地自动采集");
-    return;
-  }
-  renderDetailsView(selected);
-  add(root, "footer", "北京时间 · 金额为 API 美元等值 · 历史周期按家庭汇总");
 }
 
-if (payload.error === "denied") emptyState("没有家庭组查看权限", "请检查本机的查看凭据和家庭组授权。");
-else if (payload.error) emptyState("家庭组报表暂不可用", "请检查服务连接后刷新。");
+function restoreScrollInstant(x, y) {
+  try {
+    window.scrollTo({ left: x, top: y, behavior: "instant" });
+  } catch {
+    window.scrollTo(x, y);
+  }
+}
+
+function draw(opts = {}) {
+  if (payload?.error || !hasValidData) {
+    renderErrorEmpty(payload?.error || "unavailable");
+    return;
+  }
+  const preserveScroll = !!opts.preserveScroll;
+  const savedY = preserveScroll ? window.scrollY : 0;
+  const savedX = preserveScroll ? window.scrollX : 0;
+  const prevHeight = preserveScroll ? mainEl.offsetHeight : 0;
+
+  const nextRoot = document.createElement("main");
+  let built = false;
+  root = nextRoot;
+  try {
+    const selected = reports.filter(r => !group || r.group === group);
+    if (!reports.length || payload.setup === "group") {
+      const hdr = add(root, "header", "", "topbar");
+      const br = add(hdr, "div", "", "brand");
+      add(br, "h1", "家庭组用量");
+      emptyState("还没有家庭组", "打开「客户台账 → 客户视图」创建家庭组。");
+      built = true;
+    } else {
+      renderTopHeaderAndSummary(selected);
+      if (view === "overview") {
+        if (admin) {
+          for (const report of selected) renderFamilyBoard(report);
+        } else {
+          const pool = shownPools(payload)[0];
+          if (pool?.start || numeric(pool?.used)) renderFamilyBoard(payload);
+          else emptyState(payload.setup === "members" ? "等待添加成员" : "等待成员首次上报", reasons[pool?.reason] || "");
+        }
+        add(root, "footer", "北京时间 · 剩余额度来自 VPS 美区官方 AGY 直刷或缓存/成员同步 · 金额为 API 美元等值");
+      } else if (view === "members") {
+        renderMembersView(selected);
+        add(root, "footer", "北京时间 · 当前周期 · 成员汇总不包含客户联系与订单金额");
+      } else if (view === "models") {
+        renderModelsView(selected);
+        add(root, "footer", "北京时间 · 当前周期 · 模型归类来自成员本地自动采集");
+      } else {
+        renderDetailsView(selected);
+        add(root, "footer", "北京时间 · 金额为 API 美元等值 · 历史周期按家庭汇总");
+      }
+      built = true;
+    }
+  } catch (err) {
+    console.error("family report render failed:", err);
+    if (hasValidData && mainEl.childElementCount > 0) {
+      root = mainEl;
+      refreshBanner = { state: "warn", text: "页面刷新时出现异常（已保留上次数据）", retry: true };
+      updateRefreshControls();
+      return;
+    }
+  } finally {
+    root = mainEl;
+  }
+  if (!built) return;
+  if (preserveScroll && prevHeight > 0) {
+    mainEl.style.minHeight = prevHeight + "px";
+  }
+  mainEl.replaceChildren(...nextRoot.childNodes);
+  queueMicrotask(sweepChartObservers);
+  if (preserveScroll) {
+    restoreScrollInstant(savedX, savedY);
+    if (scrollLockRaf) cancelAnimationFrame(scrollLockRaf);
+    let userMoved = false;
+    const markUserMoved = () => { userMoved = true; };
+    window.addEventListener("wheel", markUserMoved, { passive: true, once: true });
+    window.addEventListener("touchstart", markUserMoved, { passive: true, once: true });
+    window.addEventListener("pointerdown", markUserMoved, { passive: true, once: true });
+    scrollLockRaf = requestAnimationFrame(() => {
+      scrollLockRaf = 0;
+      window.removeEventListener("wheel", markUserMoved);
+      window.removeEventListener("touchstart", markUserMoved);
+      window.removeEventListener("pointerdown", markUserMoved);
+      mainEl.style.minHeight = "";
+      if (!userMoved && savedY > 0 && Math.abs(window.scrollY - savedY) > 1) {
+        restoreScrollInstant(savedX, savedY);
+      }
+    });
+  } else {
+    mainEl.style.minHeight = "";
+  }
+}
+
+if (!hasValidData) renderErrorEmpty(payload?.error || "unavailable");
 else {
   draw();
   scheduleRefreshPoll(true);
