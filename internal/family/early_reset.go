@@ -773,6 +773,7 @@ func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName str
 	next.CycleFloorMS = ev.FloorMS
 	next.Recovered = false
 	next.Conflict = false
+	next.clearPendingEarlyReset()
 	if next.FirstRead < ev.FloorMS {
 		next.FirstRead = ev.FirstLowReadMS
 	}
