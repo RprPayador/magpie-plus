@@ -580,3 +580,22 @@ func applyIntegrityToSlot(slot *deviceAccess, verdict integrityVerdict, nowMS in
 	}
 	return changed
 }
+
+// writeIntegrityRejection writes the HTTP error response for a disallowed
+// client integrity verdict across /v1/policy, /v1/check, and /v1/usage.
+//
+// Only confirmed tampered builds may return HTTP 403 (always paired with
+// X-Magpie-Integrity: rejected). Official older builds in an upgrade
+// transition state MUST return HTTP 503 (never 401/403), because agy-usage
+// 0.4.15–0.4.19 treats any 401/403 without X-Magpie-Integrity: rejected as
+// "denied" and deletes local membership credentials.
+func writeIntegrityRejection(rw http.ResponseWriter, verdict integrityVerdict) {
+	if verdict.Status == integrityStatusTampered {
+		rw.Header().Set(hdrIntegrityResult, "rejected")
+		rw.WriteHeader(http.StatusForbidden)
+		return
+	}
+	rw.Header().Set(hdrIntegrityResult, "transitioning")
+	rw.Header().Set("Retry-After", "5")
+	rw.WriteHeader(http.StatusServiceUnavailable)
+}

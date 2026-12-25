@@ -984,13 +984,58 @@ func TestUpgradeTransitionLegacy0415FriendlyNotTampered(t *testing.T) {
 	}, hdr0415NoSig); rec.Code != 200 {
 		t.Fatalf("0.4.15 policy transition got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
 	}
-	// 2. Official 0.4.15 on /v1/check with empty manifest sig/hash -> 200 legacy; /v1/usage -> 403 transitioning (NOT rejected).
+	// 2. Official 0.4.15 on /v1/check with empty manifest sig/hash -> 200 legacy;
+	// /v1/usage -> 503 transitioning + Retry-After (NEVER 401/403, which would
+	// trigger agy-usage 0.4.15-0.4.19 to wipe local membership credentials!).
 	rB := redeem("p0415b@example.invalid", 2)
 	if rec := postReq("/v1/check", rB.Upload, nil, hdr0415NoSig); rec.Code != 200 {
 		t.Fatalf("0.4.15 check transition got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
 	}
-	if rec := postReq("/v1/usage", rB.Upload, makeIntegrityTestSnapshot(now, rB.Permit), hdr0415NoSig); rec.Code != 403 || rec.Header().Get(hdrIntegrityResult) != "transitioning" {
-		t.Fatalf("0.4.15 usage transition got %d hdr=%q, want 403/transitioning", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	if rec := postReq("/v1/usage", rB.Upload, makeIntegrityTestSnapshot(now, rB.Permit), hdr0415NoSig); rec.Code != http.StatusServiceUnavailable || rec.Header().Get(hdrIntegrityResult) != "transitioning" || rec.Header().Get("Retry-After") != "5" {
+		t.Fatalf("0.4.15 usage transition got %d hdr=%q retry-after=%q, want 503/transitioning/Retry-After=5", rec.Code, rec.Header().Get(hdrIntegrityResult), rec.Header().Get("Retry-After"))
+	}
+
+	// 2b. Verify writeIntegrityRejection invariant directly: 403 is ONLY emitted
+	// for tampered status and MUST carry X-Magpie-Integrity: rejected; any other
+	// disallowed verdict MUST emit 503 + transitioning + Retry-After.
+	for _, tc := range []struct {
+		name           string
+		verdict        integrityVerdict
+		wantCode       int
+		wantHeader     string
+		wantRetryAfter string
+	}{
+		{
+			name:           "legacy-transitioning",
+			verdict:        integrityVerdict{Allowed: false, Status: integrityStatusLegacy},
+			wantCode:       http.StatusServiceUnavailable,
+			wantHeader:     "transitioning",
+			wantRetryAfter: "5",
+		},
+		{
+			name:           "empty-status-transitioning",
+			verdict:        integrityVerdict{Allowed: false, Status: ""},
+			wantCode:       http.StatusServiceUnavailable,
+			wantHeader:     "transitioning",
+			wantRetryAfter: "5",
+		},
+		{
+			name:       "tampered-rejected",
+			verdict:    integrityVerdict{Allowed: false, Status: integrityStatusTampered},
+			wantCode:   http.StatusForbidden,
+			wantHeader: "rejected",
+		},
+	} {
+		rec := httptest.NewRecorder()
+		writeIntegrityRejection(rec, tc.verdict)
+		if rec.Code != tc.wantCode || rec.Header().Get(hdrIntegrityResult) != tc.wantHeader || rec.Header().Get("Retry-After") != tc.wantRetryAfter {
+			t.Fatalf("writeIntegrityRejection(%s) got code=%d hdr=%q retry-after=%q, want %d/%q/%q",
+				tc.name, rec.Code, rec.Header().Get(hdrIntegrityResult), rec.Header().Get("Retry-After"),
+				tc.wantCode, tc.wantHeader, tc.wantRetryAfter)
+		}
+		if rec.Code == http.StatusForbidden && (tc.verdict.Status != integrityStatusTampered || rec.Header().Get(hdrIntegrityResult) != "rejected") {
+			t.Fatalf("writeIntegrityRejection(%s) violated 403/rejected invariant", tc.name)
+		}
 	}
 
 	// 3. Hard security negatives: MUST still return 403 rejected + tampered.
@@ -1029,6 +1074,133 @@ func TestUpgradeTransitionLegacy0415FriendlyNotTampered(t *testing.T) {
 		if c.IntegrityStatus != integrityStatusTampered || c.IntegrityRejectCount < 1 {
 			t.Fatalf("%s = %+v, want tampered with rejectCount>=1", em, c)
 		}
+	}
+}
+
+func TestUpgradeTransition0418To0419Returns503Not403(t *testing.T) {
+	dir := t.TempDir()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.SetReleasePublicKey(hex.EncodeToString(pub))
+	rel0418 := writeSignedReleaseFixture(t, dir, "0.4.18", []byte("official-agy-0.4.18-win"), priv)
+	rel0419 := writeSignedReleaseFixture(t, dir, "0.4.19", []byte("official-agy-0.4.19-win"), priv)
+
+	now := bjtTime(2026, 12, 25, 13, 2, 0)
+	adminCall := func(body string) AdminResult {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/admin", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:50002"
+		req.Header.Set("Authorization", "Bearer "+manager.key)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", adminMediaType)
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("admin failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var out AdminResult
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+	adminCall(`{"action":"create","name":"Family-0419","revision":0}`)
+	adminCall(`{"action":"add","email":"upgrading0418@example.invalid","source":"direct","intent":"renew","revision":1,"term":{"start":"2026-12-01","end":"2027-01-01","fen":1000,"product":"Ultra"}}`)
+	adminCall(`{"action":"add","email":"latest0419nosig@example.invalid","source":"direct","intent":"renew","revision":2,"term":{"start":"2026-12-01","end":"2027-01-01","fen":1000,"product":"Ultra"}}`)
+	manager.service.Now = func() time.Time { return now }
+
+	redeem := func(email string, idx int) redemption {
+		t.Helper()
+		inv := adminCall(`{"action":"invite","email":"` + email + `","revision":3}`)
+		proof := identityTag(inv.Invite[:64], email)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/redeem", nil)
+		req.RemoteAddr = "127.0.0.1:50002"
+		req.Header.Set("Authorization", "Bearer "+proof)
+		req.Header.Set(edgeProxyHeader, edgeMemberProxy)
+		req.Header.Set("X-Real-IP", "198.51.100."+strconvFormatInt(int64(40+idx)))
+		req.Header.Set("X-Forwarded-For", "198.51.100."+strconvFormatInt(int64(40+idx)))
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("redeem %s failed: %d", email, rec.Code)
+		}
+		var out redemption
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+	postReq := func(path, token string, body any, hdrs map[string]string) *httptest.ResponseRecorder {
+		var raw []byte
+		if body != nil {
+			raw, _ = json.Marshal(body)
+		}
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496"+path, bytes.NewReader(raw))
+		req.RemoteAddr = "127.0.0.1:50002"
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set(edgeProxyHeader, edgeMemberProxy)
+		req.Header.Set("X-Real-IP", "198.51.100.99")
+		req.Header.Set("X-Forwarded-For", "198.51.100.99")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Running 0.4.18 process after InstallBundle replaced plugin root with 0.4.19
+	// sends empty manifest sig/hash. It MUST receive 503 + transitioning + Retry-After
+	// on /v1/usage (never 401/403) so the client preserves pending usage and credentials.
+	rOld := redeem("upgrading0418@example.invalid", 1)
+	okFalse := false
+	hdr0418NoSig := map[string]string{hdrClientVersion: "0.4.18", hdrClientHash: rel0418.SHA256}
+	if rec := postReq("/v1/policy", rOld.Upload, clientHello{
+		Client: "agy", Version: "0.4.18", State: "sent", BinaryHash: rel0418.SHA256,
+		ManifestOK: &okFalse, ManifestIssues: []string{"manifest.json", "plugin.json", "agy-usage.exe"},
+	}, hdr0418NoSig); rec.Code != http.StatusOK {
+		t.Fatalf("0.4.18->0.4.19 /v1/policy got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	if rec := postReq("/v1/check", rOld.Upload, nil, hdr0418NoSig); rec.Code != http.StatusOK {
+		t.Fatalf("0.4.18->0.4.19 /v1/check got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	usageRec := postReq("/v1/usage", rOld.Upload, makeIntegrityTestSnapshot(now, rOld.Permit), hdr0418NoSig)
+	if usageRec.Code == http.StatusUnauthorized || usageRec.Code == http.StatusForbidden {
+		t.Fatalf("0.4.18->0.4.19 /v1/usage returned credential-wiping status %d (hdr=%q)", usageRec.Code, usageRec.Header().Get(hdrIntegrityResult))
+	}
+	if usageRec.Code != http.StatusServiceUnavailable || usageRec.Header().Get(hdrIntegrityResult) != "transitioning" || usageRec.Header().Get("Retry-After") != "5" {
+		t.Fatalf("0.4.18->0.4.19 /v1/usage got %d hdr=%q retry-after=%q, want 503/transitioning/Retry-After=5",
+			usageRec.Code, usageRec.Header().Get(hdrIntegrityResult), usageRec.Header().Get("Retry-After"))
+	}
+
+	// Latest 0.4.19 missing manifest signature MUST still return 403 + rejected on all 3 routes.
+	rLatest := redeem("latest0419nosig@example.invalid", 2)
+	hdr0419NoSig := map[string]string{hdrClientVersion: "0.4.19", hdrClientHash: rel0419.SHA256}
+	for _, ep := range []struct {
+		path string
+		body any
+	}{
+		{"/v1/policy", clientHello{Client: "agy", Version: "0.4.19", State: "sent", BinaryHash: rel0419.SHA256}},
+		{"/v1/check", nil},
+		{"/v1/usage", makeIntegrityTestSnapshot(now, rLatest.Permit)},
+	} {
+		rec := postReq(ep.path, rLatest.Upload, ep.body, hdr0419NoSig)
+		if rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+			t.Fatalf("latest 0.4.19 missing sig on %s got %d hdr=%q, want 403/rejected", ep.path, rec.Code, rec.Header().Get(hdrIntegrityResult))
+		}
+	}
+
+	list := adminCall(`{"action":"list"}`)
+	if c := list.Clients["upgrading0418@example.invalid"]; c.IntegrityStatus != integrityStatusLegacy || c.IntegrityRejectCount != 0 {
+		t.Fatalf("upgrading0418 = %+v, want legacy with 0 rejects", c)
+	}
+	if c := list.Clients["latest0419nosig@example.invalid"]; c.IntegrityStatus != integrityStatusTampered || c.IntegrityRejectCount != 3 {
+		t.Fatalf("latest0419nosig = %+v, want tampered with 3 rejects", c)
 	}
 }
 

@@ -506,8 +506,7 @@ func (srv *Server) recordHelloDevice(rw http.ResponseWriter, req *http.Request, 
 		return
 	}
 	if !verdict.Allowed {
-		rw.Header().Set(hdrIntegrityResult, "rejected")
-		rw.WriteHeader(http.StatusForbidden)
+		writeIntegrityRejection(rw, verdict)
 		return
 	}
 	result := clientPolicy{IntervalSeconds: policy.IntervalSeconds, UploadAllowed: !access.viewOnly}

@@ -431,9 +431,10 @@ func TestStagedHotUpdateTransitionRaceNotTampered(t *testing.T) {
 	if rec := postReq("/v1/policy", rRace.Upload, clientHello{Client: "agy", Version: "0.4.16", State: "view-only", BinaryHash: rel0416.SHA256, ManifestOK: &okTrue}, raceHdrs); rec.Code != http.StatusOK {
 		t.Fatalf("race /v1/policy got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
 	}
-	// Write endpoint (/v1/usage) stays blocked with "transitioning" (NOT "rejected"), zero tampered flag or reject count.
-	if rec := postReq("/v1/usage", rRace.Upload, makeIntegrityTestSnapshot(now, rRace.Permit), raceHdrs); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "transitioning" {
-		t.Fatalf("race /v1/usage got %d hdr=%q, want 403/transitioning", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	// Write endpoint (/v1/usage) stays blocked with 503 + "transitioning" + Retry-After
+	// (NEVER 401/403, which agy-usage 0.4.15-0.4.19 would treat as denied and wipe credentials).
+	if rec := postReq("/v1/usage", rRace.Upload, makeIntegrityTestSnapshot(now, rRace.Permit), raceHdrs); rec.Code != http.StatusServiceUnavailable || rec.Header().Get(hdrIntegrityResult) != "transitioning" || rec.Header().Get("Retry-After") != "5" {
+		t.Fatalf("race /v1/usage got %d hdr=%q retry-after=%q, want 503/transitioning/Retry-After=5", rec.Code, rec.Header().Get(hdrIntegrityResult), rec.Header().Get("Retry-After"))
 	}
 	// Empty hdrManifestHash with valid newer release signature also stays transitioning legacy.
 	raceEmptyHash := map[string]string{
