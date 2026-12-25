@@ -125,13 +125,41 @@ button:disabled { opacity: .52; cursor: default }
 .pool-hero { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px }
 .pool-stat { display: flex; flex-direction: column; gap: 2px; min-width: 0 }
 .pool-stat + .pool-stat { border-left: 1px solid var(--line-2); padding-left: 12px }
+.pool-stat-label { display: flex; align-items: center; justify-content: space-between; gap: 4px; font-size: 10.5px; color: var(--muted) }
 .pool-big { font-size: 20px; font-weight: 600; letter-spacing: -.02em; line-height: 1.15 }
 .pool-big.left { color: var(--color) }
+.pool-big.muted-val { font-size: 14px; font-weight: 500; color: var(--muted) }
+.pool-val-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 7px; min-width: 0 }
+.est-bias {
+  display: inline-flex; align-items: center; font-size: 10.5px; font-weight: 500; line-height: 1.35;
+  padding: 1px 6px; border-radius: 5px; max-width: 100%; white-space: normal;
+}
+.est-bias[data-bias="low"], .est-bias[data-bias="high"] {
+  color: var(--warn); background: var(--warm); border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent);
+}
+.est-bias[data-bias="high"].severe {
+  color: var(--danger); background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 38%, transparent);
+}
+.est-bias[data-bias="uncertain"] { color: var(--fg-2); background: var(--pill); border: 1px solid var(--line) }
+.pool-sub { font-size: 11px; color: var(--muted); line-height: 1.35 }
 .pool-session { display: grid; gap: 3px; padding-top: 5px; border-top: 1px solid var(--line-2) }
 .pool-session-head { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; flex-wrap: wrap; font-size: 11px; color: var(--muted) }
 .pool-session-head strong { color: var(--scolor, var(--fg)); font-weight: 600 }
 .pool-session .track { height: 4px }
 .pool-session .track i { background: var(--scolor, var(--good)) }
+.pool-meta-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 4px 10px; padding-top: 6px; border-top: 1px solid var(--line-2); font-size: 11px; color: var(--muted);
+}
+.pool-meta-bar strong { color: var(--fg-2); font-weight: 600 }
+.pool-pick { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding-top: 2px }
+.pool-pick button {
+  border: 1px solid transparent; color: var(--muted); background: transparent;
+  padding: 3px 9px; font-size: 11.5px; border-radius: 6px;
+}
+.pool-pick button:is(:hover, [aria-selected=true]) {
+  color: var(--accent); background: var(--soft); border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+}
 
 .trend-card { background: var(--card-2); border: 1px solid var(--line); border-radius: 9px; padding: 10px 11px; display: grid; gap: 6px; min-width: 0 }
 .trend-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 11px; color: var(--muted) }
@@ -169,7 +197,8 @@ button:disabled { opacity: .52; cursor: default }
 .mem-card { background: var(--card-2); border: 1px solid var(--line); border-radius: 9px; padding: 10px 11px; display: grid; gap: 7px; min-width: 0 }
 .mem-card.is-you { border-color: color-mix(in srgb, var(--accent) 42%, var(--line)) }
 .mem-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none }
-.mem-win-bar { display: grid; gap: 4px }
+.mem-win-bar { display: grid; gap: 4px; min-width: 0 }
+.mem-win-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; font-size: 11px; color: var(--muted) }
 .mem-win-track-wrap { position: relative; padding-top: 0 }
 .mem-win-track-wrap.has-limit { padding-top: 19px }
 .mem-win-track { position: relative; height: 9px; border-radius: 5px; background: var(--pill) }
@@ -178,6 +207,7 @@ button:disabled { opacity: .52; cursor: default }
 .mem-win-fill { position: relative; z-index: 1; height: 100%; display: flex; overflow: hidden; border-radius: 5px }
 .mem-win-fill > i { flex: 0 0 auto; height: 100%; display: block }
 .mem-win-fill > i + i { box-shadow: inset 1px 0 var(--card) }
+.mem-win-pool-mark { position: absolute; top: -2px; bottom: -2px; width: 1.5px; border-radius: 1px; background: var(--fg-2); opacity: .48; transform: translateX(-.75px); z-index: 2 }
 .mem-win-limit-mark { position: absolute; top: -4px; bottom: -3px; width: 2px; border-radius: 1px; background: var(--warn); transform: translateX(-1px); z-index: 3 }
 .mem-win-limit-mark.over { background: var(--danger) }
 .mem-win-limit-tag {
@@ -185,19 +215,33 @@ button:disabled { opacity: .52; cursor: default }
   background: var(--warm); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 36%, var(--line)); white-space: nowrap; z-index: 3;
 }
 .mem-win-limit-tag.over { background: var(--danger-soft); color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--line)) }
+.mem-win-ticks { position: relative; height: 13px; width: 100%; font-size: 9.5px; color: var(--faint) }
+.mem-win-ticks span { position: absolute; top: 0; white-space: nowrap }
+.mem-win-ticks .t0 { left: 0 }
+.mem-win-ticks .t25 { left: 25%; transform: translateX(-50%) }
+.mem-win-ticks .t50 { left: 50%; transform: translateX(-50%) }
+.mem-win-ticks .t75 { left: 75%; transform: translateX(-50%) }
+.mem-win-ticks .t100 { right: 0 }
 .mem-tl { display: grid; gap: 5px; padding-top: 6px; border-top: 1px solid var(--line-2) }
 .mem-tl-plot { display: grid; grid-template-columns: 38px minmax(0, 1fr); gap: 5px }
-.mem-tl-yaxis { position: relative; height: 96px; font-size: 9.5px; color: var(--faint); text-align: right }
+.mem-tl-yaxis { position: relative; height: 96px; font-size: 9.5px; color: var(--faint); text-align: right; user-select: none }
 .mem-tl-yaxis span { position: absolute; right: 0; line-height: 1; white-space: nowrap }
-.mem-tl-stage { position: relative; height: 96px; width: 100%; cursor: crosshair }
+.mem-tl-stage { position: relative; height: 96px; width: 100%; cursor: crosshair; user-select: none }
 .mem-tl-stage svg { position: absolute; inset: 0; display: block; width: 100%; height: 100%; overflow: visible }
 .mem-tl-dot { position: absolute; width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid var(--card); transform: translate(-50%, -50%); pointer-events: none; z-index: 2 }
+.mem-limit-badge-svg {
+  position: absolute; right: 3px; font-size: 9px; font-weight: 600; color: var(--warn);
+  background: color-mix(in srgb, var(--card-2) 92%, transparent); padding: 0 3px; border-radius: 3px;
+  line-height: 1.3; pointer-events: none; white-space: nowrap; transform: translateY(-100%); z-index: 2;
+}
+.mem-limit-badge-svg.over { color: var(--danger) }
 .mem-tl-xwrap { padding-left: 43px }
 
 .local-pools { display: grid; gap: 8px }
 .local-pool-item { border-top: 1px solid var(--line-2); padding-top: 8px; display: grid; gap: 3px }
 @media (max-width: 460px) {
-  .pool-hero { grid-template-columns: minmax(0, 1fr) }
+  .pool-hero { grid-template-columns: minmax(0, 1fr); gap: 8px }
+  .pool-stat + .pool-stat { border-left: 0; padding-left: 0; border-top: 1px solid var(--line-2); padding-top: 6px }
 }
 </style>
 <main>
@@ -228,6 +272,7 @@ button:disabled { opacity: .52; cursor: default }
       <small id="familyState" role="status"></small>
     </div>
     <div id="familyPools" class="pool-grid"></div>
+    <div id="familyPoolPick" class="pool-pick" role="tablist" aria-label="额度池切换" hidden></div>
     <div id="familyTrend"></div>
     <div id="familyMembers" class="mem-list"></div>
   </section>
@@ -336,7 +381,7 @@ const axisPad = (labels, minPad = 32, maxPad = 56) => {
 const numeric = v => typeof v === "number" && Number.isFinite(v);
 const validTime = t => Number.isSafeInteger(t) && t > 0 && t <= 8.64e15;
 const list = v => Array.isArray(v) ? v : [];
-const minute = 60_000, week = 168 * 60 * minute, SLEEP_GAP_MS = 90 * minute;
+const minute = 60_000, hour = 60 * minute, week = 168 * hour, SLEEP_GAP_MS = 90 * minute;
 const memberPalette = ["var(--member-0)", "var(--member-1)", "var(--member-2)", "var(--member-3)", "var(--member-4)", "var(--member-5)"];
 const parts = ["input", "output", "cache"];
 
@@ -373,12 +418,200 @@ const formatCountdown = (reset, now) => {
   if (!validTime(reset)) return "未触发重置";
   const diff = reset - (validTime(now) ? now : Date.now());
   if (diff <= 0) return `已到期 · ${shortDate(reset)}`;
-  const mins = Math.floor(diff / minute), days = Math.floor(mins / 1440), hrs = Math.floor((mins % 1440) / 60);
-  return `剩 ${days ? days + "天 " : ""}${hrs}小时 · ${shortDate(reset)} 重置`;
+  const mins = Math.floor(diff / minute);
+  const days = Math.floor(mins / 1440);
+  const hrs = Math.floor((mins % 1440) / 60);
+  const remMin = mins % 60;
+  const segs = [];
+  if (days > 0) segs.push(`${days}天`);
+  if (hrs > 0) segs.push(`${hrs}小时`);
+  if (!days && remMin > 0) segs.push(`${remMin}分`);
+  return `剩 ${segs.join(" ") || "不足1分"} · ${shortDate(reset)} 重置`;
 };
 const useUsd = u => u && parts.every(k => numeric(u[k])) ? u.input + u.output + u.cache : 0;
 
 let busy = false, sending = false, reportLoaded = false, hasRenderedReport = false, reportAllowed = true;
+let selectedPoolName = "", selectedTrendMode = "", selectedMemberTimelineMode = "";
+
+function knownAmount(part) {
+  if (parts.every(key => Number.isFinite(part?.[key]) && part[key] >= 0)) return part.input + part.output + part.cache;
+  return Number.isFinite(part?.usd) && part.usd >= 0 ? part.usd : NaN;
+}
+function amountFlags(part) {
+  return !!part && (part.unpriced > 0 || part.incomplete || part.overlap || part.retained);
+}
+function pricedAmount(part) {
+  const direct = knownAmount(part);
+  if (Number.isFinite(direct) && direct > 0) return { amount: direct, partial: amountFlags(part) };
+  let amount = 0, found = false;
+  let partial = amountFlags(part) || !Number.isFinite(direct);
+  for (const model of list(part?.models)) {
+    const value = knownAmount(model);
+    if (Number.isFinite(value) && value > 0) {
+      amount += value;
+      found = true;
+    } else partial = true;
+    partial = partial || amountFlags(model);
+  }
+  return found ? { amount, partial: true } : { amount: null, partial: true };
+}
+function usageTokens(part) {
+  if (!part) return { total: 0, estimated: false };
+  if (numeric(part.totalTokens) && part.totalTokens > 0) return { total: part.totalTokens, estimated: !!part.estimatedTokens };
+  const sum = (part.inputTokens || 0) + (part.outputTokens || 0) + (part.cacheTokens || 0);
+  if (sum > 0) return { total: sum, estimated: !!part.estimatedTokens };
+  return { total: 0, estimated: false };
+}
+function reportedPoolAmount(report, targetPool) {
+  const members = list(report?.members);
+  let amount = 0, found = false, partial = false, tracked = 0, missingMembers = 0, totalTok = 0, estTok = false;
+  for (const member of members) {
+    if (member?.viewOnly) continue;
+    tracked++;
+    const usage = list(member?.usage).filter(part => part.pool === targetPool);
+    if (!usage.length) { partial = true; missingMembers++; continue; }
+    let memberFound = false;
+    for (const part of usage) {
+      const evidence = pricedAmount(part);
+      if (Number.isFinite(evidence.amount) && evidence.amount > 0) {
+        amount += evidence.amount;
+        found = memberFound = true;
+      }
+      const tk = usageTokens(part);
+      if (tk.total > 0) {
+        totalTok += tk.total;
+        if (tk.estimated) estTok = true;
+      }
+      partial = partial || evidence.partial;
+    }
+    if (!memberFound) { partial = true; missingMembers++; }
+  }
+  return found
+    ? { amount, partial, tracked, missingMembers, tokens: totalTok, estimatedTokens: estTok }
+    : { amount: null, partial, tracked, missingMembers, tokens: totalTok, estimatedTokens: estTok };
+}
+const auditNames = { ok: "一致", review: "需要复核", limited: "证据有限", learning: "积累样本中" };
+function auditSummary(audit) {
+  if (!audit) return "";
+  const status = auditNames[audit.status] || "状态未知";
+  const samples = Number.isSafeInteger(audit.samples) && audit.samples > 0 ? " · " + audit.samples + " 个样本" : "";
+  const signal = list(audit.signals).length ? " · " + audit.signals.length + " 个异常信号" : "";
+  return "反向校验：" + status + samples + signal;
+}
+function latestObservationEstimate(pool) {
+  const poolStart = validTime(pool?.start) ? pool.start : 0;
+  const obs = list(pool?.observations)
+    .filter(item => (!poolStart || !validTime(item?.at) || item.at >= poolStart) && numeric(item?.used) && item.used > 0 && numeric(item?.usd) && item.usd > 0)
+    .sort((a, b) => (a.at || 0) - (b.at || 0));
+  if (!obs.length) return null;
+  const latest = obs.at(-1);
+  const value = latest.usd / (latest.used / 100);
+  return Number.isFinite(value) && value > 0 ? { value, at: latest.at || 0 } : null;
+}
+function fallbackEstimate(pool, measured, reported) {
+  const recovered = pool.reason === "recovered" || !!pool.recovered;
+  if (measured && pool.used > 0 && numeric(pool.atRead) && pool.atRead > 0) {
+    const val = pool.atRead / (pool.used / 100);
+    if (Number.isFinite(val) && val > 0) {
+      return { value: val, partial: !!(reported?.partial), official: false, alignedAtRead: true, recovered, source: "atRead" };
+    }
+  }
+  if (measured && pool.used > 0 && Number.isFinite(reported?.amount) && reported.amount > 0) {
+    const value = reported.amount / (pool.used / 100);
+    if (Number.isFinite(value) && value > 0) {
+      return { value, partial: !!reported.partial, official: false, alignedAtRead: false, recovered, source: "live_total" };
+    }
+  }
+  const hist = latestObservationEstimate(pool);
+  if (hist) {
+    return { value: hist.value, partial: false, official: false, alignedAtRead: false, recovered, source: "cycle_history" };
+  }
+  return null;
+}
+const validEstimateBiases = new Set(["normal", "low", "high", "uncertain"]);
+function resolveEstimateBias(pool, est, reported) {
+  const basis = typeof pool?.estimateBasis === "string" ? pool.estimateBasis.trim() : "";
+  const serverBias = typeof pool?.estimateBias === "string" ? pool.estimateBias.trim() : "";
+  const serverNote = typeof pool?.estimateNote === "string" ? pool.estimateNote.trim() : "";
+  const hasServerBias = validEstimateBiases.has(serverBias);
+
+  const recovered = pool?.reason === "recovered" || !!pool?.recovered || basis === "recovered";
+  const issues = list(pool?.issues).map(x => String(x || "").toLowerCase());
+  const hasIssueUnsynced = issues.some(s => /stale|wait|missing|pending|offline|unreported|partial|incomplete/.test(s));
+  const coverageIncomplete = typeof pool?.coverage === "string" && pool.coverage !== "" && pool.coverage !== "complete";
+  const memberMissing = (reported?.missingMembers || 0) > 0;
+  const memberPartial = !!(reported?.partial) || !!est.partial;
+  const hasUnsyncedMember = coverageIncomplete || hasIssueUnsynced || memberMissing;
+  const isHistoryBasis = basis === "cycle_history" || basis === "prior_cycle" || basis === "plan_history" || est.source === "cycle_history";
+  const quotaLagHigh = !!pool?.quotaBehindUsage && (basis === "live_total" || !est.alignedAtRead);
+
+  if (serverNote) {
+    let bias = hasServerBias ? serverBias : "";
+    if (!bias || bias === "normal") {
+      if (isHistoryBasis) bias = "uncertain";
+      else if (quotaLagHigh && !recovered) bias = "high";
+      else if (recovered || hasUnsyncedMember) bias = "low";
+      else bias = "uncertain";
+    }
+    return { bias, note: serverNote };
+  }
+
+  if (serverBias === "normal" && !isHistoryBasis && !recovered) {
+    return { bias: "normal", note: "" };
+  }
+
+  if (isHistoryBasis) {
+    const bias = hasServerBias && serverBias !== "normal" ? serverBias : "uncertain";
+    if (basis === "prior_cycle") return { bias, note: "参考估值 · 沿用上周期" };
+    if (basis === "plan_history") return { bias, note: "参考估值 · 沿用历史同档估值" };
+    return { bias, note: "参考估值 · 沿用历史读数" };
+  }
+
+  if (recovered) {
+    if (quotaLagHigh && !hasUnsyncedMember && !hasServerBias) {
+      return { bias: "uncertain", note: "参考估值 · 额度回升且读数滞后" };
+    }
+    const bias = hasServerBias && serverBias !== "normal" ? serverBias : "low";
+    if (hasUnsyncedMember) {
+      return { bias, note: "可能偏低 · 额度回升且有成员未同步" };
+    }
+    return { bias, note: "可能偏低 · 额度回升" };
+  }
+
+  if (quotaLagHigh) {
+    const bias = hasServerBias && serverBias !== "normal" ? serverBias : "high";
+    return { bias, note: "可能偏高 · 额度落后于用量" };
+  }
+
+  if (hasUnsyncedMember && basis !== "aligned") {
+    const bias = hasServerBias && serverBias !== "normal" ? serverBias : "low";
+    return { bias, note: "可能偏低 · 有成员未同步" };
+  }
+
+  if (hasServerBias && serverBias !== "normal") {
+    if (serverBias === "low") return { bias: "low", note: "可能偏低" };
+    if (serverBias === "high") return { bias: "high", note: "可能偏高" };
+    return { bias: "uncertain", note: "参考估值 · 仅供参考" };
+  }
+
+  if (!est.official && memberPartial && basis !== "aligned") {
+    return { bias: "low", note: "可能偏低 · 部分证据" };
+  }
+
+  return { bias: "normal", note: "" };
+}
+function resolveSoftLimit(member, use, pool) {
+  const cap = numeric(pool?.capacityX) && pool.capacityX > 0 ? pool.capacityX : 0;
+  const limX = numeric(use?.quotaLimitX) && use.quotaLimitX > 0 ? use.quotaLimitX : (numeric(member?.quotaLimitX) && member.quotaLimitX > 0 ? member.quotaLimitX : 0);
+  let limPct = numeric(use?.quotaLimitPct) && use.quotaLimitPct > 0 ? Math.min(100, use.quotaLimitPct) : (numeric(member?.quotaLimitPct) && member.quotaLimitPct > 0 ? Math.min(100, member.quotaLimitPct) : 0);
+  if (limX > 0 && cap > 0 && !(limPct > 0)) limPct = Math.min(100, (limX / cap) * 100);
+  if (!(limX > 0) && !(limPct > 0)) return null;
+  const winPct = numeric(use?.windowPct) ? use.windowPct : null;
+  const over = !!use?.overQuotaLimit || (limPct > 0 && numeric(winPct) && winPct > limPct + 1e-6);
+  const shortTag = limX > 0 ? `上限 ${limX}×` : `上限 ${pct(limPct)}`;
+  const badgeText = limX > 0 && limPct > 0 ? `上限 ${limX}× · ${pct(limPct)}` : shortTag;
+  return { limitX: limX, limitPct: limPct, over, shortTag, badgeText };
+}
 
 function preview() {
   const partsVal = get("invite").value.trim().split("#");
@@ -425,12 +658,13 @@ function continuousLine(pts, xOf, yOf, baseY) {
 function renderFamilyTrend(host, report, pool, colorMap) {
   host.replaceChildren();
   if (!pool) return;
+  const poolStart = validTime(pool?.start) ? pool.start : 0;
   const members = [];
   for (const m of list(report.members)) {
     if (m.viewOnly) continue;
     const use = list(m.usage).find(u => u.pool === pool.name);
     if (!use) continue;
-    const rawPts = list(use.timeline).filter(p => validTime(p.at)).sort((a, b) => a.at - b.at)
+    const rawPts = list(use.timeline).filter(p => validTime(p.at) && (!poolStart || p.at >= poolStart)).sort((a, b) => a.at - b.at)
       .map(p => ({ at: p.at, usd: Math.max(0, numeric(p.usd) ? p.usd : 0), deltaUsd: numeric(p.deltaUsd) ? p.deltaUsd : 0 }));
     let run = 0;
     for (const p of rawPts) { if (p.usd < run) p.usd = run; else run = p.usd; }
@@ -439,12 +673,13 @@ function renderFamilyTrend(host, report, pool, colorMap) {
     members.push({ key: m.name || `member-${members.length}`, name: m.name + (m.you ? " (我)" : ""), color: colorMap.get(m) || memberPalette[members.length % memberPalette.length], totalUsd, isBuckets: use.timelineSource === "buckets", hasNative: rawPts.length >= 2, pts: rawPts, at: use.at || 0 });
   }
   members.sort((a, b) => b.totalUsd - a.totalUsd);
-  const obs = list(pool.observations).filter(r => validTime(r.at)).sort((a, b) => a.at - b.at);
+  const obs = list(pool.observations).filter(r => validTime(r.at) && (!poolStart || r.at >= poolStart)).sort((a, b) => a.at - b.at);
+  const poolTl = list(pool.usageTimeline).filter(p => validTime(p.at) && (!poolStart || p.at >= poolStart));
   const anyNative = members.some(m => m.hasNative);
   const timeSet = new Set();
   for (const r of obs) timeSet.add(r.at);
   if (anyNative) for (const m of members) for (const p of m.pts) timeSet.add(p.at);
-  else for (const p of list(pool.usageTimeline)) if (validTime(p.at)) timeSet.add(p.at);
+  else for (const p of poolTl) timeSet.add(p.at);
   const times = [...timeSet].sort((a, b) => a - b);
   if (times.length < 2) return;
 
@@ -506,7 +741,8 @@ function renderFamilyTrend(host, report, pool, colorMap) {
     const xAxis = mk("div", "", "chart-x-axis");
     xAxis.style.paddingLeft = `${initPadL}px`;
     xAxis.style.paddingRight = `${initPadR}px`;
-    for (const at of [first, Math.round((first + last) / 2), last]) xAxis.append(mk("span", shortDate(at)));
+    const sameDay = shortDate(first).slice(0, 5) === shortDate(last).slice(0, 5);
+    for (const at of [first, Math.round((first + last) / 2), last]) xAxis.append(mk("span", shortDate(at, sameDay)));
     body.append(xAxis);
 
     let curPadL = initPadL, curPadR = initPadR;
@@ -624,11 +860,16 @@ function renderFamilyTrend(host, report, pool, colorMap) {
     stage.onpointerleave = () => show(grid.length - 1, false, false);
 
     // Colored Member Heartbeat Strip
+    const cycleStart = validTime(pool.start) ? pool.start : (validTime(pool.reset) ? pool.reset - week : 0);
     const events = [];
     for (const m of members) {
       for (let i = 0; i < m.pts.length; i++) {
         const p = m.pts[i], delta = numeric(p.deltaUsd) ? p.deltaUsd : (i > 0 ? Math.max(0, p.usd - m.pts[i - 1].usd) : 0);
-        if (m.isBuckets && !(delta > 1e-4)) continue;
+        if (m.isBuckets) {
+          if (!(delta > 1e-4)) continue;
+        } else if (i === 0 && m.pts.length > 1 && p.usd === 0 && cycleStart > 0 && Math.abs(p.at - cycleStart) < minute) {
+          continue;
+        }
         events.push({ key: m.key, label: m.name, at: p.at, color: m.color, strong: delta > 0.5 });
       }
       if (!m.pts.length && validTime(m.at)) events.push({ key: m.key, label: m.name, at: m.at, color: m.color, strong: m.totalUsd > 0.5 });
@@ -743,22 +984,32 @@ function renderFamilyTrend(host, report, pool, colorMap) {
       };
     }
   };
+  const modeBtns = [];
+  const activateMode = (btn, key) => {
+    for (const x of seg.children) x.setAttribute("aria-pressed", String(x === btn));
+    drawMode(key);
+  };
   for (const [label, key] of modes) {
     const b = mk("button", label); b.type = "button";
-    b.onclick = () => { for (const x of seg.children) x.setAttribute("aria-pressed", String(x === b)); drawMode(key); };
+    b.onclick = () => { selectedTrendMode = key; activateMode(b, key); };
     seg.append(b);
+    modeBtns.push({ btn: b, key });
   }
   host.append(card);
-  seg.firstChild?.click();
+  const initTrend = modeBtns.find(x => x.key === selectedTrendMode) || modeBtns[0];
+  if (initTrend) activateMode(initTrend.btn, initTrend.key);
 }
 
-function renderMemberTimeline(host, use, pool, color, limPct, over, now) {
-  const pts = list(use.timeline).filter(p => validTime(p.at)).sort((a, b) => a.at - b.at);
+function renderMemberTimeline(host, use, pool, color, softLimit, now) {
+  const poolStart = validTime(pool?.start) ? pool.start : 0;
+  const pts = list(use?.timeline)
+    .filter(p => validTime(p.at) && (!poolStart || p.at >= poolStart))
+    .sort((a, b) => a.at - b.at);
   if (pts.length < 2) return;
-  const reset = validTime(pool?.reset) ? pool.reset : pts.at(-1).at + 3600_000;
+  const reset = validTime(pool?.reset) ? pool.reset : pts.at(-1).at + hour;
   const start = validTime(pool?.start) ? pool.start : Math.min(pts[0].at, reset - week);
   const span = Math.max(1, reset - start);
-  const modes = [{ key: "usd", label: "金额", col: color }];
+  const modes = [{ key: "usd", label: "金额", col: color || "var(--member-0)" }];
   if (pts.some(p => (p.totalTokens || 0) > 0)) modes.push({ key: "tok", label: "Token", col: "var(--member-1)" });
   if (pts.some(p => numeric(p.windowPct))) modes.push({ key: "pct", label: "整窗 %", col: "var(--member-3)" });
   const wrap = mk("div", "", "mem-tl"), head = mk("div", "", "row"), seg = mk("div", "", "seg");
@@ -769,45 +1020,256 @@ function renderMemberTimeline(host, use, pool, color, limPct, over, now) {
     slot.replaceChildren();
     queueMicrotask(sweepChartObservers);
     const spec = modes.find(x => x.key === key) || modes[0];
+    const col = spec.col;
     const valOf = p => key === "tok" ? (p.totalTokens || 0) : key === "pct" ? (numeric(p.windowPct) ? p.windowPct : 0) : (p.usd || 0);
     const fmt = v => key === "tok" ? (v > 0 ? compact(v) : "0") : key === "pct" ? Math.round(v) + "%" : moneyAxis(v);
     const rawMax = Math.max(0, ...pts.map(valOf));
-    const yMax = key === "pct" ? (Math.max(rawMax, limPct || 0) > 75 ? 100 : Math.max(10, Math.ceil((Math.max(rawMax, limPct || 0) * 1.15) / 10) * 10)) : (rawMax * 1.15 || 1);
+    const limPct = key === "pct" && softLimit && softLimit.limitPct > 0 ? softLimit.limitPct : 0;
+    const yMax = key === "pct"
+      ? (Math.max(rawMax, limPct) > 75 ? 100 : Math.max(10, Math.ceil((Math.max(rawMax, limPct) * 1.15) / 10) * 10))
+      : (rawMax > 0 ? rawMax * 1.15 : 1);
+
     const plot = mk("div", "", "mem-tl-plot"), yAx = mk("div", "", "mem-tl-yaxis"), stage = mk("div", "", "mem-tl-stage");
+    const dot = mk("i", "", "mem-tl-dot");
+    dot.style.background = col;
+    stage.append(dot);
+    const tip = mk("div", "", "chart-tip");
+    tip.hidden = true;
+    stage.append(tip);
+    const lb = limPct > 0 ? mk("span", softLimit.shortTag, "mem-limit-badge-svg" + (softLimit.over ? " over" : "")) : null;
+    if (lb) stage.append(lb);
     plot.append(yAx, stage);
     slot.append(plot);
+
     const xw = mk("div", "", "mem-tl-xwrap"), xa = mk("div", "", "chart-x-axis");
-    for (const f of [0, 0.5, 1]) xa.append(mk("span", f === 1 ? shortDate(start + span) + " 重置" : shortDate(start + span * f).slice(0, 5)));
+    const earlyReset = validTime(pool?.start) && validTime(pool?.reset) && (pool.reset - pool.start < week - hour);
+    for (const f of [0, 0.5, 1]) {
+      const t = start + span * f;
+      const label = f === 1 ? shortDate(t) + " 重置" : (f === 0 && earlyReset ? shortDate(t) : shortDate(t).slice(0, 5));
+      xa.append(mk("span", label));
+    }
     xw.append(xa); slot.append(xw);
+
+    const fracX = at => Math.max(0, Math.min(1, (at - start) / span));
+    let activeIdx = pts.length - 1, tipVisible = false, cur = null;
+
+    const show = (idx, showTip) => {
+      activeIdx = idx;
+      tipVisible = showTip;
+      if (!cur) return;
+      const { W, H, yOf, cross } = cur;
+      const p = pts[idx], fx = fracX(p.at), x = fx * W, y = yOf(valOf(p));
+      cross.setAttribute("x1", x.toFixed(1));
+      cross.setAttribute("x2", x.toFixed(1));
+      cross.setAttribute("opacity", showTip ? "0.6" : "0.16");
+      dot.style.left = (fx * 100).toFixed(2) + "%";
+      dot.style.top = ((y / H) * 100).toFixed(2) + "%";
+      if (!showTip) { tip.hidden = true; return; }
+      tip.replaceChildren(mk("b", shortDate(p.at)));
+      const r1 = mk("div", "", "chart-tip-row");
+      r1.append(mk("span", "累计金额"), mk("em", money(p.usd)));
+      tip.append(r1);
+      if ((p.totalTokens || 0) > 0) {
+        const r2 = mk("div", "", "chart-tip-row");
+        r2.append(mk("span", "累计 Token"), mk("em", formatTok(p.totalTokens, p.estimatedTokens)));
+        tip.append(r2);
+      }
+      if (numeric(p.windowPct)) {
+        const r3 = mk("div", "", "chart-tip-row");
+        r3.append(mk("span", "占整窗"), mk("em", pct(p.windowPct)));
+        tip.append(r3);
+      }
+      tip.hidden = false;
+      tip.style.right = "auto";
+      const stageW = stage.clientWidth || W;
+      const tipW = tip.offsetWidth || 160;
+      const anchorPx = fx * stageW;
+      const preferLeft = anchorPx + 10 + tipW <= stageW - 4 ? anchorPx + 10 : anchorPx - tipW - 10;
+      tip.style.left = Math.max(4, Math.min(Math.max(4, stageW - tipW - 4), preferLeft)).toFixed(1) + "px";
+    };
+
     watchChartBox(stage, (W, H) => {
       stage.querySelector("svg")?.remove();
       yAx.replaceChildren();
-      const padT = 10, padB = 4, plotH = Math.max(30, H - padT - padB);
-      const xOf = at => Math.max(0, Math.min(1, (at - start) / span)) * W;
+      const padT = 12, padB = 4, plotH = Math.max(30, H - padT - padB);
+      const xOf = at => fracX(at) * W;
       const yOf = v => padT + plotH * (1 - Math.max(0, Math.min(1, v / yMax)));
-      const svg = svgEl(stage, "svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H });
+      const svg = svgEl(null, "svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H });
+      stage.prepend(svg);
       for (const f of [0, 0.5, 1]) {
         const y = padT + plotH * (1 - f);
         svgEl(svg, "line", { x1: 0, y1: y.toFixed(1), x2: W, y2: y.toFixed(1), class: "chart-grid" });
         const sp = mk("span", fmt(yMax * f)); sp.style.top = Math.max(0, y - 5).toFixed(1) + "px"; yAx.append(sp);
       }
-      if (key === "pct" && limPct > 0) {
+      if (limPct > 0) {
         const ly = yOf(limPct);
-        svgEl(svg, "line", { x1: 0, y1: ly.toFixed(1), x2: W, y2: ly.toFixed(1), stroke: over ? "var(--danger)" : "var(--warn)", "stroke-width": 1.3, "stroke-dasharray": "4 3" });
+        svgEl(svg, "line", { x1: 0, y1: ly.toFixed(1), x2: W, y2: ly.toFixed(1), stroke: softLimit.over ? "var(--danger)" : "var(--warn)", "stroke-width": 1.3, "stroke-dasharray": "4 3", "stroke-opacity": ".85" });
+        if (lb) lb.style.top = Math.max(10, ly - 1).toFixed(1) + "px";
+      }
+      if (validTime(now) && now > start && now < reset) {
+        const nx = xOf(now);
+        svgEl(svg, "line", { x1: nx.toFixed(1), y1: padT, x2: nx.toFixed(1), y2: padT + plotH, stroke: "var(--muted)", "stroke-width": 1, "stroke-dasharray": "2 2", opacity: ".5" });
       }
       let d = "";
       pts.forEach((p, i) => { d += (i === 0 ? "M" : "L") + `${xOf(p.at).toFixed(1)},${yOf(valOf(p)).toFixed(1)}`; });
-      svgEl(svg, "path", { d: `${d}L${xOf(pts.at(-1).at).toFixed(1)},${(padT + plotH).toFixed(1)}L${xOf(pts[0].at).toFixed(1)},${(padT + plotH).toFixed(1)}Z`, fill: spec.col, "fill-opacity": ".12", stroke: "none" });
-      svgEl(svg, "path", { d, fill: "none", stroke: spec.col, "stroke-width": 1.7, "stroke-linecap": "round", "stroke-linejoin": "round" });
+      svgEl(svg, "path", { d: `${d}L${xOf(pts.at(-1).at).toFixed(1)},${(padT + plotH).toFixed(1)}L${xOf(pts[0].at).toFixed(1)},${(padT + plotH).toFixed(1)}Z`, fill: col, "fill-opacity": ".12", stroke: "none" });
+      svgEl(svg, "path", { d, fill: "none", stroke: col, "stroke-width": 1.7, "stroke-linecap": "round", "stroke-linejoin": "round" });
+      const cross = svgEl(svg, "line", { x1: 0, y1: padT, x2: 0, y2: padT + plotH, class: "chart-crosshair", opacity: "0" });
+      cur = { W, H, yOf, cross };
+      show(activeIdx, tipVisible);
     }, 500, 96, 120, 64);
+
+    stage.onpointermove = stage.onpointerdown = ev => {
+      const rect = stage.getBoundingClientRect();
+      const targetAt = start + span * Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+      let best = 0, dist = Infinity;
+      for (let i = 0; i < pts.length; i++) {
+        const d0 = Math.abs(pts[i].at - targetAt);
+        if (d0 < dist) { dist = d0; best = i; }
+      }
+      show(best, true);
+    };
+    stage.onpointerleave = () => show(pts.length - 1, false);
+  };
+  const modeBtns = [];
+  const activateMetric = (btn, key) => {
+    for (const x of seg.children) x.setAttribute("aria-pressed", String(x === btn));
+    draw(key);
   };
   for (const m of modes) {
     const b = mk("button", m.label); b.type = "button";
-    b.onclick = () => { for (const x of seg.children) x.setAttribute("aria-pressed", String(x === b)); draw(m.key); };
+    b.onclick = () => { selectedMemberTimelineMode = m.key; activateMetric(b, m.key); };
     seg.append(b);
+    modeBtns.push({ btn: b, key: m.key });
   }
   host.append(wrap);
-  seg.firstChild?.click();
+  const initMetric = modeBtns.find(x => x.key === selectedMemberTimelineMode) || modeBtns[0];
+  if (initMetric) activateMetric(initMetric.btn, initMetric.key);
+}
+
+function renderSelectedPoolView(report, pools, members, now) {
+  queueMicrotask(sweepChartObservers);
+  const pick = get("familyPoolPick");
+  pick.replaceChildren();
+  if (!pools.some(p => p.name === selectedPoolName)) selectedPoolName = pools[0]?.name || "";
+  if (pools.length > 1) {
+    pick.hidden = false;
+    for (const pool of pools) {
+      const btn = mk("button", poolLabel(pool.name));
+      btn.type = "button";
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", String(pool.name === selectedPoolName));
+      btn.onclick = () => {
+        if (selectedPoolName === pool.name) return;
+        selectedPoolName = pool.name;
+        renderSelectedPoolView(report, pools, members, now);
+      };
+      pick.append(btn);
+    }
+  } else {
+    pick.hidden = true;
+  }
+
+  const focusPool = pools.find(p => p.name === selectedPoolName) || pools[0] || null;
+  const ranked = [...members].sort((a, b) => {
+    const aSum = focusPool
+      ? list(a.usage).filter(u => u.pool === focusPool.name).reduce((s, u) => s + useUsd(u), 0)
+      : list(a.usage).reduce((s, u) => s + useUsd(u), 0);
+    const bSum = focusPool
+      ? list(b.usage).filter(u => u.pool === focusPool.name).reduce((s, u) => s + useUsd(u), 0)
+      : list(b.usage).reduce((s, u) => s + useUsd(u), 0);
+    return bSum - aSum;
+  });
+  const colorMap = new Map();
+  ranked.forEach((m, i) => colorMap.set(m, memberPalette[i % memberPalette.length]));
+
+  renderFamilyTrend(get("familyTrend"), report, focusPool, colorMap);
+
+  const mHost = get("familyMembers");
+  mHost.replaceChildren();
+  for (const member of members) {
+    const card = mk("div", "", "mem-card" + (member.you ? " is-you" : ""));
+    const col = colorMap.get(member) || "var(--member-0)";
+    const usage = list(member.usage);
+    const totalUsd = usage.reduce((s, u) => s + useUsd(u), 0);
+    const focusUse = focusPool ? usage.find(u => u.pool === focusPool.name) : usage[0];
+    const softLimit = resolveSoftLimit(member, focusUse, focusPool);
+    const hasLim = !!(softLimit && softLimit.limitPct > 0);
+
+    const top = mk("div", "", "row");
+    const idL = mk("span", "", "row");
+    if (!member.viewOnly) { const d = mk("i", "", "mem-dot"); d.style.background = col; idL.append(d); }
+    idL.append(mk("strong", member.name));
+    if (member.you) idL.append(mk("span", "我", "tag"));
+    if (softLimit) {
+      idL.append(mk("span", softLimit.over ? `超限 · ${softLimit.shortTag}` : softLimit.shortTag, "tag " + (softLimit.over ? "danger" : "warning")));
+    }
+    if (focusUse && (focusUse.unpriced || 0) > 0) {
+      const upModels = list(focusUse.models).filter(m => (m.unpriced || 0) > 0).map(m => `${m.model} ×${m.unpriced}`);
+      const upTip = upModels.length ? `未定价：${upModels.join("、")}` : `未定价 ${focusUse.unpriced} 笔（未上报模型名）`;
+      const ut = mk("span", `未定价 ×${focusUse.unpriced}`, "tag warning");
+      ut.title = upTip;
+      idL.append(ut);
+    }
+    const statusText = member.viewOnly
+      ? "无需上报"
+      : focusUse
+        ? money(useUsd(focusUse))
+        : (usage.length ? (pools.length > 1 ? "本池暂无消耗" : money(totalUsd)) : "本周暂无上报");
+    const idR = mk("span", "", "row");
+    idR.append(mk("strong", statusText));
+    if (focusUse && (focusUse.totalTokens || 0) > 0) idR.append(mk("small", `${formatTok(focusUse.totalTokens, focusUse.estimatedTokens)} tok`));
+    if (numeric(focusUse?.windowPct)) idR.append(mk("small", `占整窗 ${pct(focusUse.windowPct)}`));
+    top.append(idL, idR);
+    card.append(top);
+
+    if (!member.viewOnly && focusUse && (numeric(focusUse.windowPct) || softLimit)) {
+      const mUsd = useUsd(focusUse);
+      const barPct = numeric(focusUse.windowPct)
+        ? Math.max(0, Math.min(100, focusUse.windowPct))
+        : (numeric(focusUse.sharePct) ? Math.max(0, Math.min(100, focusUse.sharePct)) : 0);
+      const wb = mk("div", "", "mem-win-bar");
+      const wh = mk("div", "", "mem-win-head");
+      wh.append(
+        mk("span", numeric(focusUse.windowPct) ? "整窗 0%–100% 累计条" : "周期累计占比"),
+        mk("span", [numeric(focusUse.windowPct) && `占整窗 ${pct(focusUse.windowPct)}`, numeric(focusUse.sharePct) && `占组内 ${pct(focusUse.sharePct)}`].filter(Boolean).join(" · "))
+      );
+      const tw = mk("div", "", "mem-win-track-wrap" + (hasLim ? " has-limit" : ""));
+      const tr = mk("div", "", "mem-win-track"), clip = mk("div", "", "mem-win-clip");
+      const pUsed = numeric(focusPool?.used) ? Math.max(0, Math.min(100, focusPool.used)) : null;
+      if (numeric(focusUse.windowPct) && numeric(pUsed) && pUsed > 0) {
+        const bg = mk("div", "", "mem-win-pool-bg"); bg.style.width = pUsed.toFixed(2) + "%"; clip.append(bg);
+      }
+      const fi = mk("div", "", "mem-win-fill"); fi.style.width = barPct.toFixed(2) + "%";
+      if (mUsd > 0) {
+        for (const k of parts) {
+          if (!(focusUse[k] > 0)) continue;
+          const s = mk("i"); s.style.width = ((focusUse[k] / mUsd) * 100).toFixed(2) + "%"; s.style.background = `var(--${k})`; fi.append(s);
+        }
+      }
+      clip.append(fi); tr.append(clip);
+      if (numeric(focusUse.windowPct) && numeric(pUsed) && pUsed > 0 && pUsed < 100) {
+        const pm = mk("i", "", "mem-win-pool-mark"); pm.style.left = pUsed.toFixed(2) + "%"; tr.append(pm);
+      }
+      if (hasLim) {
+        const lp = Math.max(0, Math.min(100, softLimit.limitPct));
+        const lm = mk("i", "", "mem-win-limit-mark" + (softLimit.over ? " over" : "")); lm.style.left = lp.toFixed(2) + "%"; tr.append(lm);
+        const lt = mk("span", softLimit.badgeText, "mem-win-limit-tag" + (softLimit.over ? " over" : ""));
+        if (lp <= 14) lt.style.left = "0"; else if (lp >= 84) lt.style.right = "0"; else { lt.style.left = lp.toFixed(2) + "%"; lt.style.transform = "translateX(-50%)"; }
+        tw.append(lt);
+      }
+      tw.append(tr);
+      const ticks = mk("div", "", "mem-win-ticks");
+      for (const [cls, txt] of [["t0", "0%"], ["t25", "25%"], ["t50", "50%"], ["t75", "75%"], ["t100", "100%"]]) {
+        ticks.append(mk("span", txt, cls));
+      }
+      wb.append(wh, tw, ticks); card.append(wb);
+    }
+    if (!member.viewOnly && focusUse && list(focusUse.timeline).length >= 2) {
+      renderMemberTimeline(card, focusUse, focusPool, col, softLimit, now);
+    }
+    mHost.append(card);
+  }
 }
 
 function renderFamilyReport(report) {
@@ -819,11 +1281,6 @@ function renderFamilyReport(report) {
   const members = list(report.members);
   get("familyState").textContent = `${members.length} 位成员 · ${report.uploadAllowed ? "已授权上报" : "仅查看"}`;
 
-  // Assign unified member colors sorted descending by spend
-  const ranked = [...members].sort((a, b) => list(b.usage).reduce((s, u) => s + useUsd(u), 0) - list(a.usage).reduce((s, u) => s + useUsd(u), 0));
-  const colorMap = new Map();
-  ranked.forEach((m, i) => colorMap.set(m, memberPalette[i % memberPalette.length]));
-
   const pHost = get("familyPools");
   pHost.replaceChildren();
   const limits = report.limits || {};
@@ -834,58 +1291,83 @@ function renderFamilyReport(report) {
     const left = measured ? Math.max(0, Math.min(100, 100 - pool.used)) : null;
     const tone = measured ? (left < 15 ? "var(--danger)" : left < 35 ? "var(--warn)" : "var(--good)") : "var(--muted)";
     card.style.setProperty("--color", tone);
-    const lim = limits[pool.name] && limits[pool.name].reset === pool.reset ? limits[pool.name] : null;
-    const cap = numeric(pool.capacityX) && pool.capacityX > 0 ? pool.capacityX : (numeric(lim?.capacityX) ? lim.capacityX : 0);
-    const groupUsd = members.reduce((s, m) => s + list(m.usage).filter(u => u.pool === pool.name).reduce((a, u) => a + useUsd(u), 0), 0);
-    const groupTok = members.reduce((s, m) => s + list(m.usage).filter(u => u.pool === pool.name).reduce((a, u) => a + (u.totalTokens || (u.inputTokens || 0) + (u.outputTokens || 0) + (u.cacheTokens || 0)), 0), 0);
+    const lim = limits[pool.name];
+    const currentLimit = !lim || (!stale && lim.reset === pool.reset);
+    const invalidLimit = !!lim && !currentLimit;
+    const activeLimit = currentLimit ? lim : null;
+    const cap = !stale && !invalidLimit
+      ? (numeric(pool.capacityX) && pool.capacityX > 0 ? pool.capacityX : (numeric(activeLimit?.capacityX) && activeLimit.capacityX > 0 ? activeLimit.capacityX : 0))
+      : 0;
+    const memberAmount = reportedPoolAmount(report, pool.name);
+    const recovered = pool.reason === "recovered" || !!pool.recovered;
     const untriggered = !validTime(pool.reset) && measured && pool.used === 0;
-    let estVal = numeric(pool.estimate) && pool.estimate > 0
-      ? pool.estimate
-      : (numeric(lim?.estimate) && lim.estimate > 0
-        ? lim.estimate
-        : (measured && pool.used > 0
-          ? (pool.quotaBehindUsage && numeric(pool.atRead) && pool.atRead > 0
-            ? pool.atRead / (pool.used / 100)
-            : (groupUsd > 0 ? groupUsd / (pool.used / 100) : 0))
-          : 0));
-    let estNote = pool.estimateNote || lim?.estimateNote || "";
-    let estBias = pool.estimateBias || lim?.estimateBias || "";
-    if (!(estVal > 0)) {
-      const obs = list(pool.observations);
-      for (let i = obs.length - 1; i >= 0; i--) {
-        if (numeric(obs[i]?.used) && obs[i].used > 0 && numeric(obs[i]?.usd) && obs[i].usd > 0) {
-          estVal = obs[i].usd / (obs[i].used / 100);
-          estNote = estNote || "参考估值 · 沿用本周期历史";
-          estBias = estBias || "uncertain";
-          break;
-        }
-      }
-    }
+    const basis = typeof pool.estimateBasis === "string" ? pool.estimateBasis.trim() : "";
+    const officialVal = !stale && !invalidLimit
+      ? (numeric(pool.estimate) && pool.estimate > 0 ? pool.estimate : (numeric(activeLimit?.estimate) && activeLimit.estimate > 0 ? activeLimit.estimate : 0))
+      : 0;
+    const officialAlignedAtRead = basis === "live_total"
+      ? false
+      : (basis === "aligned" ? true : (!!pool.quotaBehindUsage && numeric(pool.atRead) && pool.atRead > 0));
+    const estimate = (!stale && !invalidLimit)
+      ? (officialVal > 0
+        ? { value: officialVal, partial: false, official: true, alignedAtRead: officialAlignedAtRead, recovered, source: basis || "server" }
+        : fallbackEstimate(pool, measured, memberAmount))
+      : null;
 
     const top = mk("div", "", "row");
     const tL = mk("span", "", "row");
     tL.append(mk("strong", poolLabel(pool.name)));
     if (cap > 0) tL.append(mk("span", capLabel(cap), "tag cap"));
     top.append(tL);
-    if (pool.quotaBehindUsage && pool.quotaLagSeconds > 60) top.append(mk("span", `落后消费 ${Math.max(1, Math.round(pool.quotaLagSeconds / 60))}m`, "tag warning"));
+    if (pool.quotaBehindUsage && numeric(pool.quotaLagSeconds) && pool.quotaLagSeconds > 60) top.append(mk("span", `落后消费 ${Math.max(1, Math.round(pool.quotaLagSeconds / 60))}m`, "tag warning"));
     else if (pool.quotaSource && sourceLabels[pool.quotaSource]) top.append(mk("span", sourceLabels[pool.quotaSource], "tag"));
     card.append(top);
 
     const hero = mk("div", "", "pool-hero");
     const c1 = mk("div", "", "pool-stat");
-    c1.append(mk("small", measured ? `已用 ${pct(pool.used)}` : "等待读数"), mk("strong", measured ? `剩余 ${pct(left)}` : "—", "pool-big left"), mk("small", formatCountdown(pool.reset, now)));
-    const c2 = mk("div", "", "pool-stat");
-    const estHead = mk("small", "整窗估值");
-    const estNum = mk("strong", estVal > 0 ? `≈ ${money(estVal)}` : "暂无历史估值", "pool-big");
-    c2.append(estHead, estNum);
-    if (estVal > 0 && estNote) {
-      const estCls = (estBias === "high" && (estNote.includes("异常") || estNote.includes("明显")))
-        ? " danger"
-        : (estBias === "low" || estBias === "high" ? " warning" : "");
-      c2.append(mk("span", estNote, "tag" + estCls));
+    const l1 = mk("div", "", "pool-stat-label");
+    l1.append(mk("span", "周期剩余"), mk("span", measured ? `已用 ${pct(pool.used)}` : ""));
+    const quotaText = measured ? `剩余 ${pct(left)}` : stale ? "已到期，等待读数" : "等待读数";
+    c1.append(l1, mk("strong", quotaText, "pool-big left"), mk("span", formatCountdown(pool.reset, now), "pool-sub"));
+    hero.append(c1);
+
+    if ((measured || estimate) && !invalidLimit) {
+      const c2 = mk("div", "", "pool-stat");
+      const l2 = mk("div", "", "pool-stat-label");
+      l2.append(mk("span", "整窗估值"));
+      const biasMeta = estimate ? resolveEstimateBias(pool, estimate, memberAmount) : null;
+      if (estimate) {
+        let tagLabel = "";
+        if (estimate.official) {
+          if (biasMeta.bias === "normal") tagLabel = estimate.alignedAtRead && basis !== "aligned" ? "读数点对齐" : "官方对齐";
+          else if (estimate.alignedAtRead && basis !== "aligned") tagLabel = "读数点对齐";
+        } else {
+          tagLabel = estimate.partial ? "本地估算 · 部分证据" : "本地估算";
+        }
+        if (tagLabel) l2.append(mk("span", tagLabel));
+      }
+      c2.append(l2);
+      if (estimate) {
+        const valRow = mk("div", "", "pool-val-row");
+        const valStr = estimate.partial ? `至少 ${money(estimate.value)}` : `≈ ${money(estimate.value)}`;
+        valRow.append(mk("strong", valStr, "pool-big"));
+        if (biasMeta.bias !== "normal" && biasMeta.note) {
+          const isSevere = biasMeta.bias === "high" && (biasMeta.note.includes("异常") || biasMeta.note.includes("明显"));
+          const badge = mk("span", biasMeta.note, "est-bias" + (isSevere ? " severe" : ""));
+          badge.dataset.bias = biasMeta.bias;
+          valRow.append(badge);
+        }
+        c2.append(valRow);
+        if (measured) {
+          c2.append(mk("span", `约余 ${estimate.partial ? "至少 " : ""}${money(estimate.value * left / 100)}`, "pool-sub"));
+        }
+      } else if (untriggered) {
+        c2.append(mk("strong", "尚未触发", "pool-big muted-val"), mk("span", "本周期尚未消耗，首次调用后开始计窗", "pool-sub"));
+      } else {
+        c2.append(mk("strong", "缺少证据", "pool-big muted-val"), mk("span", "整窗估值：缺少证据", "pool-sub"));
+      }
+      hero.append(c2);
     }
-    c2.append(mk("small", groupUsd > 0 ? `本期 ${money(groupUsd)}${groupTok > 0 ? " · " + compact(groupTok) + " tok" : ""}` : (untriggered ? "本期暂无消耗" : "等待成员上报")));
-    hero.append(c1, c2);
     card.append(hero);
 
     if (measured) {
@@ -904,81 +1386,34 @@ function renderFamilyReport(report) {
       sb.append(sh, st);
       card.append(sb);
     }
+
+    const meta = mk("div", "", "pool-meta-bar");
+    const leftMeta = mk("span");
+    if (Number.isFinite(memberAmount?.amount) && memberAmount.amount > 0) {
+      const tokStr = memberAmount.tokens > 0 ? ` · ${formatTok(memberAmount.tokens, memberAmount.estimatedTokens)} tok` : "";
+      leftMeta.append("本期成员合计 ", mk("strong", money(memberAmount.amount)), tokStr + (memberAmount.partial ? " · 部分证据" : ""));
+    } else if (untriggered) {
+      leftMeta.textContent = "本期暂无消耗";
+    } else {
+      leftMeta.textContent = "本期成员合计：缺少证据";
+    }
+    const begin = validTime(pool.start) ? pool.start : (validTime(pool.reset) ? pool.reset - week : 0);
+    const rightMeta = mk("span", validTime(pool.reset) ? `${shortDate(begin)} → ${shortDate(pool.reset)}` : "未触发周期");
+    meta.append(leftMeta, rightMeta);
+    card.append(meta);
+
+    if (pool.audit) {
+      const auditLine = mk("small", auditSummary(pool.audit));
+      if (list(pool.audit.signals).length) {
+        auditLine.title = list(pool.audit.signals).map(s => [s.member, s.model, s.detail || s.kind].filter(Boolean).join(" · ")).join("\n");
+      }
+      card.append(auditLine);
+    }
+    if (validTime(pool.read)) card.title = `读数 ${shortDate(pool.read)}`;
     pHost.append(card);
   }
 
-  renderFamilyTrend(get("familyTrend"), report, pools[0], colorMap);
-
-  const mHost = get("familyMembers");
-  mHost.replaceChildren();
-  const focusPool = pools[0] || null;
-  for (const member of members) {
-    const card = mk("div", "", "mem-card" + (member.you ? " is-you" : ""));
-    const col = colorMap.get(member) || "var(--member-0)";
-    const usage = list(member.usage);
-    const totalUsd = usage.reduce((s, u) => s + useUsd(u), 0);
-    const focusUse = focusPool ? usage.find(u => u.pool === focusPool.name) : usage[0];
-    const cap = numeric(focusPool?.capacityX) && focusPool.capacityX > 0 ? focusPool.capacityX : 0;
-    const limX = numeric(focusUse?.quotaLimitX) && focusUse.quotaLimitX > 0 ? focusUse.quotaLimitX : (numeric(member.quotaLimitX) ? member.quotaLimitX : 0);
-    let limPct = numeric(focusUse?.quotaLimitPct) && focusUse.quotaLimitPct > 0 ? focusUse.quotaLimitPct : (numeric(member.quotaLimitPct) ? member.quotaLimitPct : 0);
-    if (limX > 0 && cap > 0 && !(limPct > 0)) limPct = Math.min(100, (limX / cap) * 100);
-    const over = !!focusUse?.overQuotaLimit || (limPct > 0 && numeric(focusUse?.windowPct) && focusUse.windowPct > limPct + 1e-6);
-
-    const top = mk("div", "", "row");
-    const idL = mk("span", "", "row");
-    if (!member.viewOnly) { const d = mk("i", "", "mem-dot"); d.style.background = col; idL.append(d); }
-    idL.append(mk("strong", member.name));
-    if (member.you) idL.append(mk("span", "我", "tag"));
-    if (limX > 0 || limPct > 0) {
-      const lt = limX > 0 ? `上限 ${limX}×` : `上限 ${pct(limPct)}`;
-      idL.append(mk("span", over ? `超限 · ${lt}` : lt, "tag " + (over ? "danger" : "warning")));
-    }
-    if (focusUse && (focusUse.unpriced || 0) > 0) {
-      const upModels = list(focusUse.models).filter(m => (m.unpriced || 0) > 0).map(m => `${m.model} ×${m.unpriced}`);
-      const upTip = upModels.length ? `未定价：${upModels.join("、")}` : `未定价 ${focusUse.unpriced} 笔（未上报模型名）`;
-      const ut = mk("span", `未定价 ×${focusUse.unpriced}`, "tag warning");
-      ut.title = upTip;
-      idL.append(ut);
-    }
-    const statusText = member.viewOnly ? "无需上报" : usage.length ? money(totalUsd) : "本周暂无上报";
-    const idR = mk("span", "", "row");
-    idR.append(mk("strong", statusText));
-    if (focusUse && (focusUse.totalTokens || 0) > 0) idR.append(mk("small", `${formatTok(focusUse.totalTokens, focusUse.estimatedTokens)} tok`));
-    if (numeric(focusUse?.windowPct)) idR.append(mk("small", `占整窗 ${pct(focusUse.windowPct)}`));
-    top.append(idL, idR);
-    card.append(top);
-
-    if (!member.viewOnly && focusUse && (numeric(focusUse.windowPct) || limPct > 0)) {
-      const mUsd = useUsd(focusUse);
-      const barPct = numeric(focusUse.windowPct) ? Math.max(0, Math.min(100, focusUse.windowPct)) : 0;
-      const wb = mk("div", "", "mem-win-bar");
-      const tw = mk("div", "", "mem-win-track-wrap" + (limPct > 0 ? " has-limit" : ""));
-      const tr = mk("div", "", "mem-win-track"), clip = mk("div", "", "mem-win-clip");
-      if (numeric(focusPool?.used) && focusPool.used > 0) {
-        const bg = mk("div", "", "mem-win-pool-bg"); bg.style.width = Math.min(100, focusPool.used).toFixed(2) + "%"; clip.append(bg);
-      }
-      const fi = mk("div", "", "mem-win-fill"); fi.style.width = barPct.toFixed(2) + "%";
-      if (mUsd > 0) {
-        for (const k of parts) {
-          if (!(focusUse[k] > 0)) continue;
-          const s = mk("i"); s.style.width = ((focusUse[k] / mUsd) * 100).toFixed(2) + "%"; s.style.background = `var(--${k})`; fi.append(s);
-        }
-      }
-      clip.append(fi); tr.append(clip);
-      if (limPct > 0) {
-        const lp = Math.max(0, Math.min(100, limPct));
-        const lm = mk("i", "", "mem-win-limit-mark" + (over ? " over" : "")); lm.style.left = lp.toFixed(2) + "%"; tr.append(lm);
-        const lt = mk("span", limX > 0 ? `上限 ${limX}× · ${pct(lp)}` : `上限 ${pct(lp)}`, "mem-win-limit-tag" + (over ? " over" : ""));
-        if (lp <= 14) lt.style.left = "0"; else if (lp >= 84) lt.style.right = "0"; else { lt.style.left = lp.toFixed(2) + "%"; lt.style.transform = "translateX(-50%)"; }
-        tw.append(lt);
-      }
-      tw.append(tr); wb.append(tw); card.append(wb);
-    }
-    if (!member.viewOnly && focusUse && list(focusUse.timeline).length >= 2) {
-      renderMemberTimeline(card, focusUse, focusPool, col, limPct, over, now);
-    }
-    mHost.append(card);
-  }
+  renderSelectedPoolView(report, pools, members, now);
 }
 
 function render(data) {
@@ -993,10 +1428,18 @@ function render(data) {
   get("stopBox").hidden = !data.server && data.state !== "storage";
   preview();
   if (!data.server) {
-    if (reportLoaded) { get("familyPools").replaceChildren(); get("familyTrend").replaceChildren(); get("familyMembers").replaceChildren(); }
+    if (reportLoaded) {
+      get("familyPools").replaceChildren();
+      get("familyPoolPick").replaceChildren();
+      get("familyPoolPick").hidden = true;
+      get("familyTrend").replaceChildren();
+      get("familyMembers").replaceChildren();
+      queueMicrotask(sweepChartObservers);
+    }
     reportLoaded = false;
     hasRenderedReport = false;
     reportAllowed = true;
+    selectedPoolName = "";
     return;
   }
   if (!reportLoaded) { reportLoaded = true; readFamily(); }
@@ -1036,7 +1479,12 @@ async function readFamily() {
         return;
       }
       hasRenderedReport = false;
-      get("familyPools").replaceChildren(); get("familyTrend").replaceChildren(); get("familyMembers").replaceChildren();
+      get("familyPools").replaceChildren();
+      get("familyPoolPick").replaceChildren();
+      get("familyPoolPick").hidden = true;
+      get("familyTrend").replaceChildren();
+      get("familyMembers").replaceChildren();
+      queueMicrotask(sweepChartObservers);
       get("familyState").textContent = msg;
       return;
     }
