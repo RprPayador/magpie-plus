@@ -2350,9 +2350,11 @@ function resolveMemberWindowPct(m, pool) {
   if (numeric(m.windowPct)) return { pct: Math.max(0, Math.min(100, m.windowPct)), basis: m.windowPctBasis || "estimate" };
   const mUsd = usd(m);
   if (!numeric(mUsd) || mUsd < 0) return null;
-  const est = wholeEstimate(pool);
-  if (est?.value > 0) {
-    return { pct: Math.max(0, Math.min(100, (mUsd / est.value) * 100)), basis: est.local ? "pool_share" : "estimate" };
+  const estVal = numeric(pool?.singlePoolEstimate) && pool.singlePoolEstimate > 0
+    ? pool.singlePoolEstimate
+    : wholeEstimate(pool)?.value;
+  if (estVal > 0) {
+    return { pct: Math.max(0, Math.min(100, (mUsd / estVal) * 100)), basis: pool?.singlePoolEstimate > 0 ? "estimate" : (wholeEstimate(pool)?.local ? "pool_share" : "estimate") };
   }
   const pTot = usd(pool.total);
   if (numeric(pool.used) && pool.used > 0 && numeric(pTot) && pTot > 0) {
@@ -2375,11 +2377,20 @@ function resolveMemberSoftLimit(m, pool, winInfo) {
   const over = !!m.overQuotaLimit || (limitPct > 0 && winInfo && winInfo.pct > limitPct + 1e-6);
   const overDeltaPct = over && limitPct > 0 && winInfo ? Math.max(0, winInfo.pct - limitPct) : 0;
   let badgeText = "";
-  if (limitX > 0 && limitPct > 0) badgeText = `上限 ${times(limitX)} · ${percent(limitPct)}`;
-  else if (limitX > 0) badgeText = `上限 ${times(limitX)}`;
-  else badgeText = `上限 ${percent(limitPct)}`;
-  const shortTag = limitX > 0 ? `上限 ${times(limitX)}` : `上限 ${percent(limitPct)}`;
-  return { limitX, limitPct, usedPct, over, overDeltaPct, badgeText, shortTag };
+  const isCycleOverride = !!m.cycleQuotaLimitActive;
+  const prefix = isCycleOverride ? "本轮临时 " : "上限 ";
+  if (limitX > 0 && limitPct > 0) badgeText = `${prefix}${times(limitX)} · ${percent(limitPct)}`;
+  else if (limitX > 0) badgeText = `${prefix}${times(limitX)}`;
+  else badgeText = `${prefix}${percent(limitPct)}`;
+  if (isCycleOverride) {
+    const baseTxt = numeric(m.baseQuotaLimitX) && m.baseQuotaLimitX > 0
+      ? times(m.baseQuotaLimitX)
+      : (numeric(m.baseQuotaLimitPct) && m.baseQuotaLimitPct > 0 ? percent(m.baseQuotaLimitPct) : "无");
+    const untilTxt = numeric(m.cycleQuotaLimitUntil) && m.cycleQuotaLimitUntil > 0 ? date(m.cycleQuotaLimitUntil).slice(0, 11) : "";
+    badgeText += `（常规 ${baseTxt}${untilTxt ? ` · 至 ${untilTxt}` : ""}）`;
+  }
+  const shortTag = limitX > 0 ? `${prefix}${times(limitX)}` : `${prefix}${percent(limitPct)}`;
+  return { limitX, limitPct, usedPct, over, overDeltaPct, badgeText, shortTag, isCycleOverride };
 }
 function resolveMemberTimeline(m, pool, winInfo, tokInfo) {
   const weekMs = 7 * 86400000;
@@ -3085,7 +3096,7 @@ function capacityEditor(target, trigger, report, pool) {
   };
 }
 
-function attachMemberLimitEditor(slot, trigger, member) {
+function attachMemberLimitEditor(slot, trigger, member, pool) {
   const { revision } = payload;
   if (!admin || !Number.isSafeInteger(revision) || revision < 1) {
     trigger.hidden = true;
@@ -3099,8 +3110,10 @@ function attachMemberLimitEditor(slot, trigger, member) {
     slot.replaceChildren();
     const bar = add(slot, "div", "", "limit-editor-bar");
     let unit = member.quotaLimitX > 0 ? "x" : (member.quotaLimitPct > 0 ? "pct" : "x");
+    let scope = member.cycleQuotaLimitActive ? "cycle" : (pool?.earlyResetCount > 0 ? "cycle" : "base");
+    const sSeg = add(bar, "div", "", "segs mini");
     const uSeg = add(bar, "div", "", "segs mini");
-    const lab = add(bar, "label", "软上限标记");
+    const lab = add(bar, "label", scope === "cycle" ? "本轮临时上限" : "软上限标记");
     const input = add(lab, "input");
     input.type = "number";
     input.min = "0";
@@ -3110,6 +3123,25 @@ function attachMemberLimitEditor(slot, trigger, member) {
     input.placeholder = unit === "pct" ? "如 25" : "如 1 或 4";
     if (unit === "x" && member.quotaLimitX > 0) input.value = String(member.quotaLimitX);
     else if (unit === "pct" && member.quotaLimitPct > 0) input.value = String(member.quotaLimitPct);
+
+    const scopeNote = add(bar, "small", scope === "cycle" ? "仅本轮生效，自然重置后自动恢复常规上限" : "仅标记提示，不拦截使用");
+    const updateScope = next => {
+      scope = next;
+      lab.firstChild.textContent = scope === "cycle" ? "本轮临时上限" : "软上限标记";
+      scopeNote.textContent = scope === "cycle" ? "仅本轮生效，自然重置后自动恢复常规上限" : "仅标记提示，不拦截使用";
+      for (const b of sSeg.children) b.setAttribute("aria-pressed", String(b.dataset.scope === scope));
+      if (scope === "base" && member.cycleQuotaLimitActive) {
+        if (unit === "x") input.value = member.baseQuotaLimitX > 0 ? String(member.baseQuotaLimitX) : "";
+        else input.value = member.baseQuotaLimitPct > 0 ? String(member.baseQuotaLimitPct) : "";
+      }
+    };
+    for (const [sc, txt] of [["cycle", "本轮临时"], ["base", "长期合约"]]) {
+      const sb = add(sSeg, "button", txt, "opt");
+      sb.type = "button";
+      sb.dataset.scope = sc;
+      sb.setAttribute("aria-pressed", String(sc === scope));
+      sb.onclick = () => updateScope(sc);
+    }
 
     const updateUnit = next => {
       unit = next;
@@ -3128,11 +3160,10 @@ function attachMemberLimitEditor(slot, trigger, member) {
 
     const save = add(bar, "button", "保存", "primary");
     save.type = "button";
-    const clearBtn = add(bar, "button", "清除");
+    const clearBtn = add(bar, "button", scope === "cycle" ? "清除临时" : "清除");
     clearBtn.type = "button";
     const cancel = add(bar, "button", "取消");
     cancel.type = "button";
-    add(bar, "small", "仅标记提示，不拦截使用");
     const feedback = add(bar, "span");
     feedback.setAttribute("role", "status");
 
@@ -3146,7 +3177,7 @@ function attachMemberLimitEditor(slot, trigger, member) {
     input.oninput = validate;
     validate();
 
-    const submit = (valX, valPct) => {
+    const submit = (valX, valPct, isCycleOnly) => {
       if (savingLimit) return;
       const controls = [...bar.querySelectorAll("button,input")];
       for (const c of controls) c.disabled = true;
@@ -3164,23 +3195,28 @@ function attachMemberLimitEditor(slot, trigger, member) {
       };
       savingLimit = onResult;
       const timer = setTimeout(() => onResult(false), 18000);
-      parent.postMessage({
+      const msg = {
         type: "family:member-limit",
         email: member.name,
         quotaLimitX: valX,
         quotaLimitPct: valPct,
         revision
-      }, "*");
+      };
+      if (isCycleOnly) {
+        msg.cycleOnly = true;
+        if (numeric(pool?.reset) && pool.reset > 0) msg.cycleQuotaLimitUntil = pool.reset;
+      }
+      parent.postMessage(msg, "*");
     };
 
     save.onclick = () => {
       const raw = input.value.trim();
       const val = raw === "" ? 0 : Number(raw);
       if (!Number.isFinite(val) || val < 0) return;
-      if (unit === "x") submit(val, 0);
-      else submit(0, Math.min(100, val));
+      if (unit === "x") submit(val, 0, scope === "cycle");
+      else submit(0, Math.min(100, val), scope === "cycle");
     };
-    clearBtn.onclick = () => submit(0, 0);
+    clearBtn.onclick = () => submit(0, 0, scope === "cycle");
     cancel.onclick = () => slot.replaceChildren();
     input.onkeydown = ev => {
       if (ev.key === "Enter") save.click();
@@ -3580,10 +3616,15 @@ function renderHeroAndAux(parent, report, pool, allPools, capBtn) {
   add(h1S, "span", formatCountdown(pool.reset, report.now));
 
   // Hero 2: Whole-Window Valuation + Capacity Badge (PROMINENT!)
+  const hasEarlyReset = numeric(pool.earlyResetCount) && pool.earlyResetCount > 0;
   const h2 = add(hero, "div", "", "hero-cell valuation-cell");
   const h2L = add(h2, "div", "", "hero-label");
   const h2LL = add(h2L, "span", "", "hero-label-left");
-  add(h2LL, "span", "整窗估值");
+  add(h2LL, "span", hasEarlyReset ? "本周期整窗估值" : "整窗估值");
+  if (hasEarlyReset) {
+    const erPill = add(h2LL, "span", `提前重置 ×${pool.earlyResetCount}`, "usage-source warn");
+    erPill.title = `触发时间：${date(pool.earlyResetAt)}（自然重置时间未变，重置前已归档）`;
+  }
   if (cap > 0) {
     const capPill = add(h2LL, "span", capacityTierLabel(cap), "usage-source cap-pill");
     capPill.title = `当前设定整窗容量倍数：${times(cap)}`;
@@ -3598,9 +3639,11 @@ function renderHeroAndAux(parent, report, pool, allPools, capBtn) {
       prior_cycle: "上周期参考",
       plan_history: "同档位参考"
     };
-    const tagTxt = est.local && (est.basis === "live_at_read" || est.basis === "live_total")
-      ? "本地估算"
-      : (basisTagMap[est.basis] || "参考估值");
+    const tagTxt = hasEarlyReset && numeric(pool.cycleEstimate) && pool.cycleEstimate > 0
+      ? "归档+单池"
+      : (est.local && (est.basis === "live_at_read" || est.basis === "live_total")
+        ? "本地估算"
+        : (basisTagMap[est.basis] || "参考估值"));
     const isSevereHigh = est.bias === "high" && (est.note?.includes("异常") || est.note?.includes("明显"));
     const tagTone = est.basis === "aligned" && est.bias === "normal"
       ? " good"
@@ -3611,7 +3654,10 @@ function renderHeroAndAux(parent, report, pool, allPools, capBtn) {
   }
 
   const h2B = add(h2, "div", "", "hero-big");
-  if (est?.value) {
+  if (hasEarlyReset && numeric(pool.cycleEstimate) && pool.cycleEstimate > 0) {
+    add(h2B, "strong", `≈ ${moneyHero(pool.cycleEstimate)}`);
+    add(h2B, "span", `重置前归档 ${money(pool.archivedPreResetUsd || 0)} + 重置后整窗 ${moneyHero(pool.singlePoolEstimate || 0)}`, "hero-formula");
+  } else if (est?.value) {
     add(h2B, "strong", `${est.lowerBound ? "≥" : "≈"} ${moneyHero(est.value)}`);
     if (numeric(est.base) && est.base > 0 && numeric(pool.used) && pool.used > 0) {
       add(h2B, "span", `${money(est.base)} ÷ ${percent(pool.used)}`, "hero-formula");
@@ -4872,7 +4918,7 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
   const limBtn = add(meta, "button", softLimit ? "改上限" : "设上限", "text mem-limit-btn");
   limBtn.type = "button";
   const limSlot = add(panel, "div");
-  attachMemberLimitEditor(limSlot, limBtn, m);
+  attachMemberLimitEditor(limSlot, limBtn, m, pool);
 
   // 1b. Compact per-device breakdown line when > 1 reporting devices merged
   if (multiDevs) {
@@ -5112,7 +5158,7 @@ function renderExemptMemberRow(parent, report, pool, m) {
   const limSlot = add(wrap, "div", "", "mem-exempt-editor");
   limSlot.hidden = true;
   const origClick = () => {};
-  attachMemberLimitEditor(limSlot, limBtn, m);
+  attachMemberLimitEditor(limSlot, limBtn, m, pool);
   const prevHandler = limBtn.onclick;
   if (prevHandler) {
     limBtn.onclick = () => {
@@ -5339,6 +5385,41 @@ function renderHistoryDrawer(target, pool) {
     add(target, "p", "暂无已结束的历史周期账单，首周结束后自动归档对比。", "empty-inline");
     return;
   }
+  const earlyResets = past.filter(p => p.reason === "early_reset").sort((a, b) => b.end - a.end);
+  if (earlyResets.length) {
+    const erSec = add(target, "div", "", "audit-sec");
+    add(erSec, "div", "官方提前重置归档记录", "audit-sec-title");
+    for (const er of earlyResets) {
+      const box = add(erSec, "div", "", "calm-note warn");
+      add(box, "i", "", "s-dot warn");
+      const resetTxt = numeric(er.reset) && er.reset > 0 ? date(er.reset) : "未变";
+      const prevPctTxt = numeric(er.prevUsed) && er.prevUsed > 0 ? percent(er.prevUsed) : "—";
+      const estTxt = numeric(er.estimate) && er.estimate > 0 ? ` · 单池基准 ${moneyHero(er.estimate)}` : "";
+      box.append(`提前重置 · ${date(er.end)} · 重置前 ${prevPctTxt} / ${money(er.usd)}${estTxt} · 官方提前重置（自然重置时间 ${resetTxt} 未变）`);
+      if (Array.isArray(er.members) && er.members.length > 0) {
+        const memRows = er.members.map(m => {
+          const label = m.alias || m.salutation || (typeof m.name === "string" && m.name.includes("@") ? maskEmail(m.name) : (m.name || "成员"));
+          const tok = numeric(m.totalTokens) && m.totalTokens > 0 ? formatTokens(m.totalTokens, !!m.estimatedTokens) : "—";
+          const limTxt = numeric(m.quotaLimitX) && m.quotaLimitX > 0
+            ? `${times(m.quotaLimitX)}${m.overQuotaLimit ? " (超限)" : ""}`
+            : (numeric(m.quotaLimitPct) && m.quotaLimitPct > 0 ? `${percent(m.quotaLimitPct)}${m.overQuotaLimit ? " (超限)" : ""}` : "—");
+          const modelSummary = Array.isArray(m.models) && m.models.length > 0
+            ? m.models.map(x => `${x.model} ${money(usd(x))}`).join(" / ")
+            : "—";
+          return [
+            label,
+            money(usd(m)),
+            tok,
+            numeric(m.sharePct) ? percent(m.sharePct) : "—",
+            numeric(m.windowPct) ? percent(m.windowPct) : "—",
+            limTxt,
+            modelSummary
+          ];
+        });
+        buildAuditTable(erSec, `重置前成员用量明细（${date(er.end)}）`, ["成员", "重置前金额", "Token", "占比", "整窗占比", "当时上限", "模型细分"], memRows);
+      }
+    }
+  }
   const sec = add(target, "div", "", "audit-sec");
   addDotLegend(sec, [["var(--tone-3)", "历史周期合计 ($)"]]);
   drawColumnPlot(sec, past, [["usd", "已计价", "tone-3"]], money, true);
@@ -5350,10 +5431,13 @@ function renderHistoryDrawer(target, pool) {
       const pct = ((cur.usd - prev.usd) / prev.usd) * 100;
       delta = `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
     }
+    const statusTxt = cur.reason === "early_reset"
+      ? `提前重置（前 ${numeric(cur.prevUsed) ? percent(cur.prevUsed) : "—"}）`
+      : (partial(cur) || "完整");
     rows.push([
       `${date(cur.start)} – ${date(cur.end)}`,
       money(cur.input), money(cur.output), money(cur.cache), money(cur.usd),
-      delta, partial(cur) || "完整"
+      delta, statusTxt
     ]);
   }
   buildAuditTable(target, "历史周账明细", ["周期", "输入", "输出", "缓存", "合计", "周环比", "状态"], rows);
@@ -5510,9 +5594,12 @@ function renderFamilyBoard(report) {
     const histCount = (pool.history || []).length;
     const obsCount = (pool.observations || []).length;
 
+    const earlyCount = numeric(pool.earlyResetCount) ? pool.earlyResetCount : 0;
+    const histTag = earlyCount > 0 ? `提前重置 · ${histCount} 期` : (histCount ? `${histCount} 期` : "");
+    const histCls = earlyCount > 0 ? "warn" : "";
     const tabSpecs = [
       { key: "audit", label: "反代一致性核查", tag: auditTag, cls: auditCls, render: () => renderAuditDrawer(drawerBody, pool) },
-      { key: "history", label: "历史周账趋势", tag: histCount ? `${histCount} 期` : "", cls: "", render: () => renderHistoryDrawer(drawerBody, pool) },
+      { key: "history", label: "历史周账趋势", tag: histTag, cls: histCls, render: () => renderHistoryDrawer(drawerBody, pool) },
       { key: "raw", label: "原始采样与策略", tag: obsCount ? `${obsCount} 点` : "", cls: "", render: () => renderRawPolicyDrawer(drawerBody, report, pool) }
     ];
 

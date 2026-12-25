@@ -854,11 +854,15 @@ func applyCrossFamilyPlanEstimates(reports []Report, capacities map[string]map[s
 				if rank == 0 {
 					rank = 3
 				}
+				candEst := p.Estimate
+				if p.SinglePoolEstimate > 0 {
+					candEst = p.SinglePoolEstimate
+				}
 				candidates = append(candidates, planEstimateCandidate{
 					group: rep.Group,
 					pool:  p.Name,
 					capX:  capX,
-					est:   p.Estimate,
+					est:   candEst,
 					rank:  rank,
 					read:  p.Read,
 				})
@@ -1035,10 +1039,38 @@ func (srv *Server) enrichMemberMetrics(group string, pool *Pool) {
 	srv.populatePoolAlignment(group, pool)
 	estRes := srv.resolvePoolEstimateLocal(group, pool)
 	applyEstimateToPool(pool, estRes)
+	// Strictly compute all member shares, soft-limit ratios, and timelines
+	// against the SINGLE-POOL estimate (never the combined cycleEstimate).
+	fullWindowUSD := estRes.Value
+	if pool.Reset > 0 {
+		var latestArchEst float64
+		var latestAt int64
+		hasEarly := false
+		for _, h := range pool.History {
+			if h.Reason == earlyResetReason && h.Reset == pool.Reset {
+				hasEarly = true
+				if h.End > latestAt && h.Estimate > 0 {
+					latestAt = h.End
+					latestArchEst = roundMoney2(h.Estimate)
+				} else if latestArchEst == 0 && h.Estimate > 0 {
+					latestArchEst = roundMoney2(h.Estimate)
+				}
+			}
+		}
+		if hasEarly {
+			curUsed := 0.0
+			if pool.Used != nil && !math.IsNaN(*pool.Used) && !math.IsInf(*pool.Used, 0) {
+				curUsed = *pool.Used
+			}
+			if (curUsed < 5.0 || fullWindowUSD <= 0) && latestArchEst > 0 {
+				fullWindowUSD = latestArchEst
+			}
+		}
+	}
 	if len(pool.Members) == 0 {
+		applyEarlyResetCycleSummary(pool, estRes.Value)
 		return
 	}
-	fullWindowUSD := estRes.Value
 	basis := "pool_share"
 	if estRes.Basis == EstimateBasisAligned {
 		basis = "estimate"
@@ -1197,6 +1229,8 @@ func (srv *Server) enrichMemberMetrics(group string, pool *Pool) {
 		}
 		pool.UsageTimeline = bucketTimeline(list, pool, mergedTailAt, targetAmt, fullWindowUSD)
 	}
+	// Overlay early-reset cycle total ONLY after all single-pool math finishes.
+	applyEarlyResetCycleSummary(pool, estRes.Value)
 }
 
 func bucketTimeline(rawBuckets []UsageBucket, pool *Pool, tailAt int64, rawAmount Amount, fullWindowUSD float64) []MemberPoint {
@@ -1208,9 +1242,16 @@ func bucketTimeline(rawBuckets []UsageBucket, pool *Pool, tailAt int64, rawAmoun
 		return nil
 	}
 	minAt := cycleStart/1000 - BucketSeconds
+	if pool.earlyResetFloorMS > 0 {
+		minAt = pool.earlyResetFloorMS / 1000
+	}
+	bucketDurMS := int64(BucketSeconds) * 1000
 	filtered := make([]UsageBucket, 0, len(rawBuckets))
 	for _, b := range rawBuckets {
 		if b.At <= 0 || b.At < minAt || b.At*1000 >= pool.Reset {
+			continue
+		}
+		if pool.earlyResetFloorMS > 0 && b.At*1000+bucketDurMS <= pool.earlyResetFloorMS {
 			continue
 		}
 		if b.USD() <= 0 && b.TotalTokens() <= 0 {

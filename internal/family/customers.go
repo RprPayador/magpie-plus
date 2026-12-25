@@ -35,74 +35,82 @@ type Term struct {
 }
 
 type Customer struct {
-	Email         string  `json:"email"`
-	Salutation    string  `json:"salutation,omitempty"`
-	Contact       string  `json:"contact,omitempty"`
-	Source        string  `json:"source"`
-	Intent        string  `json:"intent"`
-	Note          string  `json:"note"`
-	Terms         []Term  `json:"terms"`
-	Family        string  `json:"family,omitempty"`
-	Alias         string  `json:"alias,omitempty"`
-	ViewOnly      bool    `json:"viewOnly,omitempty"`
-	Membership    string  `json:"membership,omitempty"`
-	QuotaLimitX   float64 `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct float64 `json:"quotaLimitPct,omitempty"`
-	UsageSince    int64   `json:"usageSince,omitempty"`
+	Email                string  `json:"email"`
+	Salutation           string  `json:"salutation,omitempty"`
+	Contact              string  `json:"contact,omitempty"`
+	Source               string  `json:"source"`
+	Intent               string  `json:"intent"`
+	Note                 string  `json:"note"`
+	Terms                []Term  `json:"terms"`
+	Family               string  `json:"family,omitempty"`
+	Alias                string  `json:"alias,omitempty"`
+	ViewOnly             bool    `json:"viewOnly,omitempty"`
+	Membership           string  `json:"membership,omitempty"`
+	QuotaLimitX          float64 `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct        float64 `json:"quotaLimitPct,omitempty"`
+	CycleQuotaLimitX     float64 `json:"cycleQuotaLimitX,omitempty"`
+	CycleQuotaLimitPct   float64 `json:"cycleQuotaLimitPct,omitempty"`
+	CycleQuotaLimitUntil int64   `json:"cycleQuotaLimitUntil,omitempty"`
+	UsageSince           int64   `json:"usageSince,omitempty"`
 }
 
 func (customer Customer) person() memberSpec {
 	orderStartMS, orderStartExact := earliestValidOrderStart(customer.Terms)
 	return memberSpec{
-		Name:            customer.Email,
-		Alias:           customer.Alias,
-		ViewOnly:        customer.ViewOnly,
-		Membership:      customer.Membership,
-		QuotaLimitX:     customer.QuotaLimitX,
-		QuotaLimitPct:   customer.QuotaLimitPct,
-		UsageSince:      customer.UsageSince,
-		OrderStartMS:    orderStartMS,
-		OrderStartExact: orderStartExact,
+		Name:                 customer.Email,
+		Alias:                customer.Alias,
+		ViewOnly:             customer.ViewOnly,
+		Membership:           customer.Membership,
+		QuotaLimitX:          customer.QuotaLimitX,
+		QuotaLimitPct:        customer.QuotaLimitPct,
+		CycleQuotaLimitX:     customer.CycleQuotaLimitX,
+		CycleQuotaLimitPct:   customer.CycleQuotaLimitPct,
+		CycleQuotaLimitUntil: customer.CycleQuotaLimitUntil,
+		UsageSince:           customer.UsageSince,
+		OrderStartMS:         orderStartMS,
+		OrderStartExact:      orderStartExact,
 	}
 }
 
 type AdminRequest struct {
-	Action          string                         `json:"action"`
-	Name            string                         `json:"name,omitempty"`
-	Revision        int                            `json:"revision"`
-	Email           string                         `json:"email,omitempty"`
-	Salutation      *string                        `json:"salutation,omitempty"`
-	Contact         *string                        `json:"contact,omitempty"`
-	OrderStart      string                         `json:"orderStart,omitempty"`
-	LedgerOnly      bool                           `json:"ledgerOnly,omitempty"`
-	Source          string                         `json:"source,omitempty"`
-	Intent          string                         `json:"intent,omitempty"`
-	Note            string                         `json:"note,omitempty"`
-	Term            Term                           `json:"term"`
-	Family          *string                        `json:"family,omitempty"`
-	Alias           *string                        `json:"alias,omitempty"`
-	ViewOnly        *bool                          `json:"viewOnly,omitempty"`
-	History         bool                           `json:"history,omitempty"`
-	TTL             string                         `json:"ttl,omitempty"`
-	TTLMinutes      int                            `json:"ttlMinutes,omitempty"`
-	Mode            string                         `json:"mode,omitempty"`
-	ReplaceExisting bool                           `json:"replaceExisting,omitempty"`
-	DeviceID        string                         `json:"deviceId,omitempty"`
-	DeviceLabel     string                         `json:"deviceLabel,omitempty"`
-	IntervalSeconds int                            `json:"intervalSeconds,omitempty"`
-	AutoUpgrade     *bool                          `json:"autoUpgrade,omitempty"`
-	Client          string                         `json:"client,omitempty"`
-	Version         string                         `json:"version,omitempty"`
-	Selections      map[string]string              `json:"selections,omitempty"`
-	Pool            string                         `json:"pool,omitempty"`
-	CapacityX       *float64                       `json:"capacityX,omitempty"`
-	QuotaLimitX     *float64                       `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct   *float64                       `json:"quotaLimitPct,omitempty"`
-	UsageSince      *int64                         `json:"usageSince,omitempty"`
-	StartAt         *int64                         `json:"startAt,omitempty"`
-	OwnerEmail      *string                        `json:"ownerEmail,omitempty"`
-	QuotaSnapshots  []QuotaSnapshot                `json:"quotaSnapshots,omitempty"`
-	RefreshStatuses map[string]FamilyRefreshStatus `json:"refreshStatuses,omitempty"`
+	Action               string                         `json:"action"`
+	Name                 string                         `json:"name,omitempty"`
+	Revision             int                            `json:"revision"`
+	Email                string                         `json:"email,omitempty"`
+	Salutation           *string                        `json:"salutation,omitempty"`
+	Contact              *string                        `json:"contact,omitempty"`
+	OrderStart           string                         `json:"orderStart,omitempty"`
+	LedgerOnly           bool                           `json:"ledgerOnly,omitempty"`
+	Source               string                         `json:"source,omitempty"`
+	Intent               string                         `json:"intent,omitempty"`
+	Note                 string                         `json:"note,omitempty"`
+	Term                 Term                           `json:"term"`
+	Family               *string                        `json:"family,omitempty"`
+	Alias                *string                        `json:"alias,omitempty"`
+	ViewOnly             *bool                          `json:"viewOnly,omitempty"`
+	History              bool                           `json:"history,omitempty"`
+	TTL                  string                         `json:"ttl,omitempty"`
+	TTLMinutes           int                            `json:"ttlMinutes,omitempty"`
+	Mode                 string                         `json:"mode,omitempty"`
+	ReplaceExisting      bool                           `json:"replaceExisting,omitempty"`
+	DeviceID             string                         `json:"deviceId,omitempty"`
+	DeviceLabel          string                         `json:"deviceLabel,omitempty"`
+	IntervalSeconds      int                            `json:"intervalSeconds,omitempty"`
+	AutoUpgrade          *bool                          `json:"autoUpgrade,omitempty"`
+	Client               string                         `json:"client,omitempty"`
+	Version              string                         `json:"version,omitempty"`
+	Selections           map[string]string              `json:"selections,omitempty"`
+	Pool                 string                         `json:"pool,omitempty"`
+	CapacityX            *float64                       `json:"capacityX,omitempty"`
+	QuotaLimitX          *float64                       `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct        *float64                       `json:"quotaLimitPct,omitempty"`
+	CycleOnly            bool                           `json:"cycleOnly,omitempty"`
+	CycleQuotaLimitUntil *int64                         `json:"cycleQuotaLimitUntil,omitempty"`
+	UsageSince           *int64                         `json:"usageSince,omitempty"`
+	StartAt              *int64                         `json:"startAt,omitempty"`
+	OwnerEmail           *string                        `json:"ownerEmail,omitempty"`
+	QuotaSnapshots       []QuotaSnapshot                `json:"quotaSnapshots,omitempty"`
+	RefreshStatuses      map[string]FamilyRefreshStatus `json:"refreshStatuses,omitempty"`
 }
 
 type directory struct {
@@ -587,6 +595,7 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 			for index := range report.Pools {
 				pool := &report.Pools[index]
 				if pool.QuotaOnly {
+					applyQuotaOnlyEarlyReset(manager.dir, report.Group, pool)
 					if capVal := book.Capacities[report.Group][pool.Name]; capVal > 0 {
 						c := capVal
 						pool.Audit = &QuotaAudit{CapacityX: &c, Status: "limited"}
@@ -1095,11 +1104,28 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			}
 			book.Customers = append([]Customer(nil), book.Customers...)
 			customer := &book.Customers[index]
-			if input.QuotaLimitX != nil {
-				customer.QuotaLimitX = math.Round(*input.QuotaLimitX*1000) / 1000
-			}
-			if input.QuotaLimitPct != nil {
-				customer.QuotaLimitPct = math.Round(*input.QuotaLimitPct*100) / 100
+			if input.CycleOnly {
+				nextX, nextPct := customer.CycleQuotaLimitX, customer.CycleQuotaLimitPct
+				if input.QuotaLimitX != nil {
+					nextX = math.Round(*input.QuotaLimitX*1000) / 1000
+				}
+				if input.QuotaLimitPct != nil {
+					nextPct = math.Round(*input.QuotaLimitPct*100) / 100
+				}
+				customer.CycleQuotaLimitX = nextX
+				customer.CycleQuotaLimitPct = nextPct
+				if nextX == 0 && nextPct == 0 {
+					customer.CycleQuotaLimitUntil = 0
+				} else {
+					customer.CycleQuotaLimitUntil = manager.resolveCycleQuotaLimitUntil(customer.Family, input.CycleQuotaLimitUntil)
+				}
+			} else {
+				if input.QuotaLimitX != nil {
+					customer.QuotaLimitX = math.Round(*input.QuotaLimitX*1000) / 1000
+				}
+				if input.QuotaLimitPct != nil {
+					customer.QuotaLimitPct = math.Round(*input.QuotaLimitPct*100) / 100
+				}
 			}
 		} else if input.Action == "capacity" {
 			if !slices.Contains(book.Families, input.Name) || !validPool(input.Pool) || input.CapacityX == nil ||

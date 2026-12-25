@@ -188,18 +188,21 @@ function artifactsPage() {
       return;
     }
     if (event.data?.type === "family:member-limit" && canAdmin) {
-      const {email, quotaLimitX, quotaLimitPct, revision} = event.data;
+      const {email, quotaLimitX, quotaLimitPct, cycleOnly, cycleQuotaLimitUntil, revision} = event.data;
       const reject = () => frame.contentWindow?.postMessage({type: "family:member-limit-result", ok: false, email}, "*");
       const validX = quotaLimitX === undefined || (Number.isFinite(quotaLimitX) && quotaLimitX >= 0 && quotaLimitX <= 10000);
       const validPct = quotaLimitPct === undefined || (Number.isFinite(quotaLimitPct) && quotaLimitPct >= 0 && quotaLimitPct <= 100);
+      const validUntil = cycleQuotaLimitUntil === undefined || (Number.isSafeInteger(cycleQuotaLimitUntil) && cycleQuotaLimitUntil >= 0);
       if (savingCapacity || typeof email !== "string" || !email || email.length > 80 ||
-          !validX || !validPct || (quotaLimitX === undefined && quotaLimitPct === undefined) ||
+          !validX || !validPct || !validUntil || (quotaLimitX === undefined && quotaLimitPct === undefined) ||
           !Number.isSafeInteger(revision) || revision < 1) return reject();
       savingCapacity = true;
       try {
         const reqBody = {action: "set-member-limit", ledgerOnly: true, email, revision};
         if (quotaLimitX !== undefined) reqBody.quotaLimitX = quotaLimitX;
         if (quotaLimitPct !== undefined) reqBody.quotaLimitPct = quotaLimitPct;
+        if (cycleOnly === true) reqBody.cycleOnly = true;
+        if (cycleQuotaLimitUntil !== undefined && cycleQuotaLimitUntil > 0) reqBody.cycleQuotaLimitUntil = cycleQuotaLimitUntil;
         const result = await api("artifacts/family/admin", {request: reqBody});
         if (result?.revision !== revision + 1) return reject();
         frame.contentWindow?.postMessage({type: "family:member-limit-result", ok: true, email}, "*");

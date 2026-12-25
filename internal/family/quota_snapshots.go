@@ -398,8 +398,11 @@ func enrichAdminReport(report *Report, book directory, records map[string]author
 			}
 			member.Salutation = customer.Salutation
 			member.Alias = customer.Alias
-			member.QuotaLimitX = customer.QuotaLimitX
-			member.QuotaLimitPct = customer.QuotaLimitPct
+			member.QuotaLimitX, member.QuotaLimitPct, member.CycleQuotaLimitActive, member.CycleQuotaLimitUntil = effectiveMemberQuotaLimit(customer.person(), pool.Reset)
+			if member.CycleQuotaLimitActive {
+				member.BaseQuotaLimitX = customer.QuotaLimitX
+				member.BaseQuotaLimitPct = customer.QuotaLimitPct
+			}
 			member.EffectiveUsageSince = customerEffectiveUsageSince(book, customer)
 			if len(customer.Terms) > 0 {
 				latest := customer.Terms[len(customer.Terms)-1]
@@ -452,6 +455,20 @@ func enrichAdminReport(report *Report, book directory, records map[string]author
 						dev.IntegrityRejectCount = slot.IntegrityRejectCount
 					} else {
 						dev.Label = displayDeviceLabel(dev.DeviceID, dev.Label)
+					}
+				}
+			}
+		}
+		for hIdx := range pool.History {
+			hist := &pool.History[hIdx]
+			for amIdx := range hist.Members {
+				am := &hist.Members[amIdx]
+				if customer, ok := byEmail[strings.ToLower(strings.TrimSpace(am.Name))]; ok {
+					if am.Alias == "" {
+						am.Alias = customer.Alias
+					}
+					if am.Salutation == "" {
+						am.Salutation = customer.Salutation
 					}
 				}
 			}

@@ -122,10 +122,29 @@ func (amount *Amount) add(other Amount) {
 	}
 }
 
+type ArchivedMember struct {
+	Name              string   `json:"name"`
+	Alias             string   `json:"alias,omitempty"`
+	Salutation        string   `json:"salutation,omitempty"`
+	SharePct          *float64 `json:"sharePct,omitempty"`
+	WindowPct         *float64 `json:"windowPct,omitempty"`
+	TotalTokens       int64    `json:"totalTokens,omitempty"`
+	EstimatedTokens   bool     `json:"estimatedTokens,omitempty"`
+	QuotaLimitX       float64  `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct     float64  `json:"quotaLimitPct,omitempty"`
+	QuotaLimitUsedPct *float64 `json:"quotaLimitUsedPct,omitempty"`
+	OverQuotaLimit    bool     `json:"overQuotaLimit,omitempty"`
+	Amount
+}
+
 type Closed struct {
-	Start    int64   `json:"start"`
-	End      int64   `json:"end"`
-	Estimate float64 `json:"estimate,omitempty"`
+	Start    int64            `json:"start"`
+	End      int64            `json:"end"`
+	Reset    int64            `json:"reset,omitempty"`
+	Reason   string           `json:"reason,omitempty"`
+	PrevUsed float64          `json:"prevUsed,omitempty"`
+	Estimate float64          `json:"estimate,omitempty"`
+	Members  []ArchivedMember `json:"members,omitempty"`
 	Amount
 }
 
@@ -310,78 +329,88 @@ type MemberDeviceUsage struct {
 }
 
 type Member struct {
-	Name                 string              `json:"name"`
-	At                   int64               `json:"at"`
-	Codes                []string            `json:"codes"`
-	Coverage             string              `json:"coverage,omitempty"`
-	Reasons              []string            `json:"reasons,omitempty"`
-	Salutation           string              `json:"salutation,omitempty"`
-	Alias                string              `json:"alias,omitempty"`
-	Product              string              `json:"product,omitempty"`
-	TermStart            string              `json:"termStart,omitempty"`
-	TermEnd              string              `json:"termEnd,omitempty"`
-	Client               string              `json:"client,omitempty"`
-	ClientState          string              `json:"clientState,omitempty"`
-	LastSeen             int64               `json:"lastSeen,omitempty"`
-	AccessState          string              `json:"accessState,omitempty"`
-	IntegrityStatus      string              `json:"integrityStatus,omitempty"`
-	IntegrityReason      string              `json:"integrityReason,omitempty"`
-	IntegrityHash        string              `json:"integrityHash,omitempty"`
-	IntegrityRejectCount int                 `json:"integrityRejectCount,omitempty"`
-	WindowPct            *float64            `json:"windowPct,omitempty"`
-	WindowPctBasis       string              `json:"windowPctBasis,omitempty"`
-	SharePct             *float64            `json:"sharePct,omitempty"`
-	TotalTokens          int64               `json:"totalTokens,omitempty"`
-	EstimatedTokens      bool                `json:"estimatedTokens,omitempty"`
-	TimelineSource       string              `json:"timelineSource,omitempty"`
-	Timeline             []MemberPoint       `json:"timeline,omitempty"`
-	QuotaLimitX          float64             `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct        float64             `json:"quotaLimitPct,omitempty"`
-	QuotaLimitUsedPct    *float64            `json:"quotaLimitUsedPct,omitempty"`
-	OverQuotaLimit       bool                `json:"overQuotaLimit,omitempty"`
-	EffectiveUsageSince  int64               `json:"effectiveUsageSince,omitempty"`
-	DeviceCount          int                 `json:"deviceCount,omitempty"`
-	Devices              []MemberDeviceUsage `json:"devices,omitempty"`
-	buckets              []UsageBucket
+	Name                  string              `json:"name"`
+	At                    int64               `json:"at"`
+	Codes                 []string            `json:"codes"`
+	Coverage              string              `json:"coverage,omitempty"`
+	Reasons               []string            `json:"reasons,omitempty"`
+	Salutation            string              `json:"salutation,omitempty"`
+	Alias                 string              `json:"alias,omitempty"`
+	Product               string              `json:"product,omitempty"`
+	TermStart             string              `json:"termStart,omitempty"`
+	TermEnd               string              `json:"termEnd,omitempty"`
+	Client                string              `json:"client,omitempty"`
+	ClientState           string              `json:"clientState,omitempty"`
+	LastSeen              int64               `json:"lastSeen,omitempty"`
+	AccessState           string              `json:"accessState,omitempty"`
+	IntegrityStatus       string              `json:"integrityStatus,omitempty"`
+	IntegrityReason       string              `json:"integrityReason,omitempty"`
+	IntegrityHash         string              `json:"integrityHash,omitempty"`
+	IntegrityRejectCount  int                 `json:"integrityRejectCount,omitempty"`
+	WindowPct             *float64            `json:"windowPct,omitempty"`
+	WindowPctBasis        string              `json:"windowPctBasis,omitempty"`
+	SharePct              *float64            `json:"sharePct,omitempty"`
+	TotalTokens           int64               `json:"totalTokens,omitempty"`
+	EstimatedTokens       bool                `json:"estimatedTokens,omitempty"`
+	TimelineSource        string              `json:"timelineSource,omitempty"`
+	Timeline              []MemberPoint       `json:"timeline,omitempty"`
+	QuotaLimitX           float64             `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct         float64             `json:"quotaLimitPct,omitempty"`
+	QuotaLimitUsedPct     *float64            `json:"quotaLimitUsedPct,omitempty"`
+	OverQuotaLimit        bool                `json:"overQuotaLimit,omitempty"`
+	CycleQuotaLimitActive bool                `json:"cycleQuotaLimitActive,omitempty"`
+	CycleQuotaLimitUntil  int64               `json:"cycleQuotaLimitUntil,omitempty"`
+	BaseQuotaLimitX       float64             `json:"baseQuotaLimitX,omitempty"`
+	BaseQuotaLimitPct     float64             `json:"baseQuotaLimitPct,omitempty"`
+	EffectiveUsageSince   int64               `json:"effectiveUsageSince,omitempty"`
+	DeviceCount           int                 `json:"deviceCount,omitempty"`
+	Devices               []MemberDeviceUsage `json:"devices,omitempty"`
+	buckets               []UsageBucket
 	Amount
 }
 
 type Pool struct {
-	Name             string             `json:"name"`
-	Start            int64              `json:"start"`
-	Reset            int64              `json:"reset"`
-	Read             int64              `json:"read"`
-	Used             *float64           `json:"used,omitempty"`
-	SessionUsed      *float64           `json:"sessionUsed,omitempty"`
-	SessionReset     int64              `json:"sessionReset,omitempty"`
-	QuotaSource      string             `json:"quotaSource,omitempty"`
-	QuotaRead        int64              `json:"quotaRead,omitempty"`
-	QuotaReadAt      int64              `json:"quotaReadAt,omitempty"`
-	LastUsageAt      int64              `json:"lastUsageAt,omitempty"`
-	QuotaBehindUsage bool               `json:"quotaBehindUsage,omitempty"`
-	QuotaLagSeconds  int64              `json:"quotaLagSeconds,omitempty"`
-	QuotaOnly        bool               `json:"quotaOnly,omitempty"`
-	AtRead           float64            `json:"atRead,omitempty"`
-	Estimate         float64            `json:"estimate,omitempty"`
-	EstimateBasis    string             `json:"estimateBasis,omitempty"`
-	EstimateBias     string             `json:"estimateBias,omitempty"`
-	EstimateNote     string             `json:"estimateNote,omitempty"`
-	Reason           string             `json:"reason,omitempty"`
-	Coverage         string             `json:"coverage,omitempty"`
-	Issues           []string           `json:"issues,omitempty"`
-	Members          []Member           `json:"members"`
-	Total            Amount             `json:"total"`
-	History          []Closed           `json:"history"`
-	Audit            *QuotaAudit        `json:"audit,omitempty"`
-	Observations     []QuotaObservation `json:"observations,omitempty"`
-	UsageTimeline    []MemberPoint      `json:"usageTimeline,omitempty"`
+	Name                string             `json:"name"`
+	Start               int64              `json:"start"`
+	Reset               int64              `json:"reset"`
+	Read                int64              `json:"read"`
+	Used                *float64           `json:"used,omitempty"`
+	SessionUsed         *float64           `json:"sessionUsed,omitempty"`
+	SessionReset        int64              `json:"sessionReset,omitempty"`
+	QuotaSource         string             `json:"quotaSource,omitempty"`
+	QuotaRead           int64              `json:"quotaRead,omitempty"`
+	QuotaReadAt         int64              `json:"quotaReadAt,omitempty"`
+	LastUsageAt         int64              `json:"lastUsageAt,omitempty"`
+	QuotaBehindUsage    bool               `json:"quotaBehindUsage,omitempty"`
+	QuotaLagSeconds     int64              `json:"quotaLagSeconds,omitempty"`
+	QuotaOnly           bool               `json:"quotaOnly,omitempty"`
+	AtRead              float64            `json:"atRead,omitempty"`
+	Estimate            float64            `json:"estimate,omitempty"`
+	EstimateBasis       string             `json:"estimateBasis,omitempty"`
+	EstimateBias        string             `json:"estimateBias,omitempty"`
+	EstimateNote        string             `json:"estimateNote,omitempty"`
+	ArchivedPreResetUSD float64            `json:"archivedPreResetUsd,omitempty"`
+	SinglePoolEstimate  float64            `json:"singlePoolEstimate,omitempty"`
+	CycleEstimate       float64            `json:"cycleEstimate,omitempty"`
+	EarlyResetCount     int                `json:"earlyResetCount,omitempty"`
+	EarlyResetAt        int64              `json:"earlyResetAt,omitempty"`
+	Reason              string             `json:"reason,omitempty"`
+	Coverage            string             `json:"coverage,omitempty"`
+	Issues              []string           `json:"issues,omitempty"`
+	Members             []Member           `json:"members"`
+	Total               Amount             `json:"total"`
+	History             []Closed           `json:"history"`
+	Audit               *QuotaAudit        `json:"audit,omitempty"`
+	Observations        []QuotaObservation `json:"observations,omitempty"`
+	UsageTimeline       []MemberPoint      `json:"usageTimeline,omitempty"`
 
 	// activeReserve is the weekly used% points of open active-window
 	// reservations on the newest official reading (annotateActiveReserve),
 	// taken off Used for the full-window estimate. Never serialized: older
 	// clients decode reports strictly.
-	activeReserve float64
-	reserve       reserveEstimate
+	activeReserve     float64
+	reserve           reserveEstimate
+	earlyResetFloorMS int64
 }
 
 type Report struct {
@@ -486,7 +515,7 @@ func (snap Snapshot) valid() bool {
 		}
 		seen[window.Pool] = true
 		for _, previous := range window.Previous {
-			if previous.Start <= 0 || previous.Start >= previous.End || previous.End > start || previous.End-previous.Start > weekMS || !previous.Amount.valid() || previous.Retained || previous.Estimate != 0 {
+			if previous.Start <= 0 || previous.Start >= previous.End || previous.End > start || previous.End-previous.Start > weekMS || !previous.Amount.valid() || previous.Retained || previous.Estimate != 0 || previous.Reset != 0 || previous.Reason != "" || previous.PrevUsed != 0 || len(previous.Members) != 0 {
 				return false
 			}
 			start = previous.Start

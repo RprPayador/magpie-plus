@@ -144,9 +144,10 @@ func newPoolUSDLookup(pool *Pool) poolUSDLookup {
 		cycleStart = pool.Reset - weekMS
 	}
 	minAt := int64(0)
-	if cycleStart > 0 {
+	if cycleStart > 0 && pool.earlyResetFloorMS == 0 {
 		minAt = cycleStart/1000 - BucketSeconds
 	}
+	bucketDurMS := int64(BucketSeconds) * 1000
 
 	merged := map[int64]float64{}
 	var tailAt int64
@@ -163,6 +164,9 @@ func newPoolUSDLookup(pool *Pool) poolUSDLookup {
 			}
 			for _, b := range m.buckets {
 				if b.At <= 0 || (minAt > 0 && b.At < minAt) || (pool.Reset > 0 && b.At*1000 >= pool.Reset) {
+					continue
+				}
+				if pool.earlyResetFloorMS > 0 && b.At*1000+bucketDurMS <= pool.earlyResetFloorMS {
 					continue
 				}
 				if u := b.USD(); u > 0 {
@@ -1090,6 +1094,10 @@ func annotateActiveReserve(dir, group string, pool *Pool) {
 		return
 	}
 	var samples []officialQuotaSample
+	floorMS := pool.earlyResetFloorMS
+	if floorMS <= 0 && pool.Start > 0 && pool.Start > pool.Reset-weekMS {
+		floorMS = pool.Start
+	}
 	for line := range bytes.Lines(raw) {
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) == 0 {
@@ -1097,6 +1105,9 @@ func annotateActiveReserve(dir, group string, pool *Pool) {
 		}
 		var entry officialQuotaSample
 		if json.Unmarshal(trimmed, &entry) != nil || entry.Pool != pool.Name || entry.Reset != pool.Reset || entry.Read <= 0 {
+			continue
+		}
+		if floorMS > 0 && entry.Read < floorMS {
 			continue
 		}
 		samples = append(samples, entry)

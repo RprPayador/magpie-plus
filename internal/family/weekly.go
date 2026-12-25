@@ -27,6 +27,7 @@ type sample struct {
 
 type period struct {
 	Reset         int64
+	CycleFloorMS  int64 `json:"cycleFloorMs,omitempty"`
 	Entries       map[string]sample
 	DeviceEntries map[string]map[string]sample `json:",omitempty"`
 	FirstRead     int64
@@ -34,14 +35,20 @@ type period struct {
 	Used          float64
 	Conflict      bool
 	Recovered     bool
+	PendingLowAt  int64   `json:"pendingLowAt,omitempty"`
+	PendingLowMin float64 `json:"pendingLowMin,omitempty"`
 }
 
 type archive struct {
 	Start, End    int64
+	Reset         int64   `json:"reset,omitempty"`
+	Reason        string  `json:"reason,omitempty"`
+	PrevUsed      float64 `json:"prevUsed,omitempty"`
 	Entries       map[string]sample
 	DeviceEntries map[string]map[string]sample `json:",omitempty"`
 	Uncertain     bool
-	Estimate      float64 `json:"estimate,omitempty"`
+	Estimate      float64          `json:"estimate,omitempty"`
+	Members       []ArchivedMember `json:"members,omitempty"`
 }
 
 type ledger struct {
@@ -331,7 +338,12 @@ func sameModels(left, right []ModelAmount) bool {
 }
 
 func clipWindowUsageSince(w Window, usageSince int64) (Window, bool) {
-	if usageSince <= 0 {
+	return clipWindowUsageSinceWithFloor(w, usageSince, 0)
+}
+
+func clipWindowUsageSinceWithFloor(w Window, usageSince, poolFloorMS int64) (Window, bool) {
+	effSince := max(usageSince, poolFloorMS)
+	if effSince <= 0 {
 		return w, false
 	}
 	const tolerance = 1e-7
@@ -339,7 +351,7 @@ func clipWindowUsageSince(w Window, usageSince int64) (Window, bool) {
 	if len(w.Previous) > 0 {
 		keptPrev := make([]Closed, 0, len(w.Previous))
 		for _, prev := range w.Previous {
-			if prev.End <= usageSince {
+			if prev.End <= effSince {
 				clipped = true
 				continue
 			}
@@ -353,7 +365,7 @@ func clipWindowUsageSince(w Window, usageSince int64) (Window, bool) {
 		var droppedUSD float64
 		droppedCount := 0
 		for _, b := range w.Buckets {
-			if b.At*1000+bucketDurMS <= usageSince {
+			if b.At*1000+bucketDurMS <= effSince {
 				droppedUSD += b.USD()
 				droppedCount++
 				continue
@@ -416,24 +428,42 @@ func clipWindowUsageSince(w Window, usageSince int64) (Window, bool) {
 				w.Last = 0
 			}
 			w.Retained = false
-			if w.CoverageFrom < usageSince {
-				w.CoverageFrom = usageSince
+			if w.CoverageFrom < effSince {
+				w.CoverageFrom = effSince
 			}
-			w.Incomplete = (w.Reset > 0 && w.Reset-weekMS < w.CoverageFrom) || w.Overlap || w.Retained
+			effWeekFloor := w.Reset - weekMS
+			if poolFloorMS > effWeekFloor {
+				effWeekFloor = poolFloorMS
+			}
+			w.Incomplete = (w.Reset > 0 && effWeekFloor < w.CoverageFrom) || w.Overlap || w.Retained
 		}
 		return w, clipped
 	}
-	if w.Last > 0 && w.Last < usageSince {
+	if w.Last > 0 && w.Last < effSince {
 		clipped = true
 		w.Amount = Amount{}
 		w.AtRead = 0
 		w.Last = 0
-		if w.CoverageFrom < usageSince {
-			w.CoverageFrom = usageSince
+		if w.CoverageFrom < effSince {
+			w.CoverageFrom = effSince
 		}
-		w.Incomplete = (w.Reset > 0 && w.Reset-weekMS < w.CoverageFrom) || w.Overlap
+		effWeekFloor := w.Reset - weekMS
+		if poolFloorMS > effWeekFloor {
+			effWeekFloor = poolFloorMS
+		}
+		w.Incomplete = (w.Reset > 0 && effWeekFloor < w.CoverageFrom) || w.Overlap
 	}
 	return w, clipped
+}
+
+func clipSampleUsageSinceWithFloor(s sample, usageSince, poolFloorMS int64) (sample, bool) {
+	if usageSince <= 0 && poolFloorMS <= 0 {
+		return s, false
+	}
+	copied := cloneSample(s)
+	w, clipped := clipWindowUsageSinceWithFloor(copied.Window, usageSince, poolFloorMS)
+	copied.Window = w
+	return copied, clipped
 }
 
 func clipSampleUsageSince(s sample, usageSince int64) (sample, bool) {
@@ -488,21 +518,21 @@ func (cycle *period) putDeviceWithSince(member, deviceID string, at int64, windo
 	if at <= before.At || window.Read < before.Read {
 		return false
 	}
-	if usageSince > 0 {
-		window, _ = clipWindowUsageSince(window, usageSince)
-		before, _ = clipSampleUsageSince(before, usageSince)
+	if usageSince > 0 || cycle.CycleFloorMS > 0 {
+		window, _ = clipWindowUsageSinceWithFloor(window, usageSince, cycle.CycleFloorMS)
+		before, _ = clipSampleUsageSinceWithFloor(before, usageSince, cycle.CycleFloorMS)
 		for devID, other := range devs {
 			if devID == deviceID {
 				continue
 			}
-			if cleaned, changed := clipSampleUsageSince(other, usageSince); changed {
+			if cleaned, changed := clipSampleUsageSinceWithFloor(other, usageSince, cycle.CycleFloorMS); changed {
 				devs[devID] = cleaned
 			}
 		}
 	}
 	window.retain(before.Window)
 	devs[deviceID] = sample{at, window}
-	cycle.Entries[member] = mergeDeviceSamplesWithSince(devs, usageSince)
+	cycle.Entries[member] = mergeDeviceSamplesWithSince(devs, max(usageSince, cycle.CycleFloorMS))
 	cycle.Recovered = cycle.Recovered || window.Recovered
 	if cycle.FirstRead == 0 {
 		cycle.FirstRead = window.Read
@@ -553,8 +583,12 @@ func cycleClosingEstimate(cycle period) float64 {
 
 func (book *ledger) advance(next period) {
 	cycle := book.Current
+	start := cycle.Reset - weekMS
+	if cycle.CycleFloorMS > start {
+		start = cycle.CycleFloorMS
+	}
 	end := min(cycle.Reset, next.Reset-weekMS)
-	past := archive{Start: cycle.Reset - weekMS, End: end, Entries: map[string]sample{}, Estimate: cycleClosingEstimate(cycle)}
+	past := archive{Start: start, End: end, Reset: cycle.Reset, Entries: map[string]sample{}, Estimate: cycleClosingEstimate(cycle)}
 	for member := range cycle.Entries {
 		for devID, entry := range cycle.memberDevices(member) {
 			past.recordDevice(member, devID, entry)
@@ -661,6 +695,33 @@ func (book *ledger) acceptDeviceWithSince(member, deviceID string, at int64, win
 			}
 			book.Pending = nil
 		}
+		// Member-side fallback early-reset detector (when official quota JSONL is
+		// absent): require >= 2 consecutive verified low reads (<= 5%) after a
+		// high reading (>= 10%) under the same Reset with drop >= 10%.
+		if window.Used != nil && !window.Conflict && cycle.Used >= earlyResetMinPrevUsed &&
+			*window.Used <= earlyResetMaxCurUsed && cycle.Used-*window.Used >= earlyResetMinDrop &&
+			window.Read > cycle.Read {
+			if cycle.PendingLowAt > 0 && window.Read > cycle.PendingLowAt {
+				floorMS := computeEarlyResetFloorMS(cycle.Read, cycle.PendingLowAt)
+				ev := earlyResetEvent{
+					FloorMS:        floorMS,
+					PrevReadMS:     cycle.Read,
+					FirstLowReadMS: cycle.PendingLowAt,
+					PrevUsed:       cycle.Used,
+					FirstLowUsed:   cycle.PendingLowMin,
+				}
+				book.applyEarlyResetToLedger(nil, "", "", nil, 0, ev)
+				cycle = &book.Current
+				cycle.PendingLowAt = 0
+				cycle.PendingLowMin = 0
+			} else if cycle.PendingLowAt == 0 {
+				cycle.PendingLowAt = window.Read
+				cycle.PendingLowMin = *window.Used
+			}
+		} else if window.Used != nil && *window.Used > earlyResetMaxCurUsed && window.Read > cycle.Read {
+			cycle.PendingLowAt = 0
+			cycle.PendingLowMin = 0
+		}
 		accepted = cycle.putDeviceWithSince(member, deviceID, at, window, usageSince)
 	case window.Conflict || window.Read <= cycle.Read:
 		return false
@@ -759,13 +820,25 @@ func (book *ledger) scrubMemberUsageSince(memberKey string, usageSince int64) bo
 }
 
 func (past archive) summary(group *group) Closed {
-	closed := Closed{Start: past.Start, End: past.End, Estimate: past.Estimate}
+	closed := Closed{
+		Start:    past.Start,
+		End:      past.End,
+		Reset:    past.Reset,
+		Reason:   past.Reason,
+		PrevUsed: past.PrevUsed,
+		Estimate: past.Estimate,
+	}
+	if len(past.Members) > 0 {
+		closed.Members = slices.Clone(past.Members)
+	}
 	for _, member := range group.Members {
 		if member.ViewOnly {
 			continue
 		}
-		if effSince := memberEffectiveUsageSince(group, member); effSince > 0 && past.End <= effSince {
-			continue
+		if past.Reason != earlyResetReason {
+			if effSince := memberEffectiveUsageSince(group, member); effSince > 0 && past.End <= effSince {
+				continue
+			}
 		}
 		entry, found := past.Entries[digest(member.Name)]
 		if !found || past.Uncertain {
@@ -783,7 +856,19 @@ func (book *ledger) report(name string, group *group, now int64) Pool {
 
 func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh int64) Pool {
 	cycle := book.Current
-	pool := Pool{Name: name, Start: cycle.Reset - weekMS, Reset: cycle.Reset, Read: cycle.Read, History: []Closed{}, Members: []Member{}}
+	cycleStart := cycle.Reset - weekMS
+	if cycle.CycleFloorMS > cycleStart {
+		cycleStart = cycle.CycleFloorMS
+	}
+	pool := Pool{
+		Name:              name,
+		Start:             cycleStart,
+		Reset:             cycle.Reset,
+		Read:              cycle.Read,
+		History:           []Closed{},
+		Members:           []Member{},
+		earlyResetFloorMS: cycle.CycleFloorMS,
+	}
 	if now >= cycle.Reset {
 		past := archive{Start: pool.Start, End: cycle.Reset, Entries: cycle.Entries, Uncertain: book.Pending != nil, Estimate: cycleClosingEstimate(cycle)}
 		closed := past.summary(group)
@@ -819,17 +904,18 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		}
 		var devs map[string]sample
 		effSince := memberEffectiveUsageSince(group, person)
+		poolFloor := cycle.CycleFloorMS
 		if found {
 			rawDevs := cycle.memberDevices(memberKey)
-			if effSince > 0 && len(rawDevs) > 0 {
+			if (effSince > 0 || poolFloor > 0) && len(rawDevs) > 0 {
 				devs = make(map[string]sample, len(rawDevs))
 				for devID, devSample := range rawDevs {
-					cs, _ := clipSampleUsageSince(devSample, effSince)
+					cs, _ := clipSampleUsageSinceWithFloor(devSample, effSince, poolFloor)
 					devs[devID] = cs
 				}
 				entry = mergeDeviceSamples(devs)
-			} else if effSince > 0 {
-				entry, _ = clipSampleUsageSince(entry, effSince)
+			} else if effSince > 0 || poolFloor > 0 {
+				entry, _ = clipSampleUsageSinceWithFloor(entry, effSince, poolFloor)
 				devs = rawDevs
 			} else {
 				devs = rawDevs
@@ -943,7 +1029,7 @@ func memberCoverage(entry sample, found bool, cycle period, now int64, fresh int
 	if entry.Retained {
 		reasons = append(reasons, "retained")
 	}
-	if entry.CoverageFrom > 0 && cycle.Reset-weekMS < entry.CoverageFrom {
+	if entry.CoverageFrom > 0 && max(cycle.Reset-weekMS, cycle.CycleFloorMS) < entry.CoverageFrom {
 		reasons = append(reasons, "coverage-start")
 	}
 	if entry.Unpriced > 0 {

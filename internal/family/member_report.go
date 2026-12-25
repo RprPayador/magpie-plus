@@ -180,8 +180,9 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 			}
 			for mIdx := range pool.Members {
 				if spec, ok := specByName[pool.Members[mIdx].Name]; ok {
-					pool.Members[mIdx].QuotaLimitX = spec.QuotaLimitX
-					pool.Members[mIdx].QuotaLimitPct = spec.QuotaLimitPct
+					effX, effPct, _, _ := effectiveMemberQuotaLimit(spec, pool.Reset)
+					pool.Members[mIdx].QuotaLimitX = effX
+					pool.Members[mIdx].QuotaLimitPct = effPct
 				}
 			}
 			if !untriggered {
@@ -230,8 +231,17 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 		members[person.Name] = index
 		row := memberRow{Name: name, You: person.Name == access.writer, ViewOnly: person.ViewOnly, Usage: []memberUsage{}}
 		if includeMetrics {
-			row.QuotaLimitX = person.QuotaLimitX
-			row.QuotaLimitPct = person.QuotaLimitPct
+			var effReset int64
+			for _, pool := range full.Pools {
+				if pool.Name == "Gemini" && pool.Reset > effReset {
+					effReset = pool.Reset
+				} else if effReset == 0 && pool.Reset > 0 {
+					effReset = pool.Reset
+				}
+			}
+			effX, effPct, _, _ := effectiveMemberQuotaLimit(person, effReset)
+			row.QuotaLimitX = effX
+			row.QuotaLimitPct = effPct
 		}
 		report.Members = append(report.Members, row)
 	}
@@ -246,6 +256,12 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 			mp.Audit = audits[pool.Name]
 		}
 		est := pool.Estimate
+		if pool.EarlyResetCount > 0 && pool.SinglePoolEstimate > 0 {
+			// Keep member-facing estimate anchored to the single post-reset pool so
+			// agy-usage remaining% and share calculations stay self-consistent;
+			// the combined cycle breakdown is conveyed via EstimateNote.
+			est = pool.SinglePoolEstimate
+		}
 		if includeMetrics {
 			mp.Start = pool.Start
 			mp.SessionUsed = cloneFloat(pool.SessionUsed)

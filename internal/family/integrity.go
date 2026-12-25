@@ -77,6 +77,44 @@ func verifyReleaseSignature(pub ed25519.PublicKey, rel updateRelease) bool {
 	return ed25519.Verify(pub, msg, sig)
 }
 
+func isUpgradeTransitionCandidate(allowlist officialAllowlist, policy storedPolicy, platform, hdrVer, hdrHash string) (updateRelease, string, bool) {
+	if !validHex(hdrHash, 64) {
+		return updateRelease{}, "", false
+	}
+	rel, okHash := allowlist.byPlatformHash[platform][hdrHash]
+	if !okHash {
+		return updateRelease{}, "", false
+	}
+	if hdrVer != "" && rel.Version != hdrVer {
+		return updateRelease{}, "", false
+	}
+	latest := policy.latestFor("agy", platform)
+	if latest == "" || compareUpdateVersions(latest, rel.Version) <= 0 {
+		return updateRelease{}, "", false
+	}
+	return rel, latest, true
+}
+
+func isTransitionManifestIssues(issues []string) bool {
+	if len(issues) == 0 {
+		return false
+	}
+	for _, issue := range issues {
+		switch strings.TrimSpace(issue) {
+		case "manifest.json", "plugin.json", "hooks.json", "mcp_config.json", "panel.html",
+			"prices.json", "agy-usage.exe", "agy-usage", "agy-usage-darwin-arm64", "agy-usage-darwin-amd64",
+			"family-plugin.exe", "family-plugin-darwin-arm64", "family-plugin-darwin-amd64":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func upgradeTransitionReason(latest string) string {
+	return fmt.Sprintf("插件已自动升级至最新版 v%s，请重新打开面板（或重启 Antigravity）完成切换", latest)
+}
+
 func verifyNewerOfficialReleaseSignature(pub ed25519.PublicKey, allowlist officialAllowlist, platform string, currentRel updateRelease, manifestHash, manifestSigHex string) (updateRelease, bool) {
 	if len(pub) != ed25519.PublicKeySize {
 		return updateRelease{}, false
@@ -299,6 +337,22 @@ func (srv *Server) evaluateClientIntegrity(req *http.Request, hello *clientHello
 				ShouldRecord:    true,
 			}
 		}
+		// Recovery bridge for official older processes (e.g. 0.4.15–0.4.17) whose
+		// plugin-root manifest.json / plugin.json / agy-usage.exe was already replaced
+		// by an auto-update to a strictly newer official release. Unknown hashes,
+		// non-bundle issues (like "unsigned-build"), or latest-version mismatches
+		// stay hard-rejected as tampered.
+		if rel, latest, ok := isUpgradeTransitionCandidate(allowlist, policy, effectivePlatform, hdrVer, hdrHash); ok && isTransitionManifestIssues(hello.ManifestIssues) {
+			isReadOnly := req.URL.Path == "/v1/check" || req.URL.Path == "/v1/policy"
+			return integrityVerdict{
+				Allowed:         isReadOnly,
+				Status:          integrityStatusLegacy,
+				Reason:          upgradeTransitionReason(latest),
+				ObservedHash:    hdrHash,
+				ObservedVersion: rel.Version,
+				ShouldRecord:    true,
+			}
+		}
 		reason := "本地插件文件校验失败（疑似被修改）"
 		if len(hello.ManifestIssues) > 0 {
 			reason = "插件文件被修改：" + strings.Join(hello.ManifestIssues, ", ")
@@ -438,6 +492,23 @@ func (srv *Server) evaluateClientIntegrity(req *http.Request, hello *clientHello
 					ObservedHash:    hdrHash,
 					ObservedVersion: rel.Version,
 					ShouldRecord:    true,
+				}
+			}
+			if hdrManifestHash == "" && hdrManifestSig == "" {
+				if _, latest, ok := isUpgradeTransitionCandidate(allowlist, policy, effectivePlatform, effectiveVer, hdrHash); ok {
+					// Older official process (e.g. 0.4.15) whose local manifest.json /
+					// plugin-updates descriptor was replaced during auto-upgrade, so it
+					// could not attach a manifest signature. Allow read-only checks with
+					// a friendly transition notice without flagging tampered.
+					isReadOnly := req.URL.Path == "/v1/check" || req.URL.Path == "/v1/policy"
+					return integrityVerdict{
+						Allowed:         isReadOnly,
+						Status:          integrityStatusLegacy,
+						Reason:          upgradeTransitionReason(latest),
+						ObservedHash:    hdrHash,
+						ObservedVersion: rel.Version,
+						ShouldRecord:    true,
+					}
 				}
 			}
 			return integrityVerdict{

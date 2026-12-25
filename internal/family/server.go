@@ -30,15 +30,18 @@ type group struct {
 }
 
 type memberSpec struct {
-	Name            string  `json:"name"`
-	Alias           string  `json:"alias,omitempty"`
-	ViewOnly        bool    `json:"viewOnly,omitempty"`
-	Membership      string  `json:"membership,omitempty"`
-	QuotaLimitX     float64 `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct   float64 `json:"quotaLimitPct,omitempty"`
-	UsageSince      int64   `json:"usageSince,omitempty"`
-	OrderStartMS    int64   `json:"orderStartMs,omitempty"`
-	OrderStartExact bool    `json:"orderStartExact,omitempty"`
+	Name                 string  `json:"name"`
+	Alias                string  `json:"alias,omitempty"`
+	ViewOnly             bool    `json:"viewOnly,omitempty"`
+	Membership           string  `json:"membership,omitempty"`
+	QuotaLimitX          float64 `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct        float64 `json:"quotaLimitPct,omitempty"`
+	CycleQuotaLimitX     float64 `json:"cycleQuotaLimitX,omitempty"`
+	CycleQuotaLimitPct   float64 `json:"cycleQuotaLimitPct,omitempty"`
+	CycleQuotaLimitUntil int64   `json:"cycleQuotaLimitUntil,omitempty"`
+	UsageSince           int64   `json:"usageSince,omitempty"`
+	OrderStartMS         int64   `json:"orderStartMs,omitempty"`
+	OrderStartExact      bool    `json:"orderStartExact,omitempty"`
 }
 
 func memberUsageSince(current *group, memberName string) int64 {
@@ -425,8 +428,15 @@ func (srv *Server) saveDevice(access grant, deviceID string, snap Snapshot, cove
 				pools[window.Pool] = book
 			}
 			prevReset := book.Current.Reset
+			// Reconcile any official early reset BEFORE accepting the incoming
+			// upload so pre-reset buckets (< floorMS) can never bounce back.
+			srv.reconcileLedgerEarlyResets(access.group.Name, window.Pool, book, access.group, srv.capacities[access.group.Name][window.Pool])
 			prevUSD := book.Current.Entries[memberKey].USD()
 			accepted := book.acceptDeviceWithSince(memberKey, deviceID, snap.At, window, usageSince)
+			// Populate member breakdown if acceptDeviceWithSince just triggered a member-side early reset.
+			if len(book.History) > 0 && book.History[0].Reason == earlyResetReason && book.History[0].Reset == book.Current.Reset && len(book.History[0].Members) == 0 {
+				book.History[0].Members = buildArchiveMembers(book.History[0], access.group, srv.capacities[access.group.Name][window.Pool], book.History[0].Estimate)
+			}
 			if accepted {
 				acceptedPools[window.Pool] = true
 			}
@@ -517,6 +527,7 @@ func (srv *Server) scrubMemberUsageSince(groupName, memberName string, usageSinc
 }
 
 func (srv *Server) report(current *group, now time.Time) (Report, error) {
+	srv.reconcileGroupEarlyResets(current)
 	srv.mu.RLock()
 	defer srv.mu.RUnlock()
 	report := Report{Basis: Basis, Group: current.Name, Now: now.UnixMilli(), Pools: []Pool{}}
@@ -532,4 +543,46 @@ func (srv *Server) report(current *group, now time.Time) (Report, error) {
 		report.Pools = append(report.Pools, pools[name].reportWithFresh(name, current, report.Now, fresh))
 	}
 	return report, nil
+}
+
+func (srv *Server) reconcileGroupEarlyResets(current *group) {
+	if srv == nil || current == nil || srv.dir == "" {
+		return
+	}
+	path := srv.path(current.Name)
+	needsWrite := false
+	srv.mu.RLock()
+	pools, err := srv.read(path)
+	if err == nil {
+		for poolName, book := range pools {
+			if book == nil || book.Current.Reset <= 0 {
+				continue
+			}
+			if len(detectOfficialEarlyResets(srv.dir, current.Name, poolName, book.Current.Reset, book.Current.CycleFloorMS)) > 0 {
+				needsWrite = true
+				break
+			}
+		}
+	}
+	srv.mu.RUnlock()
+	if !needsWrite {
+		return
+	}
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	pools, err = srv.read(path)
+	if err != nil {
+		return
+	}
+	changed := false
+	for poolName, book := range pools {
+		if srv.reconcileLedgerEarlyResets(current.Name, poolName, book, current, srv.capacities[current.Name][poolName]) {
+			changed = true
+		}
+	}
+	if changed {
+		if data, mErr := json.Marshal(pools); mErr == nil {
+			_ = steady.WriteFile(path, data, 0600)
+		}
+	}
 }

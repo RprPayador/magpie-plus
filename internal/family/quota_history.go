@@ -448,7 +448,15 @@ func (srv *Server) quotaInput(group string, pool *Pool, capacity float64, interv
 			var entry sample
 			if json.Unmarshal(trimmed, &entry) != nil || entry.Used == nil || entry.Pool != pool.Name ||
 				entry.Reset != pool.Reset || !slices.Equal(entry.Codes, member.Codes) ||
-				entry.Read < pool.Start || entry.Read >= pool.Reset || entry.Read > entry.At {
+				entry.Read >= pool.Reset || entry.Read > entry.At {
+				input.Limited = true
+				break
+			}
+			if entry.Read < pool.Start {
+				if pool.earlyResetFloorMS > 0 && entry.Reset == pool.Reset {
+					// Pre-reset readings in the same natural Reset are expected after an early reset.
+					break
+				}
 				input.Limited = true
 				break
 			}

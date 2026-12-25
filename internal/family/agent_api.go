@@ -639,67 +639,75 @@ type agentCustomerUsage struct {
 }
 
 type agentCustomerView struct {
-	ID                  string                `json:"id"`
-	StableID            string                `json:"stableId"`
-	Email               string                `json:"email"`
-	Salutation          string                `json:"salutation,omitempty"`
-	Contact             string                `json:"contact,omitempty"`
-	DisplayName         string                `json:"displayName"`
-	Alias               string                `json:"alias,omitempty"`
-	Family              string                `json:"family,omitempty"`
-	Assigned            bool                  `json:"assigned"`
-	Exempt              bool                  `json:"exempt"`
-	Source              string                `json:"source"`
-	Intent              string                `json:"intent"`
-	Note                string                `json:"note,omitempty"`
-	QuotaLimitX         float64               `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct       float64               `json:"quotaLimitPct,omitempty"`
-	UsageSince          int64                 `json:"usageSince,omitempty"`
-	EffectiveUsageSince int64                 `json:"effectiveUsageSince,omitempty"`
-	OverQuotaLimit      bool                  `json:"overQuotaLimit"`
-	ServiceStatus       string                `json:"serviceStatus"`
-	Product             string                `json:"product,omitempty"`
-	TermStart           string                `json:"termStart,omitempty"`
-	TermEnd             string                `json:"termEnd,omitempty"`
-	DaysRemaining       int                   `json:"daysRemaining"`
-	OrderCount          int                   `json:"orderCount"`
-	TotalPaidFen        int64                 `json:"totalPaidFen"`
-	TotalPaidYuan       float64               `json:"totalPaidYuan"`
-	TotalCostFen        int64                 `json:"totalCostFen"`
-	TotalCostYuan       float64               `json:"totalCostYuan"`
-	CurrentOrder        *agentOrderView       `json:"currentOrder,omitempty"`
-	Orders              []agentOrderView      `json:"orders"`
-	Access              agentCustomerAccess   `json:"access"`
-	Client              *agentCustomerClient  `json:"client,omitempty"`
-	DeviceCount         int                   `json:"deviceCount"`
-	Devices             []agentCustomerDevice `json:"devices"`
-	Usage               agentCustomerUsage    `json:"usage"`
-	lastActivityMS      int64
+	ID                   string                `json:"id"`
+	StableID             string                `json:"stableId"`
+	Email                string                `json:"email"`
+	Salutation           string                `json:"salutation,omitempty"`
+	Contact              string                `json:"contact,omitempty"`
+	DisplayName          string                `json:"displayName"`
+	Alias                string                `json:"alias,omitempty"`
+	Family               string                `json:"family,omitempty"`
+	Assigned             bool                  `json:"assigned"`
+	Exempt               bool                  `json:"exempt"`
+	Source               string                `json:"source"`
+	Intent               string                `json:"intent"`
+	Note                 string                `json:"note,omitempty"`
+	QuotaLimitX          float64               `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct        float64               `json:"quotaLimitPct,omitempty"`
+	CycleQuotaLimitX     float64               `json:"cycleQuotaLimitX,omitempty"`
+	CycleQuotaLimitPct   float64               `json:"cycleQuotaLimitPct,omitempty"`
+	CycleQuotaLimitUntil int64                 `json:"cycleQuotaLimitUntil,omitempty"`
+	UsageSince           int64                 `json:"usageSince,omitempty"`
+	EffectiveUsageSince  int64                 `json:"effectiveUsageSince,omitempty"`
+	OverQuotaLimit       bool                  `json:"overQuotaLimit"`
+	ServiceStatus        string                `json:"serviceStatus"`
+	Product              string                `json:"product,omitempty"`
+	TermStart            string                `json:"termStart,omitempty"`
+	TermEnd              string                `json:"termEnd,omitempty"`
+	DaysRemaining        int                   `json:"daysRemaining"`
+	OrderCount           int                   `json:"orderCount"`
+	TotalPaidFen         int64                 `json:"totalPaidFen"`
+	TotalPaidYuan        float64               `json:"totalPaidYuan"`
+	TotalCostFen         int64                 `json:"totalCostFen"`
+	TotalCostYuan        float64               `json:"totalCostYuan"`
+	CurrentOrder         *agentOrderView       `json:"currentOrder,omitempty"`
+	Orders               []agentOrderView      `json:"orders"`
+	Access               agentCustomerAccess   `json:"access"`
+	Client               *agentCustomerClient  `json:"client,omitempty"`
+	DeviceCount          int                   `json:"deviceCount"`
+	Devices              []agentCustomerDevice `json:"devices"`
+	Usage                agentCustomerUsage    `json:"usage"`
+	lastActivityMS       int64
 }
 
 type agentPoolSummary struct {
-	Name             string   `json:"name"`
-	Capacity         *float64 `json:"capacity,omitempty"`
-	Used             *float64 `json:"used,omitempty"`
-	Remaining        *float64 `json:"remaining,omitempty"`
-	SessionUsed      *float64 `json:"sessionUsed,omitempty"`
-	SessionRemaining *float64 `json:"sessionRemaining,omitempty"`
-	SessionReset     int64    `json:"sessionReset,omitempty"`
-	Reset            int64    `json:"reset,omitempty"`
-	ResetAt          string   `json:"resetAt,omitempty"`
-	Estimate         float64  `json:"estimate,omitempty"`
-	EstimateBasis    string   `json:"estimateBasis,omitempty"`
-	EstimateBias     string   `json:"estimateBias,omitempty"`
-	EstimateNote     string   `json:"estimateNote,omitempty"`
-	QuotaSource      string   `json:"quotaSource,omitempty"`
-	QuotaReadAt      int64    `json:"quotaReadAt,omitempty"`
-	LastUsageAt      int64    `json:"lastUsageAt,omitempty"`
-	QuotaBehindUsage bool     `json:"quotaBehindUsage"`
-	QuotaLagSeconds  int64    `json:"quotaLagSeconds,omitempty"`
-	QuotaOnly        bool     `json:"quotaOnly,omitempty"`
-	TotalUSD         float64  `json:"totalUSD"`
-	TotalTokens      int64    `json:"totalTokens"`
-	EstimatedTokens  bool     `json:"estimatedTokens"`
+	Name                string   `json:"name"`
+	Capacity            *float64 `json:"capacity,omitempty"`
+	Used                *float64 `json:"used,omitempty"`
+	Remaining           *float64 `json:"remaining,omitempty"`
+	SessionUsed         *float64 `json:"sessionUsed,omitempty"`
+	SessionRemaining    *float64 `json:"sessionRemaining,omitempty"`
+	SessionReset        int64    `json:"sessionReset,omitempty"`
+	Reset               int64    `json:"reset,omitempty"`
+	ResetAt             string   `json:"resetAt,omitempty"`
+	Estimate            float64  `json:"estimate,omitempty"`
+	EstimateBasis       string   `json:"estimateBasis,omitempty"`
+	EstimateBias        string   `json:"estimateBias,omitempty"`
+	EstimateNote        string   `json:"estimateNote,omitempty"`
+	ArchivedPreResetUSD float64  `json:"archivedPreResetUsd,omitempty"`
+	SinglePoolEstimate  float64  `json:"singlePoolEstimate,omitempty"`
+	CycleEstimate       float64  `json:"cycleEstimate,omitempty"`
+	EarlyResetCount     int      `json:"earlyResetCount,omitempty"`
+	EarlyResetAt        int64    `json:"earlyResetAt,omitempty"`
+	QuotaSource         string   `json:"quotaSource,omitempty"`
+	QuotaReadAt         int64    `json:"quotaReadAt,omitempty"`
+	LastUsageAt         int64    `json:"lastUsageAt,omitempty"`
+	QuotaBehindUsage    bool     `json:"quotaBehindUsage"`
+	QuotaLagSeconds     int64    `json:"quotaLagSeconds,omitempty"`
+	QuotaOnly           bool     `json:"quotaOnly,omitempty"`
+	TotalUSD            float64  `json:"totalUSD"`
+	TotalTokens         int64    `json:"totalTokens"`
+	EstimatedTokens     bool     `json:"estimatedTokens"`
 }
 
 type agentFamilyCard struct {
@@ -718,26 +726,29 @@ type agentFamilyCard struct {
 }
 
 type agentFamilyMemberRow struct {
-	CustomerID          string                `json:"customerId"`
-	StableID            string                `json:"stableId"`
-	Email               string                `json:"email"`
-	Salutation          string                `json:"salutation,omitempty"`
-	Alias               string                `json:"alias,omitempty"`
-	DisplayName         string                `json:"displayName"`
-	Exempt              bool                  `json:"exempt"`
-	Product             string                `json:"product,omitempty"`
-	TermStart           string                `json:"termStart,omitempty"`
-	TermEnd             string                `json:"termEnd,omitempty"`
-	ServiceStatus       string                `json:"serviceStatus"`
-	DaysRemaining       int                   `json:"daysRemaining"`
-	QuotaLimitX         float64               `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct       float64               `json:"quotaLimitPct,omitempty"`
-	UsageSince          int64                 `json:"usageSince,omitempty"`
-	EffectiveUsageSince int64                 `json:"effectiveUsageSince,omitempty"`
-	AccessState         string                `json:"accessState"`
-	Client              *agentCustomerClient  `json:"client,omitempty"`
-	DeviceCount         int                   `json:"deviceCount"`
-	Devices             []agentCustomerDevice `json:"devices"`
+	CustomerID           string                `json:"customerId"`
+	StableID             string                `json:"stableId"`
+	Email                string                `json:"email"`
+	Salutation           string                `json:"salutation,omitempty"`
+	Alias                string                `json:"alias,omitempty"`
+	DisplayName          string                `json:"displayName"`
+	Exempt               bool                  `json:"exempt"`
+	Product              string                `json:"product,omitempty"`
+	TermStart            string                `json:"termStart,omitempty"`
+	TermEnd              string                `json:"termEnd,omitempty"`
+	ServiceStatus        string                `json:"serviceStatus"`
+	DaysRemaining        int                   `json:"daysRemaining"`
+	QuotaLimitX          float64               `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct        float64               `json:"quotaLimitPct,omitempty"`
+	CycleQuotaLimitX     float64               `json:"cycleQuotaLimitX,omitempty"`
+	CycleQuotaLimitPct   float64               `json:"cycleQuotaLimitPct,omitempty"`
+	CycleQuotaLimitUntil int64                 `json:"cycleQuotaLimitUntil,omitempty"`
+	UsageSince           int64                 `json:"usageSince,omitempty"`
+	EffectiveUsageSince  int64                 `json:"effectiveUsageSince,omitempty"`
+	AccessState          string                `json:"accessState"`
+	Client               *agentCustomerClient  `json:"client,omitempty"`
+	DeviceCount          int                   `json:"deviceCount"`
+	Devices              []agentCustomerDevice `json:"devices"`
 }
 
 type agentPoolDetail struct {
@@ -1091,42 +1102,45 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 	}
 
 	return agentCustomerView{
-		ID:                  idStr,
-		StableID:            stableID,
-		Email:               emailOut,
-		Salutation:          c.Salutation,
-		Contact:             contactOut,
-		DisplayName:         displayName,
-		Alias:               c.Alias,
-		Family:              c.Family,
-		Assigned:            c.Family != "",
-		Exempt:              c.ViewOnly,
-		Source:              c.Source,
-		Intent:              c.Intent,
-		Note:                c.Note,
-		QuotaLimitX:         c.QuotaLimitX,
-		QuotaLimitPct:       c.QuotaLimitPct,
-		UsageSince:          c.UsageSince,
-		EffectiveUsageSince: customerEffectiveUsageSince(snap.book, c),
-		OverQuotaLimit:      usageView.OverQuotaLimit,
-		ServiceStatus:       serviceStatus,
-		Product:             product,
-		TermStart:           termStart,
-		TermEnd:             termEnd,
-		DaysRemaining:       daysRemaining,
-		OrderCount:          len(orders),
-		TotalPaidFen:        totalPaidFen,
-		TotalPaidYuan:       fenToYuan(totalPaidFen),
-		TotalCostFen:        totalCostFen,
-		TotalCostYuan:       fenToYuan(totalCostFen),
-		CurrentOrder:        currentOrder,
-		Orders:              orders,
-		Access:              access,
-		Client:              clientView,
-		DeviceCount:         len(devices),
-		Devices:             devices,
-		Usage:               usageView,
-		lastActivityMS:      lastActivityMS,
+		ID:                   idStr,
+		StableID:             stableID,
+		Email:                emailOut,
+		Salutation:           c.Salutation,
+		Contact:              contactOut,
+		DisplayName:          displayName,
+		Alias:                c.Alias,
+		Family:               c.Family,
+		Assigned:             c.Family != "",
+		Exempt:               c.ViewOnly,
+		Source:               c.Source,
+		Intent:               c.Intent,
+		Note:                 c.Note,
+		QuotaLimitX:          c.QuotaLimitX,
+		QuotaLimitPct:        c.QuotaLimitPct,
+		CycleQuotaLimitX:     c.CycleQuotaLimitX,
+		CycleQuotaLimitPct:   c.CycleQuotaLimitPct,
+		CycleQuotaLimitUntil: c.CycleQuotaLimitUntil,
+		UsageSince:           c.UsageSince,
+		EffectiveUsageSince:  customerEffectiveUsageSince(snap.book, c),
+		OverQuotaLimit:       usageView.OverQuotaLimit,
+		ServiceStatus:        serviceStatus,
+		Product:              product,
+		TermStart:            termStart,
+		TermEnd:              termEnd,
+		DaysRemaining:        daysRemaining,
+		OrderCount:           len(orders),
+		TotalPaidFen:         totalPaidFen,
+		TotalPaidYuan:        fenToYuan(totalPaidFen),
+		TotalCostFen:         totalCostFen,
+		TotalCostYuan:        fenToYuan(totalCostFen),
+		CurrentOrder:         currentOrder,
+		Orders:               orders,
+		Access:               access,
+		Client:               clientView,
+		DeviceCount:          len(devices),
+		Devices:              devices,
+		Usage:                usageView,
+		lastActivityMS:       lastActivityMS,
 	}
 }
 
@@ -1174,28 +1188,33 @@ func (snap agentSnapshot) buildPoolSummary(familyName string, pool Pool) agentPo
 		resetAt = time.UnixMilli(pool.Reset).UTC().Format(time.RFC3339)
 	}
 	return agentPoolSummary{
-		Name:             pool.Name,
-		Capacity:         capPtr,
-		Used:             cloneFloat(pool.Used),
-		Remaining:        remainingPtr(pool.Used),
-		SessionUsed:      cloneFloat(pool.SessionUsed),
-		SessionRemaining: remainingPtr(pool.SessionUsed),
-		SessionReset:     pool.SessionReset,
-		Reset:            pool.Reset,
-		ResetAt:          resetAt,
-		Estimate:         est,
-		EstimateBasis:    estBasis,
-		EstimateBias:     estBias,
-		EstimateNote:     estNote,
-		QuotaSource:      pool.QuotaSource,
-		QuotaReadAt:      pool.QuotaReadAt,
-		LastUsageAt:      pool.LastUsageAt,
-		QuotaBehindUsage: pool.QuotaBehindUsage,
-		QuotaLagSeconds:  pool.QuotaLagSeconds,
-		QuotaOnly:        pool.QuotaOnly,
-		TotalUSD:         roundFloat4(pool.Total.USD()),
-		TotalTokens:      totalTokens,
-		EstimatedTokens:  estimated,
+		Name:                pool.Name,
+		Capacity:            capPtr,
+		Used:                cloneFloat(pool.Used),
+		Remaining:           remainingPtr(pool.Used),
+		SessionUsed:         cloneFloat(pool.SessionUsed),
+		SessionRemaining:    remainingPtr(pool.SessionUsed),
+		SessionReset:        pool.SessionReset,
+		Reset:               pool.Reset,
+		ResetAt:             resetAt,
+		Estimate:            est,
+		EstimateBasis:       estBasis,
+		EstimateBias:        estBias,
+		EstimateNote:        estNote,
+		ArchivedPreResetUSD: pool.ArchivedPreResetUSD,
+		SinglePoolEstimate:  pool.SinglePoolEstimate,
+		CycleEstimate:       pool.CycleEstimate,
+		EarlyResetCount:     pool.EarlyResetCount,
+		EarlyResetAt:        pool.EarlyResetAt,
+		QuotaSource:         pool.QuotaSource,
+		QuotaReadAt:         pool.QuotaReadAt,
+		LastUsageAt:         pool.LastUsageAt,
+		QuotaBehindUsage:    pool.QuotaBehindUsage,
+		QuotaLagSeconds:     pool.QuotaLagSeconds,
+		QuotaOnly:           pool.QuotaOnly,
+		TotalUSD:            roundFloat4(pool.Total.USD()),
+		TotalTokens:         totalTokens,
+		EstimatedTokens:     estimated,
 	}
 }
 
@@ -1255,6 +1274,21 @@ func (snap agentSnapshot) buildFamilyDetail(name string, expiringDays int, mask 
 			}
 			members[i] = m
 		}
+		histCopy := make([]Closed, len(p.History))
+		for hIdx, h := range p.History {
+			hc := h
+			if len(h.Members) > 0 {
+				hc.Members = make([]ArchivedMember, len(h.Members))
+				for amIdx, am := range h.Members {
+					amc := am
+					if mask {
+						amc.Name = maskEmail(amc.Name)
+					}
+					hc.Members[amIdx] = amc
+				}
+			}
+			histCopy[hIdx] = hc
+		}
 		pools = append(pools, agentPoolDetail{
 			agentPoolSummary: snap.buildPoolSummary(name, p),
 			Start:            p.Start,
@@ -1267,7 +1301,7 @@ func (snap agentSnapshot) buildFamilyDetail(name string, expiringDays int, mask 
 			Audit:            p.Audit,
 			UsageTimeline:    slices.Clone(p.UsageTimeline),
 			Members:          members,
-			History:          slices.Clone(p.History),
+			History:          histCopy,
 			Observations:     slices.Clone(p.Observations),
 		})
 	}
@@ -1279,26 +1313,29 @@ func (snap agentSnapshot) buildFamilyDetail(name string, expiringDays int, mask 
 		}
 		cv := snap.buildCustomerView(idx, expiringDays, mask, false)
 		memberRows = append(memberRows, agentFamilyMemberRow{
-			CustomerID:          cv.ID,
-			StableID:            cv.StableID,
-			Email:               cv.Email,
-			Salutation:          cv.Salutation,
-			Alias:               cv.Alias,
-			DisplayName:         cv.DisplayName,
-			Exempt:              cv.Exempt,
-			Product:             cv.Product,
-			TermStart:           cv.TermStart,
-			TermEnd:             cv.TermEnd,
-			ServiceStatus:       cv.ServiceStatus,
-			DaysRemaining:       cv.DaysRemaining,
-			QuotaLimitX:         cv.QuotaLimitX,
-			QuotaLimitPct:       cv.QuotaLimitPct,
-			UsageSince:          cv.UsageSince,
-			EffectiveUsageSince: cv.EffectiveUsageSince,
-			AccessState:         cv.Access.State,
-			Client:              cv.Client,
-			DeviceCount:         cv.DeviceCount,
-			Devices:             cv.Devices,
+			CustomerID:           cv.ID,
+			StableID:             cv.StableID,
+			Email:                cv.Email,
+			Salutation:           cv.Salutation,
+			Alias:                cv.Alias,
+			DisplayName:          cv.DisplayName,
+			Exempt:               cv.Exempt,
+			Product:              cv.Product,
+			TermStart:            cv.TermStart,
+			TermEnd:              cv.TermEnd,
+			ServiceStatus:        cv.ServiceStatus,
+			DaysRemaining:        cv.DaysRemaining,
+			QuotaLimitX:          cv.QuotaLimitX,
+			QuotaLimitPct:        cv.QuotaLimitPct,
+			CycleQuotaLimitX:     cv.CycleQuotaLimitX,
+			CycleQuotaLimitPct:   cv.CycleQuotaLimitPct,
+			CycleQuotaLimitUntil: cv.CycleQuotaLimitUntil,
+			UsageSince:           cv.UsageSince,
+			EffectiveUsageSince:  cv.EffectiveUsageSince,
+			AccessState:          cv.Access.State,
+			Client:               cv.Client,
+			DeviceCount:          cv.DeviceCount,
+			Devices:              cv.Devices,
 		})
 	}
 
@@ -3754,9 +3791,11 @@ func (manager *Managed) handleAgentSetCustomerLimit(rw http.ResponseWriter, req 
 	}
 	var input struct {
 		agentWriteMeta
-		QuotaLimitX   *float64 `json:"quotaLimitX,omitempty"`
-		QuotaLimitPct *float64 `json:"quotaLimitPct,omitempty"`
-		Clear         bool     `json:"clear,omitempty"`
+		QuotaLimitX          *float64 `json:"quotaLimitX,omitempty"`
+		QuotaLimitPct        *float64 `json:"quotaLimitPct,omitempty"`
+		CycleOnly            bool     `json:"cycleOnly,omitempty"`
+		CycleQuotaLimitUntil *int64   `json:"cycleQuotaLimitUntil,omitempty"`
+		Clear                bool     `json:"clear,omitempty"`
 	}
 	if decode(raw, &input) != nil {
 		writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "invalid JSON payload or unknown field", nil)
@@ -3787,6 +3826,7 @@ func (manager *Managed) handleAgentSetCustomerLimit(rw http.ResponseWriter, req 
 	actionKey := "POST /v1/agent/customers/" + idParam + "/limit"
 	payloadHash := hashAgentPayload(map[string]any{
 		"id": idParam, "quotaLimitX": input.QuotaLimitX, "quotaLimitPct": input.QuotaLimitPct,
+		"cycleOnly": input.CycleOnly, "cycleQuotaLimitUntil": input.CycleQuotaLimitUntil,
 		"clear": input.Clear, "expectedRevision": expectedRev,
 	})
 
@@ -3823,29 +3863,61 @@ func (manager *Managed) handleAgentSetCustomerLimit(rw http.ResponseWriter, req 
 
 	book := cloneDirectory(manager.book)
 	c := &book.Customers[idx]
-	nextX, nextPct := c.QuotaLimitX, c.QuotaLimitPct
-	if input.Clear {
-		nextX, nextPct = 0, 0
-	} else {
-		if input.QuotaLimitX != nil {
-			nextX = math.Round(*input.QuotaLimitX*1000) / 1000
-		}
-		if input.QuotaLimitPct != nil {
-			nextPct = math.Round(*input.QuotaLimitPct*100) / 100
-		}
-	}
-
 	diff := map[string]any{}
 	wouldChange := false
-	if math.Abs(nextX-c.QuotaLimitX) > 1e-9 {
-		diff["quotaLimitX"] = map[string]float64{"before": c.QuotaLimitX, "after": nextX}
-		c.QuotaLimitX = nextX
-		wouldChange = true
-	}
-	if math.Abs(nextPct-c.QuotaLimitPct) > 1e-9 {
-		diff["quotaLimitPct"] = map[string]float64{"before": c.QuotaLimitPct, "after": nextPct}
-		c.QuotaLimitPct = nextPct
-		wouldChange = true
+	if input.CycleOnly {
+		nextX, nextPct := c.CycleQuotaLimitX, c.CycleQuotaLimitPct
+		if input.Clear {
+			nextX, nextPct = 0, 0
+		} else {
+			if input.QuotaLimitX != nil {
+				nextX = math.Round(*input.QuotaLimitX*1000) / 1000
+			}
+			if input.QuotaLimitPct != nil {
+				nextPct = math.Round(*input.QuotaLimitPct*100) / 100
+			}
+		}
+		var nextUntil int64
+		if nextX > 0 || nextPct > 0 {
+			nextUntil = manager.resolveCycleQuotaLimitUntil(c.Family, input.CycleQuotaLimitUntil)
+		}
+		if math.Abs(nextX-c.CycleQuotaLimitX) > 1e-9 {
+			diff["cycleQuotaLimitX"] = map[string]float64{"before": c.CycleQuotaLimitX, "after": nextX}
+			c.CycleQuotaLimitX = nextX
+			wouldChange = true
+		}
+		if math.Abs(nextPct-c.CycleQuotaLimitPct) > 1e-9 {
+			diff["cycleQuotaLimitPct"] = map[string]float64{"before": c.CycleQuotaLimitPct, "after": nextPct}
+			c.CycleQuotaLimitPct = nextPct
+			wouldChange = true
+		}
+		if nextUntil != c.CycleQuotaLimitUntil {
+			diff["cycleQuotaLimitUntil"] = map[string]int64{"before": c.CycleQuotaLimitUntil, "after": nextUntil}
+			c.CycleQuotaLimitUntil = nextUntil
+			wouldChange = true
+		}
+	} else {
+		nextX, nextPct := c.QuotaLimitX, c.QuotaLimitPct
+		if input.Clear {
+			nextX, nextPct = 0, 0
+		} else {
+			if input.QuotaLimitX != nil {
+				nextX = math.Round(*input.QuotaLimitX*1000) / 1000
+			}
+			if input.QuotaLimitPct != nil {
+				nextPct = math.Round(*input.QuotaLimitPct*100) / 100
+			}
+		}
+		if math.Abs(nextX-c.QuotaLimitX) > 1e-9 {
+			diff["quotaLimitX"] = map[string]float64{"before": c.QuotaLimitX, "after": nextX}
+			c.QuotaLimitX = nextX
+			wouldChange = true
+		}
+		if math.Abs(nextPct-c.QuotaLimitPct) > 1e-9 {
+			diff["quotaLimitPct"] = map[string]float64{"before": c.QuotaLimitPct, "after": nextPct}
+			c.QuotaLimitPct = nextPct
+			wouldChange = true
+		}
 	}
 
 	nextRev := book.Revision
@@ -3853,13 +3925,16 @@ func (manager *Managed) handleAgentSetCustomerLimit(rw http.ResponseWriter, req 
 		nextRev++
 	}
 	preview := map[string]any{
-		"customerId":    strconv.Itoa(idx + 1),
-		"stableId":      agentCustomerStableID(c.Email),
-		"email":         c.Email,
-		"salutation":    c.Salutation,
-		"family":        c.Family,
-		"quotaLimitX":   c.QuotaLimitX,
-		"quotaLimitPct": c.QuotaLimitPct,
+		"customerId":           strconv.Itoa(idx + 1),
+		"stableId":             agentCustomerStableID(c.Email),
+		"email":                c.Email,
+		"salutation":           c.Salutation,
+		"family":               c.Family,
+		"quotaLimitX":          c.QuotaLimitX,
+		"quotaLimitPct":        c.QuotaLimitPct,
+		"cycleQuotaLimitX":     c.CycleQuotaLimitX,
+		"cycleQuotaLimitPct":   c.CycleQuotaLimitPct,
+		"cycleQuotaLimitUntil": c.CycleQuotaLimitUntil,
 	}
 
 	if dryRun {
