@@ -629,6 +629,38 @@ func (cycle *period) putDeviceWithSince(member, deviceID string, at int64, windo
 	return true
 }
 
+func (cycle period) clippedEntries() map[string]sample {
+	return cycle.clippedEntriesWithGroup(nil)
+}
+
+func (cycle period) clippedEntriesWithGroup(groupSpec *group) map[string]sample {
+	sinceByKey := memberSinceMap(groupSpec)
+	if cycle.CycleFloorMS <= 0 && len(sinceByKey) == 0 {
+		return cycle.Entries
+	}
+	entries := make(map[string]sample, len(cycle.Entries))
+	for memberKey, entry := range cycle.Entries {
+		effSince := sinceByKey[memberKey]
+		if effSince <= 0 && cycle.CycleFloorMS <= 0 {
+			entries[memberKey] = entry
+			continue
+		}
+		devs := cycle.memberDevices(memberKey)
+		if len(devs) > 0 {
+			clipped := make(map[string]sample, len(devs))
+			for devID, s := range devs {
+				cs, _ := clipSampleUsageSinceWithFloor(s, effSince, cycle.CycleFloorMS)
+				clipped[devID] = cs
+			}
+			entries[memberKey] = mergeDeviceSamples(clipped)
+		} else {
+			entry, _ = clipSampleUsageSinceWithFloor(entry, effSince, cycle.CycleFloorMS)
+			entries[memberKey] = entry
+		}
+	}
+	return entries
+}
+
 func cycleClosingEstimate(cycle period) float64 {
 	return cycleClosingEstimateWithGroup(cycle, nil)
 }
@@ -653,23 +685,8 @@ func cycleClosingEstimateWithGroup(cycle period, groupSpec *group) float64 {
 	if cycle.Recovered && cycle.Used < 1 {
 		return 0
 	}
-	sinceByKey := memberSinceMap(groupSpec)
 	var atReadSum, totalUSD float64
-	for memberKey, entry := range cycle.Entries {
-		effSince := sinceByKey[memberKey]
-		if effSince > 0 || cycle.CycleFloorMS > 0 {
-			devs := cycle.memberDevices(memberKey)
-			if len(devs) > 0 {
-				clipped := make(map[string]sample, len(devs))
-				for devID, s := range devs {
-					cs, _ := clipSampleUsageSinceWithFloor(s, effSince, cycle.CycleFloorMS)
-					clipped[devID] = cs
-				}
-				entry = mergeDeviceSamples(clipped)
-			} else {
-				entry, _ = clipSampleUsageSinceWithFloor(entry, effSince, cycle.CycleFloorMS)
-			}
-		}
+	for _, entry := range cycle.clippedEntriesWithGroup(groupSpec) {
 		totalUSD += entry.USD()
 		switch {
 		case cycle.Read > 0 && entry.Read == cycle.Read:
@@ -1203,7 +1220,14 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		pool.EarlyResets = book.earlyResetFloorsForReset(cycle.Reset)
 	}
 	if now >= cycle.Reset {
-		past := archive{Start: pool.Start, End: cycle.Reset, Entries: cycle.Entries, Uncertain: book.Pending != nil, Estimate: cycleClosingEstimateWithGroup(cycle, group)}
+		past := archive{
+			Start:     pool.Start,
+			End:       cycle.Reset,
+			Reset:     cycle.Reset,
+			Entries:   cycle.clippedEntriesWithGroup(group),
+			Uncertain: book.Pending != nil,
+			Estimate:  cycleClosingEstimateWithGroup(cycle, group),
+		}
 		closed := past.summary(group)
 		pool.History = append(pool.History, closed)
 		pool.Start, pool.Reset, pool.Read = 0, 0, 0
