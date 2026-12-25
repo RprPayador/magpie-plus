@@ -523,3 +523,186 @@ func TestMemberMetricsQuotaHistoryRespectsUsageSinceAndPreReset(t *testing.T) {
 		t.Fatalf("early-reset cycleHistoryEstimate = %v, want 500 (post-reset $20 / 4%%)", est)
 	}
 }
+
+func TestNaturalArchivePreservesUsageSinceAcrossScrub(t *testing.T) {
+	curStart := bjtTime(2026, 12, 20, 18, 0, 0).UnixMilli()
+	joinMS := bjtTime(2026, 12, 23, 12, 0, 0).UnixMilli()
+	curReset := bjtTime(2026, 12, 27, 18, 0, 0).UnixMilli()
+	nextReset := bjtTime(2027, 1, 3, 18, 0, 0).UnixMilli()
+
+	owner := "owner@example.invalid"
+	newbie := "newbie@example.invalid"
+	ownerKey := digest(owner)
+	newbieKey := digest(newbie)
+
+	groupSpec := &group{
+		Name:  "Ultra-Test",
+		Owner: owner,
+		Members: []memberSpec{
+			{Name: owner, Alias: "主号"},
+			{Name: newbie, Alias: "新成员", OrderStartMS: joinMS},
+		},
+	}
+
+	t.Run("mid-week joiner natural archive survives same or earlier scrub without zeroing or Incomplete", func(t *testing.T) {
+		preB := UsageBucket{At: bjtTime(2026, 12, 22, 10, 0, 0).Unix(), Input: 80}
+		postB1 := UsageBucket{At: bjtTime(2026, 12, 24, 10, 0, 0).Unix(), Input: 12}
+		postB2 := UsageBucket{At: bjtTime(2026, 12, 25, 10, 0, 0).Unix(), Input: 8}
+
+		// Multi-device newbie: dev-a has buckets (with pre-join + post-join spend),
+		// dev-b is bucketless post-join spend; both reported at curReset (== past.End).
+		book := &ledger{
+			Current: period{
+				Reset: curReset,
+				Read:  curReset,
+				Used:  50,
+				Entries: map[string]sample{
+					ownerKey: {
+						At:     curReset,
+						Window: Window{Reset: curReset, Read: curReset, Last: curReset - 1000, AtRead: 100, Amount: Amount{Input: 100}},
+					},
+					newbieKey: {
+						At: curReset,
+						Window: Window{
+							Reset:   curReset,
+							Read:    curReset,
+							Last:    curReset - 1000,
+							AtRead:  130,
+							Amount:  Amount{Input: 130},
+							Buckets: []UsageBucket{preB, postB1, postB2},
+						},
+					},
+				},
+				DeviceEntries: map[string]map[string]sample{
+					ownerKey: {
+						"dev-o": {
+							At:     curReset,
+							Window: Window{Reset: curReset, Read: curReset, Last: curReset - 1000, AtRead: 100, Amount: Amount{Input: 100}},
+						},
+					},
+					newbieKey: {
+						"dev-a": {
+							At: curReset,
+							Window: Window{
+								Reset:   curReset,
+								Read:    curReset,
+								Last:    curReset - 1000,
+								AtRead:  100,
+								Amount:  Amount{Input: 100},
+								Buckets: []UsageBucket{preB, postB1, postB2},
+							},
+						},
+						"dev-b": {
+							At: curReset,
+							Window: Window{
+								Reset:  curReset,
+								Read:   curReset,
+								Last:   curReset - 1000,
+								AtRead: 30,
+								Amount: Amount{Input: 30},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		book.advanceWithGroup(newPeriod(nextReset), groupSpec)
+		if len(book.History) != 1 {
+			t.Fatalf("expected 1 archived cycle, got %d", len(book.History))
+		}
+		archived := book.History[0]
+		if archived.Start != curStart || archived.End != curReset {
+			t.Fatalf("archived bounds = [%d, %d], want [%d, %d]", archived.Start, archived.End, curStart, curReset)
+		}
+		if got := archived.Entries[newbieKey].USD(); math.Abs(got-50) > 1e-6 {
+			t.Fatalf("archived newbie USD = %v, want 50 (dev-a $20 + dev-b $30)", got)
+		}
+		if got := archived.DeviceEntries[newbieKey]["dev-a"].CoverageFrom; got < joinMS {
+			t.Fatalf("archived dev-a CoverageFrom = %d, want >= %d", got, joinMS)
+		}
+		if got := archived.DeviceEntries[newbieKey]["dev-b"].CoverageFrom; got < joinMS {
+			t.Fatalf("archived dev-b CoverageFrom = %d, want >= %d", got, joinMS)
+		}
+		if len(archived.DeviceEntries[newbieKey]["dev-a"].Buckets) != 2 {
+			t.Fatalf("archived dev-a Buckets len = %d, want 2", len(archived.DeviceEntries[newbieKey]["dev-a"].Buckets))
+		}
+		// Reset dev-a Incomplete (set during pre-join clip because Reset-weekMS < joinMS)
+		// to isolate whether scrubMemberUsageSinceWithGroup falsely flags Incomplete.
+		devA := book.History[0].DeviceEntries[newbieKey]["dev-a"]
+		devA.Incomplete = false
+		book.History[0].DeviceEntries[newbieKey]["dev-a"] = devA
+		book.History[0].Entries[newbieKey] = mergeDeviceSamples(book.History[0].DeviceEntries[newbieKey])
+
+		// Scrub with identical usageSince must be a no-op and preserve USD & Incomplete=false.
+		if book.scrubMemberUsageSinceWithGroup(newbieKey, joinMS, groupSpec, 20) {
+			t.Fatalf("expected scrub with same usageSince to report no changes")
+		}
+		if got := book.History[0].Entries[newbieKey].USD(); math.Abs(got-50) > 1e-6 {
+			t.Fatalf("after same-usageSince scrub newbie USD = %v, want 50", got)
+		}
+		if book.History[0].Entries[newbieKey].Incomplete {
+			t.Fatalf("after same-usageSince scrub newbie Entry must not be marked Incomplete")
+		}
+
+		// Scrub with an earlier (smaller) usageSince must also preserve USD & Incomplete=false.
+		earlierSince := joinMS - int64(2*time.Hour/time.Millisecond)
+		if book.scrubMemberUsageSinceWithGroup(newbieKey, earlierSince, groupSpec, 20) {
+			t.Fatalf("expected scrub with earlier usageSince to report no changes")
+		}
+		if got := book.History[0].Entries[newbieKey].USD(); math.Abs(got-50) > 1e-6 {
+			t.Fatalf("after earlier-usageSince scrub newbie USD = %v, want 50", got)
+		}
+		if book.History[0].Entries[newbieKey].Incomplete {
+			t.Fatalf("after earlier-usageSince scrub newbie Entry must not be marked Incomplete")
+		}
+		if closed := book.History[0].summary(groupSpec); closed.Incomplete {
+			t.Fatalf("archive summary must not be marked Incomplete")
+		}
+
+		// Advancing usageSince later into the week clips dev-a's preserved buckets ($12 dropped, $8 kept)
+		// and drops bucketless dev-b whose explicit CoverageFrom (joinMS) is earlier than the new cutoff.
+		laterSince := bjtTime(2026, 12, 24, 18, 0, 0).UnixMilli()
+		if !book.scrubMemberUsageSinceWithGroup(newbieKey, laterSince, groupSpec, 20) {
+			t.Fatalf("expected scrub with later usageSince to clip/drop cross-boundary devices")
+		}
+		if got := book.History[0].Entries[newbieKey].USD(); math.Abs(got-8) > 1e-6 {
+			t.Fatalf("after later-usageSince scrub newbie USD = %v, want 8", got)
+		}
+		if !book.History[0].Entries[newbieKey].Incomplete {
+			t.Fatalf("after dropping unproven bucketless dev-b, merged Entry should be marked Incomplete")
+		}
+	})
+
+	t.Run("legacy bucketless natural archive with omitted CoverageFrom=0 is preserved conservatively", func(t *testing.T) {
+		past := archive{
+			Start:    curStart,
+			End:      curReset,
+			Reset:    curReset,
+			PrevUsed: 50,
+			Estimate: 300,
+			Entries: map[string]sample{
+				ownerKey:  {At: curReset, Window: Window{Amount: Amount{Input: 100}}},
+				newbieKey: {At: curReset, Window: Window{Amount: Amount{Input: 50}}},
+			},
+			DeviceEntries: map[string]map[string]sample{
+				ownerKey: {"dev-o": {At: curReset, Window: Window{Amount: Amount{Input: 100}}}},
+				newbieKey: {
+					"dev-a": {At: curReset, Window: Window{Amount: Amount{Input: 20}}},
+					"dev-b": {At: curReset, Window: Window{Amount: Amount{Input: 30}}},
+				},
+			},
+		}
+		book := &ledger{Current: newPeriod(nextReset), History: []archive{past}}
+
+		if book.scrubMemberUsageSinceWithGroup(newbieKey, joinMS, groupSpec, 20) {
+			t.Fatalf("legacy bucketless archive with CoverageFrom=0 must not be wiped by scrub")
+		}
+		if got := book.History[0].Entries[newbieKey].USD(); math.Abs(got-50) > 1e-6 {
+			t.Fatalf("legacy archived newbie USD = %v, want 50", got)
+		}
+		if book.History[0].Entries[newbieKey].Incomplete {
+			t.Fatalf("legacy archived multi-device newbie must not be falsely marked Incomplete")
+		}
+	})
+}

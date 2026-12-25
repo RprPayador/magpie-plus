@@ -785,7 +785,22 @@ func (past *archive) recordDeviceWithSince(member, deviceID string, entry sample
 	entry.retain(before.Window)
 	amount := entry.Amount
 	amount.Incomplete = amount.Incomplete || entry.At < past.End
-	devs[deviceID] = sample{At: entry.At, Window: Window{Amount: amount}}
+	coverageFrom := max(entry.CoverageFrom, usageSince)
+	if coverageFrom == 0 {
+		coverageFrom = before.CoverageFrom
+	}
+	var buckets []UsageBucket
+	if len(entry.Buckets) > 0 {
+		buckets = slices.Clone(entry.Buckets)
+	}
+	devs[deviceID] = sample{
+		At: entry.At,
+		Window: Window{
+			CoverageFrom: coverageFrom,
+			Amount:       amount,
+			Buckets:      buckets,
+		},
+	}
 	past.Entries[member] = mergeDeviceSamplesWithSince(devs, usageSince)
 }
 
@@ -1008,13 +1023,22 @@ func (book *ledger) scrubMemberUsageSinceWithGroup(memberKey string, usageSince 
 						} else if clipped {
 							pastChanged = true
 						}
-					} else if s.CoverageFrom < usageSince && (s.USD() > 0 || s.TotalTokens() > 0 || s.Unpriced > 0) {
-						// No per-bucket detail to split a cross-boundary archive: safely drop
-						// the unproven pre-join total and mark incomplete.
-						droppedUnproven = true
-						pastChanged = true
 					} else if s.USD() > 0 || s.TotalTokens() > 0 || s.Unpriced > 0 {
-						nextDevs[devID] = s
+						if s.Last > 0 && s.Last < usageSince {
+							// Entire bucketless sample occurred before usageSince.
+							pastChanged = true
+						} else if s.CoverageFrom > 0 && s.CoverageFrom < usageSince {
+							// Explicit evidence that this bucketless sample started before
+							// usageSince without per-bucket detail to split it: safely drop
+							// the unproven cross-boundary total and mark incomplete.
+							droppedUnproven = true
+							pastChanged = true
+						} else {
+							// Either CoverageFrom >= usageSince or a legacy bucketless archive
+							// with omitted CoverageFrom == 0: preserve conservatively so
+							// legitimate already-clipped archived spend is never wiped.
+							nextDevs[devID] = s
+						}
 					}
 				}
 				if pastChanged {
