@@ -7,6 +7,8 @@
 <style>
 :root {
   color-scheme: light dark;
+  --ring-w: 2px;
+  --ring-off: 1px;
   /* Magpie native surface tokens (aligned with internal/gui/assets/app.css) */
   --bg: #f4f4f6;
   --card: #ffffff;
@@ -21,12 +23,12 @@
   --fg: #1c1c21;
   --fg-2: #4b4b53;
   --muted: #68686f;
-  --faint: #76767e;
+  --faint: #6e6e76;
   --ctl-fg: #63636b;
   --pop-bg: rgba(255, 255, 255, .96);
   --shadow-pop: 0 12px 32px rgba(20, 22, 30, .14), 0 2px 6px rgba(20, 22, 30, .06), 0 0 0 .5px rgba(20, 22, 30, .10);
 
-  /* Magpie native restrained palette (.allowance-tone-0..5) */
+  /* Magpie native restrained chart palette (.allowance-tone-0..5) */
   --tone-0: #ca6658;
   --tone-1: #bd862b;
   --tone-2: #338c80;
@@ -42,13 +44,16 @@
   --member-4: #ca6658;
   --member-5: #5e9968;
 
+  /* Chart bar/series fills */
   --input: var(--tone-3);
   --output: var(--tone-2);
   --cache: var(--tone-1);
-  --good: var(--tone-2);
-  --warn: var(--tone-1);
-  --danger: var(--tone-0);
-  --accent: var(--tone-3);
+
+  /* Semantic text & UI accent tokens (WCAG AA >= 4.5:1 on --bg, --card, --card-2) */
+  --good: #1d7367;
+  --warn: #9f4807;
+  --danger: #b83b32;
+  --accent: #4f46e5;
 
   --radius: 10px;
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
@@ -70,7 +75,7 @@
     --fg: #ededf1;
     --fg-2: #b9b9c1;
     --muted: #9c9ca6;
-    --faint: #84848f;
+    --faint: #90909a;
     --ctl-fg: #a1a1aa;
     --pop-bg: rgba(36, 36, 41, .96);
     --shadow-pop: 0 16px 40px rgba(0, 0, 0, .52), 0 2px 8px rgba(0, 0, 0, .28), 0 0 0 .5px rgba(255, 255, 255, .10);
@@ -88,6 +93,11 @@
     --member-3: #bd91e2;
     --member-4: #ee897b;
     --member-5: #7dc288;
+
+    --good: #58b7a8;
+    --warn: #f2b544;
+    --danger: #f28b82;
+    --accent: #a5b4fc;
   }
 }
 
@@ -106,7 +116,7 @@
   --fg: #ededf1;
   --fg-2: #b9b9c1;
   --muted: #9c9ca6;
-  --faint: #84848f;
+  --faint: #90909a;
   --ctl-fg: #a1a1aa;
   --pop-bg: rgba(36, 36, 41, .96);
   --shadow-pop: 0 16px 40px rgba(0, 0, 0, .52), 0 2px 8px rgba(0, 0, 0, .28), 0 0 0 .5px rgba(255, 255, 255, .10);
@@ -124,10 +134,149 @@
   --member-3: #bd91e2;
   --member-4: #ee897b;
   --member-5: #7dc288;
+
+  --good: #58b7a8;
+  --warn: #f2b544;
+  --danger: #f28b82;
+  --accent: #a5b4fc;
 }
 
 :root[data-theme="light"] {
   color-scheme: light only;
+}
+
+/* Okabe-Ito colorblind-safe chart palette (aligned with internal/gui/assets/app.css) */
+:root[data-colorblind="1"] {
+  --tone-0: #d55e00;
+  --tone-1: #e69f00;
+  --tone-2: #009e73;
+  --tone-3: #0072b2;
+  --tone-4: #cc79a7;
+  --tone-5: #64748b;
+  --member-0: #0072b2;
+  --member-1: #009e73;
+  --member-2: #e69f00;
+  --member-3: #cc79a7;
+  --member-4: #d55e00;
+  --member-5: #56b4e9;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"])[data-colorblind="1"] {
+    --tone-0: #fb7185;
+    --tone-1: #fbbf24;
+    --tone-2: #2dd4bf;
+    --tone-3: #56b4e9;
+    --tone-4: #e879f9;
+    --tone-5: #94a3b8;
+    --member-0: #56b4e9;
+    --member-1: #2dd4bf;
+    --member-2: #fbbf24;
+    --member-3: #e879f9;
+    --member-4: #fb7185;
+    --member-5: #f0e442;
+  }
+}
+:root[data-theme="dark"][data-colorblind="1"] {
+  --tone-0: #fb7185;
+  --tone-1: #fbbf24;
+  --tone-2: #2dd4bf;
+  --tone-3: #56b4e9;
+  --tone-4: #e879f9;
+  --tone-5: #94a3b8;
+  --member-0: #56b4e9;
+  --member-1: #2dd4bf;
+  --member-2: #fbbf24;
+  --member-3: #e879f9;
+  --member-4: #fb7185;
+  --member-5: #f0e442;
+}
+
+/* Increase contrast baseline (aligned with internal/gui/contrast.css) */
+@media (prefers-contrast: more) {
+  :root:not([data-theme="dark"]):not([data-contrast="normal"]) {
+    --fg: #111114;
+    --fg-2: #3a3a41;
+    --muted: #55555d;
+    --faint: #5e5e66;
+    --ctl-fg: #4a4a52;
+    --line: #84848e;
+    --line-2: #bdbdc6;
+    --pill-hover: #dcdce3;
+    --seg-track: #e2e2e8;
+    --seg-edge: 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .14);
+    --ring-w: 3px;
+  }
+}
+@media (prefers-contrast: more) and (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not([data-contrast="normal"]) {
+    --fg: #f4f4f7;
+    --fg-2: #d2d2d8;
+    --muted: #bdbdc5;
+    --faint: #b4b4bc;
+    --ctl-fg: #c0c0c8;
+    --line: #77777f;
+    --line-2: #4e4e56;
+    --pill-hover: #404048;
+    --seg-track: rgba(255, 255, 255, .08);
+    --seg-edge: inset 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .3);
+    --ring-w: 3px;
+  }
+}
+@media (prefers-contrast: more) {
+  :root[data-theme="dark"]:not([data-contrast="normal"]) {
+    --fg: #f4f4f7;
+    --fg-2: #d2d2d8;
+    --muted: #bdbdc5;
+    --faint: #b4b4bc;
+    --ctl-fg: #c0c0c8;
+    --line: #77777f;
+    --line-2: #4e4e56;
+    --pill-hover: #404048;
+    --seg-track: rgba(255, 255, 255, .08);
+    --seg-edge: inset 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .3);
+    --ring-w: 3px;
+  }
+}
+:root[data-contrast="more"]:not([data-theme="dark"]) {
+  --fg: #111114;
+  --fg-2: #3a3a41;
+  --muted: #55555d;
+  --faint: #5e5e66;
+  --ctl-fg: #4a4a52;
+  --line: #84848e;
+  --line-2: #bdbdc6;
+  --pill-hover: #dcdce3;
+  --seg-track: #e2e2e8;
+  --seg-edge: 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .14);
+  --ring-w: 3px;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-contrast="more"]:not([data-theme="light"]) {
+    --fg: #f4f4f7;
+    --fg-2: #d2d2d8;
+    --muted: #bdbdc5;
+    --faint: #b4b4bc;
+    --ctl-fg: #c0c0c8;
+    --line: #77777f;
+    --line-2: #4e4e56;
+    --pill-hover: #404048;
+    --seg-track: rgba(255, 255, 255, .08);
+    --seg-edge: inset 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .3);
+    --ring-w: 3px;
+  }
+}
+:root[data-contrast="more"][data-theme="dark"] {
+  --fg: #f4f4f7;
+  --fg-2: #d2d2d8;
+  --muted: #bdbdc5;
+  --faint: #b4b4bc;
+  --ctl-fg: #c0c0c8;
+  --line: #77777f;
+  --line-2: #4e4e56;
+  --pill-hover: #404048;
+  --seg-track: rgba(255, 255, 255, .08);
+  --seg-edge: inset 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .3);
+  --ring-w: 3px;
 }
 
 * { box-sizing: border-box; }
@@ -146,7 +295,7 @@ main {
   overflow-wrap: anywhere;
 }
 main :is(button, input, select, label) { min-width: 0; max-width: 100%; }
-main :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+main :focus-visible { outline: var(--ring-w) solid var(--accent); outline-offset: var(--ring-off); }
 [hidden] { display: none !important; }
 h1, h2, h3, h4, p { margin: 0; }
 small, .note, footer { font-size: 11px; color: var(--muted); }
@@ -464,7 +613,7 @@ button.text:hover:not(:disabled) { background: var(--pill); color: var(--fg); }
 .usage-source.good { color: var(--good); border-color: color-mix(in srgb, var(--good) 32%, var(--line)); }
 .usage-source.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 34%, var(--line)); }
 .usage-source.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 36%, var(--line)); background: color-mix(in srgb, var(--danger) 7%, transparent); }
-.usage-source.accent { color: var(--tone-3); border-color: color-mix(in srgb, var(--tone-3) 36%, var(--line)); }
+.usage-source.accent { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 36%, var(--line)); }
 .usage-source.cap-pill {
   font-weight: 600;
   color: var(--fg);
@@ -496,9 +645,9 @@ button.text:hover:not(:disabled) { background: var(--pill); color: var(--fg); }
   font-weight: 500;
 }
 .est-bias-pill.uncertain {
-  color: var(--tone-3);
-  border-color: color-mix(in srgb, var(--tone-3) 34%, var(--line));
-  background: color-mix(in srgb, var(--tone-3) 8%, transparent);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--line));
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 .hero-sub-aux {
   display: inline-flex;
@@ -793,8 +942,8 @@ section.card.pad {
   color: var(--warn);
 }
 .lag-pill.aligning {
-  color: var(--tone-3);
-  border-color: color-mix(in srgb, var(--tone-3) 30%, var(--line));
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
 }
 
 .vps-auth-bar {
@@ -901,8 +1050,8 @@ section.card.pad {
   gap: 8px;
 }
 .trend-readout b { font-weight: 600; color: var(--fg); }
-.trend-readout .tr-used { color: var(--tone-3); }
-.trend-readout .tr-usd { color: var(--tone-2); }
+.trend-readout .tr-used { color: var(--accent); }
+.trend-readout .tr-usd { color: var(--good); }
 
 .chart-stage {
   position: relative;
@@ -915,7 +1064,7 @@ section.card.pad {
 }
 .chart-stage svg { position: absolute; inset: 0; display: block; width: 100%; height: 100%; overflow: visible; }
 .chart-grid { stroke: var(--line); stroke-width: 1; stroke-dasharray: 2 3; }
-.chart-axis-txt { fill: var(--faint); font-size: 9.5px; font-family: var(--font); }
+.chart-axis-txt { fill: var(--faint); font-size: 11px; font-family: var(--font); }
 .chart-crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 2 2; opacity: .6; }
 
 .chart-tip {
@@ -974,7 +1123,7 @@ section.card.pad {
   display: flex;
   justify-content: space-between;
   gap: 8px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--faint);
 }
 
@@ -991,7 +1140,7 @@ section.card.pad {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 4px 8px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--muted);
 }
 .heartbeat-stage { position: relative; width: 100%; height: 14px; }
@@ -1196,7 +1345,7 @@ section.card.pad {
 .mem-avatar.sm {
   width: 24px;
   height: 24px;
-  font-size: 10.5px;
+  font-size: 11px;
 }
 .mem-name-col {
   display: grid;
@@ -1440,7 +1589,7 @@ section.card.pad {
   color: var(--fg);
   white-space: nowrap;
 }
-.mem-kpi-val.accent { color: var(--tone-3); }
+.mem-kpi-val.accent { color: var(--accent); }
 .mem-kpi-val.warn { color: var(--warn); }
 .mem-kpi-val.danger { color: var(--danger); }
 .mem-kpi-sub {
@@ -1456,12 +1605,12 @@ section.card.pad {
   font-weight: 500;
 }
 .est-tag {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--muted);
   border: 1px solid var(--line);
   border-radius: 4px;
   padding: 0 4px;
-  line-height: 1.45;
+  line-height: 1.4;
   cursor: help;
 }
 .mem-models-mini {
@@ -1476,7 +1625,7 @@ section.card.pad {
   padding: 2px 0 0;
   font-size: 11px;
   line-height: 1.35;
-  color: var(--tone-3);
+  color: var(--accent);
   cursor: pointer;
 }
 .mem-models-toggle:hover {
@@ -1547,7 +1696,7 @@ section.card.pad {
   padding-top: 0;
 }
 .mem-win-track-wrap.has-limit {
-  padding-top: 20px;
+  padding-top: 22px;
 }
 .mem-win-track {
   position: relative;
@@ -1611,7 +1760,7 @@ section.card.pad {
 .mem-win-limit-tag {
   position: absolute;
   top: 0;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 1.3;
   padding: 1px 5px;
@@ -1633,14 +1782,14 @@ section.card.pad {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 4px 10px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--faint);
 }
 .mem-win-ticks {
   position: relative;
-  height: 15px;
+  height: 16px;
   width: 100%;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--faint);
 }
 .mem-win-ticks span {
@@ -1700,7 +1849,7 @@ section.card.pad {
 .mem-tl-yaxis {
   position: relative;
   height: 124px;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--faint);
   text-align: right;
   user-select: none;
@@ -1740,7 +1889,7 @@ section.card.pad {
 .mem-now-badge {
   position: absolute;
   top: 0;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--muted);
   background: var(--card);
@@ -1752,7 +1901,7 @@ section.card.pad {
 .mem-limit-badge-svg {
   position: absolute;
   right: 4px;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--warn);
   background: color-mix(in srgb, var(--card) 92%, transparent);
@@ -1781,14 +1930,14 @@ section.card.pad {
 .early-reset-badge {
   position: absolute;
   top: 2px;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--warn);
   background: color-mix(in srgb, var(--warn) 12%, var(--card));
   border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
   padding: 0 5px;
   border-radius: 4px;
-  line-height: 1.4;
+  line-height: 1.35;
   pointer-events: none;
   white-space: nowrap;
   z-index: 2;
@@ -1806,7 +1955,7 @@ section.card.pad {
   white-space: nowrap;
 }
 .mem-models-subhead {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--muted);
   margin-top: 3px;
@@ -1904,7 +2053,7 @@ section.card.pad {
   font-weight: 500;
 }
 .drawer-tab .chev {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--muted);
   display: inline-block;
   transition: transform .15s ease;
@@ -1983,7 +2132,7 @@ section.card.pad {
   align-items: center;
   padding: 1px 6px;
   border-radius: 5px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
   border: 1px solid var(--line);
@@ -2055,7 +2204,7 @@ section.card.pad {
   top: -7px;
   width: 30px;
   text-align: right;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--faint);
 }
 .bar-cols {
@@ -2912,17 +3061,18 @@ function resolveMemberTimeline(m, pool, winInfo, tokInfo, scope = "full") {
   const cycleStart = useFull
     ? naturalStart
     : (pool.start > 86400000 ? pool.start : naturalStart);
+  const postMinAt = hasEarly && !useFull && numeric(pool?.start) && pool.start > 86400000 ? pool.start : 0;
   const rawPts = useFull ? m.cycleTimeline : m.timeline;
   const zeroPostOnly = hasEarly && !useFull && (usd(m) || 0) <= 1e-6;
   if (!zeroPostOnly && Array.isArray(rawPts) && rawPts.length > 0) {
     const postCap = hasEarly && !useFull ? Math.max(0, usd(m) || 0) : Infinity;
     const pts = rawPts
-      .filter(p => numeric(p.at) && p.at > 0)
+      .filter(p => numeric(p.at) && p.at > 0 && (!postMinAt || p.at >= postMinAt))
       .sort((a, b) => a.at - b.at)
       .map(p => ({
         at: p.at,
-        usd: Math.min(postCap, numeric(p.usd) ? p.usd : 0),
-        deltaUsd: numeric(p.deltaUsd) ? p.deltaUsd : 0,
+        usd: Math.min(postCap, Math.max(0, numeric(p.usd) ? p.usd : 0)),
+        deltaUsd: numeric(p.deltaUsd) ? Math.max(0, p.deltaUsd) : 0,
         inputTokens: p.inputTokens || 0,
         outputTokens: p.outputTokens || 0,
         cacheTokens: p.cacheTokens || 0,
@@ -2931,6 +3081,12 @@ function resolveMemberTimeline(m, pool, winInfo, tokInfo, scope = "full") {
         windowPct: numeric(p.windowPct) ? p.windowPct : null,
         poolUsed: numeric(p.poolUsed) ? p.poolUsed : null
       }));
+    // Ensure monotonic non-decreasing cumulative USD
+    let run = 0;
+    for (const p of pts) {
+      if (p.usd < run) p.usd = run;
+      else run = p.usd;
+    }
     if (pts.length) {
       return {
         points: pts,
@@ -2941,7 +3097,7 @@ function resolveMemberTimeline(m, pool, winInfo, tokInfo, scope = "full") {
       };
     }
   }
-  const mUsd = usd(m) || 0;
+  const mUsd = Math.max(0, usd(m) || 0);
   const at = m.at > 86400000 ? m.at : (pool.read > 86400000 ? pool.read : 0);
   if (at > 0 && (reported(m) || mUsd > 0)) {
     const startAt = cycleStart && cycleStart < at ? cycleStart : Math.max(0, at - 3600000);
@@ -3955,9 +4111,19 @@ window.addEventListener("message", event => {
     return;
   }
   if (event.data.type === "family:theme") {
+    const root = document.documentElement;
     const theme = event.data.theme;
-    if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
-    else delete document.documentElement.dataset.theme;
+    if (theme === "dark" || theme === "light") root.dataset.theme = theme;
+    else delete root.dataset.theme;
+    if ("contrast" in event.data) {
+      const contrast = event.data.contrast;
+      if (contrast === "more" || contrast === "normal") root.dataset.contrast = contrast;
+      else delete root.dataset.contrast;
+    }
+    if ("colorblind" in event.data) {
+      if (event.data.colorblind === "1" || event.data.colorblind === true) root.dataset.colorblind = "1";
+      else delete root.dataset.colorblind;
+    }
     return;
   }
   if (event.data.type === "family:report-update-error") {
@@ -4544,6 +4710,11 @@ function evalMemberTimelineAt(pts, at, isBuckets) {
 function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = "full") {
   const hasEarly = numeric(pool?.earlyResetCount) && pool.earlyResetCount > 0;
   const useFull = hasEarly && scope !== "post";
+  const postMinAt = hasEarly && !useFull && numeric(pool?.start) && pool.start > 86400000 ? pool.start : 0;
+  const scopedRows = postMinAt ? (rows || []).filter(r => numeric(r.at) && r.at >= postMinAt) : (rows || []);
+  const scopedBuckets = postMinAt && Array.isArray(bucketSeries)
+    ? bucketSeries.filter(b => numeric(b.at) && b.at >= postMinAt)
+    : bucketSeries;
   const active = [...(pool?.members || [])]
     .filter(m => {
       if (m.coverage === "exempt") return false;
@@ -4562,7 +4733,7 @@ function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = 
     const postCap = hasEarly && !useFull ? Math.max(0, usd(m) || 0) : Infinity;
     const pts = hasNativeTl
       ? srcTl
-          .filter(p => numeric(p.at) && p.at > 0)
+          .filter(p => numeric(p.at) && p.at > 0 && (!postMinAt || p.at >= postMinAt))
           .sort((a, b) => a.at - b.at)
           .map(p => ({ at: p.at, usd: Math.min(postCap, Math.max(0, numeric(p.usd) ? p.usd : 0)), deltaUsd: numeric(p.deltaUsd) ? p.deltaUsd : 0 }))
       : [];
@@ -4578,25 +4749,25 @@ function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = 
       color,
       totalUsd: Math.max(0, useFull ? memberCycleTotalUsd(m) : (usd(m) || 0)),
       isBuckets,
-      hasNativeTl: pts.length >= 2,
+      hasNativeTl: pts.length >= 1,
       pts
     };
   });
 
   const anyNative = memberSpecs.some(s => s.hasNativeTl);
-  const obsUsdPts = rows.filter(r => numeric(r.usd));
+  const obsUsdPts = scopedRows.filter(r => numeric(r.usd));
 
   // Build unified sorted timestamp grid
   const timeSet = new Set();
-  for (const r of rows) {
+  for (const r of scopedRows) {
     if (numeric(r.used) || numeric(r.usd)) timeSet.add(r.at);
   }
   if (anyNative) {
     for (const s of memberSpecs) {
       for (const p of s.pts) timeSet.add(p.at);
     }
-  } else if (Array.isArray(bucketSeries) && bucketSeries.length > 0) {
-    for (const b of bucketSeries) timeSet.add(b.at);
+  } else if (Array.isArray(scopedBuckets) && scopedBuckets.length > 0) {
+    for (const b of scopedBuckets) timeSet.add(b.at);
   }
   if (!timeSet.size) {
     const fallbackAt = pool.read || Math.max(0, ...active.map(m => m.at || 0));
@@ -4612,7 +4783,7 @@ function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = 
   // Carry-forward official observations along grid
   const usedByAt = new Map();
   const obsUsdByAt = new Map();
-  for (const r of rows) {
+  for (const r of scopedRows) {
     if (numeric(r.used)) usedByAt.set(r.at, r.used);
     if (numeric(r.usd)) obsUsdByAt.set(r.at, r.usd);
   }
@@ -4648,12 +4819,10 @@ function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = 
     pt.total = pt.vals.reduce((a, b) => a + b, 0);
   }
 
-  // Track which intervals [i-1 -> i] are sleep/silent flat gaps (>90m with ~0 new consumption)
+  // Track which intervals [i-1 -> i] are sleep/silent flat gaps (>90m), matching buildContinuousLineAndArea
   const isSleepGap = new Array(grid.length).fill(false);
   for (let i = 1; i < grid.length; i++) {
-    const dt = grid[i].at - grid[i - 1].at;
-    const dTotal = Math.abs(grid[i].total - grid[i - 1].total);
-    if (dt > SLEEP_GAP_MS && (dTotal <= 1e-4 || !anyNative)) {
+    if (grid[i].at - grid[i - 1].at > SLEEP_GAP_MS) {
       isSleepGap[i] = true;
     }
   }
@@ -4702,6 +4871,7 @@ function buildContinuousLineAndArea(pts, xOf, yOf, baseY, gapMS = SLEEP_GAP_MS) 
 function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, memberColors, scope = "full") {
   const hasEarly = numeric(pool?.earlyResetCount) && pool.earlyResetCount > 0;
   const useFull = hasEarly && scope !== "post";
+  const postMinAt = hasEarly && !useFull && numeric(pool?.start) && pool.start > 86400000 ? pool.start : 0;
   const active = [...(pool?.members || [])]
     .filter(isActiveMember)
     .sort((a, b) => memberCycleTotalUsd(b) - memberCycleTotalUsd(a));
@@ -4720,7 +4890,7 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
     if (Array.isArray(tl) && tl.length > 0) {
       for (let i = 0; i < tl.length; i++) {
         const p = tl[i];
-        if (!numeric(p.at) || p.at <= 0) continue;
+        if (!numeric(p.at) || p.at <= 0 || (postMinAt && p.at < postMinAt)) continue;
         const delta = numeric(p.deltaUsd) ? p.deltaUsd : (i > 0 ? Math.max(0, (p.usd || 0) - (tl[i - 1].usd || 0)) : 0);
         if (isBuckets) {
           // For 30m buckets, only mark actual active consumption buckets (delta > 0);
@@ -4732,7 +4902,7 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
         }
         memberEvents.push({ at: p.at, color, label, strong: delta > 0.5 });
       }
-    } else if (m.at > 0) {
+    } else if (m.at > 0 && (!postMinAt || m.at >= postMinAt)) {
       memberEvents.push({ at: m.at, color, label, strong: (usd(m) || 0) > 0.5 });
     }
   }
@@ -4819,22 +4989,23 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
   }, 300, 14, 160, 14);
 }
 
-function renderAnalyticsRow(parent, report, pool, memberColors) {
+function renderAnalyticsRow(parent, report, pool, memberColors, onScopeChange) {
   const hasEarly = numeric(pool?.earlyResetCount) && pool.earlyResetCount > 0;
   const scopeKey = report.group + "\u0000" + pool.name;
   let cycleScope = hasEarly ? (cycleScopeByGroup.get(scopeKey) || "full") : "post";
 
   const getScopeData = sc => {
     const useFull = hasEarly && sc !== "post";
+    const postMinAt = hasEarly && !useFull && numeric(pool?.start) && pool.start > 86400000 ? pool.start : 0;
     const srcObs = useFull && Array.isArray(pool.cycleObservations) && pool.cycleObservations.length > 0
       ? pool.cycleObservations
       : (pool.observations || []);
-    const readings = srcObs.filter(r => r.at > 0).sort((a, b) => a.at - b.at);
+    const readings = srcObs.filter(r => r.at > 0 && (!postMinAt || r.at >= postMinAt)).sort((a, b) => a.at - b.at);
     const srcBuckets = useFull && Array.isArray(pool.cycleUsageTimeline) && pool.cycleUsageTimeline.length > 0
       ? pool.cycleUsageTimeline
       : (pool.usageTimeline || []);
     const bucketSeries = Array.isArray(srcBuckets)
-      ? srcBuckets.filter(p => numeric(p.at) && p.at > 0).sort((a, b) => a.at - b.at)
+      ? srcBuckets.filter(p => numeric(p.at) && p.at > 0 && (!postMinAt || p.at >= postMinAt)).sort((a, b) => a.at - b.at)
       : [];
     const activeMembers = (pool.members || []).filter(m => {
       if (m.coverage === "exempt") return false;
@@ -4845,7 +5016,7 @@ function renderAnalyticsRow(parent, report, pool, memberColors) {
     const hasMemberTimeline = activeMembers.some(m =>
       useFull
         ? (Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0) || (Array.isArray(m.timeline) && m.timeline.length > 0)
-        : (Array.isArray(m.timeline) && m.timeline.length > 0)
+        : (Array.isArray(m.timeline) && m.timeline.some(p => numeric(p.at) && p.at > 0 && (!postMinAt || p.at >= postMinAt)))
     );
     const modelRows = collectPoolModelsDetailed(pool, sc);
     return { readings, bucketSeries, activeMembers, hasMemberTimeline, modelRows };
@@ -4961,6 +5132,7 @@ function renderAnalyticsRow(parent, report, pool, memberColors) {
           cycleScopeByGroup.set(scopeKey, sKey);
           renderTrendCol(sKey);
           renderModelsCol(sKey);
+          if (typeof onScopeChange === "function") onScopeChange(sKey);
         };
       }
     }
@@ -5050,7 +5222,7 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
   }
 
   const first = scrubValues[0].at, last = scrubValues.at(-1).at;
-  const maxUsed = Math.max(10, Math.ceil(Math.max(0, ...usedPts.map(r => r.val)) / 10) * 10);
+  const maxUsed = Math.min(100, Math.max(10, Math.ceil(Math.max(0, ...usedPts.map(r => r.val)) / 10) * 10));
   const maxUsdRaw = useStacked
     ? Math.max(0, ...stacked.grid.map(p => p.total))
     : Math.max(0, ...fallbackUsdPts.map(r => r.val));
@@ -5299,26 +5471,50 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
     }
 
     // 2. Official Quota Used % Curve (continuous area in `used` mode; crisp high-contrast overlay line in `dual` mode)
+    // Split by earlyMarkers in full-cycle mode so the curve breaks cleanly at each early-reset-line.
     if (isUsed && usedPts.length) {
-      const p = buildContinuousLineAndArea(usedPts, xOf, yUsed, baseY);
-      if (!isDual && p.area) {
-        svgEl(svg, "path", { d: p.area, fill: "var(--tone-3)", "fill-opacity": ".12", stroke: "none" });
+      const usedSegs = [];
+      if (earlyMarkers.length) {
+        let seg = [];
+        let mIdx = 0;
+        for (const pt of usedPts) {
+          while (mIdx < earlyMarkers.length && pt.at >= earlyMarkers[mIdx]) {
+            if (seg.length) { usedSegs.push(seg); seg = []; }
+            mIdx++;
+          }
+          seg.push(pt);
+        }
+        if (seg.length) usedSegs.push(seg);
+      } else {
+        usedSegs.push(usedPts);
       }
-      if (isDual && useStacked) {
-        // Subtle card-colored casing makes the official % curve pop cleanly over colored stacked layers
+      for (const segPts of usedSegs) {
+        const p = buildContinuousLineAndArea(segPts, xOf, yUsed, baseY);
+        if (!isDual && p.area) {
+          svgEl(svg, "path", { d: p.area, fill: "var(--tone-3)", "fill-opacity": ".12", stroke: "none" });
+        }
+        if (isDual && useStacked) {
+          // Subtle card-colored casing makes the official % curve pop cleanly over colored stacked layers
+          if (p.solid) svgEl(svg, "path", {
+            d: p.solid, fill: "none", stroke: "var(--card)", "stroke-width": 3.4, "stroke-opacity": ".82",
+            "stroke-linecap": "round", "stroke-linejoin": "round"
+          });
+        }
+        if (p.gap) svgEl(svg, "path", {
+          d: p.gap, fill: "none", stroke: usedStrokeColor, "stroke-width": 1.3,
+          "stroke-dasharray": "3 3", "stroke-opacity": ".45"
+        });
         if (p.solid) svgEl(svg, "path", {
-          d: p.solid, fill: "none", stroke: "var(--card)", "stroke-width": 3.4, "stroke-opacity": ".82",
+          d: p.solid, fill: "none", stroke: usedStrokeColor, "stroke-width": isDual && useStacked ? 1.9 : 1.75,
           "stroke-linecap": "round", "stroke-linejoin": "round"
         });
+        if (segPts.length === 1) {
+          svgEl(svg, "circle", {
+            cx: xOf(segPts[0].at).toFixed(1), cy: yUsed(segPts[0].val).toFixed(1), r: 2.4,
+            fill: usedStrokeColor, stroke: "var(--card)", "stroke-width": 1.2
+          });
+        }
       }
-      if (p.gap) svgEl(svg, "path", {
-        d: p.gap, fill: "none", stroke: usedStrokeColor, "stroke-width": 1.3,
-        "stroke-dasharray": "3 3", "stroke-opacity": ".45"
-      });
-      if (p.solid) svgEl(svg, "path", {
-        d: p.solid, fill: "none", stroke: usedStrokeColor, "stroke-width": isDual && useStacked ? 1.9 : 1.75,
-        "stroke-linecap": "round", "stroke-linejoin": "round"
-      });
     }
 
     // 3. Official Early Reset Vertical Divider(s) in Full-Cycle Mode
@@ -5584,20 +5780,17 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
         }
       }
 
-      // Cumulative curve + 8% area fill
-      let lineD = "";
-      for (let i = 0; i < points.length; i++) {
-        const px = xOf(points[i].at).toFixed(1), py = yOf(valOf(points[i])).toFixed(1);
-        lineD += (i === 0 ? "M" : "L") + `${px},${py}`;
-      }
+      // Cumulative curve + 8% area fill (flat-bridged dashed step across >90m sleep gaps in samples mode)
       if (points.length >= 2) {
-        const xFirst = xOf(points[0].at).toFixed(1);
-        const xLast = xOf(points.at(-1).at).toFixed(1);
-        const yBase = (padT + plotH).toFixed(1);
-        const areaD = `${lineD}L${xLast},${yBase}L${xFirst},${yBase}Z`;
-        svgEl(svg, "path", { d: areaD, fill: color, "fill-opacity": ".08", stroke: "none" });
-        svgEl(svg, "path", {
-          d: lineD, fill: "none", stroke: color, "stroke-width": 1.8,
+        const seriesPts = points.map(pt => ({ at: pt.at, val: valOf(pt) }));
+        const p = buildContinuousLineAndArea(seriesPts, xOf, yOf, padT + plotH, source === "buckets" ? Infinity : SLEEP_GAP_MS);
+        if (p.area) svgEl(svg, "path", { d: p.area, fill: color, "fill-opacity": ".08", stroke: "none" });
+        if (p.gap) svgEl(svg, "path", {
+          d: p.gap, fill: "none", stroke: color, "stroke-width": 1.35,
+          "stroke-dasharray": "3 3", "stroke-opacity": ".48"
+        });
+        if (p.solid) svgEl(svg, "path", {
+          d: p.solid, fill: "none", stroke: color, "stroke-width": 1.8,
           "stroke-linecap": "round", "stroke-linejoin": "round"
         });
       }
@@ -5973,8 +6166,10 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
     if (numeric(sharePct)) add(foot, "span", `该成员占已上报 ${percent(sharePct)}`);
   }
 
-  // 4. Per-Member Reset-Cycle SVG Timeline (defaults to full natural cycle when early reset occurred)
-  const tl = resolveMemberTimeline(m, pool, winInfo, tokInfo, "full");
+  // 4. Per-Member Reset-Cycle SVG Timeline (follows current pool cycleScope when early reset occurred)
+  const scopeKey = report.group + "\u0000" + pool.name;
+  const memberScope = hasEarly ? (cycleScopeByGroup.get(scopeKey) || "full") : "post";
+  const tl = resolveMemberTimeline(m, pool, winInfo, tokInfo, memberScope);
   if (tl) renderMemberTimelineChart(panel, tl, report, tokInfo, softLimit, memberColor, pool);
 }
 
@@ -6412,8 +6607,14 @@ function renderFamilyBoard(report) {
 
     const { map: memberColors } = buildMemberColorMap(report, pool);
 
+    const memberSlot = document.createElement("div");
+    const refreshMembers = () => {
+      memberSlot.replaceChildren();
+      renderMemberList(memberSlot, report, pool, memberColors);
+    };
+
     // Tier C: Analytics (Trend + Models ONLY — skipped cleanly for quota-only groups!)
-    renderAnalyticsRow(body, report, pool, memberColors);
+    renderAnalyticsRow(body, report, pool, memberColors, refreshMembers);
 
     const poolEst = wholeEstimate(pool);
     const coveredByEstimateNote = !!(poolEst?.value && poolEst.note && ["recovered", "coverage", "unpriced", "stale", "low", "cutoff"].includes(pool.reason || ""));
@@ -6444,7 +6645,8 @@ function renderFamilyBoard(report) {
     }
 
     // Tier D: Unified Members & Seats Section (Zero Duplication!)
-    renderMemberList(body, report, pool, memberColors);
+    body.append(memberSlot);
+    refreshMembers();
 
     // Tier E: Bottom Deep-Dive Drawer
     const drawer = add(body, "div", "", "sub-drawer");
