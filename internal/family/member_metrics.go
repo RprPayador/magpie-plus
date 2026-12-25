@@ -1,9 +1,7 @@
 package family
 
 import (
-	"bytes"
 	"cmp"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
@@ -274,34 +272,38 @@ func (srv *Server) alignedMemberUSDAtRead(group string, pool *Pool, member Membe
 	if cycleStart == 0 && pool.Reset > 0 {
 		cycleStart = pool.Reset - weekMS
 	}
+	var preResetUSD float64
+	if member.PreReset != nil {
+		preResetUSD = member.PreReset.USD()
+	}
 	var bestTS int64
 	var bestUSD float64
 	found := false
 	if srv != nil && srv.dir != "" && cycleStart > 0 && pool.Reset > cycleStart {
-		if history, err := readQuotaHistory(srv.quotaPath(group, member.Name, pool.Name)); err == nil && len(history) > 0 {
-			for line := range bytes.Lines(history) {
-				trimmed := bytes.TrimSpace(line)
-				if len(trimmed) == 0 {
-					continue
-				}
-				var entry sample
-				if json.Unmarshal(trimmed, &entry) != nil || entry.Pool != pool.Name {
-					continue
-				}
-				if pool.Reset > 0 && entry.Reset != 0 && entry.Reset != pool.Reset {
-					continue
-				}
+		if entries, err := srv.readFilteredQuotaSamples(quotaSampleFilter{
+			Group:      group,
+			Member:     member.Name,
+			Pool:       pool.Name,
+			CycleStart: cycleStart,
+			Reset:      pool.Reset,
+			MaxUSD:     member.USD() + preResetUSD,
+			HasMaxUSD:  true,
+		}); err == nil && len(entries) > 0 {
+			for _, entry := range entries {
 				ts := entry.Read
 				if ts <= 0 {
 					ts = entry.At
-				}
-				if ts < cycleStart || ts >= pool.Reset {
-					continue
 				}
 				if ts <= readMS && ts >= bestTS {
 					usdVal := entry.Amount.USD()
 					if entry.Read == ts && entry.AtRead > 0 && entry.AtRead <= usdVal+1e-6 {
 						usdVal = entry.AtRead
+					}
+					if preResetUSD > 0.01 && usdVal > member.USD()+0.01 {
+						usdVal = max(0.0, usdVal-preResetUSD)
+						if usdVal > member.USD() {
+							usdVal = member.USD()
+						}
 					}
 					bestTS = ts
 					bestUSD = usdVal
@@ -546,6 +548,7 @@ func (srv *Server) cycleHistoryEstimate(group string, pool *Pool) float64 {
 	}
 	type memberPointRaw struct {
 		member string
+		at     int64
 		read   int64
 		used   float64
 		usd    float64
@@ -555,31 +558,36 @@ func (srv *Server) cycleHistoryEstimate(group string, pool *Pool) float64 {
 		if m.Coverage == "exempt" {
 			continue
 		}
-		raw, err := readQuotaHistory(srv.quotaPath(group, m.Name, pool.Name))
-		if err != nil || len(raw) == 0 {
+		isEarlyReset := pool.earlyResetFloorMS > 0 || m.PreReset != nil
+		rawUSD := m.USD()
+		if isEarlyReset && rawUSD <= 1e-6 {
 			continue
 		}
-		for line := range bytes.Lines(raw) {
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) == 0 {
-				continue
-			}
-			var entry sample
-			if json.Unmarshal(trimmed, &entry) != nil || entry.Pool != pool.Name || entry.Used == nil {
-				continue
-			}
-			if pool.Reset > 0 && entry.Reset != 0 && entry.Reset != pool.Reset {
+		var preResetUSD float64
+		if m.PreReset != nil {
+			preResetUSD = m.PreReset.USD()
+		}
+		entries, err := srv.readFilteredQuotaSamples(quotaSampleFilter{
+			Group:       group,
+			Member:      m.Name,
+			Pool:        pool.Name,
+			CycleStart:  cycleStart,
+			Reset:       pool.Reset,
+			MaxUSD:      rawUSD + preResetUSD,
+			HasMaxUSD:   true,
+			RequireUsed: true,
+		})
+		if err != nil || len(entries) == 0 {
+			continue
+		}
+		var mPts []memberPointRaw
+		for _, entry := range entries {
+			if !(*entry.Used > 0 && *entry.Used <= 100) {
 				continue
 			}
 			ts := entry.Read
 			if ts <= 0 {
 				ts = entry.At
-			}
-			if ts < cycleStart || ts >= pool.Reset {
-				continue
-			}
-			if !(*entry.Used > 0 && *entry.Used <= 100) {
-				continue
 			}
 			u := entry.AtRead
 			if u <= 0 {
@@ -588,8 +596,67 @@ func (srv *Server) cycleHistoryEstimate(group string, pool *Pool) float64 {
 			if u <= 0 {
 				continue
 			}
-			pts = append(pts, memberPointRaw{member: m.Name, read: ts, used: *entry.Used, usd: u})
+			mPts = append(mPts, memberPointRaw{member: m.Name, at: entry.At, read: ts, used: *entry.Used, usd: u})
 		}
+		if len(mPts) == 0 {
+			continue
+		}
+		if isEarlyReset {
+			slices.SortStableFunc(mPts, func(a, b memberPointRaw) int {
+				if diff := cmp.Compare(a.read, b.read); diff != 0 {
+					return diff
+				}
+				return cmp.Compare(a.at, b.at)
+			})
+			dedup := make([]memberPointRaw, 0, len(mPts))
+			for _, p := range mPts {
+				if n := len(dedup); n > 0 && dedup[n-1].read == p.read {
+					dedup[n-1] = p
+				} else {
+					dedup = append(dedup, p)
+				}
+			}
+			splitIdx := -1
+			if preResetUSD > 0.01 {
+				for i := 1; i < len(dedup); i++ {
+					prevU := dedup[i-1].usd
+					curU := dedup[i].usd
+					if prevU >= preResetUSD-0.05 && curU < prevU-preResetUSD*0.5 {
+						splitIdx = i
+						break
+					}
+				}
+			}
+			if splitIdx > 0 {
+				for i := 0; i < splitIdx; i++ {
+					dedup[i].usd = min(rawUSD, max(0.0, dedup[i].usd-preResetUSD))
+				}
+				for i := splitIdx; i < len(dedup); i++ {
+					if dedup[i].usd > rawUSD+1e-6 {
+						dedup[i].usd = rawUSD
+					}
+				}
+			} else {
+				allUnclipped := preResetUSD > 0.01 &&
+					(dedup[len(dedup)-1].usd > rawUSD+0.01 ||
+						(dedup[0].usd >= preResetUSD-0.01 && dedup[len(dedup)-1].usd >= preResetUSD+rawUSD-0.05))
+				for i := range dedup {
+					u := dedup[i].usd
+					if allUnclipped || (preResetUSD > 0.01 && u > rawUSD+0.01) {
+						dedup[i].usd = min(rawUSD, max(0.0, u-preResetUSD))
+					} else if u > rawUSD+1e-6 {
+						dedup[i].usd = rawUSD
+					}
+				}
+			}
+			for _, p := range dedup {
+				if p.usd > 0 {
+					pts = append(pts, p)
+				}
+			}
+			continue
+		}
+		pts = append(pts, mPts...)
 	}
 	if len(pts) == 0 {
 		return 0
@@ -1498,32 +1565,25 @@ func (srv *Server) memberTimeline(group string, pool *Pool, member Member, rawAm
 		cycleStart = pool.Reset - weekMS
 	}
 	var samples []rawSample
+	usageSince := int64(0)
+	if srv != nil && srv.groups != nil {
+		usageSince = memberUsageSince(srv.groups[group], member.Name)
+	}
 	if srv != nil && srv.dir != "" && cycleStart > 0 && pool.Reset > cycleStart {
-		if history, err := readQuotaHistory(srv.quotaPath(group, member.Name, pool.Name)); err == nil && len(history) > 0 {
-			for line := range bytes.Lines(history) {
-				trimmed := bytes.TrimSpace(line)
-				if len(trimmed) == 0 {
-					continue
-				}
-				var entry sample
-				if json.Unmarshal(trimmed, &entry) != nil {
-					continue
-				}
-				if entry.Pool != pool.Name {
-					continue
-				}
-				if pool.Reset > 0 && entry.Reset != 0 && entry.Reset != pool.Reset {
-					continue
-				}
+		if entries, err := srv.readFilteredQuotaSamples(quotaSampleFilter{
+			Group:      group,
+			Member:     member.Name,
+			Pool:       pool.Name,
+			CycleStart: cycleStart,
+			Reset:      pool.Reset,
+			MaxAt:      member.At,
+			MaxUSD:     rawUSD + preResetUSD,
+			HasMaxUSD:  true,
+		}); err == nil && len(entries) > 0 {
+			for _, entry := range entries {
 				ts := entry.Read
 				if ts <= 0 {
 					ts = entry.At
-				}
-				if ts < cycleStart || ts >= pool.Reset {
-					continue
-				}
-				if member.At > 0 && entry.At > member.At {
-					continue
 				}
 				samples = append(samples, rawSample{
 					at:     entry.At,
@@ -1596,7 +1656,7 @@ func (srv *Server) memberTimeline(group string, pool *Pool, member Member, rawAm
 	if currentTS <= 0 {
 		currentTS = pool.Read
 	}
-	if currentTS > 0 && (cycleStart == 0 || currentTS >= cycleStart) && (pool.Reset == 0 || currentTS < pool.Reset) {
+	if currentTS > 0 && (usageSince == 0 || currentTS >= usageSince) && (cycleStart == 0 || currentTS >= cycleStart) && (pool.Reset == 0 || currentTS < pool.Reset) {
 		if len(dedup) == 0 || currentTS > dedup[len(dedup)-1].read+60000 || math.Abs(rawAmount.USD()-dedup[len(dedup)-1].amount.USD()) > 1e-4 {
 			if len(dedup) > 0 && currentTS <= dedup[len(dedup)-1].read {
 				dedup[len(dedup)-1].amount = rawAmount

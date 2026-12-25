@@ -630,25 +630,44 @@ func (cycle *period) putDeviceWithSince(member, deviceID string, at int64, windo
 }
 
 func cycleClosingEstimate(cycle period) float64 {
+	return cycleClosingEstimateWithGroup(cycle, nil)
+}
+
+func memberSinceMap(groupSpec *group) map[string]int64 {
+	if groupSpec == nil {
+		return nil
+	}
+	out := make(map[string]int64, len(groupSpec.Members))
+	for _, m := range groupSpec.Members {
+		if effSince := memberEffectiveUsageSince(groupSpec, m); effSince > 0 {
+			out[digest(m.Name)] = effSince
+		}
+	}
+	return out
+}
+
+func cycleClosingEstimateWithGroup(cycle period, groupSpec *group) float64 {
 	if cycle.Used <= 0 || cycle.Used > 100 || math.IsNaN(cycle.Used) || math.IsInf(cycle.Used, 0) {
 		return 0
 	}
 	if cycle.Recovered && cycle.Used < 1 {
 		return 0
 	}
+	sinceByKey := memberSinceMap(groupSpec)
 	var atReadSum, totalUSD float64
 	for memberKey, entry := range cycle.Entries {
-		if cycle.CycleFloorMS > 0 {
+		effSince := sinceByKey[memberKey]
+		if effSince > 0 || cycle.CycleFloorMS > 0 {
 			devs := cycle.memberDevices(memberKey)
 			if len(devs) > 0 {
 				clipped := make(map[string]sample, len(devs))
 				for devID, s := range devs {
-					cs, _ := clipSampleUsageSinceWithFloor(s, 0, cycle.CycleFloorMS)
+					cs, _ := clipSampleUsageSinceWithFloor(s, effSince, cycle.CycleFloorMS)
 					clipped[devID] = cs
 				}
 				entry = mergeDeviceSamples(clipped)
 			} else {
-				entry, _ = clipSampleUsageSinceWithFloor(entry, 0, cycle.CycleFloorMS)
+				entry, _ = clipSampleUsageSinceWithFloor(entry, effSince, cycle.CycleFloorMS)
 			}
 		}
 		totalUSD += entry.USD()
@@ -669,26 +688,36 @@ func cycleClosingEstimate(cycle period) float64 {
 }
 
 func (book *ledger) advance(next period) {
+	book.advanceWithGroup(next, nil)
+}
+
+func (book *ledger) advanceWithGroup(next period, groupSpec *group) {
 	cycle := book.Current
 	start := cycle.Reset - weekMS
 	if cycle.CycleFloorMS > start {
 		start = cycle.CycleFloorMS
 	}
 	end := min(cycle.Reset, next.Reset-weekMS)
-	past := archive{Start: start, End: end, Reset: cycle.Reset, Entries: map[string]sample{}, Estimate: cycleClosingEstimate(cycle)}
+	sinceByKey := memberSinceMap(groupSpec)
+	past := archive{Start: start, End: end, Reset: cycle.Reset, Entries: map[string]sample{}, Estimate: cycleClosingEstimateWithGroup(cycle, groupSpec)}
 	for member := range cycle.Entries {
+		effSince := sinceByKey[member]
 		for devID, entry := range cycle.memberDevices(member) {
-			if cycle.CycleFloorMS > 0 {
-				entry, _ = clipSampleUsageSinceWithFloor(entry, 0, cycle.CycleFloorMS)
+			if effSince > 0 || cycle.CycleFloorMS > 0 {
+				entry, _ = clipSampleUsageSinceWithFloor(entry, effSince, cycle.CycleFloorMS)
 			}
-			past.recordDevice(member, devID, entry)
+			past.recordDeviceWithSince(member, devID, entry, effSince)
 		}
 	}
 	for member := range next.Entries {
+		effSince := sinceByKey[member]
 		for devID, entry := range next.memberDevices(member) {
 			for _, closed := range entry.Previous {
+				if effSince > 0 && (closed.End <= effSince || effSince > closed.Start) {
+					continue
+				}
 				if past.Start == closed.Start && past.End == closed.End {
-					past.recordDevice(member, devID, sample{At: entry.At, Window: Window{Amount: closed.Amount}})
+					past.recordDeviceWithSince(member, devID, sample{At: entry.At, Window: Window{Amount: closed.Amount}}, effSince)
 				}
 			}
 		}
@@ -752,6 +781,10 @@ func (book *ledger) acceptDevice(member, deviceID string, at int64, window Windo
 }
 
 func (book *ledger) acceptDeviceWithSince(member, deviceID string, at int64, window Window, usageSince int64) bool {
+	return book.acceptDeviceWithGroup(member, deviceID, at, window, usageSince, nil)
+}
+
+func (book *ledger) acceptDeviceWithGroup(member, deviceID string, at int64, window Window, usageSince int64, groupSpec *group) bool {
 	if deviceID == "" {
 		deviceID = defaultDeviceID
 	}
@@ -800,7 +833,7 @@ func (book *ledger) acceptDeviceWithSince(member, deviceID string, at int64, win
 					PrevUsed:       cycle.Used,
 					FirstLowUsed:   cycle.PendingLowMin,
 				}
-				book.applyEarlyResetToLedger(nil, "", "", nil, 0, ev)
+				book.applyEarlyResetToLedger(nil, "", "", groupSpec, 0, ev)
 				cycle = &book.Current
 				cycle.PendingLowAt = 0
 				cycle.PendingLowMin = 0
@@ -818,7 +851,7 @@ func (book *ledger) acceptDeviceWithSince(member, deviceID string, at int64, win
 	case start >= cycle.Reset:
 		next := newPeriod(window.Reset)
 		accepted = next.putDeviceWithSince(member, deviceID, at, window, usageSince)
-		book.advance(next)
+		book.advanceWithGroup(next, groupSpec)
 	case start <= cycle.Read || window.Reset-cycle.Reset <= int64(5*time.Minute/time.Millisecond):
 		cycle.Conflict = true
 		return false
@@ -837,12 +870,14 @@ func (book *ledger) acceptDeviceWithSince(member, deviceID string, at int64, win
 			return false
 		}
 		if len(pending.Entries) > 1 || pending.Read-pending.FirstRead >= int64(5*time.Minute/time.Millisecond) {
-			book.advance(*pending)
+			book.advanceWithGroup(*pending, groupSpec)
 			accepted = true
 		}
 	}
 	for _, closed := range window.Previous {
-		if usageSince > 0 && closed.End <= usageSince {
+		if usageSince > 0 && (closed.End <= usageSince || usageSince > closed.Start) {
+			// Closed windows in window.Previous lack per-bucket detail; never
+			// backfill an unclipped whole-window total across a usageSince boundary.
 			continue
 		}
 		for index := range book.History {
@@ -884,6 +919,36 @@ func (cycle *period) scrubMemberUsageSince(memberKey string, usageSince int64) b
 }
 
 func (book *ledger) scrubMemberUsageSince(memberKey string, usageSince int64) bool {
+	return book.scrubMemberUsageSinceWithGroup(memberKey, usageSince, nil, 0)
+}
+
+func recomputeArchivedMemberPcts(members []ArchivedMember, totalUSD, archiveEst float64) {
+	for i := range members {
+		mUSD := members[i].USD()
+		if totalUSD > 0 {
+			sp := clampPercent(mUSD / totalUSD * 100.0)
+			members[i].SharePct = &sp
+		} else {
+			members[i].SharePct = nil
+		}
+		if archiveEst > 0 {
+			wp := clampPercent(mUSD / archiveEst * 100.0)
+			members[i].WindowPct = &wp
+		} else {
+			members[i].WindowPct = nil
+		}
+		if members[i].QuotaLimitPct > 0 && members[i].WindowPct != nil {
+			usedLim := math.Round((*members[i].WindowPct/members[i].QuotaLimitPct)*10000) / 100
+			members[i].QuotaLimitUsedPct = &usedLim
+			members[i].OverQuotaLimit = *members[i].WindowPct > members[i].QuotaLimitPct+1e-6
+		} else {
+			members[i].QuotaLimitUsedPct = nil
+			members[i].OverQuotaLimit = false
+		}
+	}
+}
+
+func (book *ledger) scrubMemberUsageSinceWithGroup(memberKey string, usageSince int64, groupSpec *group, capX float64) bool {
 	if usageSince <= 0 {
 		return false
 	}
@@ -893,16 +958,117 @@ func (book *ledger) scrubMemberUsageSince(memberKey string, usageSince int64) bo
 	}
 	for index := range book.History {
 		past := &book.History[index]
+		pastChanged := false
 		if past.End <= usageSince {
 			if _, ok := past.Entries[memberKey]; ok {
 				delete(past.Entries, memberKey)
-				changed = true
+				pastChanged = true
 			}
 			if past.DeviceEntries != nil {
 				if _, ok := past.DeviceEntries[memberKey]; ok {
 					delete(past.DeviceEntries, memberKey)
-					changed = true
+					pastChanged = true
 				}
+			}
+			for _, am := range past.Members {
+				if digest(am.Name) == memberKey {
+					pastChanged = true
+					break
+				}
+			}
+		} else if past.Start < usageSince && usageSince < past.End {
+			if devs := past.memberDevices(memberKey); len(devs) > 0 {
+				nextDevs := make(map[string]sample, len(devs))
+				droppedUnproven := false
+				for devID, s := range devs {
+					if len(s.Buckets) > 0 {
+						cs, clipped := clipSampleUsageSince(s, usageSince)
+						if clipped {
+							pastChanged = true
+						}
+						if cs.USD() > 0 || cs.TotalTokens() > 0 || cs.Unpriced > 0 {
+							nextDevs[devID] = cs
+						} else if clipped {
+							pastChanged = true
+						}
+					} else if s.CoverageFrom < usageSince && (s.USD() > 0 || s.TotalTokens() > 0 || s.Unpriced > 0) {
+						// No per-bucket detail to split a cross-boundary archive: safely drop
+						// the unproven pre-join total and mark incomplete.
+						droppedUnproven = true
+						pastChanged = true
+					} else if s.USD() > 0 || s.TotalTokens() > 0 || s.Unpriced > 0 {
+						nextDevs[devID] = s
+					}
+				}
+				if pastChanged {
+					if len(nextDevs) == 0 {
+						delete(past.Entries, memberKey)
+						if past.DeviceEntries != nil {
+							delete(past.DeviceEntries, memberKey)
+						}
+					} else {
+						if past.DeviceEntries == nil {
+							past.DeviceEntries = map[string]map[string]sample{}
+						}
+						past.DeviceEntries[memberKey] = nextDevs
+						if past.Entries == nil {
+							past.Entries = map[string]sample{}
+						}
+						merged := mergeDeviceSamples(nextDevs)
+						if droppedUnproven {
+							merged.Incomplete = true
+						}
+						past.Entries[memberKey] = merged
+					}
+				}
+			}
+		}
+		if pastChanged {
+			changed = true
+			var totalUSD float64
+			if groupSpec != nil {
+				for _, m := range groupSpec.Members {
+					if m.ViewOnly {
+						continue
+					}
+					if entry, ok := past.Entries[digest(m.Name)]; ok {
+						totalUSD += entry.USD()
+					}
+				}
+			} else {
+				for _, entry := range past.Entries {
+					totalUSD += entry.USD()
+				}
+			}
+			if past.PrevUsed > 0 && past.PrevUsed <= 100 {
+				if totalUSD > 0 {
+					past.Estimate = roundMoney2(totalUSD / (past.PrevUsed / 100.0))
+				} else {
+					past.Estimate = 0
+				}
+			}
+			if groupSpec != nil {
+				if len(past.Members) > 0 || past.Reason == earlyResetReason {
+					past.Members = buildArchiveMembers(*past, groupSpec, capX, past.Estimate)
+				}
+			} else if len(past.Members) > 0 {
+				kept := make([]ArchivedMember, 0, len(past.Members))
+				for _, am := range past.Members {
+					key := digest(am.Name)
+					if key == memberKey {
+						entry, ok := past.Entries[key]
+						if !ok || (entry.USD() <= 0 && entry.TotalTokens() == 0 && entry.Unpriced == 0) {
+							continue
+						}
+						am.Amount = cloneAmount(entry.Amount)
+						_, _, _, totalTok, estimated := resolveAmountTokens(entry.Amount, "")
+						am.TotalTokens = totalTok
+						am.EstimatedTokens = estimated
+					}
+					kept = append(kept, am)
+				}
+				recomputeArchivedMemberPcts(kept, totalUSD, past.Estimate)
+				past.Members = kept
 			}
 		}
 	}
@@ -918,24 +1084,96 @@ func (past archive) summary(group *group) Closed {
 		PrevUsed: past.PrevUsed,
 		Estimate: past.Estimate,
 	}
-	if len(past.Members) > 0 {
-		closed.Members = slices.Clone(past.Members)
-	}
+	specByName := make(map[string]memberSpec, len(group.Members))
+	clippedEntries := map[string]sample{}
+	anyFilteredOrClipped := false
 	for _, member := range group.Members {
+		specByName[member.Name] = member
 		if member.ViewOnly {
 			continue
 		}
-		if past.Reason != earlyResetReason {
-			if effSince := memberEffectiveUsageSince(group, member); effSince > 0 && past.End <= effSince {
-				continue
+		effSince := memberEffectiveUsageSince(group, member)
+		if effSince > 0 && past.End <= effSince {
+			if _, existed := past.Entries[digest(member.Name)]; existed {
+				anyFilteredOrClipped = true
 			}
+			continue
 		}
-		entry, found := past.Entries[digest(member.Name)]
+		memberKey := digest(member.Name)
+		entry, found := past.Entries[memberKey]
 		if !found || past.Uncertain {
 			closed.Incomplete = true
 			continue
 		}
+		if effSince > 0 && past.Start < effSince && effSince < past.End {
+			devs := past.memberDevices(memberKey)
+			if len(devs) > 0 {
+				nextDevs := make(map[string]sample, len(devs))
+				clippedAny := false
+				for devID, s := range devs {
+					cs, clipped := clipSampleUsageSince(s, effSince)
+					if clipped {
+						clippedAny = true
+					}
+					nextDevs[devID] = cs
+				}
+				if clippedAny {
+					entry = mergeDeviceSamples(nextDevs)
+					clippedEntries[memberKey] = entry
+					anyFilteredOrClipped = true
+				}
+			} else if cs, clipped := clipSampleUsageSince(entry, effSince); clipped {
+				entry = cs
+				clippedEntries[memberKey] = entry
+				anyFilteredOrClipped = true
+			}
+		}
 		closed.add(entry.Amount)
+	}
+	if len(past.Members) > 0 {
+		filtered := make([]ArchivedMember, 0, len(past.Members))
+		for _, am := range past.Members {
+			if spec, ok := specByName[am.Name]; ok {
+				if spec.ViewOnly {
+					anyFilteredOrClipped = true
+					continue
+				}
+				if effSince := memberEffectiveUsageSince(group, spec); effSince > 0 && past.End <= effSince {
+					anyFilteredOrClipped = true
+					continue
+				}
+			}
+			key := digest(am.Name)
+			if ce, ok := clippedEntries[key]; ok {
+				if ce.USD() <= 0 && ce.TotalTokens() == 0 && ce.Unpriced == 0 {
+					continue
+				}
+				am.Amount = cloneAmount(ce.Amount)
+				_, _, _, totalTok, estimated := resolveAmountTokens(ce.Amount, "")
+				am.TotalTokens = totalTok
+				am.EstimatedTokens = estimated
+			}
+			filtered = append(filtered, am)
+		}
+		if anyFilteredOrClipped {
+			if past.PrevUsed > 0 && past.PrevUsed <= 100 {
+				if closed.USD() > 0 {
+					closed.Estimate = roundMoney2(closed.USD() / (past.PrevUsed / 100.0))
+				} else {
+					closed.Estimate = 0
+				}
+			}
+			recomputeArchivedMemberPcts(filtered, closed.USD(), closed.Estimate)
+		}
+		if len(filtered) > 0 {
+			closed.Members = filtered
+		}
+	} else if anyFilteredOrClipped && past.PrevUsed > 0 && past.PrevUsed <= 100 {
+		if closed.USD() > 0 {
+			closed.Estimate = roundMoney2(closed.USD() / (past.PrevUsed / 100.0))
+		} else {
+			closed.Estimate = 0
+		}
 	}
 	return closed
 }
@@ -965,7 +1203,7 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		pool.EarlyResets = book.earlyResetFloorsForReset(cycle.Reset)
 	}
 	if now >= cycle.Reset {
-		past := archive{Start: pool.Start, End: cycle.Reset, Entries: cycle.Entries, Uncertain: book.Pending != nil, Estimate: cycleClosingEstimate(cycle)}
+		past := archive{Start: pool.Start, End: cycle.Reset, Entries: cycle.Entries, Uncertain: book.Pending != nil, Estimate: cycleClosingEstimateWithGroup(cycle, group)}
 		closed := past.summary(group)
 		pool.History = append(pool.History, closed)
 		pool.Start, pool.Reset, pool.Read = 0, 0, 0
