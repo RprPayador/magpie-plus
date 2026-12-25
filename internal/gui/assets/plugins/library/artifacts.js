@@ -236,6 +236,29 @@ function artifactsPage() {
     }
   }
 
+  function hostContrast() {
+    const attr = document.documentElement.dataset.contrast;
+    if (attr === "more" || attr === "normal") return attr;
+    const pref = typeof state !== "undefined" ? state?.settings?.contrast : "";
+    if (pref === "more" || pref === "normal") return pref;
+    const style = document.getElementById("lookCSS");
+    if (!style) return "";
+    const css = style.textContent || "";
+    if (css.includes("outline-width: 3px")) {
+      return css.includes("@media (prefers-contrast: more)") ? "" : "more";
+    }
+    return "normal";
+  }
+
+  function familyAppearance() {
+    const root = document.documentElement;
+    return {
+      theme: root.dataset.theme || "",
+      contrast: hostContrast(),
+      colorblind: root.dataset.colorblind === "1" ? "1" : "",
+    };
+  }
+
   // mountFrame replaces the <iframe> node so navigating or refreshing never
   // pushes entries onto the window's history and always reloads cross-origin.
   function mountFrame(a, force) {
@@ -277,9 +300,14 @@ function artifactsPage() {
         const target = existing || f;
         target.dataset.hasError = hasValid ? "" : "1";
         target.dataset.loaded = "1";
-        const theme = document.documentElement.dataset.theme;
-        target.srcdoc = (theme === "dark" || theme === "light")
-          ? page.html.replace('<html lang="zh-CN">', `<html lang="zh-CN" data-theme="${theme}">`)
+        const { theme, contrast, colorblind } = familyAppearance();
+        const rootAttrs = [
+          theme === "dark" || theme === "light" ? `data-theme="${theme}"` : "",
+          contrast === "more" || contrast === "normal" ? `data-contrast="${contrast}"` : "",
+          colorblind === "1" ? 'data-colorblind="1"' : "",
+        ].filter(Boolean).join(" ");
+        target.srcdoc = rootAttrs
+          ? page.html.replace('<html lang="zh-CN">', `<html lang="zh-CN" ${rootAttrs}>`)
           : page.html;
         if (!existing) stage.replaceChildren(bar, target);
       }).catch(() => {
@@ -1534,11 +1562,27 @@ function artifactsPage() {
       main = m;
       window.addEventListener("message", saveCapacity);
       if (typeof MutationObserver === "function") {
-        new MutationObserver(() => {
+        let lastAppearance = "";
+        const syncAppearance = () => {
           if (!main?.isConnected || main.hidden || activeItem() !== family) return;
+          const next = familyAppearance();
+          const key = `${next.theme}|${next.contrast}|${next.colorblind}`;
+          if (key === lastAppearance) return;
+          lastAppearance = key;
           const frame = main.querySelector("#artStage > #artFrame[sandbox][srcdoc]");
-          frame?.contentWindow?.postMessage({ type: "family:theme", theme: document.documentElement.dataset.theme || "" }, "*");
-        }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+          frame?.contentWindow?.postMessage({ type: "family:theme", ...next }, "*");
+        };
+        new MutationObserver(syncAppearance).observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ["data-theme", "data-contrast", "data-colorblind"],
+        });
+        if (document.head) {
+          new MutationObserver(syncAppearance).observe(document.head, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+          });
+        }
       }
       familyOffice();
       const join = main.querySelector("#artFamily");
