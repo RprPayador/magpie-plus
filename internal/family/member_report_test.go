@@ -126,6 +126,7 @@ func TestFamilyManagedGroupsAndMemberReports(t *testing.T) {
 	admin(AdminRequest{Action: "capacity", Name: "Existing", Pool: "Gemini", CapacityX: new(20.0)})
 	for _, client := range []redemption{owner, viewer} {
 		req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+		req.RemoteAddr = "127.0.0.1:50001"
 		req.Header.Set("Authorization", "Bearer "+client.Upload)
 		req.Header.Set("Accept", reportType)
 		req.Header.Set("X-Magpie-Family-Limits", "1")
@@ -439,6 +440,7 @@ func TestMemberReportMetricsHeaderAndPrivacy(t *testing.T) {
 
 	for _, withLimits := range []bool{false, true} {
 		req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+		req.RemoteAddr = "127.0.0.1:50001"
 		req.Header.Set("Authorization", "Bearer "+lin.Upload)
 		req.Header.Set("Accept", reportType)
 		if withLimits {
@@ -458,6 +460,7 @@ func TestMemberReportMetricsHeaderAndPrivacy(t *testing.T) {
 	// 2. New client WITH X-Magpie-Family-Metrics: 1 (both alone and alongside X-Magpie-Family-Limits: 1).
 	for _, alsoLimits := range []bool{false, true} {
 		req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+		req.RemoteAddr = "127.0.0.1:50001"
 		req.Header.Set("Authorization", "Bearer "+lin.Upload)
 		req.Header.Set("Accept", reportType)
 		req.Header.Set("X-Magpie-Family-Metrics", "1")
@@ -592,6 +595,7 @@ func TestMemberReportRecoveredReferenceEstimateWhenAtReadZero(t *testing.T) {
 	snap1.Windows[0].Codes = []string{cred.Permit.Code}
 	raw1, _ := json.Marshal(snap1)
 	req1 := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(raw1))
+	req1.RemoteAddr = "127.0.0.1:50001"
 	req1.Header.Set("Authorization", "Bearer "+cred.Upload)
 	req1.Header.Set("Content-Type", "application/json")
 	rec1 := httptest.NewRecorder()
@@ -606,6 +610,7 @@ func TestMemberReportRecoveredReferenceEstimateWhenAtReadZero(t *testing.T) {
 	snap2.Windows[0].Recovered = true
 	raw2, _ := json.Marshal(snap2)
 	req2 := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(raw2))
+	req2.RemoteAddr = "127.0.0.1:50001"
 	req2.Header.Set("Authorization", "Bearer "+cred.Upload)
 	req2.Header.Set("Content-Type", "application/json")
 	rec2 := httptest.NewRecorder()
@@ -631,6 +636,7 @@ func TestMemberReportRecoveredReferenceEstimateWhenAtReadZero(t *testing.T) {
 	})
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+	req.RemoteAddr = "127.0.0.1:50001"
 	req.Header.Set("Authorization", "Bearer "+cred.Upload)
 	req.Header.Set("Accept", reportType)
 	req.Header.Set("X-Magpie-Family-Metrics", "1")
@@ -725,6 +731,7 @@ func TestMemberReportAgyUsage0412StrictDecode(t *testing.T) {
 	snap.Windows[0].Recovered = true
 	rawSnap, _ := json.Marshal(snap)
 	upReq := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(rawSnap))
+	upReq.RemoteAddr = "127.0.0.1:50001"
 	upReq.Header.Set("Authorization", "Bearer "+cred.Upload)
 	upReq.Header.Set("Content-Type", "application/json")
 	upRec := httptest.NewRecorder()
@@ -825,6 +832,7 @@ func TestMemberReportAgyUsage0412StrictDecode(t *testing.T) {
 	// 1. agy-usage 0.4.12 sends Accept + X-Magpie-Family-Metrics: 1 + X-Magpie-Family-Estimate-Meta: 1
 	// and decodes with DisallowUnknownFields().
 	req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+	req.RemoteAddr = "127.0.0.1:50001"
 	req.Header.Set("Authorization", "Bearer "+cred.Upload)
 	req.Header.Set("Accept", reportType)
 	req.Header.Set("X-Magpie-Family-Metrics", "1")
@@ -857,6 +865,7 @@ func TestMemberReportAgyUsage0412StrictDecode(t *testing.T) {
 
 	// 2. Legacy agy-usage 0.4.6-0.4.11 (without X-Magpie-Family-Estimate-Meta) still omits all 3 metadata fields.
 	legacyReq := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+	legacyReq.RemoteAddr = "127.0.0.1:50001"
 	legacyReq.Header.Set("Authorization", "Bearer "+cred.Upload)
 	legacyReq.Header.Set("Accept", reportType)
 	legacyReq.Header.Set("X-Magpie-Family-Metrics", "1")

@@ -101,6 +101,7 @@ func TestCxLiPrejoinIncidentReproAndUsageSinceAntiRebound(t *testing.T) {
 		t.Helper()
 		raw, _ := json.Marshal(snap)
 		req := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(raw))
+		req.RemoteAddr = "127.0.0.1:50001"
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -335,6 +336,7 @@ func TestCxLiPrejoinIncidentReproAndUsageSinceAntiRebound(t *testing.T) {
 	// and verify publicQuotaAudit anonymizes Member email -> alias ("cx li") with zero email leak!
 	for _, metaHeader := range []bool{true, false} {
 		req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+		req.RemoteAddr = "127.0.0.1:50001"
 		req.Header.Set("Authorization", "Bearer "+ownerCred.Upload)
 		req.Header.Set("Accept", "application/vnd.magpie.family-report+json")
 		req.Header.Set("X-Magpie-Family-Limits", "1")

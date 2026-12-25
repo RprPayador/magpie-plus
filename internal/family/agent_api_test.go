@@ -293,6 +293,7 @@ func TestAgentAPIReadAggregationMaskingAndAlerts(t *testing.T) {
 	}
 	snapBytes, _ := json.Marshal(snapPayload)
 	upReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/usage", bytes.NewReader(snapBytes))
+	upReq.RemoteAddr = "127.0.0.1:50001"
 	upReq.Header.Set("Authorization", "Bearer "+redeemed.Upload)
 	upRec := httptest.NewRecorder()
 	env.manager.ServeHTTP(upRec, upReq)

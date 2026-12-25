@@ -302,32 +302,35 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		// Enforce client hash integrity policy on /v1/check and /v1/usage for member devices.
 		if accessID != "" && (req.URL.Path == "/v1/check" || req.URL.Path == "/v1/usage") && req.Method == http.MethodPost {
 			policy, pErr := srv.readPolicy()
-			if pErr == nil {
-				verdict := srv.evaluateClientIntegrity(req, nil, activeSlot, policy, attestVerifyInput{
-					accessID:    accessID,
-					deviceID:    deviceID,
-					uploadToken: token,
-					rawBody:     upload,
-					now:         now,
-				})
-				if verdict.ShouldRecord {
-					rec := records[accessID]
-					slots := rec.slots()
-					for i := range slots {
-						if slots[i].DeviceID == deviceID {
-							if applyIntegrityToSlot(&slots[i], verdict, now.UnixMilli()) {
-								rec.setDevices(slots)
-								records[accessID] = rec
-								_ = srv.storeAccess(records)
-							}
-							break
+			if pErr != nil {
+				rw.Header().Set("Retry-After", "5")
+				rw.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			verdict := srv.evaluateClientIntegrity(req, nil, activeSlot, policy, attestVerifyInput{
+				accessID:    accessID,
+				deviceID:    deviceID,
+				uploadToken: token,
+				rawBody:     upload,
+				now:         now,
+			})
+			if verdict.ShouldRecord {
+				rec := records[accessID]
+				slots := rec.slots()
+				for i := range slots {
+					if slots[i].DeviceID == deviceID {
+						if applyIntegrityToSlot(&slots[i], verdict, now.UnixMilli()) {
+							rec.setDevices(slots)
+							records[accessID] = rec
+							_ = srv.storeAccess(records)
 						}
+						break
 					}
 				}
-				if !verdict.Allowed {
-					writeIntegrityRejection(rw, verdict)
-					return
-				}
+			}
+			if !verdict.Allowed {
+				writeIntegrityRejection(rw, verdict)
+				return
 			}
 		}
 		if req.URL.Path == "/v1/check" && req.Method == http.MethodPost && req.ContentLength == 0 &&
@@ -476,7 +479,7 @@ func (srv *Server) saveDevice(access grant, deviceID string, snap Snapshot, cove
 			// upload so pre-reset buckets (< floorMS) can never bounce back.
 			srv.reconcileLedgerEarlyResets(access.group.Name, window.Pool, book, access.group, srv.capacities[access.group.Name][window.Pool])
 			prevUSD := book.Current.Entries[memberKey].USD()
-			accepted := book.acceptDeviceWithSince(memberKey, deviceID, snap.At, window, usageSince)
+			accepted := book.acceptDeviceWithGroup(memberKey, deviceID, snap.At, window, usageSince, access.group)
 			// Populate member breakdown if acceptDeviceWithSince just triggered a member-side early reset.
 			if len(book.History) > 0 && book.History[0].Reason == earlyResetReason && book.History[0].Reset == book.Current.Reset && len(book.History[0].Members) == 0 {
 				book.History[0].Members = buildArchiveMembers(book.History[0], access.group, srv.capacities[access.group.Name][window.Pool], book.History[0].Estimate)
@@ -545,9 +548,17 @@ func (srv *Server) scrubMemberUsageSince(groupName, memberName string, usageSinc
 		return false, err
 	}
 	memberKey := digest(memberName)
+	var groupSpec *group
+	if srv.groups != nil {
+		groupSpec = srv.groups[groupName]
+	}
+	var poolCaps map[string]float64
+	if srv.capacities != nil {
+		poolCaps = srv.capacities[groupName]
+	}
 	ledgerChanged := false
-	for _, book := range pools {
-		if book != nil && book.scrubMemberUsageSince(memberKey, usageSince) {
+	for poolName, book := range pools {
+		if book != nil && book.scrubMemberUsageSinceWithGroup(memberKey, usageSince, groupSpec, poolCaps[poolName]) {
 			ledgerChanged = true
 		}
 	}

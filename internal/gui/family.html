@@ -1171,8 +1171,13 @@ section.card.pad {
   font-size: 11px;
   color: var(--muted);
 }
-.heartbeat-stage { position: relative; width: 100%; height: 14px; }
+.heartbeat-stage { position: relative; width: 100%; height: 14px; cursor: crosshair; user-select: none; touch-action: pan-y; }
 .heartbeat-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.heartbeat-tip { min-width: 148px; }
+.heartbeat-tip-list { display: flex; flex-wrap: wrap; gap: 3px 8px; margin-top: 2px; }
+.heartbeat-tip-item { display: inline-flex; align-items: center; gap: 4px; color: var(--fg-2); line-height: 1.45; max-width: 100%; }
+.heartbeat-tip-item i { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex: none; }
+.heartbeat-tip-empty { color: var(--muted); line-height: 1.45; }
 
 /* Model Breakdown */
 .model-section {
@@ -2881,14 +2886,19 @@ function watchChartBox(el, draw, fallbackW, fallbackH, minW = 160, minH = 14) {
     lastH = box.h;
     draw(box.w, box.h);
   };
-  if (el.isConnected) {
+  if (typeof ResizeObserver !== "function") {
+    run(true);
+    return;
+  }
+  const initialBox = el.isConnected ? measureChartBox(el, fallbackW, fallbackH, minW, minH) : null;
+  if (initialBox && initialBox.measured) {
     run(true);
   } else {
-    pendingChartDraws.push(() => { if (el.isConnected && !drawn) run(true); });
-  }
-  if (typeof ResizeObserver !== "function") {
-    if (!el.isConnected) run(true);
-    return;
+    pendingChartDraws.push(() => {
+      if (!el.isConnected || drawn) return;
+      const box = measureChartBox(el, fallbackW, fallbackH, minW, minH);
+      if (box.measured) run(true);
+    });
   }
   const item = { el, ro: null, raf: 0, seenConnected: el.isConnected, createdAt: performance.now() };
   const ro = new ResizeObserver(() => {
@@ -5236,6 +5246,7 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
   const memberEvents = [];
   for (let idx = 0; idx < active.length; idx++) {
     const m = active[idx];
+    const key = memberColorKey(m, idx);
     const color = resolveMemberColor(memberColors, m, idx);
     const label = memberDisplayName(m);
     const tl = useFull && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0 ? m.cycleTimeline : m.timeline;
@@ -5253,10 +5264,10 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
           // For sample history, skip synthetic cycle-start 0 anchor if later samples exist.
           if (i === 0 && tl.length > 1 && p.usd === 0 && cycleStart > 0 && Math.abs(p.at - cycleStart) < 60000) continue;
         }
-        memberEvents.push({ at: p.at, color, label, strong: delta > 0.5 });
+        memberEvents.push({ key, at: p.at, color, label, strong: delta > 0.5 });
       }
     } else if (m.at > 0 && (!postMinAt || m.at >= postMinAt)) {
-      memberEvents.push({ at: m.at, color, label, strong: (usd(m) || 0) > 0.5 });
+      memberEvents.push({ key, at: m.at, color, label, strong: (usd(m) || 0) > 0.5 });
     }
   }
 
@@ -5279,15 +5290,34 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
   add(hbHead, "span", `${date(t0)} → ${date(t1)}`);
 
   const hbStage = add(hb, "div", "", "heartbeat-stage");
-  watchChartBox(hbStage, (W, H) => {
-    hbStage.replaceChildren();
-    const BINS = Math.max(48, Math.min(260, Math.floor((W - 4) / 4.5)));
-    const hbSvg = svgEl(hbStage, "svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, class: "heartbeat-svg" });
-    svgEl(hbSvg, "line", { x1: 0, y1: H - 0.5, x2: W, y2: H - 0.5, stroke: "var(--line)", "stroke-width": 1 });
+  const hbTip = document.createElement("div");
+  hbTip.className = "chart-tip heartbeat-tip";
+  hbTip.hidden = true;
+
+  let curPadL = numeric(domain?.padL) ? domain.padL : 2;
+  let curPadR = numeric(domain?.padR) ? domain.padR : 2;
+  let curState = null;
+  let hbAnchor = { x: 0, y: 0 };
+
+  const formatBinRange = (startMs, endMs) => {
+    const s = date(startMs);
+    const e = date(endMs);
+    return isSameShanghaiDay(startMs, endMs) ? `${s} – ${shortTime(endMs)}` : `${s} – ${e}`;
+  };
+
+  const drawHeartbeat = (W, H) => {
+    hbStage.querySelector("svg")?.remove();
+    const plotL = curPadL;
+    const plotR = curPadR;
+    const plotW = Math.max(40, W - plotL - plotR);
+    const BINS = Math.max(40, Math.min(260, Math.floor(plotW / 4.5)));
+    const hbSvg = svgEl(null, "svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, class: "heartbeat-svg" });
+    hbStage.prepend(hbSvg);
+    svgEl(hbSvg, "line", { x1: plotL.toFixed(1), y1: H - 0.5, x2: (plotL + plotW).toFixed(1), y2: H - 0.5, stroke: "var(--line)", "stroke-width": 1 });
 
     // Quantize into bins so overlapping multi-member ticks stack cleanly vertically without hiding each other
     const bins = Array.from({ length: BINS }, () => ({ members: new Map(), hasObs: false }));
-    const binOf = at => Math.max(0, Math.min(BINS - 1, Math.floor(((at - t0) / span) * (BINS - 1))));
+    const binOf = at => Math.max(0, Math.min(BINS - 1, Math.floor(((at - t0) / span) * BINS)));
 
     for (const at of obsEvents) {
       if (at < t0 || at > t1) continue;
@@ -5296,23 +5326,39 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
     for (const ev of memberEvents) {
       if (ev.at < t0 || ev.at > t1) continue;
       const b = bins[binOf(ev.at)];
-      const prev = b.members.get(ev.color);
-      if (!prev || ev.strong) b.members.set(ev.color, ev);
+      const prev = b.members.get(ev.key);
+      if (!prev || ev.strong) b.members.set(ev.key, ev);
     }
 
-    const slotW = (W - 4) / BINS;
+    const slotW = plotW / BINS;
     const barW = Math.max(1.6, Math.min(2.6, slotW * 0.62));
+    const hoverRect = svgEl(hbSvg, "rect", {
+      x: plotL.toFixed(1),
+      y: "0",
+      width: Math.max(2, slotW).toFixed(1),
+      height: Math.max(1, H - 1).toFixed(1),
+      rx: "1",
+      fill: "var(--fg)",
+      opacity: "0"
+    });
     for (let i = 0; i < BINS; i++) {
       const bin = bins[i];
-      const x = 2 + i * slotW;
+      const x = plotL + i * slotW + (slotW - barW) / 2;
       if (bin.members.size > 0) {
         const list = [...bin.members.values()];
         const count = list.length;
-        const availH = H - 2;
-        const gapY = count > 1 ? 0.9 : 0;
-        const segH = count === 1
-          ? (list[0].strong ? 10.5 : 6.5)
-          : Math.max(2.2, (availH - gapY * (count - 1)) / count);
+        const availH = Math.max(1, H - 2);
+        let gapY = 0;
+        let segH;
+        if (count === 1) {
+          segH = Math.min(availH, list[0].strong ? 10.5 : 6.5);
+        } else {
+          gapY = (availH - 0.9 * (count - 1)) / count >= 2.2
+            ? 0.9
+            : Math.min(0.9, (availH * 0.25) / (count - 1));
+          segH = (availH - gapY * (count - 1)) / count;
+        }
+        const rx = Math.min(0.7, segH / 2);
         let curBottom = H - 1;
         for (const item of list) {
           const y = Math.max(0.5, curBottom - segH);
@@ -5320,8 +5366,8 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
             x: x.toFixed(1),
             y: y.toFixed(1),
             width: barW.toFixed(1),
-            height: (curBottom - y).toFixed(1),
-            rx: 0.7,
+            height: segH.toFixed(2),
+            rx: rx.toFixed(2),
             fill: item.color,
             opacity: item.strong ? "0.92" : "0.68"
           });
@@ -5339,7 +5385,74 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
         });
       }
     }
-  }, 300, 14, 160, 14);
+    curState = { W, H, plotL, plotW, BINS, slotW, bins, hoverRect };
+  };
+
+  watchChartBox(hbStage, drawHeartbeat, 300, 14, 160, 14);
+
+  if (typeof domain?.onLayout === "function") {
+    domain.onLayout(layout => {
+      if (!hbStage.isConnected) return;
+      const nextL = numeric(layout?.padL) ? layout.padL : curPadL;
+      const nextR = numeric(layout?.padR) ? layout.padR : curPadR;
+      if (nextL === curPadL && nextR === curPadR) return;
+      curPadL = nextL;
+      curPadR = nextR;
+      if (curState) drawHeartbeat(curState.W, curState.H);
+    });
+  }
+
+  const hideHbTip = () => {
+    hideChartTip(hbTip);
+    if (curState) curState.hoverRect.setAttribute("opacity", "0");
+    domain?.leave?.();
+  };
+
+  hbStage.onpointermove = hbStage.onpointerdown = ev => {
+    if (!curState) return;
+    const { W, plotL, plotW, BINS, slotW, bins, hoverRect } = curState;
+    const rect = hbStage.getBoundingClientRect();
+    const relX = (ev.clientX - rect.left) * (W / Math.max(1, rect.width));
+    const frac = Math.max(0, Math.min(1, (relX - plotL) / plotW));
+    const binIdx = Math.min(BINS - 1, Math.floor(frac * BINS));
+    const bin = bins[binIdx];
+    const binStart = t0 + (binIdx / BINS) * span;
+    const binEnd = t0 + ((binIdx + 1) / BINS) * span;
+    const binMid = (binStart + binEnd) / 2;
+
+    hoverRect.setAttribute("x", (plotL + binIdx * slotW).toFixed(1));
+    hoverRect.setAttribute("opacity", "0.1");
+
+    hbTip.replaceChildren();
+    add(hbTip, "b", formatBinRange(binStart, binEnd));
+    if (bin.members.size > 0) {
+      const wrap = add(hbTip, "div", "", "heartbeat-tip-list");
+      for (const item of bin.members.values()) {
+        const chip = add(wrap, "span", "", "heartbeat-tip-item");
+        add(chip, "i").style.background = item.color;
+        chip.append(item.label);
+      }
+    } else if (bin.hasObs) {
+      add(hbTip, "div", "系统观测采样（无成员新增）", "heartbeat-tip-empty");
+    } else {
+      add(hbTip, "div", "休眠时段（无新采样）", "heartbeat-tip-empty");
+    }
+    const stageW = hbStage.clientWidth || W;
+    const anchorPx = ((plotL + (binIdx + 0.5) * slotW) / W) * stageW;
+    hbAnchor = { x: anchorPx, y: 0 };
+
+    domain?.hoverAt?.(binMid);
+    setActiveTipCtrl({
+      stage: hbStage,
+      tip: hbTip,
+      reposition: () => positionChartTip(hbStage, hbTip, hbAnchor.x, hbAnchor.y),
+      dismiss: hideHbTip
+    });
+    positionChartTip(hbStage, hbTip, hbAnchor.x, hbAnchor.y);
+  };
+  hbStage.onpointerleave = ev => {
+    if (ev.pointerType !== "touch") hideHbTip();
+  };
 }
 
 function renderAnalyticsRow(parent, report, pool, memberColors, onScopeChange) {
@@ -5620,6 +5733,19 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
   tip.className = "chart-tip";
   tip.hidden = true;
 
+  const initPadL = axisPad(leftLabels, 36, 60);
+  const initPadR = isDual ? axisPad(rightLabels, 38, 60) : 10;
+  const xAxis = add(target, "div", "", "chart-x-axis");
+  xAxis.style.paddingLeft = `${initPadL}px`;
+  xAxis.style.paddingRight = `${initPadR}px`;
+  const sameDay = isSameShanghaiDay(first, last);
+  for (const at of scrubValues.length === 1 ? [first] : [first, (first + last) / 2, last]) {
+    add(xAxis, "span", sameDay ? shortTime(at) : date(at));
+  }
+
+  const layoutListeners = new Set();
+  let lastLayout = { padL: initPadL, padR: initPadR };
+
   const hoverKey = `overview::${chartGroupKey || pool.name || ""}::${mode}::${scope}`;
   const savedHover = chartHoverByKey.get(hoverKey);
   let active = scrubValues.length - 1;
@@ -5636,12 +5762,21 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
     active = best;
     tipVisible = true;
   }
+  let crossActive = tipVisible;
   let cur = null;
   let lastAnchor = { x: 0, y: 0 };
 
-  const show = (idx, showTip, persist = true) => {
+  const findClosestIdx = at => {
+    let idx = scrubValues.findIndex(r => r.at >= at);
+    if (idx < 0) idx = scrubValues.length - 1;
+    else if (idx > 0 && at - scrubValues[idx - 1].at < scrubValues[idx].at - at) idx--;
+    return idx;
+  };
+
+  const show = (idx, showTip, persist = true, highlightCross = showTip) => {
     active = idx;
     tipVisible = showTip;
+    crossActive = highlightCross;
     const r = scrubValues[idx];
     if (persist) {
       if (showTip) chartHoverByKey.set(hoverKey, { idx, at: r.at, tipVisible: true });
@@ -5678,7 +5813,7 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
     const x = xOf(r.at);
     cross.setAttribute("x1", x.toFixed(1));
     cross.setAttribute("x2", x.toFixed(1));
-    cross.setAttribute("opacity", showTip ? "0.65" : "0.22");
+    cross.setAttribute("opacity", highlightCross ? "0.65" : "0.22");
 
     if (isUsed && numeric(r.used)) {
       dotUsed.setAttribute("cx", x.toFixed(1));
@@ -5911,7 +6046,11 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
     const dotUsed = svgEl(svg, "circle", { cx: -10, cy: -10, r: 3.6, fill: usedStrokeColor, stroke: "var(--card)", "stroke-width": 1.8 });
     const dotUsd = svgEl(svg, "circle", { cx: -10, cy: -10, r: 3.3, fill: useStacked ? stacked.members[stacked.members.length - 1].color : "var(--member-0)", stroke: "var(--card)", "stroke-width": 1.8 });
     cur = { W, H, padL, padR, plotW, xOf, yUsed, yUsd, cross, dotUsed, dotUsd };
-    show(active, tipVisible, false);
+    xAxis.style.paddingLeft = `${padL}px`;
+    xAxis.style.paddingRight = `${padR}px`;
+    lastLayout = { padL, padR, plotW, W };
+    for (const fn of layoutListeners) fn(lastLayout);
+    show(active, tipVisible, false, crossActive);
   }, 640, 158, 180, 100);
 
   if (scrubValues.length > 1) {
@@ -5924,10 +6063,7 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
       const rect = stage.getBoundingClientRect();
       const frac = Math.max(0, Math.min(1, (clientX - rect.left - (cur.padL / cur.W) * rect.width) / Math.max(1, (cur.plotW / cur.W) * rect.width)));
       const at = first + (last - first) * frac;
-      let idx = scrubValues.findIndex(r => r.at >= at);
-      if (idx < 0) idx = scrubValues.length - 1;
-      else if (idx > 0 && at - scrubValues[idx - 1].at < scrubValues[idx].at - at) idx--;
-      return idx;
+      return findClosestIdx(at);
     };
     let touchPendingToggle = false, touchDownX = 0, touchDownY = 0, touchDragged = false;
     stage.onpointerdown = ev => {
@@ -5990,12 +6126,24 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
     };
   }
 
-  const xAxis = add(target, "div", "", "chart-x-axis");
-  const sameDay = isSameShanghaiDay(first, last);
-  for (const at of scrubValues.length === 1 ? [first] : [first, (first + last) / 2, last]) {
-    add(xAxis, "span", sameDay ? shortTime(at) : date(at));
-  }
-  return { first, last };
+  return {
+    first,
+    last,
+    padL: lastLayout.padL,
+    padR: lastLayout.padR,
+    onLayout(fn) {
+      layoutListeners.add(fn);
+      return () => layoutListeners.delete(fn);
+    },
+    hoverAt(at) {
+      if (scrubValues.length <= 1) return;
+      show(findClosestIdx(at), false, false, true);
+    },
+    leave() {
+      if (scrubValues.length <= 1 || tipVisible) return;
+      show(scrubValues.length - 1, false, false, false);
+    }
+  };
 }
 
 /* ---- Tier D: Per-Member Cycle Visualization Panels & Exempt List ---- */

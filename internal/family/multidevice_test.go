@@ -152,6 +152,7 @@ func TestMultiDeviceLegacyAccessAndLedgerCompatibility(t *testing.T) {
 
 	// Legacy token A authenticates on /v1/check.
 	checkReq := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+	checkReq.RemoteAddr = "127.0.0.1:50001"
 	checkReq.Header.Set("Authorization", "Bearer "+tokenA)
 	checkReq.Header.Set("Accept", "application/vnd.magpie.family-report+json")
 	checkReq.Header.Set("X-Magpie-Family-Metrics", "1")
@@ -220,6 +221,7 @@ func TestMultiDeviceLegacyAccessAndLedgerCompatibility(t *testing.T) {
 	}
 	rawSnap, _ := json.Marshal(snapA)
 	upReq := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(rawSnap))
+	upReq.RemoteAddr = "127.0.0.1:50001"
 	upReq.Header.Set("Authorization", "Bearer "+tokenA)
 	upReq.Header.Set("Content-Type", "application/json")
 	upRec := httptest.NewRecorder()
@@ -271,6 +273,7 @@ func TestMultiDeviceLifecycleAndCapAndRevoke(t *testing.T) {
 
 	checkToken := func(token string) int {
 		req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+		req.RemoteAddr = "127.0.0.1:50001"
 		req.Header.Set("Authorization", "Bearer "+token)
 		rec := httptest.NewRecorder()
 		env.manager.ServeHTTP(rec, req)
@@ -472,6 +475,7 @@ func TestMultiDeviceConcurrentMergingAndAntiRollback(t *testing.T) {
 		t.Helper()
 		raw, _ := json.Marshal(clientHello{Client: client, Version: version, State: state})
 		req := httptest.NewRequest(http.MethodPost, "/v1/policy", bytes.NewReader(raw))
+		req.RemoteAddr = "127.0.0.1:50001"
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -509,6 +513,7 @@ func TestMultiDeviceConcurrentMergingAndAntiRollback(t *testing.T) {
 		}
 		raw, _ := json.Marshal(snap)
 		req := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(raw))
+		req.RemoteAddr = "127.0.0.1:50001"
 		req.Header.Set("Authorization", "Bearer "+dev.Upload)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -690,6 +695,7 @@ func TestMultiDeviceConcurrentMergingAndAntiRollback(t *testing.T) {
 	}
 
 	checkReq := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+	checkReq.RemoteAddr = "127.0.0.1:50001"
 	checkReq.Header.Set("Authorization", "Bearer "+devA.Upload)
 	checkReq.Header.Set("Accept", "application/vnd.magpie.family-report+json")
 	checkReq.Header.Set("X-Magpie-Family-Metrics", "1")
@@ -712,6 +718,7 @@ func TestMultiDeviceConcurrentMergingAndAntiRollback(t *testing.T) {
 
 	// Extended check with X-Magpie-Family-Devices: 1 includes JSON deviceCount.
 	extReq := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+	extReq.RemoteAddr = "127.0.0.1:50001"
 	extReq.Header.Set("Authorization", "Bearer "+devB.Upload)
 	extReq.Header.Set("Accept", "application/vnd.magpie.family-report+json")
 	extReq.Header.Set("X-Magpie-Family-Metrics", "1")

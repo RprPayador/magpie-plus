@@ -142,7 +142,7 @@ func mergeOfficialQuotaObservationsWithJoin(dir, group string, pool *Pool, membe
 		return memberObs
 	}
 	if dir != "" && group != "" {
-		annotateActiveReserve(dir, group, pool)
+		annotateActiveReserveFiltered(dir, group, pool, memberJoinAt, ownerEmail)
 	}
 	var raw []byte
 	if dir != "" && group != "" {
@@ -471,6 +471,94 @@ func (srv *Server) scrubQuotaHistoryUsageSince(group, member, pool string, usage
 	return true, nil
 }
 
+// quotaSampleFilter describes the common filtering criteria for scanning a
+// member's raw quota-*.jsonl audit log while enforcing memberUsageSince.
+type quotaSampleFilter struct {
+	Group       string
+	Member      string
+	Pool        string
+	CycleStart  int64
+	Reset       int64
+	MaxAt       int64
+	MaxUSD      float64
+	HasMaxUSD   bool
+	RequireUsed bool
+}
+
+// quotaEntryExcludedByUsageSince reports whether a raw quota-*.jsonl entry must
+// be excluded because it predates usageSince or carries unclipped pre-join spend
+// above the allowed cap.
+func quotaEntryExcludedByUsageSince(entry sample, usageSince int64, maxUSD float64, hasMaxUSD bool) bool {
+	if usageSince <= 0 {
+		return false
+	}
+	if entry.At < usageSince || (entry.Read > 0 && entry.Read < usageSince) {
+		return true
+	}
+	if entry.Last > 0 && entry.Last < usageSince {
+		return true
+	}
+	if hasMaxUSD {
+		limit := maxUSD + 0.01
+		if entry.USD() > limit || entry.AtRead > limit {
+			return true
+		}
+	}
+	return false
+}
+
+// readFilteredQuotaSamples scans a member's raw quota-*.jsonl file and returns
+// only entries matching the pool/cycle window and passing the authoritative
+// memberUsageSince cutoff.
+func (srv *Server) readFilteredQuotaSamples(filter quotaSampleFilter) ([]sample, error) {
+	if srv == nil || srv.dir == "" || filter.Group == "" || filter.Member == "" || filter.Pool == "" {
+		return nil, nil
+	}
+	raw, err := readQuotaHistory(srv.quotaPath(filter.Group, filter.Member, filter.Pool))
+	if err != nil || len(raw) == 0 {
+		return nil, err
+	}
+	usageSince := int64(0)
+	if srv.groups != nil {
+		usageSince = memberUsageSince(srv.groups[filter.Group], filter.Member)
+	}
+	var out []sample
+	for line := range bytes.Lines(raw) {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		var entry sample
+		if json.Unmarshal(trimmed, &entry) != nil || entry.Pool != filter.Pool {
+			continue
+		}
+		if filter.RequireUsed && entry.Used == nil {
+			continue
+		}
+		if filter.Reset > 0 && entry.Reset != 0 && entry.Reset != filter.Reset {
+			continue
+		}
+		ts := entry.Read
+		if ts <= 0 {
+			ts = entry.At
+		}
+		if filter.CycleStart > 0 && ts < filter.CycleStart {
+			continue
+		}
+		if filter.Reset > 0 && ts >= filter.Reset {
+			continue
+		}
+		if filter.MaxAt > 0 && entry.At > filter.MaxAt {
+			continue
+		}
+		if quotaEntryExcludedByUsageSince(entry, usageSince, filter.MaxUSD, filter.HasMaxUSD) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out, nil
+}
+
 func (srv *Server) quotaInput(group string, pool *Pool, capacity float64, interval int) QuotaInput {
 	tracked := make([]Member, 0, len(pool.Members))
 	for _, member := range pool.Members {
@@ -552,11 +640,8 @@ func (srv *Server) quotaInput(group string, pool *Pool, capacity float64, interv
 			if entry.At > member.At {
 				continue
 			}
-			if usageSince > 0 {
-				if entry.At < usageSince || entry.Read < usageSince ||
-					entry.USD() > member.USD()+0.01 || entry.AtRead > member.USD()+0.01 {
-					continue
-				}
+			if quotaEntryExcludedByUsageSince(entry, usageSince, member.USD(), true) {
+				continue
 			}
 			if entry.At-entry.Read > int64(2*input.IntervalSeconds)*1000 {
 				entry.Incomplete = true

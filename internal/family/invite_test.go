@@ -439,6 +439,7 @@ func TestExplicitHistoryFromInviteAndRedeem(t *testing.T) {
 
 	// Verify /v1/check and /v1/usage work cleanly with the exact HistoryFrom permit.
 	checkReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/check", nil)
+	checkReq.RemoteAddr = "127.0.0.1:50001"
 	checkReq.Header.Set("Authorization", "Bearer "+inplaceRedeem.Upload)
 	checkRec := httptest.NewRecorder()
 	env.manager.ServeHTTP(checkRec, checkReq)
@@ -471,6 +472,7 @@ func TestExplicitHistoryFromInviteAndRedeem(t *testing.T) {
 		}},
 	})
 	upReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/usage", bytes.NewReader(snapRaw))
+	upReq.RemoteAddr = "127.0.0.1:50001"
 	upReq.Header.Set("Authorization", "Bearer "+inplaceRedeem.Upload)
 	upReq.Header.Set("Content-Type", "application/json")
 	upRec := httptest.NewRecorder()
