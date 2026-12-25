@@ -12,16 +12,19 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
 const (
-	Basis            = "agy-bound-week-usd-v3"
-	Week             = 7 * 24 * time.Hour
-	weekMS           = int64(Week / time.Millisecond)
-	historyLimit     = 4
-	BucketSeconds    = 1800
-	maxWindowBuckets = 400
+	Basis                  = "agy-bound-week-usd-v3"
+	Week                   = 7 * 24 * time.Hour
+	weekMS                 = int64(Week / time.Millisecond)
+	historyLimit           = 4
+	BucketSeconds          = 1800
+	maxWindowBuckets       = 400
+	maxTokens        int64 = 1e14
+	maxBucketAt      int64 = math.MaxInt64 / 1000
 )
 
 type UsageBucket struct {
@@ -42,8 +45,24 @@ func (bucket UsageBucket) TotalTokens() int64 {
 	return bucket.InputTokens + bucket.OutputTokens + bucket.CacheTokens
 }
 
+func validTokenCounts(in, out, cache int64) bool {
+	if in < 0 || out < 0 || cache < 0 || in > maxTokens || out > maxTokens || cache > maxTokens {
+		return false
+	}
+	return in <= maxTokens-out && in+out <= maxTokens-cache
+}
+
+func validModelName(name string) bool {
+	if len(name) > 200 || !utf8.ValidString(name) || strings.TrimSpace(name) == "" {
+		return false
+	}
+	return strings.IndexFunc(name, func(r rune) bool {
+		return !unicode.IsPrint(r)
+	}) == -1
+}
+
 func (bucket UsageBucket) valid() bool {
-	if bucket.At <= 0 {
+	if bucket.At <= 0 || bucket.At > maxBucketAt {
 		return false
 	}
 	if !(bucket.Input >= 0 && bucket.Output >= 0 && bucket.Cache >= 0) {
@@ -53,9 +72,7 @@ func (bucket UsageBucket) valid() bool {
 	if !(usdVal >= 0 && usdVal <= 1e8) {
 		return false
 	}
-	if bucket.InputTokens < 0 || bucket.OutputTokens < 0 || bucket.CacheTokens < 0 ||
-		bucket.InputTokens > 1e14 || bucket.OutputTokens > 1e14 || bucket.CacheTokens > 1e14 ||
-		bucket.TotalTokens() > 1e14 {
+	if !validTokenCounts(bucket.InputTokens, bucket.OutputTokens, bucket.CacheTokens) {
 		return false
 	}
 	return true
@@ -500,18 +517,22 @@ func validCodes(codes []string) bool {
 }
 
 func (amount Amount) valid() bool {
-	seen := map[string]bool{}
+	if len(amount.Models) > 128 {
+		return false
+	}
+	seen := make(map[string]bool, len(amount.Models))
 	for _, model := range amount.Models {
-		if model.Model == "" || len(model.Model) > 200 || !utf8.ValidString(model.Model) || seen[model.Model] || len(model.Models) > 0 || !model.Amount.valid() {
+		if !validModelName(model.Model) || len(model.Models) > 0 || !model.Amount.valid() {
 			return false
 		}
-		seen[model.Model] = true
+		key := strings.ToLower(strings.TrimSpace(model.Model))
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
 	}
-	return len(amount.Models) <= 128 &&
-		amount.Unpriced >= 0 && amount.Unpriced <= 1e8 && min(amount.Input, amount.Output, amount.Cache) >= 0 && amount.USD() <= 1e8 &&
-		amount.InputTokens >= 0 && amount.OutputTokens >= 0 && amount.CacheTokens >= 0 &&
-		amount.InputTokens <= 1e14 && amount.OutputTokens <= 1e14 && amount.CacheTokens <= 1e14 &&
-		amount.TotalTokens() <= 1e14 &&
+	return amount.Unpriced >= 0 && amount.Unpriced <= 1e8 && min(amount.Input, amount.Output, amount.Cache) >= 0 && amount.USD() <= 1e8 &&
+		validTokenCounts(amount.InputTokens, amount.OutputTokens, amount.CacheTokens) &&
 		(amount.Incomplete || !amount.Overlap && !amount.Retained)
 }
 
@@ -542,9 +563,13 @@ func (snap Snapshot) valid() bool {
 				}
 				prevAt = b.At
 				bucketUSD += b.USD()
-				bucketTokens += b.TotalTokens()
+				tokens := b.TotalTokens()
+				if tokens > maxTokens-bucketTokens {
+					return false
+				}
+				bucketTokens += tokens
 			}
-			if bucketUSD > window.USD()+1e-3 || bucketUSD > 1e8 || bucketTokens > 1e14 {
+			if bucketUSD > window.USD()+1e-3 || bucketUSD > 1e8 || bucketTokens > maxTokens {
 				return false
 			}
 		}

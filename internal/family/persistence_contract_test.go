@@ -376,7 +376,7 @@ func TestProtocolContracts(t *testing.T) {
 		}
 	})
 
-	t.Run("/v1/policy strict content-type and 4096B body cap", func(t *testing.T) {
+	t.Run("/v1/policy content-type and 4096B body cap", func(t *testing.T) {
 		manager, _, token, _ := setupContractServer(t)
 
 		// Valid /v1/policy request
@@ -391,15 +391,26 @@ func TestProtocolContracts(t *testing.T) {
 			t.Fatalf("/v1/policy valid: got %d, want 200", rw.Code)
 		}
 
-		// Content-Type with charset=utf-8 rejected (strict equality)
+		// Parameterized application/json Content-Type accepted
 		charsetReq := httptest.NewRequest(http.MethodPost, "/v1/policy", strings.NewReader(validBody))
 		charsetReq.RemoteAddr = "203.0.113.31:12345"
 		charsetReq.Header.Set("Authorization", "Bearer "+token)
 		charsetReq.Header.Set("Content-Type", "application/json; charset=utf-8")
 		charsetRW := httptest.NewRecorder()
 		manager.ServeHTTP(charsetRW, charsetReq)
-		if charsetRW.Code != http.StatusBadRequest {
-			t.Fatalf("/v1/policy with charset=utf-8: got %d, want 400", charsetRW.Code)
+		if charsetRW.Code != http.StatusOK {
+			t.Fatalf("/v1/policy with charset=utf-8: got %d, want 200", charsetRW.Code)
+		}
+
+		// Non-JSON Content-Type rejected
+		badTypeReq := httptest.NewRequest(http.MethodPost, "/v1/policy", strings.NewReader(validBody))
+		badTypeReq.RemoteAddr = "203.0.113.33:12345"
+		badTypeReq.Header.Set("Authorization", "Bearer "+token)
+		badTypeReq.Header.Set("Content-Type", "text/plain")
+		badTypeRW := httptest.NewRecorder()
+		manager.ServeHTTP(badTypeRW, badTypeReq)
+		if badTypeRW.Code != http.StatusBadRequest {
+			t.Fatalf("/v1/policy with text/plain: got %d, want 400", badTypeRW.Code)
 		}
 
 		// Body > 4096 bytes rejected

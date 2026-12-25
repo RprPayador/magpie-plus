@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -80,6 +81,8 @@ type Server struct {
 	agentHandler     http.HandlerFunc
 	releasePublicKey string
 	limiter          *rateLimiter
+	challenges       *challengeStore
+	attestClockSkew  time.Duration
 	mu               sync.RWMutex
 }
 
@@ -100,7 +103,7 @@ func NewServer(config []byte, dir string) (*Server, error) {
 	if decode(config, &groups) != nil || len(groups) == 0 {
 		return nil, bad
 	}
-	srv := &Server{dir: dir, grants: map[string]grant{}, people: map[string]grant{}, groups: map[string]*group{}, Now: time.Now, limiter: newRateLimiter()}
+	srv := &Server{dir: dir, grants: map[string]grant{}, people: map[string]grant{}, groups: map[string]*group{}, Now: time.Now, limiter: newRateLimiter(), challenges: newChallengeStore()}
 	bind := func(hash string, access grant) bool {
 		hash = strings.ToLower(hash)
 		if !validHex(hash, 64) || srv.grants[hash].group != nil {
@@ -149,7 +152,11 @@ func readUpload(rw http.ResponseWriter, req *http.Request) []byte {
 
 func readPolicyRequest(rw http.ResponseWriter, req *http.Request) []byte {
 	if req.URL.Path != "/v1/policy" || req.Method != http.MethodPost || req.ContentLength > 4096 ||
-		req.Header.Get("Content-Type") != "application/json" || len(req.Header.Get("Authorization")) != len("Bearer ")+64 {
+		len(req.Header.Get("Authorization")) != len("Bearer ")+64 {
+		return nil
+	}
+	mediaType, _, err := mime.ParseMediaType(req.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
 		return nil
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(rw, req.Body, 4096))
@@ -268,7 +275,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		permit = activeSlot.Permit
 	}
 	if req.URL.Path == "/v1/policy" && req.Method == http.MethodPost && accessID != "" {
-		srv.recordHelloDevice(rw, req, upload, records, accessID, deviceID, access, now)
+		srv.recordHelloDevice(rw, req, upload, token, records, accessID, deviceID, access, now)
 		return
 	}
 	// Enforce client hash integrity policy on /v1/check and /v1/usage for member devices.
@@ -278,7 +285,13 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 			rw.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		verdict := srv.evaluateClientIntegrity(req, nil, activeSlot, policy)
+		verdict := srv.evaluateClientIntegrity(req, nil, activeSlot, policy, attestVerifyInput{
+			accessID:    accessID,
+			deviceID:    deviceID,
+			uploadToken: token,
+			rawBody:     upload,
+			now:         now,
+		})
 		if verdict.ShouldRecord {
 			rec := records[accessID]
 			slots := rec.slots()
@@ -326,6 +339,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 				rw.Header().Set("X-Magpie-Family-Device-Count", strconv.Itoa(reportedCount))
 			}
 		}
+		writeChallengeHeaders(rw, srv.issueChallenge(accessID, deviceID, now, false), false)
 		rw.Header().Set("Content-Type", "application/vnd.magpie.family-report+json")
 		json.NewEncoder(rw).Encode(report)
 		return
@@ -341,6 +355,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 	unlockAccess()
 	switch {
 	case req.URL.Path == "/v1/check" && req.Method == http.MethodPost && access.writer != "" && req.ContentLength == 0:
+		writeChallengeHeaders(rw, srv.issueChallenge(accessID, deviceID, now, false), false)
 		rw.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(rw).Encode(permit)
 	case req.URL.Path == "/v1/usage" && req.Method == http.MethodPost && access.writer != "":
@@ -358,6 +373,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+		writeChallengeHeaders(rw, srv.issueChallenge(accessID, deviceID, now, false), false)
 		rw.WriteHeader(http.StatusNoContent)
 	case req.URL.Path == "/v1/report" && req.Method == http.MethodGet && access.writer == "":
 		report, err := srv.report(access.group, now)
