@@ -29,26 +29,37 @@ import (
 //     refund below the new session's starting q, rest settlement, or ΔtotalUSD
 //     absorption.
 const (
-	sessionScale           = 4.0
-	reserveStep            = 1 - 1/sessionScale // 0.75 of q per +1.00 reservation
-	reserveUnit            = 1.0                // what one reservation adds to weekly used%
-	reserveRoundUp         = 0.2                // a step of 0.8+ counts as a whole reservation
-	maxActiveReserve       = 5.0                // never take off more than this many points
-	maxSessionOnlyBias     = 2.5                // cap neutralized session-only -0.25 shifts per 5h window
-	minReserveSamples      = 3                  // samples in the current session
-	reserveUsedSlack       = 0.05               // exact official match slack
-	reserveReadSlackMS     = int64(20 * 60 * 1000)
-	reserveBridgeSlackMS   = int64(25 * 60 * 1000) // member-side reading bridge freshness
-	reserveBridgeDropSlack = 0.10                  // member used% may sit slightly below official
-	reserveBridgeRefundMin = 0.70                  // member drop >= 0.7% releases whole reserve unit(s)
-	reserveCarryTTLMS      = int64(6 * 60 * 60 * 1000)
-	minReserveMembers      = 2 // concurrent members; one member is never corrected
-	minReservedUsedLeft    = 1.0
-	restMaxSessionUsed     = 0.5
-	slopeMinDurationMS     = int64(3 * 60 * 60 * 1000)
-	slopeMinDeltaUsed      = 1.0
-	leakMinExcessUsed      = 1.5
+	sessionScale              = 4.0
+	reserveStep               = 1 - 1/sessionScale // 0.75 of q per +1.00 reservation
+	reserveUnit               = 1.0                // what one reservation adds to weekly used%
+	reserveRoundUp            = 0.2                // a step of 0.8+ counts as a whole reservation
+	maxActiveReserve          = 5.0                // never take off more than this many points
+	maxSessionOnlyBias        = 2.5                // cap neutralized session-only -0.25 shifts per 5h window
+	minReserveSamples         = 3                  // samples in the current session
+	reserveUsedSlack          = 0.05               // exact official match slack
+	reserveReadSlackMS        = int64(20 * 60 * 1000)
+	reserveBridgeSlackMS      = int64(25 * 60 * 1000) // member-side reading bridge freshness
+	reserveClockSkewMS        = int64(5 * 60 * 1000)  // small negative age tolerance for clock skew / polling offset
+	reserveBridgeDropSlack    = 0.10                  // member used% may sit slightly below official
+	reserveBridgeRefundMin    = 0.70                  // member drop >= 0.7% releases whole reserve unit(s)
+	reserveCarryTTLMS         = int64(6 * 60 * 60 * 1000)
+	minReserveMembers         = 2 // concurrent members; one member is never corrected
+	minReservedUsedLeft       = 1.0
+	restMaxSessionUsed        = 0.5
+	slopeMinDurationMS        = int64(3 * 60 * 60 * 1000)
+	slopeMinDeltaUsed         = 1.0
+	leakMinExcessUsed         = 1.5
+	leakFallbackMinExcessUsed = 2.5  // conservative threshold for fSlope / earlyReset fallback baselines
+	leakReserveMargin         = 0.75 // margin above active reserve for fRest leak checks
+	leakFallbackReserveMargin = 1.0  // conservative margin above active reserve for fallback baselines
+	leakPrevWindowLookbackMS  = int64(6 * 60 * 60 * 1000)
 )
+
+// supportsActiveReserveModel reports whether the given model pool has a
+// calibrated 4:1 active-window reservation model (currently Gemini only).
+func supportsActiveReserveModel(poolName string) bool {
+	return strings.EqualFold(strings.TrimSpace(poolName), "Gemini")
+}
 
 // reserveEstimate holds internal multi-layer cross-validation results.
 // It is never serialized to JSON so strict clients (agy-usage 0.4.17) are unaffected.
@@ -105,6 +116,8 @@ type poolUSDLookup struct {
 	allSpendingHaveBuckets bool
 	cycleStartMS           int64
 	obs                    []QuotaObservation
+	memberJoinAt           map[string]int64
+	ownerEmail             string
 }
 
 func obsUSDLookup(obs []QuotaObservation) func(int64) (float64, bool) {
@@ -162,6 +175,7 @@ func newPoolUSDLookupFiltered(pool *Pool, memberJoinAt map[string]int64, ownerEm
 	var tailAt int64
 	hasAnyBuckets := false
 	allSpendingHaveBuckets := true
+	skippedPrejoin := false
 	for _, m := range pool.Members {
 		if m.Coverage == "exempt" {
 			continue
@@ -189,6 +203,9 @@ func newPoolUSDLookupFiltered(pool *Pool, memberJoinAt map[string]int64, ownerEm
 					continue
 				}
 				if memberBucketFloorMS > 0 && b.At*1000 < memberBucketFloorMS {
+					if b.USD() > 0 {
+						skippedPrejoin = true
+					}
 					continue
 				}
 				if u := b.USD(); u > 0 {
@@ -236,7 +253,7 @@ func newPoolUSDLookupFiltered(pool *Pool, memberJoinAt map[string]int64, ownerEm
 				pts = append(pts, usdTimelinePoint{at: bEnd, usd: cum})
 			}
 		}
-		if allSpendingHaveBuckets && pool.Total.USD() > cum+0.005 && len(pts) > 0 {
+		if allSpendingHaveBuckets && !skippedPrejoin && pool.Total.USD() > cum+0.005 && len(pts) > 0 {
 			finalAt := max(pts[len(pts)-1].at, tailAt, pool.Read)
 			if pool.Reset > 0 && finalAt >= pool.Reset {
 				finalAt = pts[len(pts)-1].at
@@ -254,6 +271,8 @@ func newPoolUSDLookupFiltered(pool *Pool, memberJoinAt map[string]int64, ownerEm
 				allSpendingHaveBuckets: allSpendingHaveBuckets,
 				cycleStartMS:           cycleStart,
 				obs:                    pool.Observations,
+				memberJoinAt:           memberJoinAt,
+				ownerEmail:             ownerEmail,
 			}
 		}
 	}
@@ -276,6 +295,8 @@ func newPoolUSDLookupFiltered(pool *Pool, memberJoinAt map[string]int64, ownerEm
 				allSpendingHaveBuckets: allSpendingHaveBuckets,
 				cycleStartMS:           cycleStart,
 				obs:                    pool.Observations,
+				memberJoinAt:           memberJoinAt,
+				ownerEmail:             ownerEmail,
 			}
 		}
 	}
@@ -283,6 +304,8 @@ func newPoolUSDLookupFiltered(pool *Pool, memberJoinAt map[string]int64, ownerEm
 	return poolUSDLookup{
 		cycleStartMS: cycleStart,
 		obs:          pool.Observations,
+		memberJoinAt: memberJoinAt,
+		ownerEmail:   ownerEmail,
 	}
 }
 
@@ -543,12 +566,17 @@ func buildReserveTimelineWithUSD(samples []officialQuotaSample, usdAt func(int64
 
 			// Layer 2 release: if weekly drops and q falls materially below the
 			// new window's opening q, a carried-over reservation was refunded.
+			// Remove positive session-consumption amplification on q and step by
+			// reserveUnit (1.0%) capped by actual weekly drop -du so a single
+			// -1.0% refund alongside concurrent spend releases only 1 unit.
 			if carry > 0 && du < -0.05 {
 				belowRaw := qStartRaw - qRaw
 				belowAdj := qStartAdj - qAdj
 				below := max(belowRaw, belowAdj)
-				if below >= 0.40 {
-					released := math.Floor((below+0.35)/reserveStep + 1e-9)
+				netBelow := below - max(0, ds)/sessionScale
+				dropBasis := min(-du, netBelow)
+				if dropBasis >= 0.40 {
+					released := math.Floor((dropBasis+0.35)/reserveUnit + 1e-9)
 					if released < 1 {
 						released = 1
 					}
@@ -651,7 +679,8 @@ func activeReservation(samples []officialQuotaSample, used float64, read int64) 
 	if newest.SessionUsed == nil || newest.SessionReset <= 0 || !validPercent(newest.SessionUsed) {
 		return 0
 	}
-	if math.Abs(newest.Used-used) > reserveUsedSlack || newest.Read < read-reserveReadSlackMS {
+	age := read - newest.Read
+	if math.Abs(newest.Used-used) > reserveUsedSlack || age < -reserveClockSkewMS || age > reserveReadSlackMS {
 		return 0
 	}
 	var sess []officialQuotaSample
@@ -707,9 +736,19 @@ func computeRestAnchorWithUSD(obs []QuotaObservation, states []sampleReserveStat
 	var maxNonLateMemberUSD float64
 	curUsed := 0.0
 	if pool != nil {
+		ownerNorm := strings.ToLower(strings.TrimSpace(usdLookup.ownerEmail))
 		for _, m := range pool.Members {
 			if m.Coverage == "exempt" {
 				continue
+			}
+			if len(usdLookup.memberJoinAt) > 0 && cycleStart > 0 {
+				nameNorm := strings.ToLower(strings.TrimSpace(m.Name))
+				isOwner := ownerNorm != "" && nameNorm == ownerNorm
+				if !isOwner {
+					if joinAt := usdLookup.memberJoinAt[nameNorm]; joinAt > cycleStart+prejoinMinJoinDelayMS {
+						continue
+					}
+				}
 			}
 			if u := m.USD(); u > maxNonLateMemberUSD {
 				maxNonLateMemberUSD = u
@@ -969,6 +1008,25 @@ func classifyConsistency(fRest, fSlope, fLiveClean float64) string {
 	}
 }
 
+// selectLeakReferencePrice picks the reference full-window USD price for
+// Layer 4 leak detection along a fallback chain:
+//  1. fRest (clean rest anchor, standard threshold)
+//  2. fSlope (incremental clean slope meeting duration & delta-used minimums, conservative threshold)
+//  3. sameCycleEarlyResetBaseline (pre-reset steady estimate in same cycle, conservative threshold)
+func selectLeakReferencePrice(fRest, fSlope, slopeHours, slopeDeltaUsed, earlyBaseline float64) (refPrice float64, refLabel string, minExcess, reserveMargin float64) {
+	if fRest > 0 {
+		return fRest, "静息基准", leakMinExcessUsed, leakReserveMargin
+	}
+	minSlopeHours := float64(slopeMinDurationMS) / 3600000.0
+	if fSlope > 0 && slopeHours >= minSlopeHours-1e-6 && slopeDeltaUsed >= slopeMinDeltaUsed-1e-6 {
+		return fSlope, "增量斜率基线", leakFallbackMinExcessUsed, leakFallbackReserveMargin
+	}
+	if earlyBaseline > 0 {
+		return earlyBaseline, "同周期早重置前基线", leakFallbackMinExcessUsed, leakFallbackReserveMargin
+	}
+	return 0, "", 0, 0
+}
+
 // detectLeakRisk checks whether an observed surge in weekly used% is REAL
 // unrecorded consumption (ΔsessionUsed ≈ 4·Δused, NOT a +1/+1 reservation step)
 // exceeding what ΔtotalUSD can explain under fRest. When triggered, we never
@@ -978,8 +1036,29 @@ func detectLeakRisk(samples []officialQuotaSample, obs []QuotaObservation, fRest
 }
 
 func detectLeakRiskWithUSD(samples []officialQuotaSample, usdAt func(int64) (float64, bool), fRest, currentReserve float64) (suspect bool, excessUsed, dSess, gapUSD float64, detail string) {
-	if fRest <= 0 || len(samples) < 2 || usdAt == nil {
+	return detectLeakRiskWithRef(samples, usdAt, fRest, "静息基准", leakMinExcessUsed, leakReserveMargin, currentReserve)
+}
+
+func detectLeakRiskWithRef(
+	samples []officialQuotaSample,
+	usdAt func(int64) (float64, bool),
+	refPrice float64,
+	refLabel string,
+	minExcess float64,
+	reserveMargin float64,
+	currentReserve float64,
+) (suspect bool, excessUsed, dSess, gapUSD float64, detail string) {
+	if refPrice <= 0 || len(samples) < 2 || usdAt == nil {
 		return false, 0, 0, 0, ""
+	}
+	if minExcess <= 0 {
+		minExcess = leakMinExcessUsed
+	}
+	if reserveMargin <= 0 {
+		reserveMargin = leakReserveMargin
+	}
+	if refLabel == "" {
+		refLabel = "静息基准"
 	}
 	valid := make([]officialQuotaSample, 0, len(samples))
 	for _, s := range samples {
@@ -995,41 +1074,87 @@ func detectLeakRiskWithUSD(samples []officialQuotaSample, usdAt func(int64) (flo
 	})
 
 	cur := valid[len(valid)-1]
-	// Only check inside the newest session window where ΔsessionUsed is comparable.
-	u1, ok1 := usdAt(cur.Read)
-	for i := len(valid) - 2; i >= 0; i-- {
-		prev := valid[i]
-		if prev.SessionReset != cur.SessionReset {
-			break
+	uCur, okCur := usdAt(cur.Read)
+
+	// Partition the tail into up to two contiguous 5h SessionReset windows:
+	// current window [curStart, len(valid)-1] and immediately preceding window [prevStart, curStart-1].
+	curStart := len(valid) - 1
+	for curStart > 0 && valid[curStart-1].SessionReset == cur.SessionReset {
+		curStart--
+	}
+
+	checkWindow := func(winStart, winEnd int, isPrevWindow bool) (bool, float64, float64, float64, string) {
+		if winEnd <= winStart {
+			return false, 0, 0, 0, ""
 		}
-		du := cur.Used - prev.Used
-		ds := *cur.SessionUsed - *prev.SessionUsed
-		if du < leakMinExcessUsed || ds < 2.5*du {
-			continue
+		end := valid[winEnd]
+		if isPrevWindow && cur.Read-end.Read > leakPrevWindowLookbackMS {
+			return false, 0, 0, 0, ""
 		}
-		// Must track real spend scale (~4x), not a +1/+1 reservation step.
-		expectedDS := sessionScale * du
-		if math.Abs(ds-expectedDS) > max(1.0, 0.35*expectedDS) {
-			continue
+		uEnd, okEnd := usdAt(end.Read)
+		if !okEnd {
+			return false, 0, 0, 0, ""
 		}
-		u0, ok0 := usdAt(prev.Read)
-		implied := 0.0
-		if ok0 && ok1 && u1 >= u0 {
-			implied = (u1 - u0) / fRest * 100.0
-		} else if !ok0 || !ok1 {
-			continue
+		// For the immediately preceding 5h window, check whether subsequent real
+		// reported USD up to cur.Read has already absorbed the unexplained gap.
+		absorbed := 0.0
+		if isPrevWindow && okCur && uCur > uEnd {
+			postImplied := (uCur - uEnd) / refPrice * 100.0
+			postUsedDelta := max(0.0, cur.Used-end.Used)
+			absorbed = max(0.0, postImplied-postUsedDelta)
 		}
-		realUsedDelta := ds / sessionScale
-		duExcess := du - implied
-		realExcess := realUsedDelta - implied
-		// Require BOTH raw weekly delta and reservation-free real spend delta
-		// (ΔsessionUsed / 4) to exceed implied USD by leakMinExcessUsed so mixed
-		// precharge remainders and short tail lags never trigger false alarms.
-		if realExcess >= leakMinExcessUsed && duExcess >= leakMinExcessUsed && duExcess > currentReserve+0.75 {
-			excess := min(duExcess, realExcess)
-			gap := roundMoney2(excess / 100.0 * fRest)
-			msg := fmt.Sprintf("检测到真实消耗超出已上报金额（Δused +%.2f%%，ΔsessionUsed +%.2f%% ≈ %.1f×，去押金约 +%.2f%%，已上报约 +%.2f%%，非预扣步阶），疑似漏报/未上报或反代分流，缺口约 $%.0f。", du, ds, ds/du, realUsedDelta, implied, gap)
-			return true, math.Round(excess*100) / 100, math.Round(ds*100) / 100, gap, msg
+		for i := winEnd - 1; i >= winStart; i-- {
+			prev := valid[i]
+			du := end.Used - prev.Used
+			ds := *end.SessionUsed - *prev.SessionUsed
+			if du < minExcess || ds < 2.5*du {
+				continue
+			}
+			// Must track real spend scale (~4x), not a +1/+1 reservation step.
+			expectedDS := sessionScale * du
+			if math.Abs(ds-expectedDS) > max(1.0, 0.35*expectedDS) {
+				continue
+			}
+			u0, ok0 := usdAt(prev.Read)
+			if !ok0 {
+				continue
+			}
+			implied := 0.0
+			if uEnd >= u0 {
+				implied = (uEnd - u0) / refPrice * 100.0
+			}
+			effectiveImplied := implied + absorbed
+			realUsedDelta := ds / sessionScale
+			duExcess := du - effectiveImplied
+			realExcess := realUsedDelta - effectiveImplied
+			// Require BOTH raw weekly delta and reservation-free real spend delta
+			// (ΔsessionUsed / 4) to exceed implied USD by minExcess so mixed
+			// precharge remainders and short tail lags never trigger false alarms.
+			if realExcess >= minExcess && duExcess >= minExcess && duExcess > currentReserve+reserveMargin {
+				excess := min(duExcess, realExcess)
+				gap := roundMoney2(excess / 100.0 * refPrice)
+				prefix := "检测到真实消耗超出已上报金额"
+				if isPrevWindow {
+					prefix = "检测到前序5h窗口真实消耗超出已上报金额"
+				}
+				msg := fmt.Sprintf("%s（Δused +%.2f%%，ΔsessionUsed +%.2f%% ≈ %.1f×，去押金约 +%.2f%%，已上报约 +%.2f%%，非预扣步阶，参考基准：%s $%.0f），疑似漏报/未上报或反代分流，缺口约 $%.0f。", prefix, du, ds, ds/du, realUsedDelta, effectiveImplied, refLabel, refPrice, gap)
+				return true, math.Round(excess*100) / 100, math.Round(ds*100) / 100, gap, msg
+			}
+		}
+		return false, 0, 0, 0, ""
+	}
+
+	if ok, excess, ds, gap, msg := checkWindow(curStart, len(valid)-1, false); ok {
+		return true, excess, ds, gap, msg
+	}
+	if curStart > 0 {
+		prevEnd := curStart - 1
+		prevStart := prevEnd
+		for prevStart > 0 && valid[prevStart-1].SessionReset == valid[prevEnd].SessionReset {
+			prevStart--
+		}
+		if ok, excess, ds, gap, msg := checkWindow(prevStart, prevEnd, true); ok {
+			return true, excess, ds, gap, msg
 		}
 	}
 	return false, 0, 0, 0, ""
@@ -1037,14 +1162,27 @@ func detectLeakRiskWithUSD(samples []officialQuotaSample, usdAt func(int64) (flo
 
 // analyzeReserve runs all 5 layers of cross-validation for one pool.
 func analyzeReserve(samples []officialQuotaSample, pool *Pool) reserveEstimate {
+	if pool == nil {
+		return reserveEstimate{}
+	}
+	return analyzeReserveFiltered(samples, pool, pool.memberJoinAt, pool.ownerEmail)
+}
+
+func analyzeReserveFiltered(samples []officialQuotaSample, pool *Pool, memberJoinAt map[string]int64, ownerEmail string) reserveEstimate {
 	var res reserveEstimate
-	if pool == nil || pool.Used == nil || pool.Reset <= 0 || len(samples) == 0 {
+	if pool == nil || !supportsActiveReserveModel(pool.Name) || pool.Used == nil || pool.Reset <= 0 || len(samples) == 0 {
 		return res
 	}
 	used := *pool.Used
 	read := pool.Read
 	obs := pool.Observations
-	usdLookup := newPoolUSDLookup(pool)
+	if len(memberJoinAt) == 0 && len(pool.memberJoinAt) > 0 {
+		memberJoinAt = pool.memberJoinAt
+	}
+	if ownerEmail == "" && pool.ownerEmail != "" {
+		ownerEmail = pool.ownerEmail
+	}
+	usdLookup := newPoolUSDLookupFiltered(pool, memberJoinAt, ownerEmail)
 
 	// Pass 1: build timeline without fRest to identify clean rest anchors.
 	rawStates := buildReserveTimelineWithUSD(samples, usdLookup.at, 0)
@@ -1058,9 +1196,10 @@ func analyzeReserve(samples []officialQuotaSample, pool *Pool) reserveEstimate {
 	// Pass 2: rebuild timeline with fRest (or same-cycle pre-reset baseline when
 	// post-reset rest anchors haven't arrived yet) for ΔtotalUSD absorption & cross-window detection.
 	states := rawStates
+	earlyBaseline := sameCycleEarlyResetBaseline(pool.History, pool.Reset)
 	refEstForCarry := fRest
 	if refEstForCarry <= 0 {
-		refEstForCarry = sameCycleEarlyResetBaseline(pool.History, pool.Reset)
+		refEstForCarry = earlyBaseline
 	}
 	if refEstForCarry > 0 {
 		states = buildReserveTimelineWithUSD(samples, usdLookup.at, refEstForCarry)
@@ -1075,9 +1214,15 @@ func analyzeReserve(samples []officialQuotaSample, pool *Pool) reserveEstimate {
 	// Layer 3: incremental slope & consistency.
 	res.fSlope, res.slopeHours, res.slopeDeltaUsed = computeIncrementalSlopeWithUSD(obs, states, usdLookup)
 
+	// Bidirectional age check: reject lagging member readings that significantly
+	// predate the newest official snapshot while tolerating minor clock skew.
+	age := read - last.read
+	freshForBridge := age >= -reserveClockSkewMS && age <= reserveBridgeSlackMS
+
 	// Layer 4: check for real unrecorded consumption BEFORE applying any reserve deduction.
-	if fRest > 0 && last.read >= read-reserveBridgeSlackMS {
-		suspect, excess, ds, gap, detail := detectLeakRiskWithUSD(samples, usdLookup.at, fRest, last.total)
+	leakRef, leakRefLabel, leakMinExcess, leakMargin := selectLeakReferencePrice(fRest, res.fSlope, res.slopeHours, res.slopeDeltaUsed, earlyBaseline)
+	if leakRef > 0 && freshForBridge {
+		suspect, excess, ds, gap, detail := detectLeakRiskWithRef(samples, usdLookup.at, leakRef, leakRefLabel, leakMinExcess, leakMargin, last.total)
 		if suspect {
 			res.leakSuspect = true
 			res.leakDeltaUsed = excess
@@ -1111,13 +1256,12 @@ func analyzeReserve(samples []officialQuotaSample, pool *Pool) reserveEstimate {
 
 	// Layer 1 & 2: apply exact match or conservative member-side bridging.
 	diffUsed := math.Abs(last.used - used)
-	age := read - last.read
-	if diffUsed <= reserveUsedSlack && age <= reserveReadSlackMS {
+	if diffUsed <= reserveUsedSlack && age >= -reserveClockSkewMS && age <= reserveReadSlackMS {
 		res.fromOfficial = true
 		res.same = last.same
 		res.carry = last.carry
 		res.total = last.total
-	} else if age <= reserveBridgeSlackMS && last.total > 0 {
+	} else if freshForBridge && last.total > 0 {
 		// Member-side reading is newer/different from the latest official snapshot.
 		if used >= last.used-reserveBridgeDropSlack {
 			// Pool used% has not dropped (either flat or slightly higher);
@@ -1188,9 +1332,26 @@ func annotateActiveReserve(dir, group string, pool *Pool) {
 	if pool == nil {
 		return
 	}
+	annotateActiveReserveFiltered(dir, group, pool, pool.memberJoinAt, pool.ownerEmail)
+}
+
+func annotateActiveReserveFiltered(dir, group string, pool *Pool, memberJoinAt map[string]int64, ownerEmail string) {
+	if pool == nil {
+		return
+	}
 	pool.activeReserve = 0
 	pool.reserve = reserveEstimate{}
-	if dir == "" || group == "" || pool.Used == nil || pool.Reset <= 0 {
+	if len(memberJoinAt) > 0 {
+		pool.memberJoinAt = memberJoinAt
+	} else {
+		memberJoinAt = pool.memberJoinAt
+	}
+	if ownerEmail != "" {
+		pool.ownerEmail = ownerEmail
+	} else {
+		ownerEmail = pool.ownerEmail
+	}
+	if !supportsActiveReserveModel(pool.Name) || dir == "" || group == "" || pool.Used == nil || pool.Reset <= 0 {
 		return
 	}
 	raw, err := readOfficialQuotaHistory(officialQuotaPath(dir, group, pool.Name))
@@ -1216,7 +1377,7 @@ func annotateActiveReserve(dir, group string, pool *Pool) {
 		}
 		samples = append(samples, entry)
 	}
-	res := analyzeReserve(samples, pool)
+	res := analyzeReserveFiltered(samples, pool, memberJoinAt, ownerEmail)
 	pool.reserve = res
 	pool.activeReserve = res.total
 }

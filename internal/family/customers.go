@@ -604,11 +604,13 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 					continue
 				}
 				if service != nil && service.groups[report.Group] != nil {
+					pool.memberJoinAt = joinAt
+					pool.ownerEmail = book.Owners[report.Group]
 					service.populatePoolAlignment(report.Group, pool)
 					qIn := service.quotaInput(report.Group, pool, book.Capacities[report.Group][pool.Name], interval)
 					obs := mergeOfficialQuotaObservationsWithJoin(manager.dir, report.Group, pool, quotaObservations(qIn), joinAt, book.Owners[report.Group])
 					pool.Observations = obs
-					annotateActiveReserve(manager.dir, report.Group, pool)
+					annotateActiveReserveFiltered(manager.dir, report.Group, pool, joinAt, book.Owners[report.Group])
 					qIn.Observations = obs
 					qIn.reserve = pool.reserve
 					qIn.Owner = book.Owners[report.Group]
