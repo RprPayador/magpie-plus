@@ -814,7 +814,8 @@ function artifactsPage() {
         line.append(el("strong", "", yuan(item.fen)));
         history.append(line);
       }
-      notice.textContent = "";
+      setNotice("");
+      editor.scrollIntoView({block: "nearest"});
       (profile ? fields.salutation : customer ? fields.price : fields.email).focus();
     }
     function updateConfirmWarning() {
@@ -907,6 +908,7 @@ function artifactsPage() {
             ownerForm.querySelector(".fd-owner-title").textContent = `绑定「${fam}」主号邮箱`;
             ownerForm.elements.ownerEmail.value = owner;
             editor.hidden = confirmation.hidden = ticket.hidden = true;
+            ownerForm.scrollIntoView({block: "nearest"});
             ownerForm.elements.ownerEmail.focus();
           }, "fd-mini"));
           if (count === 0) {
@@ -1141,16 +1143,38 @@ function artifactsPage() {
       empty.hidden = !!entries.length;
       empty.textContent = entries.length || book.customers?.length ? "没有匹配的记录。" : "还没有客户或订单。";
     }
+    function setNotice(text, tone = "") {
+      notice.textContent = text || "";
+      notice.dataset.tone = tone;
+      if (tone === "error") {
+        notice.style.color = "var(--red, #d93025)";
+        notice.style.background = "color-mix(in srgb, var(--red, #d93025) 10%, transparent)";
+        notice.style.borderBottom = "1px solid color-mix(in srgb, var(--red, #d93025) 28%, transparent)";
+        notice.style.padding = "10px clamp(16px, 2vw, 26px)";
+        notice.style.fontWeight = "500";
+        notice.scrollIntoView({block: "nearest"});
+      } else {
+        notice.style.color = "";
+        notice.style.background = "";
+        notice.style.borderBottom = "";
+        notice.style.padding = "";
+        notice.style.fontWeight = "";
+      }
+    }
     async function send(request, auth = {}) {
       if (busy) return;
       busy = true;
       find(".fd-body").inert = true;
-      notice.textContent = "正在连接…";
+      setNotice("正在连接…");
       const email = request.email;
       try {
         const result = await api("artifacts/family/admin", {request:{revision:book?.revision || 0,ledgerOnly:true,...request},...auth});
         if (!dialog.open) return;
-        if (!result || result.failed) throw new Error();
+        if (!result || result.failed) {
+          const err = new Error(typeof result?.message === "string" ? result.message : "");
+          err.code = typeof result?.error === "string" ? result.error : "";
+          throw err;
+        }
         if (!Array.isArray(result.families)) {
           result.families = result.name ? [result.name] : [];
           for (const customer of result.customers || []) customer.family = result.name;
@@ -1169,7 +1193,7 @@ function artifactsPage() {
         find(".fd-add").disabled = false;
         search.disabled = false;
         find(".fd-name").textContent = "客户台账";
-        notice.textContent = request.action === "list" ? "" : "已保存";
+        setNotice(request.action === "list" ? "" : "已保存");
         drawPolicy();
         if (book.invite) {
           const ttlTxt = ttlLabel(book.ttlMinutes || request.ttlMinutes || 15);
@@ -1179,14 +1203,24 @@ function artifactsPage() {
           if (ticketSub) ticketSub.textContent = `请单独发给对应客户${devTxt}，${ttlTxt}内有效；兑换后会自动开始同步。`;
           delete book.invite;
           ticket.hidden = false;
-          notice.textContent = `请将整串邀请单独发给 ${email}${devTxt}，${ttlTxt}内有效。`;
+          setNotice(`请将整串邀请单独发给 ${email}${devTxt}，${ttlTxt}内有效。`);
+          ticket.scrollIntoView({block: "nearest"});
         } else find(".fd-code").value = "";
         render();
         if (auth.key) load();
         if (activeItem() === family && ["create","add","delete-family","family-owner","profile","set-member-limit"].includes(request.action)) mountFrame(family, true);
-      } catch {
+      } catch (err) {
         if (!book && canJoin) connection.hidden = false;
-        notice.textContent = book ? "操作失败。请检查重复名称、邮箱、周期重叠或连接状态，刷新后重试。" : !canJoin ? "家庭统计服务暂不可用，请稍后刷新。" : auth.key ? "连接失败，请检查服务地址和管理密钥。" : "首次使用请连接家庭统计服务。管理密钥仅限管理员。";
+        const fallback = book
+          ? "操作失败。请检查重复名称、邮箱、周期重叠或连接状态，刷新后重试。"
+          : !canJoin
+            ? "家庭统计服务暂不可用，请稍后刷新。"
+            : auth.key
+              ? "连接失败，请检查服务地址和管理密钥。"
+              : "首次使用请连接家庭统计服务。管理密钥仅限管理员。";
+        const errText = err?.message || fallback;
+        const useErrorTone = !!(book || auth.key || !canJoin || (err?.code && err.code !== "denied"));
+        setNotice(errText, useErrorTone ? "error" : "");
       } finally {
         busy = false;
         find(".fd-body").inert = false;
@@ -1225,9 +1259,59 @@ function artifactsPage() {
       render();
     };
     for (const field of [orderSort,orderGroup,orderProduct,orderStatus,customerGroup]) field.onchange = render;
+    function closeTopSublayer() {
+      const openPicker = dialog.querySelector("details.fd-picker[open]");
+      if (openPicker) {
+        openPicker.open = false;
+        openPicker.querySelector("summary")?.focus({preventScroll: true});
+        return true;
+      }
+      if (!confirmation.hidden) {
+        confirmation.hidden = true;
+        pending = null;
+        return true;
+      }
+      if (!editor.hidden) {
+        editor.hidden = true;
+        return true;
+      }
+      const ownerForm = find(".fd-owner-editor");
+      if (ownerForm && !ownerForm.hidden) {
+        ownerForm.hidden = true;
+        return true;
+      }
+      const createForm = find(".fd-create");
+      if (createForm && !createForm.hidden) {
+        createForm.hidden = true;
+        return true;
+      }
+      if (!ticket.hidden) {
+        ticket.hidden = true;
+        return true;
+      }
+      return false;
+    }
     find(".fd-close").onclick = () => dialog.close();
+    dialog.addEventListener("cancel", event => {
+      if (busy) {
+        event.preventDefault();
+        return;
+      }
+      if (closeTopSublayer()) {
+        event.preventDefault();
+      }
+    });
+    dialog.addEventListener("click", event => {
+      if (event.target !== dialog || busy) return;
+      const rect = dialog.getBoundingClientRect();
+      const inside = event.clientX >= rect.left && event.clientX <= rect.right &&
+        event.clientY >= rect.top && event.clientY <= rect.bottom;
+      if (inside) return;
+      if (!closeTopSublayer()) dialog.close();
+    });
     dialog.onclose = () => {
       book = pending = null;
+      setNotice("");
       dialog.querySelectorAll("form").forEach(form => form.reset());
       for (const node of [sheet,editor,connection,ticket,confirmation,find(".fd-create"),find(".fd-owner-editor")]) node.hidden = true;
       for (const selector of ["tbody",".fd-history",".fd-totals",".fd-families",".fd-name",".fd-warning",".fd-release-pickers","[role=status]"]) find(selector).replaceChildren();
@@ -1255,7 +1339,10 @@ function artifactsPage() {
     find(".fd-new-family").onclick = () => {
       const create = find(".fd-create");
       create.hidden = !create.hidden;
-      if (!create.hidden) create.elements.group.focus();
+      if (!create.hidden) {
+        create.scrollIntoView({block: "nearest"});
+        create.elements.group.focus();
+      }
     };
     find(".fd-add").onclick = () => edit(null,"add");
     find(".fd-refresh").onclick = () => send({action:"list"});
@@ -1297,8 +1384,8 @@ function artifactsPage() {
     find(".fd-copy").onclick = async () => {
       const code = find(".fd-code");
       code.select();
-      try { await navigator.clipboard.writeText(code.value); notice.textContent = "已复制邀请，请单独发送给对应客户。"; }
-      catch { notice.textContent = "已选中，请按 Ctrl+C 复制。"; }
+      try { await navigator.clipboard.writeText(code.value); setNotice("已复制邀请，请单独发送给对应客户。"); }
+      catch { setNotice("已选中，请按 Ctrl+C 复制。"); }
     };
     search.oninput = render;
     fields.start.onchange = fields.days.oninput = () => {
@@ -1661,10 +1748,10 @@ function artifactsPage() {
         try {
           if (action === "join") {
             const payload = { server: server.value.trim(), invite: invite.value.trim(), consent: consent.checked, options: options() };
-            invite.value = "";
-            consent.checked = false;
             const result = await api("artifacts/family/join", payload);
             if (!result?.joined) throw new Error();
+            invite.value = "";
+            consent.checked = false;
             reset = true;
             message.textContent = result.configured ? t("Uploads enabled for the verified AGY account.") :
               t("Invitation redeemed. Check account and permissions, then save again.");

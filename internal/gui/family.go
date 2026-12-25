@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -274,7 +275,7 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 		}
 		result, err := family.Admin(req.Context(), input.Server, input.Key, input.Request)
 		if err != nil {
-			writeJSON(rw, map[string]bool{"failed": true})
+			writeJSON(rw, familyAdminError(err, input.Request.Action, input.Key != ""))
 			return
 		}
 		writeJSON(rw, result)
@@ -592,4 +593,56 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 			"report": json.RawMessage(data),
 		})
 	})
+}
+
+func familyAdminError(err error, action string, connecting bool) map[string]any {
+	code := "unavailable"
+	msg := "家庭统计服务暂不可用或请求被拒绝，请刷新后重试。"
+	var netErr net.Error
+	var urlErr *url.Error
+	switch {
+	case errors.Is(err, family.ErrDenied):
+		code = "denied"
+		if connecting {
+			msg = "连接失败：管理密钥无效、格式错误或与当前家庭服务不匹配。"
+		} else {
+			msg = "无管理员权限或管理密钥已失效，请重新连接家庭统计服务。"
+		}
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
+		code = "timeout"
+		msg = "连接家庭统计服务超时，请检查网络或加密隧道状态后重试。"
+	case errors.Is(err, context.Canceled):
+		code = "canceled"
+		msg = "请求已取消，请重试。"
+	case errors.As(err, &urlErr) || errors.As(err, &netErr):
+		code = "network_error"
+		msg = "无法连接到家庭统计服务，请检查服务地址与网络连接。"
+	default:
+		code = "rejected"
+		switch action {
+		case "add", "edit", "renew", "profile":
+			msg = "操作被服务端拒绝，可能存在数据版本冲突、重复邮箱、订单周期重叠或字段无效，请刷新后重试。"
+		case "create":
+			msg = "创建家庭组失败，可能存在重复名称、版本冲突或主号邮箱无效，请刷新后重试。"
+		case "delete-family":
+			msg = "删除家庭组失败，请确认家庭组为空且数据已刷新后重试。"
+		case "family-owner":
+			msg = "更新主号邮箱失败，请检查邮箱格式或刷新后重试。"
+		case "invite", "revoke":
+			msg = "授权操作失败，可能存在版本冲突、成员未分组或设备数量已达上限，请刷新后重试。"
+		case "capacity", "set-member-limit":
+			msg = "保存上限设置失败，可能存在版本冲突或参数超出范围，请刷新后重试。"
+		case "policy", "upgrade", "cancel-upgrade":
+			msg = "更新同步或升级策略失败，请刷新后重试。"
+		default:
+			if connecting {
+				msg = "连接家庭统计服务失败，请检查服务地址、管理密钥及网络状态。"
+			}
+		}
+	}
+	return map[string]any{
+		"failed":  true,
+		"error":   code,
+		"message": msg,
+	}
 }

@@ -80,6 +80,11 @@ section {
   color: var(--muted);
 }
 #state[data-ok=true] { color: var(--good); border-color: color-mix(in srgb, var(--good) 32%, var(--line)) }
+#state[data-err=true] { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 38%, var(--line)); background: var(--danger-soft) }
+.empty-note {
+  margin: 0; padding: 18px 14px; text-align: center; color: var(--muted); font-size: 12px;
+  border: 1px dashed var(--line); border-radius: 9px; background: var(--card-2);
+}
 input, button { font: inherit; color: inherit; min-width: 0; max-width: 100% }
 input[type=password] {
   padding: 9px 11px;
@@ -103,9 +108,9 @@ button.primary { background: var(--fg); color: var(--card); border-color: var(--
 button.primary:hover:not(:disabled) { opacity: .88; background: var(--fg) }
 button.danger, .spent { color: var(--danger) }
 button:disabled { opacity: .52; cursor: default }
-.seg { display: inline-flex; flex-wrap: wrap; padding: 2px; gap: 1px; border-radius: 7px; background: var(--seg-track) }
+.seg { display: inline-flex; flex-wrap: wrap; padding: 2px; gap: 1px; border-radius: 7px; background: var(--seg-track); justify-self: start }
 .seg button { border: 0; padding: 2px 7px; font-size: 11px; color: var(--muted); background: transparent; border-radius: 5px; font-weight: 400 }
-.seg button[aria-pressed=true] { background: var(--seg-thumb); color: var(--fg); font-weight: 500; box-shadow: var(--seg-edge) }
+.seg button[aria-pressed=true], .seg button[aria-selected=true] { background: var(--seg-thumb); color: var(--fg); font-weight: 500; box-shadow: var(--seg-edge) }
 .tag {
   display: inline-flex; align-items: center; gap: 3px; font-size: 10.5px; line-height: 1.35;
   padding: 1px 6px; border-radius: 5px; color: var(--accent); background: var(--soft);
@@ -223,6 +228,7 @@ button:disabled { opacity: .52; cursor: default }
       <small id="familyState" role="status"></small>
     </div>
     <div id="familyPools" class="pool-grid"></div>
+    <div id="familyPoolPick" class="seg" role="tablist" aria-label="切换额度池" hidden></div>
     <div id="familyTrend"></div>
     <div id="familyMembers" class="mem-list"></div>
   </section>
@@ -367,7 +373,25 @@ const formatCountdown = (reset, now) => {
 };
 const useUsd = u => u && parts.every(k => numeric(u[k])) ? u.input + u.output + u.cache : 0;
 
-let busy = false, sending = false, reportLoaded = false, hasRenderedReport = false, reportAllowed = true;
+let busy = false, sending = false, readingFamily = false, reportLoaded = false, hasRenderedReport = false, reportAllowed = true;
+let selectedPoolName = "";
+let pinnedError = "", pinnedErrorUntil = 0;
+const ERROR_HOLD_MS = 10000;
+const ERROR_STATES = new Set(["denied", "expired", "identity", "invite", "storage", "refresh", "offline"]);
+
+function showErrorState(msg) {
+  pinnedError = msg;
+  pinnedErrorUntil = Date.now() + ERROR_HOLD_MS;
+  const st = get("state");
+  st.textContent = msg;
+  st.dataset.ok = "false";
+  st.dataset.err = "true";
+}
+
+function clearPinnedError() {
+  pinnedError = "";
+  pinnedErrorUntil = 0;
+}
 
 function preview() {
   const partsVal = get("invite").value.trim().split("#");
@@ -721,6 +745,9 @@ function renderFamilyReport(report) {
   const pHost = get("familyPools");
   pHost.replaceChildren();
   const limits = report.limits || {};
+  if (!pools.length) {
+    pHost.append(mk("p", "当前暂无额度池数据，请等待首次同步或点击「刷新报表」。", "empty-note"));
+  }
   for (const pool of pools) {
     const card = mk("div", "", "pool-card");
     const stale = validTime(pool.reset) && pool.reset <= now;
@@ -801,84 +828,129 @@ function renderFamilyReport(report) {
     pHost.append(card);
   }
 
-  renderFamilyTrend(get("familyTrend"), report, pools[0], colorMap);
-
-  const mHost = get("familyMembers");
-  mHost.replaceChildren();
-  const focusPool = pools[0] || null;
-  for (const member of members) {
-    const card = mk("div", "", "mem-card" + (member.you ? " is-you" : ""));
-    const col = colorMap.get(member) || "var(--member-0)";
-    const usage = list(member.usage);
-    const totalUsd = usage.reduce((s, u) => s + useUsd(u), 0);
-    const focusUse = focusPool ? usage.find(u => u.pool === focusPool.name) : usage[0];
-    const cap = numeric(focusPool?.capacityX) && focusPool.capacityX > 0 ? focusPool.capacityX : 0;
-    const limX = numeric(focusUse?.quotaLimitX) && focusUse.quotaLimitX > 0 ? focusUse.quotaLimitX : (numeric(member.quotaLimitX) ? member.quotaLimitX : 0);
-    let limPct = numeric(focusUse?.quotaLimitPct) && focusUse.quotaLimitPct > 0 ? focusUse.quotaLimitPct : (numeric(member.quotaLimitPct) ? member.quotaLimitPct : 0);
-    if (limX > 0 && cap > 0 && !(limPct > 0)) limPct = Math.min(100, (limX / cap) * 100);
-    const over = !!focusUse?.overQuotaLimit || (limPct > 0 && numeric(focusUse?.windowPct) && focusUse.windowPct > limPct + 1e-6);
-
-    const top = mk("div", "", "row");
-    const idL = mk("span", "", "row");
-    if (!member.viewOnly) { const d = mk("i", "", "mem-dot"); d.style.background = col; idL.append(d); }
-    idL.append(mk("strong", member.name));
-    if (member.you) idL.append(mk("span", "我", "tag"));
-    if (limX > 0 || limPct > 0) {
-      const lt = limX > 0 ? `上限 ${limX}×` : `上限 ${pct(limPct)}`;
-      idL.append(mk("span", over ? `超限 · ${lt}` : lt, "tag " + (over ? "danger" : "warning")));
-    }
-    if (focusUse && (focusUse.unpriced || 0) > 0) {
-      const upModels = list(focusUse.models).filter(m => (m.unpriced || 0) > 0).map(m => `${m.model} ×${m.unpriced}`);
-      const upTip = upModels.length ? `未定价：${upModels.join("、")}` : `未定价 ${focusUse.unpriced} 笔（未上报模型名）`;
-      const ut = mk("span", `未定价 ×${focusUse.unpriced}`, "tag warning");
-      ut.title = upTip;
-      idL.append(ut);
-    }
-    const statusText = member.viewOnly ? "无需上报" : usage.length ? money(totalUsd) : "本周暂无上报";
-    const idR = mk("span", "", "row");
-    idR.append(mk("strong", statusText));
-    if (focusUse && (focusUse.totalTokens || 0) > 0) idR.append(mk("small", `${formatTok(focusUse.totalTokens, focusUse.estimatedTokens)} tok`));
-    if (numeric(focusUse?.windowPct)) idR.append(mk("small", `占整窗 ${pct(focusUse.windowPct)}`));
-    top.append(idL, idR);
-    card.append(top);
-
-    if (!member.viewOnly && focusUse && (numeric(focusUse.windowPct) || limPct > 0)) {
-      const mUsd = useUsd(focusUse);
-      const barPct = numeric(focusUse.windowPct) ? Math.max(0, Math.min(100, focusUse.windowPct)) : 0;
-      const wb = mk("div", "", "mem-win-bar");
-      const tw = mk("div", "", "mem-win-track-wrap" + (limPct > 0 ? " has-limit" : ""));
-      const tr = mk("div", "", "mem-win-track"), clip = mk("div", "", "mem-win-clip");
-      if (numeric(focusPool?.used) && focusPool.used > 0) {
-        const bg = mk("div", "", "mem-win-pool-bg"); bg.style.width = Math.min(100, focusPool.used).toFixed(2) + "%"; clip.append(bg);
-      }
-      const fi = mk("div", "", "mem-win-fill"); fi.style.width = barPct.toFixed(2) + "%";
-      if (mUsd > 0) {
-        for (const k of parts) {
-          if (!(focusUse[k] > 0)) continue;
-          const s = mk("i"); s.style.width = ((focusUse[k] / mUsd) * 100).toFixed(2) + "%"; s.style.background = `var(--${k})`; fi.append(s);
-        }
-      }
-      clip.append(fi); tr.append(clip);
-      if (limPct > 0) {
-        const lp = Math.max(0, Math.min(100, limPct));
-        const lm = mk("i", "", "mem-win-limit-mark" + (over ? " over" : "")); lm.style.left = lp.toFixed(2) + "%"; tr.append(lm);
-        const lt = mk("span", limX > 0 ? `上限 ${limX}× · ${pct(lp)}` : `上限 ${pct(lp)}`, "mem-win-limit-tag" + (over ? " over" : ""));
-        if (lp <= 14) lt.style.left = "0"; else if (lp >= 84) lt.style.right = "0"; else { lt.style.left = lp.toFixed(2) + "%"; lt.style.transform = "translateX(-50%)"; }
-        tw.append(lt);
-      }
-      tw.append(tr); wb.append(tw); card.append(wb);
-    }
-    if (!member.viewOnly && focusUse && list(focusUse.timeline).length >= 2) {
-      renderMemberTimeline(card, focusUse, focusPool, col, limPct, over, now);
-    }
-    mHost.append(card);
+  const available = pools.filter(p => p?.name);
+  if (!available.some(p => p.name === selectedPoolName)) {
+    selectedPoolName = available[0]?.name || "";
   }
+  const pickEl = get("familyPoolPick");
+  pickEl.replaceChildren();
+  pickEl.hidden = available.length <= 1;
+
+  const renderPoolDetails = focusPool => {
+    renderFamilyTrend(get("familyTrend"), report, focusPool, colorMap);
+
+    const mHost = get("familyMembers");
+    mHost.replaceChildren();
+    if (!members.length) {
+      mHost.append(mk("p", "当前家庭组暂无成员上报记录。", "empty-note"));
+      return;
+    }
+    for (const member of members) {
+      const card = mk("div", "", "mem-card" + (member.you ? " is-you" : ""));
+      const col = colorMap.get(member) || "var(--member-0)";
+      const usage = list(member.usage);
+      const focusUse = focusPool ? usage.find(u => u.pool === focusPool.name) : usage[0];
+      const totalUsd = focusPool ? (focusUse ? useUsd(focusUse) : 0) : usage.reduce((s, u) => s + useUsd(u), 0);
+      const cap = numeric(focusPool?.capacityX) && focusPool.capacityX > 0 ? focusPool.capacityX : 0;
+      const limX = numeric(focusUse?.quotaLimitX) && focusUse.quotaLimitX > 0 ? focusUse.quotaLimitX : (numeric(member.quotaLimitX) ? member.quotaLimitX : 0);
+      let limPct = numeric(focusUse?.quotaLimitPct) && focusUse.quotaLimitPct > 0 ? focusUse.quotaLimitPct : (numeric(member.quotaLimitPct) ? member.quotaLimitPct : 0);
+      if (limX > 0 && cap > 0 && !(limPct > 0)) limPct = Math.min(100, (limX / cap) * 100);
+      const over = !!focusUse?.overQuotaLimit || (limPct > 0 && numeric(focusUse?.windowPct) && focusUse.windowPct > limPct + 1e-6);
+
+      const top = mk("div", "", "row");
+      const idL = mk("span", "", "row");
+      if (!member.viewOnly) { const d = mk("i", "", "mem-dot"); d.style.background = col; idL.append(d); }
+      idL.append(mk("strong", member.name));
+      if (member.you) idL.append(mk("span", "我", "tag"));
+      if (limX > 0 || limPct > 0) {
+        const lt = limX > 0 ? `上限 ${limX}×` : `上限 ${pct(limPct)}`;
+        idL.append(mk("span", over ? `超限 · ${lt}` : lt, "tag " + (over ? "danger" : "warning")));
+      }
+      if (focusUse && (focusUse.unpriced || 0) > 0) {
+        const upModels = list(focusUse.models).filter(m => (m.unpriced || 0) > 0).map(m => `${m.model} ×${m.unpriced}`);
+        const upTip = upModels.length ? `未定价：${upModels.join("、")}` : `未定价 ${focusUse.unpriced} 笔（未上报模型名）`;
+        const ut = mk("span", `未定价 ×${focusUse.unpriced}`, "tag warning");
+        ut.title = upTip;
+        idL.append(ut);
+      }
+      const statusText = member.viewOnly ? "无需上报" : (focusUse || (!focusPool && usage.length)) ? money(totalUsd) : "本池暂无上报";
+      const idR = mk("span", "", "row");
+      idR.append(mk("strong", statusText));
+      if (focusUse && (focusUse.totalTokens || 0) > 0) idR.append(mk("small", `${formatTok(focusUse.totalTokens, focusUse.estimatedTokens)} tok`));
+      if (numeric(focusUse?.windowPct)) idR.append(mk("small", `占整窗 ${pct(focusUse.windowPct)}`));
+      top.append(idL, idR);
+      card.append(top);
+
+      if (!member.viewOnly && focusUse && (numeric(focusUse.windowPct) || limPct > 0)) {
+        const mUsd = useUsd(focusUse);
+        const barPct = numeric(focusUse.windowPct) ? Math.max(0, Math.min(100, focusUse.windowPct)) : 0;
+        const wb = mk("div", "", "mem-win-bar");
+        const tw = mk("div", "", "mem-win-track-wrap" + (limPct > 0 ? " has-limit" : ""));
+        const tr = mk("div", "", "mem-win-track"), clip = mk("div", "", "mem-win-clip");
+        if (numeric(focusPool?.used) && focusPool.used > 0) {
+          const bg = mk("div", "", "mem-win-pool-bg"); bg.style.width = Math.min(100, focusPool.used).toFixed(2) + "%"; clip.append(bg);
+        }
+        const fi = mk("div", "", "mem-win-fill"); fi.style.width = barPct.toFixed(2) + "%";
+        if (mUsd > 0) {
+          for (const k of parts) {
+            if (!(focusUse[k] > 0)) continue;
+            const s = mk("i"); s.style.width = ((focusUse[k] / mUsd) * 100).toFixed(2) + "%"; s.style.background = `var(--${k})`; fi.append(s);
+          }
+        }
+        clip.append(fi); tr.append(clip);
+        if (limPct > 0) {
+          const lp = Math.max(0, Math.min(100, limPct));
+          const lm = mk("i", "", "mem-win-limit-mark" + (over ? " over" : "")); lm.style.left = lp.toFixed(2) + "%"; tr.append(lm);
+          const lt = mk("span", limX > 0 ? `上限 ${limX}× · ${pct(lp)}` : `上限 ${pct(lp)}`, "mem-win-limit-tag" + (over ? " over" : ""));
+          if (lp <= 14) lt.style.left = "0"; else if (lp >= 84) lt.style.right = "0"; else { lt.style.left = lp.toFixed(2) + "%"; lt.style.transform = "translateX(-50%)"; }
+          tw.append(lt);
+        }
+        tw.append(tr); wb.append(tw); card.append(wb);
+      }
+      if (!member.viewOnly && focusUse && list(focusUse.timeline).length >= 2) {
+        renderMemberTimeline(card, focusUse, focusPool, col, limPct, over, now);
+      }
+      mHost.append(card);
+    }
+  };
+
+  if (available.length > 1) {
+    for (const pool of available) {
+      const btn = mk("button", poolLabel(pool.name));
+      btn.type = "button";
+      btn.setAttribute("role", "tab");
+      const active = pool.name === selectedPoolName;
+      btn.setAttribute("aria-selected", String(active));
+      btn.setAttribute("aria-pressed", String(active));
+      btn.onclick = () => {
+        selectedPoolName = pool.name;
+        for (const x of pickEl.children) {
+          const sel = x === btn;
+          x.setAttribute("aria-selected", String(sel));
+          x.setAttribute("aria-pressed", String(sel));
+        }
+        renderPoolDetails(pool);
+      };
+      pickEl.append(btn);
+    }
+  }
+  const activePool = available.find(p => p.name === selectedPoolName) || pools[0] || null;
+  renderPoolDetails(activePool);
 }
 
-function render(data) {
+function render(data, fromPoll = false) {
   busy = data.busy;
-  get("state").textContent = messages[data.state] || "状态未知，已暂停。";
-  get("state").dataset.ok = data.state === "sent";
+  const st = get("state");
+  const holdError = fromPoll && pinnedError && Date.now() < pinnedErrorUntil;
+  if (!fromPoll && (data.state === "sent" || data.state === "view-only")) {
+    clearPinnedError();
+  }
+  if (!holdError) {
+    if (pinnedError && Date.now() >= pinnedErrorUntil) clearPinnedError();
+    st.textContent = messages[data.state] || "状态未知，已暂停。";
+    st.dataset.ok = String(data.state === "sent");
+    st.dataset.err = String(ERROR_STATES.has(data.state));
+  }
   get("member").hidden = !data.server;
   get("familyReport").hidden = !data.server;
   get("readFamily").hidden = !data.server;
@@ -887,7 +959,14 @@ function render(data) {
   get("stopBox").hidden = !data.server && data.state !== "storage";
   preview();
   if (!data.server) {
-    if (reportLoaded) { get("familyPools").replaceChildren(); get("familyTrend").replaceChildren(); get("familyMembers").replaceChildren(); }
+    if (reportLoaded) {
+      get("familyPools").replaceChildren();
+      get("familyPoolPick").replaceChildren();
+      get("familyPoolPick").hidden = true;
+      get("familyTrend").replaceChildren();
+      get("familyMembers").replaceChildren();
+    }
+    selectedPoolName = "";
     reportLoaded = false;
     hasRenderedReport = false;
     reportAllowed = true;
@@ -918,6 +997,11 @@ function render(data) {
 }
 
 async function readFamily() {
+  if (readingFamily) return;
+  readingFamily = true;
+  const btn = get("readFamily");
+  btn.disabled = true;
+  btn.textContent = "刷新中…";
   get("familyState").textContent = "正在读取…";
   try {
     const response = await fetch("/member", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: '{"op":"report"}', credentials: "omit", redirect: "error" });
@@ -930,35 +1014,74 @@ async function readFamily() {
         return;
       }
       hasRenderedReport = false;
-      get("familyPools").replaceChildren(); get("familyTrend").replaceChildren(); get("familyMembers").replaceChildren();
+      get("familyPools").replaceChildren(); get("familyPoolPick").replaceChildren(); get("familyPoolPick").hidden = true; get("familyTrend").replaceChildren(); get("familyMembers").replaceChildren();
       get("familyState").textContent = msg;
       return;
     }
     renderFamilyReport(report);
   } catch {
     get("familyState").textContent = hasRenderedReport ? "更新失败（暂保留上次数据），请稍后重试。" : "暂时无法读取家庭报表。";
+  } finally {
+    readingFamily = false;
+    btn.disabled = false;
+    btn.textContent = "刷新报表";
   }
 }
 
-async function act(op, extra = {}) {
-  if (sending && op === "status") return;
+async function act(op, extra = {}, fromPoll = false) {
+  if (sending) return null;
   sending = true;
+  if (!fromPoll && op !== "status") clearPinnedError();
+  const syncBtn = get("syncBtn");
+  const joinBtn = get("join");
+  if (op === "sync") {
+    syncBtn.disabled = true;
+    syncBtn.textContent = "同步中…";
+  } else if (op === "join") {
+    joinBtn.disabled = true;
+    joinBtn.textContent = "加入中…";
+  }
   try {
     const response = await fetch("/member", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: JSON.stringify({ op, ...extra }), credentials: "omit", redirect: "error" });
     if (!response.ok) throw Error();
-    render(await response.json());
+    const data = await response.json();
+    render(data, fromPoll);
+    if (op === "join" && !data.server) {
+      showErrorState(messages[data.state] || "加入家庭失败，请核对邀请码与服务地址后重试。");
+    } else if (op === "sync" && ERROR_STATES.has(data.state)) {
+      showErrorState(messages[data.state] || "同步失败，请稍后重试。");
+    }
+    return data;
   } catch {
-    get("state").textContent = "无法连接本机插件。请确认插件已启用并重新打开本页。";
-  } finally { sending = false; }
+    if (!fromPoll || !(pinnedError && Date.now() < pinnedErrorUntil)) {
+      showErrorState("无法连接本机插件。请确认插件已启用并重新打开本页。");
+    }
+    return null;
+  } finally {
+    sending = false;
+    if (op === "sync") {
+      syncBtn.disabled = false;
+      syncBtn.textContent = "立即同步";
+    } else if (op === "join") {
+      joinBtn.textContent = "加入家庭";
+      preview();
+    }
+  }
 }
 
-get("setup").oninput = preview;
-get("join").onclick = () => {
-  const server = preview();
-  if (get("join").disabled) return;
-  act("join", { invite: get("invite").value.trim(), server });
-  get("invite").value = "";
+get("setup").oninput = () => {
+  clearPinnedError();
   preview();
+};
+get("join").onclick = async () => {
+  const server = preview();
+  if (get("join").disabled || sending) return;
+  const invite = get("invite").value.trim();
+  const data = await act("join", { invite, server });
+  if (data && data.server) {
+    get("invite").value = "";
+    preview();
+  }
 };
 get("readFamily").onclick = readFamily;
 get("syncBtn").onclick = () => act("sync");
@@ -966,6 +1089,6 @@ get("stop").onclick = () => { get("stop").hidden = true; get("confirm").hidden =
 get("cancel").onclick = () => { get("stop").hidden = false; get("confirm").hidden = true; };
 get("remove").onclick = () => { get("cancel").click(); act("stop", { consent: true }); };
 act("status");
-setInterval(() => { if (!document.hidden) act("status"); }, 1700);
+setInterval(() => { if (!document.hidden) act("status", {}, true); }, 1700);
 </script>
 </html>
