@@ -7,13 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
@@ -122,6 +125,37 @@ type directory struct {
 	Capacities map[string]map[string]float64 `json:"capacities,omitempty"`
 }
 
+func cloneCapacities(src map[string]map[string]float64) map[string]map[string]float64 {
+	if len(src) == 0 {
+		return nil
+	}
+	copied := make(map[string]map[string]float64, len(src))
+	for fam, pools := range src {
+		copied[fam] = maps.Clone(pools)
+	}
+	return copied
+}
+
+func cloneDirectory(book directory) directory {
+	copied := directory{
+		Name:     book.Name,
+		Revision: book.Revision,
+		Families: slices.Clone(book.Families),
+	}
+	if book.Customers != nil {
+		copied.Customers = make([]Customer, len(book.Customers))
+		for i, c := range book.Customers {
+			c.Terms = slices.Clone(c.Terms)
+			copied.Customers[i] = c
+		}
+	}
+	if len(book.Owners) > 0 {
+		copied.Owners = maps.Clone(book.Owners)
+	}
+	copied.Capacities = cloneCapacities(book.Capacities)
+	return copied
+}
+
 type AdminDeviceStatus struct {
 	DeviceID                 string `json:"deviceId"`
 	Label                    string `json:"label,omitempty"`
@@ -176,11 +210,19 @@ type AdminReports struct {
 	RefreshStatuses    map[string]FamilyRefreshStatus `json:"refreshStatuses,omitempty"`
 }
 
+// Managed coordinates directory mutations, Server reloads, and admin/agent endpoints.
+// Lock hierarchy:
+//   - Managed.mu must always be acquired strictly before access.json.lock or ledgerMu.
+//   - Managed.mu must never be acquired while holding access.json.lock or ledgerMu.
+//   - ledgerMu is shared across all Server instances built by this Managed to serialize
+//     in-flight ledger writes with reloads and scrubMemberUsageSince.
 type Managed struct {
 	mu               sync.RWMutex
 	dir, key         string
 	book             directory
 	service          *Server
+	ledgerMu         *sync.RWMutex
+	clock            atomic.Pointer[func() time.Time]
 	refresher        *VPSRefresher
 	limiter          *rateLimiter
 	releasePublicKey string
@@ -210,7 +252,15 @@ func NewManaged(dir string) (*Managed, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	manager := &Managed{dir: dir, key: strings.TrimSpace(string(key)), book: directory{Families: []string{}}, limiter: newRateLimiter()}
+	defaultClock := time.Now
+	manager := &Managed{
+		dir:      dir,
+		key:      strings.TrimSpace(string(key)),
+		book:     directory{Families: []string{}},
+		ledgerMu: &sync.RWMutex{},
+		limiter:  newRateLimiter(),
+	}
+	manager.clock.Store(&defaultClock)
 	manager.refresher = NewVPSRefresherFromEnv(manager.onVPSRefreshDone)
 	if !validHex(manager.key, 64) {
 		return nil, ErrDenied
@@ -286,15 +336,27 @@ func (manager *Managed) build(book directory) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	service.capacities = book.Capacities
+	if manager.ledgerMu == nil {
+		manager.ledgerMu = &sync.RWMutex{}
+	}
+	service.mu = manager.ledgerMu
+	service.capacities = cloneCapacities(book.Capacities)
 	service.onUsageSaved = manager.onUsageSaved
 	service.agentHandler = manager.serveAgent
 	if manager.limiter != nil {
 		service.limiter = manager.limiter
 	}
-	if manager.service != nil && manager.service.Now != nil {
-		service.Now = manager.service.Now
+	clockFn := time.Now
+	if fnPtr := manager.clock.Load(); fnPtr != nil && *fnPtr != nil {
+		clockFn = *fnPtr
 	}
+	if manager.service != nil && manager.service.Now != nil {
+		if reflect.ValueOf(manager.service.Now).Pointer() != reflect.ValueOf(time.Now).Pointer() {
+			clockFn = manager.service.Now
+			manager.clock.Store(&clockFn)
+		}
+	}
+	service.Now = clockFn
 	service.releasePublicKey = manager.releasePublicKey
 	return service, nil
 }
@@ -417,9 +479,23 @@ func (manager *Managed) collectAutoRefreshCandidates() []VPSAutoRefreshCandidate
 	return candidates
 }
 
-func (manager *Managed) now() time.Time {
+// SetNow configures the clock source used by Managed and its current/future
+// Server instances without racing concurrent readers.
+func (manager *Managed) SetNow(fn func() time.Time) {
+	if fn == nil {
+		fn = time.Now
+	}
+	manager.clock.Store(&fn)
+	manager.mu.Lock()
 	if manager.service != nil {
-		return manager.service.Now()
+		manager.service.Now = fn
+	}
+	manager.mu.Unlock()
+}
+
+func (manager *Managed) now() time.Time {
+	if fnPtr := manager.clock.Load(); fnPtr != nil && *fnPtr != nil {
+		return (*fnPtr)()
 	}
 	return time.Now()
 }
@@ -526,7 +602,7 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 		return
 	}
 	manager.mu.RLock()
-	book, service := manager.book, manager.service
+	book, service := cloneDirectory(manager.book), manager.service
 	snapshots, snapErr := readQuotaSnapshots(manager.dir)
 	refreshState, refreshErr := readQuotaRefreshState(manager.dir)
 	manager.mu.RUnlock()
@@ -713,13 +789,12 @@ func (manager *Managed) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		rw.Header().Set("X-Content-Type-Options", "nosniff")
 		manager.mu.RLock()
 		service := manager.service
+		manager.mu.RUnlock()
 		if service == nil {
-			manager.mu.RUnlock()
 			rw.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		file, modified, filename := service.openUpdate(rw, req)
-		manager.mu.RUnlock()
 		sendUpdate(rw, req, file, modified, filename)
 		return
 	}
@@ -881,7 +956,7 @@ func (result AdminResult) legacy() map[string]any {
 
 func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 	result := AdminResult{Access: map[string]string{}, Until: map[string]int64{}, Clients: map[string]ClientStatus{}}
-	book := manager.book
+	book := cloneDirectory(manager.book)
 	email := strings.ToLower(strings.TrimSpace(input.Email))
 	index := -1
 	for pos, customer := range book.Customers {
@@ -1440,7 +1515,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 	default:
 		return result, ErrDenied
 	}
-	result.directory = manager.book
+	result.directory = cloneDirectory(manager.book)
 	result.Capacities = nil
 	effMap := map[string]int64{}
 	for _, customer := range book.Customers {
