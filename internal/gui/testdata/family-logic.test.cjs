@@ -288,6 +288,8 @@ function bootFamily(initialPayload, opts = {}) {
     documentElement: null,
     body: null,
     head: null,
+    addEventListener() {},
+    removeEventListener() {},
     createElement(tag) { return new FakeElement(tag, doc); },
     createElementNS(ns, tag) { return new FakeElement(tag, doc, ns); },
     createTextNode(text) { return String(text ?? ""); },

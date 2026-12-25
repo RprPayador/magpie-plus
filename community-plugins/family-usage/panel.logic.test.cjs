@@ -161,6 +161,8 @@ function bootPanel(fetchHandler) {
   const intervals = [];
   const doc = {
     hidden: false,
+    addEventListener() {},
+    removeEventListener() {},
     createElement(tag) { return new FakeElement(tag, doc); },
     createElementNS(ns, tag) { return new FakeElement(tag, doc, ns); },
     getElementById(id) { return byId.get(id) || null; }
