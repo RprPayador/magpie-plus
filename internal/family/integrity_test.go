@@ -256,8 +256,10 @@ func TestProxiedHeaderlessAgyStillHardRejected(t *testing.T) {
 		},
 	}
 
-	// Even if a proxied caller sends a magpie-plus policy hello first, proxied
-	// headerless /v1/check and /v1/usage on an agy 0.4.8 slot MUST stay 403.
+	// A proxied caller spoofing a magpie-plus policy hello MUST be hard-rejected
+	// with 403 + X-Magpie-Integrity: rejected and must NOT write PlusVersion, and
+	// subsequent proxied headerless /v1/check and /v1/usage on an agy 0.4.8 slot
+	// MUST stay 403.
 	spoofHello, _ := json.Marshal(clientHello{Client: "magpie-plus", Version: "0.1.9999", State: "sent"})
 	spoofReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/policy", bytes.NewReader(spoofHello))
 	spoofReq.RemoteAddr = "127.0.0.1:50001"
@@ -268,8 +270,8 @@ func TestProxiedHeaderlessAgyStillHardRejected(t *testing.T) {
 	spoofReq.Header.Set("X-Forwarded-For", "198.51.100.55")
 	spoofRec := httptest.NewRecorder()
 	manager.ServeHTTP(spoofRec, spoofReq)
-	if spoofRec.Code != http.StatusOK {
-		t.Fatalf("setup spoof magpie-plus policy got %d, want 200", spoofRec.Code)
+	if spoofRec.Code != http.StatusForbidden || spoofRec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("spoof magpie-plus policy got %d hdr=%q, want 403/rejected", spoofRec.Code, spoofRec.Header().Get(hdrIntegrityResult))
 	}
 
 	snapRaw, _ := json.Marshal(makeIntegrityTestSnapshot(now, permit))
@@ -311,11 +313,14 @@ func TestProxiedHeaderlessAgyStillHardRejected(t *testing.T) {
 	}
 	unlock()
 
+	if slot.PlusVersion != "" {
+		t.Fatalf("spoofed proxied magpie-plus must not pollute PlusVersion, got %q", slot.PlusVersion)
+	}
 	if slot.IntegrityStatus != integrityStatusTampered {
 		t.Fatalf("slot IntegrityStatus = %q, want %q", slot.IntegrityStatus, integrityStatusTampered)
 	}
-	if slot.IntegrityRejectCount != len(proxyCases)*2 {
-		t.Fatalf("slot IntegrityRejectCount = %d, want %d", slot.IntegrityRejectCount, len(proxyCases)*2)
+	if slot.IntegrityRejectCount != len(proxyCases)*2+1 {
+		t.Fatalf("slot IntegrityRejectCount = %d, want %d", slot.IntegrityRejectCount, len(proxyCases)*2+1)
 	}
 }
 
@@ -632,5 +637,400 @@ func TestUpdateBundleNegotiation(t *testing.T) {
 	manager.ServeHTTP(rec3, req3)
 	if rec3.Code != http.StatusOK || rec3.Header().Get("Content-Type") != "application/octet-stream" || !bytes.Equal(rec3.Body.Bytes(), binData) {
 		t.Fatalf("default raw update got %d ct=%q", rec3.Code, rec3.Header().Get("Content-Type"))
+	}
+}
+
+func TestIntegrityHardeningSixDefects(t *testing.T) {
+	dir := t.TempDir()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.SetReleasePublicKey(hex.EncodeToString(pub))
+
+	_ = writeSignedReleaseFixture(t, dir, "0.4.5", []byte("official-agy-0.4.5-bin"), priv)
+	rel0418 := writeSignedReleaseFixture(t, dir, "0.4.18", []byte("official-agy-0.4.18-bin"), priv)
+	rel0420 := writeSignedReleaseFixture(t, dir, "0.4.20", []byte("official-agy-0.4.20-bin"), priv)
+
+	manifestHash0420Bytes := sha256.Sum256([]byte("canonical-manifest-0.4.20"))
+	manifestHash0420 := hex.EncodeToString(manifestHash0420Bytes[:])
+	manifestSig0420 := hex.EncodeToString(ed25519.Sign(priv, manifestSignMessage("agy", "0.4.20", rel0420.SHA256, manifestHash0420)))
+
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	adminCall := func(body string) AdminResult {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/admin", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:50001"
+		req.Header.Set("Authorization", "Bearer "+manager.key)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", adminMediaType)
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("admin call failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var out AdminResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	adminCall(`{"action":"create","name":"Family-Harden","revision":0}`)
+	members := []string{
+		"spoofplus@example.invalid",
+		"spoofmagpie@example.invalid",
+		"unshaken@example.invalid",
+		"downgrade@example.invalid",
+		"legacy045@example.invalid",
+		"whitewash@example.invalid",
+		"failclosed@example.invalid",
+		"proxiedmagpie@example.invalid",
+		"proxiedplus@example.invalid",
+	}
+	for i, email := range members {
+		adminCall(`{"action":"add","email":"` + email + `","source":"direct","intent":"renew","revision":` + strconvFormatInt(int64(i+1)) + `,"term":{"start":"2026-12-01","end":"2027-01-01","fen":1000,"product":"Ultra"}}`)
+	}
+	manager.service.Now = func() time.Time { return now }
+
+	redeem := func(email string, idx int) redemption {
+		t.Helper()
+		inv := adminCall(`{"action":"invite","email":"` + email + `","revision":` + strconvFormatInt(int64(len(members)+1)) + `}`)
+		proof := identityTag(inv.Invite[:64], email)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/redeem", nil)
+		req.RemoteAddr = "127.0.0.1:50001"
+		req.Header.Set("Authorization", "Bearer "+proof)
+		req.Header.Set(edgeProxyHeader, edgeMemberProxy)
+		req.Header.Set("X-Real-IP", "198.51.100."+strconvFormatInt(int64(100+idx)))
+		req.Header.Set("X-Forwarded-For", "198.51.100."+strconvFormatInt(int64(100+idx)))
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("redeem %s failed: %d", email, rec.Code)
+		}
+		var out redemption
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	postProxied := func(path, token string, body any, hdrs map[string]string, remoteAddr string) *httptest.ResponseRecorder {
+		var raw []byte
+		if body != nil {
+			raw, _ = json.Marshal(body)
+		}
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496"+path, bytes.NewReader(raw))
+		if remoteAddr != "" {
+			req.RemoteAddr = remoteAddr
+		} else {
+			req.RemoteAddr = "127.0.0.1:50001"
+			req.Header.Set(edgeProxyHeader, edgeMemberProxy)
+			req.Header.Set("X-Real-IP", "198.51.100.88")
+			req.Header.Set("X-Forwarded-For", "198.51.100.88")
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		return rec
+	}
+
+	readSlot := func(email string) deviceAccess {
+		t.Helper()
+		records, unlock, err := manager.service.lockAccess()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		pid := personID("Family-Harden", email)
+		slots := records[pid].slots()
+		if len(slots) == 0 {
+			t.Fatalf("no slot for %s", email)
+		}
+		return slots[0]
+	}
+
+	hasTamperAlert := func(email string) bool {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3496/v1/agent/alerts", nil)
+		req.RemoteAddr = "127.0.0.1:50001"
+		req.Header.Set("Authorization", "Bearer "+manager.key)
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("alerts failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var env struct {
+			OK   bool `json:"ok"`
+			Data struct {
+				Items []agentAlert `json:"items"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range env.Data.Items {
+			if a.Code == "client_integrity_tampered" && a.CustomerName == email {
+				return true
+			}
+		}
+		return false
+	}
+
+	hdr0420Valid := map[string]string{
+		hdrClientVersion:      "0.4.20",
+		hdrClientHash:         rel0420.SHA256,
+		hdrClientManifestHash: manifestHash0420,
+		hdrClientManifestSig:  manifestSig0420,
+	}
+	okTrue := true
+	okFalse := false
+
+	// 1 & 2. Slots ALREADY bound to agy >= 0.4.6 spoofing "magpie-plus" or "magpie"
+	// over proxy / non-loopback MUST return 403 + X-Magpie-Integrity: rejected,
+	// MUST NOT mutate Client/Version/PlusVersion/Audit, and subsequent headerless
+	// /v1/check & /v1/usage MUST stay 403/rejected.
+	rSpoofPlus := redeem("spoofplus@example.invalid", 1)
+	if rec := postProxied("/v1/policy", rSpoofPlus.Upload, clientHello{Client: "agy", Version: "0.4.20", State: "sent", BinaryHash: rel0420.SHA256, ManifestOK: &okTrue}, hdr0420Valid, ""); rec.Code != http.StatusOK {
+		t.Fatalf("spoofplus initial agy 0.4.20 policy got %d, want 200", rec.Code)
+	}
+	if rec := postProxied("/v1/policy", rSpoofPlus.Upload, clientHello{
+		Client: "magpie-plus", Version: "0.1.9999", State: "sent",
+		Audit: []string{"endpoint-override:https://evil.invalid"},
+	}, nil, ""); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("proxied agy-bound magpie-plus spoof got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	slotSP := readSlot("spoofplus@example.invalid")
+	if slotSP.Client != "agy" || slotSP.Version != "0.4.20" || slotSP.PlusVersion != "" || len(slotSP.Audit) != 0 || slotSP.IntegrityStatus != integrityStatusTampered || slotSP.IntegrityRejectCount != 1 {
+		t.Fatalf("spoofplus slot mutated unexpectedly: %+v", slotSP)
+	}
+	if rec := postProxied("/v1/usage", rSpoofPlus.Upload, makeIntegrityTestSnapshot(now, rSpoofPlus.Permit), nil, ""); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("post-spoof headerless /v1/usage got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+
+	rSpoofMagpie := redeem("spoofmagpie@example.invalid", 2)
+	if rec := postProxied("/v1/policy", rSpoofMagpie.Upload, clientHello{Client: "agy", Version: "0.4.20", State: "sent", BinaryHash: rel0420.SHA256, ManifestOK: &okTrue}, hdr0420Valid, ""); rec.Code != http.StatusOK {
+		t.Fatalf("spoofmagpie initial agy 0.4.20 policy got %d, want 200", rec.Code)
+	}
+	if rec := postProxied("/v1/policy", rSpoofMagpie.Upload, clientHello{
+		Client: "magpie", Version: "1.2.5", State: "sent",
+		Audit: []string{"hosts-hijack:googleapis.com=127.0.0.1"},
+	}, nil, ""); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("proxied agy-bound magpie spoof got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	slotSM := readSlot("spoofmagpie@example.invalid")
+	if slotSM.Client != "agy" || slotSM.Version != "0.4.20" || len(slotSM.Audit) != 0 || slotSM.IntegrityStatus != integrityStatusTampered {
+		t.Fatalf("spoofmagpie slot mutated unexpectedly: %+v", slotSM)
+	}
+	if rec := postProxied("/v1/check", rSpoofMagpie.Upload, nil, nil, ""); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("post-spoof proxied /v1/check got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	if rec := postProxied("/v1/usage", rSpoofMagpie.Upload, makeIntegrityTestSnapshot(now, rSpoofMagpie.Permit), nil, "203.0.113.55:44321"); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("post-spoof non-loopback /v1/usage got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+
+	// 3. Brand-new unshaken slot (slot.Client == "" && slot.PlusVersion == "") sending non-loopback headerless
+	// /v1/check or /v1/usage MUST return 503 + X-Magpie-Integrity: transitioning + Retry-After: 5,
+	// NEVER bare 403, and MUST NOT write usage to the ledger.
+	rUnshaken := redeem("unshaken@example.invalid", 3)
+	for _, ep := range []struct {
+		path string
+		body any
+	}{
+		{"/v1/check", nil},
+		{"/v1/usage", makeIntegrityTestSnapshot(now, rUnshaken.Permit)},
+	} {
+		rec := postProxied(ep.path, rUnshaken.Upload, ep.body, nil, "")
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get(hdrIntegrityResult) != "transitioning" || rec.Header().Get("Retry-After") != "5" {
+			t.Fatalf("unshaken %s got %d hdr=%q retry-after=%q, want 503/transitioning/5", ep.path, rec.Code, rec.Header().Get(hdrIntegrityResult), rec.Header().Get("Retry-After"))
+		}
+	}
+	slotUnshaken := readSlot("unshaken@example.invalid")
+	if slotUnshaken.IntegrityStatus != "" || slotUnshaken.IntegrityRejectCount != 0 {
+		t.Fatalf("unshaken slot should not be marked tampered: %+v", slotUnshaken)
+	}
+	repBefore, err := manager.service.report(manager.service.groups["Family-Harden"], now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repBefore.Pools) != 0 {
+		t.Fatalf("unshaken/spoofed /v1/usage must not write ledger snapshots, got pools=%+v", repBefore.Pools)
+	}
+
+	// 3b. Legitimate proxied original magpie 1.2.x plugin & remote magpie-plus client
+	// (with X-Magpie-Edge: member-proxy + X-Forwarded-For) MUST succeed on /v1/policy,
+	// /v1/check, and /v1/usage without ever being marked tampered.
+	rProxiedMagpie := redeem("proxiedmagpie@example.invalid", 8)
+	if rec := postProxied("/v1/policy", rProxiedMagpie.Upload, clientHello{Client: "magpie", Version: "1.2.5", State: "sent"}, nil, ""); rec.Code != http.StatusOK {
+		t.Fatalf("proxied magpie 1.2.x /v1/policy got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	if rec := postProxied("/v1/check", rProxiedMagpie.Upload, nil, nil, ""); rec.Code != http.StatusOK {
+		t.Fatalf("proxied magpie 1.2.x /v1/check got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	if rec := postProxied("/v1/usage", rProxiedMagpie.Upload, makeIntegrityTestSnapshot(now, rProxiedMagpie.Permit), nil, ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("proxied magpie 1.2.x /v1/usage got %d hdr=%q, want 204", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	slotPM := readSlot("proxiedmagpie@example.invalid")
+	if slotPM.Client != "magpie" || slotPM.Version != "1.2.5" || slotPM.IntegrityStatus != "" || slotPM.IntegrityRejectCount != 0 {
+		t.Fatalf("proxied magpie 1.2.x slot state unexpected: %+v", slotPM)
+	}
+	if hasTamperAlert("proxiedmagpie@example.invalid") {
+		t.Fatalf("proxied magpie 1.2.x must not trigger tamper alert")
+	}
+
+	rProxiedPlus := redeem("proxiedplus@example.invalid", 9)
+	if rec := postProxied("/v1/policy", rProxiedPlus.Upload, clientHello{Client: "magpie-plus", Version: "0.2.1", State: "sent"}, nil, ""); rec.Code != http.StatusOK {
+		t.Fatalf("proxied magpie-plus /v1/policy got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	if rec := postProxied("/v1/check", rProxiedPlus.Upload, nil, nil, ""); rec.Code != http.StatusOK {
+		t.Fatalf("proxied magpie-plus /v1/check got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	if rec := postProxied("/v1/usage", rProxiedPlus.Upload, makeIntegrityTestSnapshot(now, rProxiedPlus.Permit), nil, ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("proxied magpie-plus /v1/usage got %d hdr=%q, want 204", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	slotPP := readSlot("proxiedplus@example.invalid")
+	if slotPP.PlusVersion != "0.2.1" || slotPP.IntegrityStatus != "" || slotPP.IntegrityRejectCount != 0 {
+		t.Fatalf("proxied magpie-plus slot state unexpected: %+v", slotPP)
+	}
+
+	// 4. Monotonic version floor: a slot verified at 0.4.20 CANNOT downgrade to 0.4.5,
+	// while a never-upgraded historical 0.4.5 slot remains allowed as legacy.
+	rDown := redeem("downgrade@example.invalid", 4)
+	if rec := postProxied("/v1/policy", rDown.Upload, clientHello{Client: "agy", Version: "0.4.20", State: "sent", BinaryHash: rel0420.SHA256, ManifestOK: &okTrue}, hdr0420Valid, ""); rec.Code != http.StatusOK {
+		t.Fatalf("initial 0.4.20 policy got %d, want 200", rec.Code)
+	}
+	if rec := postProxied("/v1/policy", rDown.Upload, clientHello{
+		Client: "agy", Version: "0.4.5", State: "sent",
+		Audit: []string{"proxy-env:HTTPS_PROXY"},
+	}, nil, ""); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("downgrade /v1/policy to 0.4.5 got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	if rec := postProxied("/v1/usage", rDown.Upload, makeIntegrityTestSnapshot(now, rDown.Permit), map[string]string{hdrClientVersion: "0.4.5"}, ""); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("downgrade /v1/usage to 0.4.5 got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	slotDown := readSlot("downgrade@example.invalid")
+	if slotDown.Version != "0.4.20" || slotDown.IntegrityMaxVersion != "0.4.20" || slotDown.IntegrityStatus != integrityStatusTampered || len(slotDown.Audit) != 0 {
+		t.Fatalf("downgrade slot state wrong: %+v", slotDown)
+	}
+
+	// Never-upgraded historical 0.4.5 slot still works as legacy.
+	rLeg := redeem("legacy045@example.invalid", 5)
+	if rec := postProxied("/v1/policy", rLeg.Upload, clientHello{Client: "agy", Version: "0.4.5", State: "sent"}, nil, ""); rec.Code != http.StatusOK {
+		t.Fatalf("never-upgraded 0.4.5 /v1/policy got %d, want 200", rec.Code)
+	}
+	if rec := postProxied("/v1/check", rLeg.Upload, nil, nil, ""); rec.Code != http.StatusOK {
+		t.Fatalf("never-upgraded 0.4.5 /v1/check got %d, want 200", rec.Code)
+	}
+	if rec := postProxied("/v1/usage", rLeg.Upload, makeIntegrityTestSnapshot(now, rLeg.Permit), nil, ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("never-upgraded 0.4.5 /v1/usage got %d, want 204", rec.Code)
+	}
+	if slotLeg := readSlot("legacy045@example.invalid"); slotLeg.IntegrityStatus != integrityStatusLegacy {
+		t.Fatalf("legacy045 IntegrityStatus = %q, want legacy", slotLeg.IntegrityStatus)
+	}
+
+	// 5. Sticky tampered state: transition branches (ManifestOK=false or empty manifest headers
+	// with older official hash) MUST NOT whitewash tampered -> legacy or clear tamper alerts;
+	// only a fully verified official build restores verified.
+	rWash := redeem("whitewash@example.invalid", 6)
+	badHdrs := map[string]string{
+		hdrClientVersion: "0.4.20",
+		hdrClientHash:    strings.Repeat("b", 64),
+	}
+	if rec := postProxied("/v1/policy", rWash.Upload, clientHello{Client: "agy", Version: "0.4.20", State: "sent", BinaryHash: strings.Repeat("b", 64)}, badHdrs, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("initial tamper trigger got %d, want 403", rec.Code)
+	}
+	if !hasTamperAlert("whitewash@example.invalid") {
+		t.Fatalf("expected client_integrity_tampered alert for whitewash@example.invalid")
+	}
+
+	hdr0418NoSig := map[string]string{
+		hdrClientVersion: "0.4.18",
+		hdrClientHash:    rel0418.SHA256,
+	}
+	// Attempt 1: ManifestOK=false transition branch on /v1/policy.
+	_ = postProxied("/v1/policy", rWash.Upload, clientHello{
+		Client: "agy", Version: "0.4.18", State: "sent", BinaryHash: rel0418.SHA256,
+		ManifestOK: &okFalse, ManifestIssues: []string{"manifest.json", "plugin.json", "agy-usage.exe"},
+	}, hdr0418NoSig, "")
+	// Attempt 2: Empty manifest headers with older official 0.4.18 hash on /v1/check and /v1/usage.
+	_ = postProxied("/v1/check", rWash.Upload, nil, hdr0418NoSig, "")
+	if rec := postProxied("/v1/usage", rWash.Upload, makeIntegrityTestSnapshot(now, rWash.Permit), hdr0418NoSig, ""); rec.Code == http.StatusNoContent {
+		t.Fatalf("transitioning /v1/usage must not succeed")
+	}
+	slotWash := readSlot("whitewash@example.invalid")
+	if slotWash.IntegrityStatus != integrityStatusTampered || slotWash.IntegrityRejectCount < 1 {
+		t.Fatalf("tampered status was whitewashed by transition branch: %+v", slotWash)
+	}
+	if !hasTamperAlert("whitewash@example.invalid") {
+		t.Fatalf("client_integrity_tampered alert disappeared after transition attempt")
+	}
+
+	// Recovery via fully verified official 0.4.20 hash + Ed25519 signature.
+	if rec := postProxied("/v1/policy", rWash.Upload, clientHello{Client: "agy", Version: "0.4.20", State: "sent", BinaryHash: rel0420.SHA256, ManifestOK: &okTrue}, hdr0420Valid, ""); rec.Code != http.StatusOK {
+		t.Fatalf("recovery verified /v1/policy got %d, want 200", rec.Code)
+	}
+	if rec := postProxied("/v1/usage", rWash.Upload, makeIntegrityTestSnapshot(now, rWash.Permit), hdr0420Valid, ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("recovery verified /v1/usage got %d, want 204", rec.Code)
+	}
+	slotWashRecovered := readSlot("whitewash@example.invalid")
+	if slotWashRecovered.IntegrityStatus != integrityStatusVerified || slotWashRecovered.IntegrityReason != "" {
+		t.Fatalf("expected verified recovery, got %+v", slotWashRecovered)
+	}
+	if hasTamperAlert("whitewash@example.invalid") {
+		t.Fatalf("client_integrity_tampered alert should clear after verified recovery")
+	}
+
+	// 6. Fail-Closed when readPolicy() fails: /v1/policy, /v1/check, and /v1/usage MUST ALL
+	// return HTTP 503 + Retry-After: 5 and refuse to save usage snapshots.
+	rFail := redeem("failclosed@example.invalid", 7)
+	if rec := postProxied("/v1/policy", rFail.Upload, clientHello{Client: "agy", Version: "0.4.20", State: "sent", BinaryHash: rel0420.SHA256, ManifestOK: &okTrue}, hdr0420Valid, ""); rec.Code != http.StatusOK {
+		t.Fatalf("failclosed setup policy got %d, want 200", rec.Code)
+	}
+	policyPath := filepath.Join(dir, "policy.json")
+	if err := os.WriteFile(policyPath, []byte("{corrupt-policy-json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, ep := range []struct {
+		path string
+		body any
+	}{
+		{"/v1/policy", clientHello{Client: "agy", Version: "0.4.20", State: "sent", BinaryHash: rel0420.SHA256, ManifestOK: &okTrue}},
+		{"/v1/check", nil},
+		{"/v1/usage", makeIntegrityTestSnapshot(now, rFail.Permit)},
+	} {
+		rec := postProxied(ep.path, rFail.Upload, ep.body, hdr0420Valid, "")
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "5" {
+			t.Fatalf("readPolicy error on %s got %d retry-after=%q, want 503/5", ep.path, rec.Code, rec.Header().Get("Retry-After"))
+		}
+	}
+	// Verify failclosed@example.invalid has NO usage saved during policy outage.
+	repOutage, err := manager.service.report(manager.service.groups["Family-Harden"], now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pool := range repOutage.Pools {
+		for _, m := range pool.Members {
+			if m.Name == "failclosed@example.invalid" && m.USD() > 0 {
+				t.Fatalf("failclosed usage was written during readPolicy error: %+v", m)
+			}
+		}
+	}
+	// Restore policy.json and confirm /v1/usage recovers cleanly.
+	if err := os.Remove(policyPath); err != nil {
+		t.Fatal(err)
+	}
+	if rec := postProxied("/v1/usage", rFail.Upload, makeIntegrityTestSnapshot(now, rFail.Permit), hdr0420Valid, ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("post-recovery /v1/usage got %d, want 204", rec.Code)
 	}
 }

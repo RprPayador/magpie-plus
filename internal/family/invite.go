@@ -144,6 +144,7 @@ type deviceAccess struct {
 	IntegrityReason          string   `json:"integrityReason,omitempty"`
 	IntegrityHash            string   `json:"integrityHash,omitempty"`
 	IntegrityObservedVersion string   `json:"integrityObservedVersion,omitempty"`
+	IntegrityMaxVersion      string   `json:"integrityMaxVersion,omitempty"`
 	IntegrityCheckedAt       int64    `json:"integrityCheckedAt,omitempty"`
 	IntegrityRejectedAt      int64    `json:"integrityRejectedAt,omitempty"`
 	IntegrityRejectCount     int      `json:"integrityRejectCount,omitempty"`

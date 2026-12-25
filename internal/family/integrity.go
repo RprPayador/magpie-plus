@@ -259,16 +259,55 @@ func worstIntegrityStatus(slots []deviceAccess) (status, reason, hash, observedV
 	return status, reason, hash, observedVer, rejectedAt, rejectCount
 }
 
+func slotHighestAgyVersion(slot deviceAccess) string {
+	best := ""
+	consider := func(v string) {
+		v = strings.TrimSpace(v)
+		if !validUpdateVersion(v) {
+			return
+		}
+		if best == "" || compareUpdateVersions(v, best) > 0 {
+			best = v
+		}
+	}
+	consider(slot.IntegrityMaxVersion)
+	if slot.Client == "agy" {
+		consider(slot.Version)
+	}
+	consider(slot.IntegrityObservedVersion)
+	return best
+}
+
+func slotRequiresAgyIntegrity(slot deviceAccess) bool {
+	if slot.Client == "agy" || slot.IntegrityStatus == integrityStatusTampered {
+		return true
+	}
+	if highest := slotHighestAgyVersion(slot); highest != "" && compareUpdateVersions(highest, minIntegrityVersion) >= 0 {
+		return true
+	}
+	return false
+}
+
 // evaluateClientIntegrity enforces the owner's exact client integrity policy on
 // /v1/policy, /v1/check, and /v1/usage:
-//   - magpie-plus built-in uploader & magpie family-usage plugin are exempt;
+//   - direct-loopback magpie-plus built-in uploader & magpie family-usage plugin
+//     (with no reverse-proxy headers) are exempt, even on a slot shared with agy;
+//   - remote/proxied magpie 1.2.x community plugin & magpie-plus clients on slots
+//     NOT bound to agy (and not previously tampered / >= 0.4.6) remain exempt and
+//     are never marked tampered;
+//   - slots already bound to agy (or with >= 0.4.6 history / tampered status)
+//     spoofing magpie or magpie-plus over non-loopback are HARD REJECTED (403);
 //   - official signed >= 0.4.6 builds matching updates/agy/*.json SHA-256 + valid
 //     Ed25519 manifest signature are ALLOWED and marked "verified";
-//   - official historical legacy versions (< 0.4.6, e.g. 0.4.3/0.4.4/0.4.5) are
-//     ALLOWED and visibly marked "legacy";
+//   - official historical legacy versions (< 0.4.6, e.g. 0.4.3/0.4.4/0.4.5) on
+//     slots that have never upgraded to >= 0.4.6 are ALLOWED and visibly marked "legacy";
+//   - unshaken non-loopback headerless slots (slot.Client == "" && slot.PlusVersion == "")
+//     receive a non-tampered transitioning verdict (HTTP 503 + Retry-After) instead
+//     of a bare 403 or headerless write bypass;
 //   - unofficial / tampered builds (mismatched hash, modified plugin files,
-//     unknown version, or >= 0.4.6 without valid official hash+sig) are HARD
-//     REJECTED (HTTP 403) and recorded as "tampered".
+//     unknown version, >= 0.4.6 without valid official hash+sig, non-loopback
+//     agy-slot spoofing, or version downgrade from >= 0.4.6 to < 0.4.6) are HARD
+//     REJECTED (HTTP 403 + X-Magpie-Integrity: rejected) and recorded as "tampered".
 func (srv *Server) evaluateClientIntegrity(req *http.Request, hello *clientHello, slot deviceAccess, policy storedPolicy, attest attestVerifyInput) integrityVerdict {
 	hdrVer := strings.TrimSpace(req.Header.Get(hdrClientVersion))
 	hdrHash := strings.ToLower(strings.TrimSpace(req.Header.Get(hdrClientHash)))
@@ -316,6 +355,23 @@ func (srv *Server) evaluateStaticClientIntegrity(req *http.Request, hello *clien
 
 	if hello != nil {
 		if hello.Client == "magpie-plus" || hello.Client == "magpie" {
+			if requireDirectLoopback(req) {
+				return integrityVerdict{Allowed: true}
+			}
+			// Preserve exemption for remote/proxied original magpie 1.2.x plugins
+			// and magpie-plus clients whose slots are NOT bound to agy. Only reject
+			// when a slot already bound to agy (or previously tampered / >= 0.4.6)
+			// attempts to spoof magpie/magpie-plus over non-loopback to bypass checks.
+			if slotRequiresAgyIntegrity(slot) {
+				return integrityVerdict{
+					Allowed:         false,
+					Status:          integrityStatusTampered,
+					Reason:          fmt.Sprintf("已绑定 agy 客户端的槽位禁止经非回环请求冒充 %q 绕过完整性校验", hello.Client),
+					ObservedHash:    hdrHash,
+					ObservedVersion: strings.TrimSpace(hello.Version),
+					ShouldRecord:    true,
+				}
+			}
 			return integrityVerdict{Allowed: true}
 		}
 		if hdrVer == "" {
@@ -325,15 +381,14 @@ func (srv *Server) evaluateStaticClientIntegrity(req *http.Request, hello *clien
 			hdrHash = strings.ToLower(strings.TrimSpace(hello.BinaryHash))
 		}
 	} else {
-		// Non-hello routes (/v1/check, /v1/usage): exempt magpie-plus and magpie
-		// slots unless they explicitly supply agy integrity headers. Direct
-		// loopback headerless requests come from the trusted local/admin
-		// Magpie Plus uploader (never through the :3497 member reverse proxy,
-		// which stamps X-Magpie-Edge, X-Real-IP, and X-Forwarded-For), so they
-		// stay allowed even when the same slot also runs agy-usage view-only,
-		// without mutating that slot's agy integrity state.
+		// Non-hello routes (/v1/check, /v1/usage): only direct loopback
+		// headerless requests come from the trusted local/admin Magpie Plus
+		// uploader (never through the :3497 member reverse proxy, which stamps
+		// X-Magpie-Edge, X-Real-IP, and X-Forwarded-For), so they stay allowed
+		// even when the same slot also runs agy-usage view-only, without
+		// mutating that slot's agy integrity state.
 		if hdrVer == "" && hdrPlatformRaw == "" && hdrHash == "" && hdrManifestHash == "" && hdrManifestSig == "" {
-			if slot.Client == "magpie" || (slot.Client == "" && slot.PlusVersion != "") || requireDirectLoopback(req) {
+			if requireDirectLoopback(req) {
 				return integrityVerdict{Allowed: true}
 			}
 		}
@@ -415,10 +470,6 @@ func (srv *Server) evaluateStaticClientIntegrity(req *http.Request, hello *clien
 
 	// If no integrity headers and no hello version on /v1/check or /v1/usage:
 	if hello == nil && !hasAnyIntegrityHeader && hdrVer == "" {
-		if slot.Client != "agy" {
-			// Brand-new slot before first /v1/policy hello, or non-agy test.
-			return integrityVerdict{Allowed: true}
-		}
 		if slot.IntegrityStatus == integrityStatusTampered {
 			return integrityVerdict{
 				Allowed:         false,
@@ -426,6 +477,38 @@ func (srv *Server) evaluateStaticClientIntegrity(req *http.Request, hello *clien
 				Reason:          "该设备此前未通过官方完整性校验，请重新安装官方签名版本",
 				ObservedHash:    slot.IntegrityHash,
 				ObservedVersion: effectiveVer,
+				ShouldRecord:    true,
+			}
+		}
+		if slot.Client == "magpie" || (slot.Client == "" && slot.PlusVersion != "") {
+			if highest := slotHighestAgyVersion(slot); highest != "" && compareUpdateVersions(highest, minIntegrityVersion) >= 0 {
+				return integrityVerdict{
+					Allowed:         false,
+					Status:          integrityStatusTampered,
+					Reason:          fmt.Sprintf("该设备曾使用 agy v%s，禁止经非回环无头通道绕过完整性校验", highest),
+					ObservedVersion: strings.TrimSpace(slot.Version),
+					ShouldRecord:    true,
+				}
+			}
+			return integrityVerdict{Allowed: true}
+		}
+		if slot.Client == "" {
+			// Brand-new slot before its first /v1/policy handshake: block headerless
+			// access with a non-tampered 503 transitioning response so the client
+			// retries after completing /v1/policy without wiping local credentials.
+			return integrityVerdict{
+				Allowed:      false,
+				Status:       "",
+				Reason:       "设备尚未完成策略握手，请稍后重试",
+				ShouldRecord: false,
+			}
+		}
+		if slot.Client != "agy" {
+			return integrityVerdict{
+				Allowed:         false,
+				Status:          integrityStatusTampered,
+				Reason:          fmt.Sprintf("非本机回环请求不允许使用 %q 槽位无头上报", slot.Client),
+				ObservedVersion: strings.TrimSpace(slot.Version),
 				ShouldRecord:    true,
 			}
 		}
@@ -439,6 +522,15 @@ func (srv *Server) evaluateStaticClientIntegrity(req *http.Request, hello *clien
 			}
 		}
 		if validUpdateVersion(effectiveVer) {
+			if highest := slotHighestAgyVersion(slot); highest != "" && compareUpdateVersions(highest, minIntegrityVersion) >= 0 {
+				return integrityVerdict{
+					Allowed:         false,
+					Status:          integrityStatusTampered,
+					Reason:          fmt.Sprintf("该设备曾使用 v%s，禁止降级至旧版 v%s 绕过完整性校验", highest, effectiveVer),
+					ObservedVersion: effectiveVer,
+					ShouldRecord:    true,
+				}
+			}
 			if len(allowlist.byVersionPlatform) > 0 {
 				if _, known := allowlist.byVersionPlatform[effectivePlatform][effectiveVer]; !known {
 					return integrityVerdict{
@@ -458,7 +550,12 @@ func (srv *Server) evaluateStaticClientIntegrity(req *http.Request, hello *clien
 				ShouldRecord:    true,
 			}
 		}
-		return integrityVerdict{Allowed: true}
+		return integrityVerdict{
+			Allowed:      false,
+			Status:       "",
+			Reason:       "设备版本信息未就绪，请先完成策略握手",
+			ShouldRecord: false,
+		}
 	}
 
 	// Validate version syntax if provided.
@@ -571,6 +668,15 @@ func (srv *Server) evaluateStaticClientIntegrity(req *http.Request, hello *clien
 	}
 
 	// Historical legacy version (< 0.4.6) with no hash headers.
+	if highest := slotHighestAgyVersion(slot); highest != "" && compareUpdateVersions(highest, minIntegrityVersion) >= 0 {
+		return integrityVerdict{
+			Allowed:         false,
+			Status:          integrityStatusTampered,
+			Reason:          fmt.Sprintf("该设备曾使用 v%s，禁止降级至旧版 v%s 绕过完整性校验", highest, effectiveVer),
+			ObservedVersion: effectiveVer,
+			ShouldRecord:    true,
+		}
+	}
 	if len(allowlist.byVersionPlatform) > 0 {
 		if _, known := allowlist.byVersionPlatform[effectivePlatform][effectiveVer]; !known {
 			return integrityVerdict{
@@ -595,6 +701,15 @@ func applyIntegrityToSlot(slot *deviceAccess, verdict integrityVerdict, nowMS in
 	if slot == nil || !verdict.ShouldRecord {
 		return false
 	}
+	// Once a slot is marked tampered, never allow legacy or upgrade-transition
+	// verdicts to wash away its tampered status, reason, or reject counters.
+	// Recovery requires either a fully verified official build (verified + allowed)
+	// or an administrator revoking and re-issuing the device slot.
+	if slot.IntegrityStatus == integrityStatusTampered &&
+		verdict.Status != integrityStatusTampered &&
+		!(verdict.Status == integrityStatusVerified && verdict.Allowed) {
+		return false
+	}
 	changed := false
 	if slot.IntegrityStatus != verdict.Status {
 		slot.IntegrityStatus = verdict.Status
@@ -611,6 +726,12 @@ func applyIntegrityToSlot(slot *deviceAccess, verdict integrityVerdict, nowMS in
 	if verdict.ObservedVersion != "" && slot.IntegrityObservedVersion != verdict.ObservedVersion {
 		slot.IntegrityObservedVersion = verdict.ObservedVersion
 		changed = true
+	}
+	if verdict.Allowed && validUpdateVersion(verdict.ObservedVersion) {
+		if slot.IntegrityMaxVersion == "" || compareUpdateVersions(verdict.ObservedVersion, slot.IntegrityMaxVersion) > 0 {
+			slot.IntegrityMaxVersion = verdict.ObservedVersion
+			changed = true
+		}
 	}
 	slot.IntegrityCheckedAt = nowMS
 	if !verdict.Allowed && verdict.Status == integrityStatusTampered {

@@ -301,6 +301,7 @@ func TestMemberEstimateMetaHeaderGateAndLegacyDisallowUnknownFields(t *testing.T
 	snap.Windows[0].Recovered = true
 	rawSnap, _ := json.Marshal(snap)
 	upReq := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(rawSnap))
+	upReq.RemoteAddr = "127.0.0.1:50001"
 	upReq.Header.Set("Authorization", "Bearer "+srcCred.Upload)
 	upReq.Header.Set("Content-Type", "application/json")
 	upRec := httptest.NewRecorder()
@@ -370,6 +371,7 @@ func TestMemberEstimateMetaHeaderGateAndLegacyDisallowUnknownFields(t *testing.T
 		{"dst_plan_history", dstCred.Upload},
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+		req.RemoteAddr = "127.0.0.1:50001"
 		req.Header.Set("Authorization", "Bearer "+tc.token)
 		req.Header.Set("Accept", reportType)
 		req.Header.Set("X-Magpie-Family-Metrics", "1")
@@ -407,6 +409,7 @@ func TestMemberEstimateMetaHeaderGateAndLegacyDisallowUnknownFields(t *testing.T
 		{"dst_plan_history", dstCred.Upload, EstimateBasisPlanHistory, EstimateBiasUncertain, "参考估值 · 沿用同档位历史"},
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+		req.RemoteAddr = "127.0.0.1:50001"
 		req.Header.Set("Authorization", "Bearer "+tc.token)
 		req.Header.Set("Accept", reportType)
 		req.Header.Set("X-Magpie-Family-Metrics", "1")
