@@ -256,3 +256,84 @@ func TestPolicyAcceptsStructuredQuotaDiagnosticStates(t *testing.T) {
 		}
 	}
 }
+
+func TestPolicyContentTypeParsing(t *testing.T) {
+	dir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminReq := func(input AdminRequest) AdminResult {
+		t.Helper()
+		data, _ := json.Marshal(input)
+		req := httptest.NewRequest("POST", "/v1/admin", bytes.NewReader(data))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Authorization", "Bearer "+manager.key)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", adminMediaType)
+		out := httptest.NewRecorder()
+		manager.ServeHTTP(out, req)
+		var result AdminResult
+		if out.Code != 200 || decode(out.Body.Bytes(), &result) != nil {
+			t.Fatalf("admin %s returned %d", input.Action, out.Code)
+		}
+		return result
+	}
+	admin := adminReq(AdminRequest{Action: "list"})
+	const alice = "alice@example.invalid"
+	groupName := "Home"
+	viewOnly := false
+	admin = adminReq(AdminRequest{Action: "create", Revision: admin.Revision, Name: groupName})
+	admin = adminReq(AdminRequest{
+		Action:   "add",
+		Revision: admin.Revision,
+		Email:    alice,
+		Source:   "闲鱼",
+		Intent:   "待跟进",
+		Term:     Term{Start: "2026-12-01", End: "2027-01-01", Product: "AGY 家庭组"},
+		Family:   &groupName,
+		ViewOnly: &viewOnly,
+	})
+	admin = adminReq(AdminRequest{Action: "invite", Revision: admin.Revision, Email: alice, History: true})
+	secret := admin.Invite[:64]
+	redeemReq := httptest.NewRequest("POST", "/v1/redeem", nil)
+	redeemReq.Header.Set("Authorization", "Bearer "+identityTag(secret, alice))
+	redeemOut := httptest.NewRecorder()
+	manager.ServeHTTP(redeemOut, redeemReq)
+	var res redemption
+	if redeemOut.Code != 200 || decode(redeemOut.Body.Bytes(), &res) != nil {
+		t.Fatalf("redeem returned %d", redeemOut.Code)
+	}
+
+	payload, _ := json.Marshal(clientHello{Client: "agy", Version: "0.4.4", State: "waiting"})
+	cases := []struct {
+		name        string
+		contentType string
+		wantStatus  int
+	}{
+		{name: "exact application/json", contentType: "application/json", wantStatus: 200},
+		{name: "with charset=utf-8", contentType: "application/json; charset=utf-8", wantStatus: 200},
+		{name: "uppercase media type", contentType: "APPLICATION/JSON", wantStatus: 200},
+		{name: "mixed case with charset", contentType: "Application/Json; Charset=UTF-8", wantStatus: 200},
+		{name: "reject text/plain", contentType: "text/plain", wantStatus: 400},
+		{name: "reject text/plain with charset", contentType: "text/plain; charset=utf-8", wantStatus: 400},
+		{name: "reject malformed Content-Type", contentType: "application/json; charset=", wantStatus: 400},
+		{name: "reject empty Content-Type", contentType: "", wantStatus: 400},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest("POST", "/v1/policy", bytes.NewReader(payload))
+			req.RemoteAddr = "127.0.0.1:12345"
+			req.Header.Set("Authorization", "Bearer "+res.Upload)
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
+			}
+			out := httptest.NewRecorder()
+			manager.ServeHTTP(out, req)
+			if out.Code != tc.wantStatus {
+				t.Fatalf("Content-Type %q: status %d, want %d", tc.contentType, out.Code, tc.wantStatus)
+			}
+		})
+	}
+}

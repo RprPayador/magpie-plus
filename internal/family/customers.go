@@ -225,6 +225,7 @@ type Managed struct {
 	clock            atomic.Pointer[func() time.Time]
 	refresher        *VPSRefresher
 	limiter          *rateLimiter
+	challenges       *challengeStore
 	releasePublicKey string
 	idempotency      map[string]agentIdempotencyRecord
 	idempLoaded      bool
@@ -254,11 +255,12 @@ func NewManaged(dir string) (*Managed, error) {
 	}
 	defaultClock := time.Now
 	manager := &Managed{
-		dir:      dir,
-		key:      strings.TrimSpace(string(key)),
-		book:     directory{Families: []string{}},
-		ledgerMu: &sync.RWMutex{},
-		limiter:  newRateLimiter(),
+		dir:        dir,
+		key:        strings.TrimSpace(string(key)),
+		book:       directory{Families: []string{}},
+		ledgerMu:   &sync.RWMutex{},
+		limiter:    newRateLimiter(),
+		challenges: newChallengeStore(),
 	}
 	manager.clock.Store(&defaultClock)
 	manager.refresher = NewVPSRefresherFromEnv(manager.onVPSRefreshDone)
@@ -345,6 +347,9 @@ func (manager *Managed) build(book directory) (*Server, error) {
 	service.agentHandler = manager.serveAgent
 	if manager.limiter != nil {
 		service.limiter = manager.limiter
+	}
+	if manager.challenges != nil {
+		service.challenges = manager.challenges
 	}
 	clockFn := time.Now
 	if fnPtr := manager.clock.Load(); fnPtr != nil && *fnPtr != nil {
