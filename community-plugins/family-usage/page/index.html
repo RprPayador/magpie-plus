@@ -4,32 +4,98 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>家庭组用量</title>
 <style>
-  html, body {
-    margin: 0;
-    padding: 0;
-    width: 100%;
-    height: 100%;
-    overflow: hidden;
+:root {
+  color-scheme: light dark;
+  --bg: #f4f4f6;
+  --card: #ffffff;
+  --fg: #1c1c21;
+  --muted: #68686f;
+  --line: #e3e3e8;
+  --pill: #f1f1f4;
+  --accent: #4f46e5;
+  --ring-w: 2px;
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #1a1a1e;
+    --card: #232327;
+    --fg: #ededf1;
+    --muted: #9c9ca6;
+    --line: #333339;
+    --pill: #2d2d33;
+    --accent: #a5b4fc;
   }
-  #shell-status {
-    padding: 20px 24px;
-    display: grid;
-    gap: 10px;
-    justify-items: start;
-  }
-  #shell-status[hidden] {
-    display: none !important;
-  }
-  #panel-frame {
-    display: block;
-    width: 100%;
-    height: 100%;
-    border: 0;
-    background: transparent;
-  }
-  #panel-frame[hidden] {
-    display: none !important;
-  }
+}
+:root[data-theme="light"] { color-scheme: light only; }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #1a1a1e;
+  --card: #232327;
+  --fg: #ededf1;
+  --muted: #9c9ca6;
+  --line: #333339;
+  --pill: #2d2d33;
+  --accent: #a5b4fc;
+}
+@media (prefers-contrast: more) {
+  :root:not([data-theme="dark"]):not([data-contrast="normal"]) { --fg: #111114; --muted: #55555d; --line: #84848e; --ring-w: 3px; }
+  :root[data-theme="dark"]:not([data-contrast="normal"]) { --fg: #f4f4f7; --muted: #bdbdc5; --line: #77777f; --ring-w: 3px; }
+}
+@media (prefers-contrast: more) and (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not([data-contrast="normal"]) { --fg: #f4f4f7; --muted: #bdbdc5; --line: #77777f; --ring-w: 3px; }
+}
+:root[data-contrast="more"]:not([data-theme="dark"]) { --fg: #111114; --muted: #55555d; --line: #84848e; --ring-w: 3px; }
+:root[data-contrast="more"][data-theme="dark"] { --fg: #f4f4f7; --muted: #bdbdc5; --line: #77777f; --ring-w: 3px; }
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+body {
+  background: var(--magpie-bg, var(--bg));
+  color: var(--magpie-fg, var(--fg));
+  font: 13px/1.5 var(--font);
+  -webkit-font-smoothing: antialiased;
+}
+#shell-status {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 24px;
+}
+#shell-status[hidden] {
+  display: none !important;
+}
+#notice { margin: 0; color: var(--magpie-fg, var(--fg)); }
+#retry {
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--magpie-fg, var(--fg));
+  background: var(--magpie-pane, var(--card));
+  border: 1px solid var(--magpie-line, var(--line));
+  border-radius: 7px;
+  padding: 6px 12px;
+  min-height: 24px;
+  cursor: pointer;
+}
+#retry:hover { background: var(--magpie-pill, var(--pill)); }
+#retry:focus-visible { outline: var(--ring-w) solid var(--magpie-accent, var(--accent)); outline-offset: 1px; }
+#panel-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: transparent;
+}
+#panel-frame[hidden] {
+  display: none !important;
+}
 </style>
 <div id="shell-status">
   <p id="notice">正在连接本机家庭组插件…</p>
