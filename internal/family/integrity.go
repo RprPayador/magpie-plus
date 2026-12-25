@@ -33,6 +33,8 @@ type integrityVerdict struct {
 	ObservedHash    string
 	ObservedVersion string
 	ShouldRecord    bool
+	ChallengeStatus string // "", "challenge-required", "challenge-expired"
+	NextChallenge   issuedChallenge
 }
 
 func (srv *Server) effectiveReleasePublicKey() (ed25519.PublicKey, bool) {
@@ -267,7 +269,45 @@ func worstIntegrityStatus(slots []deviceAccess) (status, reason, hash, observedV
 //   - unofficial / tampered builds (mismatched hash, modified plugin files,
 //     unknown version, or >= 0.4.6 without valid official hash+sig) are HARD
 //     REJECTED (HTTP 403) and recorded as "tampered".
-func (srv *Server) evaluateClientIntegrity(req *http.Request, hello *clientHello, slot deviceAccess, policy storedPolicy) integrityVerdict {
+func (srv *Server) evaluateClientIntegrity(req *http.Request, hello *clientHello, slot deviceAccess, policy storedPolicy, attest attestVerifyInput) integrityVerdict {
+	hdrVer := strings.TrimSpace(req.Header.Get(hdrClientVersion))
+	hdrHash := strings.ToLower(strings.TrimSpace(req.Header.Get(hdrClientHash)))
+	hdrManifestHash := strings.TrimSpace(req.Header.Get(hdrClientManifestHash))
+	if hello != nil {
+		if hdrVer == "" {
+			hdrVer = strings.TrimSpace(hello.Version)
+		}
+		if hdrHash == "" && strings.TrimSpace(hello.BinaryHash) != "" {
+			hdrHash = strings.ToLower(strings.TrimSpace(hello.BinaryHash))
+		}
+	}
+	if rawAttestVer := strings.TrimSpace(req.Header.Get(hdrAttestVersion)); rawAttestVer != "" && rawAttestVer != attestProtocolVersion {
+		return integrityVerdict{
+			Allowed:         false,
+			Status:          integrityStatusTampered,
+			Reason:          fmt.Sprintf("不支持的 attest 协议版本 %q", rawAttestVer),
+			ObservedHash:    hdrHash,
+			ObservedVersion: hdrVer,
+			ShouldRecord:    true,
+		}
+	} else if rawAttestVer == "" && hasAnyAttestHeader(req) {
+		return integrityVerdict{
+			Allowed:         false,
+			Status:          integrityStatusTampered,
+			Reason:          "缺少 X-Magpie-Attest-Version 协议版本头",
+			ObservedHash:    hdrHash,
+			ObservedVersion: hdrVer,
+			ShouldRecord:    true,
+		}
+	}
+	verdict := srv.evaluateStaticClientIntegrity(req, hello, slot, policy)
+	if !verdict.Allowed || !isAttestV1Request(req) {
+		return verdict
+	}
+	return srv.verifyAttestV1(req, slot, verdict, attest, hdrHash, hdrManifestHash)
+}
+
+func (srv *Server) evaluateStaticClientIntegrity(req *http.Request, hello *clientHello, slot deviceAccess, policy storedPolicy) integrityVerdict {
 	hdrVer := strings.TrimSpace(req.Header.Get(hdrClientVersion))
 	hdrPlatformRaw := strings.TrimSpace(req.Header.Get(hdrClientPlatform))
 	hdrHash := strings.ToLower(strings.TrimSpace(req.Header.Get(hdrClientHash)))
@@ -590,6 +630,12 @@ func applyIntegrityToSlot(slot *deviceAccess, verdict integrityVerdict, nowMS in
 // 0.4.15–0.4.19 treats any 401/403 without X-Magpie-Integrity: rejected as
 // "denied" and deletes local membership credentials.
 func writeIntegrityRejection(rw http.ResponseWriter, verdict integrityVerdict) {
+	if verdict.ChallengeStatus != "" {
+		writeChallengeHeaders(rw, verdict.NextChallenge, true)
+		rw.Header().Set(hdrIntegrityResult, verdict.ChallengeStatus)
+		rw.WriteHeader(http.StatusConflict)
+		return
+	}
 	if verdict.Status == integrityStatusTampered {
 		rw.Header().Set(hdrIntegrityResult, "rejected")
 		rw.WriteHeader(http.StatusForbidden)

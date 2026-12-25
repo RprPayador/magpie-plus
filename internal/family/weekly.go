@@ -27,17 +27,26 @@ type sample struct {
 }
 
 type period struct {
-	Reset         int64
-	CycleFloorMS  int64 `json:"cycleFloorMs,omitempty"`
-	Entries       map[string]sample
-	DeviceEntries map[string]map[string]sample `json:",omitempty"`
-	FirstRead     int64
-	Read          int64
-	Used          float64
-	Conflict      bool
-	Recovered     bool
-	PendingLowAt  int64   `json:"pendingLowAt,omitempty"`
-	PendingLowMin float64 `json:"pendingLowMin,omitempty"`
+	Reset           int64
+	CycleFloorMS    int64 `json:"cycleFloorMs,omitempty"`
+	Entries         map[string]sample
+	DeviceEntries   map[string]map[string]sample `json:",omitempty"`
+	FirstRead       int64
+	Read            int64
+	Used            float64
+	Conflict        bool
+	Recovered       bool
+	PendingLowAt    int64   `json:"pendingLowAt,omitempty"`
+	PendingLowMin   float64 `json:"pendingLowMin,omitempty"`
+	PendingHighRead int64   `json:"pendingHighRead,omitempty"`
+	PendingHighUsed float64 `json:"pendingHighUsed,omitempty"`
+}
+
+func (cycle *period) clearPendingEarlyReset() {
+	cycle.PendingLowAt = 0
+	cycle.PendingLowMin = 0
+	cycle.PendingHighRead = 0
+	cycle.PendingHighUsed = 0
 }
 
 type archive struct {
@@ -629,6 +638,28 @@ func (cycle *period) putDeviceWithSince(member, deviceID string, at int64, windo
 	return true
 }
 
+func (cycle period) clippedEntries() map[string]sample {
+	if cycle.CycleFloorMS <= 0 {
+		return cycle.Entries
+	}
+	entries := make(map[string]sample, len(cycle.Entries))
+	for memberKey, entry := range cycle.Entries {
+		devs := cycle.memberDevices(memberKey)
+		if len(devs) > 0 {
+			clipped := make(map[string]sample, len(devs))
+			for devID, s := range devs {
+				cs, _ := clipSampleUsageSinceWithFloor(s, 0, cycle.CycleFloorMS)
+				clipped[devID] = cs
+			}
+			entries[memberKey] = mergeDeviceSamples(clipped)
+		} else {
+			entry, _ = clipSampleUsageSinceWithFloor(entry, 0, cycle.CycleFloorMS)
+			entries[memberKey] = entry
+		}
+	}
+	return entries
+}
+
 func cycleClosingEstimate(cycle period) float64 {
 	if cycle.Used <= 0 || cycle.Used > 100 || math.IsNaN(cycle.Used) || math.IsInf(cycle.Used, 0) {
 		return 0
@@ -637,20 +668,7 @@ func cycleClosingEstimate(cycle period) float64 {
 		return 0
 	}
 	var atReadSum, totalUSD float64
-	for memberKey, entry := range cycle.Entries {
-		if cycle.CycleFloorMS > 0 {
-			devs := cycle.memberDevices(memberKey)
-			if len(devs) > 0 {
-				clipped := make(map[string]sample, len(devs))
-				for devID, s := range devs {
-					cs, _ := clipSampleUsageSinceWithFloor(s, 0, cycle.CycleFloorMS)
-					clipped[devID] = cs
-				}
-				entry = mergeDeviceSamples(clipped)
-			} else {
-				entry, _ = clipSampleUsageSinceWithFloor(entry, 0, cycle.CycleFloorMS)
-			}
-		}
+	for _, entry := range cycle.clippedEntries() {
 		totalUSD += entry.USD()
 		switch {
 		case cycle.Read > 0 && entry.Read == cycle.Read:
@@ -788,29 +806,33 @@ func (book *ledger) acceptDeviceWithSince(member, deviceID string, at int64, win
 		// Member-side fallback early-reset detector (when official quota JSONL is
 		// absent): require >= 2 consecutive verified low reads (<= 5%) after a
 		// high reading (>= 10%) under the same Reset with drop >= 10%.
-		if window.Used != nil && !window.Conflict && cycle.Used >= earlyResetMinPrevUsed &&
-			*window.Used <= earlyResetMaxCurUsed && cycle.Used-*window.Used >= earlyResetMinDrop &&
-			window.Read > cycle.Read {
-			if cycle.PendingLowAt > 0 && window.Read > cycle.PendingLowAt {
-				floorMS := computeEarlyResetFloorMS(cycle.Read, cycle.PendingLowAt)
-				ev := earlyResetEvent{
-					FloorMS:        floorMS,
-					PrevReadMS:     cycle.Read,
-					FirstLowReadMS: cycle.PendingLowAt,
-					PrevUsed:       cycle.Used,
-					FirstLowUsed:   cycle.PendingLowMin,
+		if window.Used != nil && !window.Conflict {
+			if cycle.PendingLowAt > 0 {
+				if *window.Used <= earlyResetMaxCurUsed && window.Read > cycle.PendingLowAt &&
+					cycle.PendingHighUsed >= earlyResetMinPrevUsed &&
+					cycle.PendingHighUsed-*window.Used >= earlyResetMinDrop {
+					floorMS := computeEarlyResetFloorMS(cycle.PendingHighRead, cycle.PendingLowAt)
+					ev := earlyResetEvent{
+						FloorMS:        floorMS,
+						PrevReadMS:     cycle.PendingHighRead,
+						FirstLowReadMS: cycle.PendingLowAt,
+						PrevUsed:       cycle.PendingHighUsed,
+						FirstLowUsed:   cycle.PendingLowMin,
+					}
+					book.applyEarlyResetToLedger(nil, "", "", nil, 0, ev)
+					cycle = &book.Current
+					cycle.clearPendingEarlyReset()
+				} else if *window.Used > earlyResetMaxCurUsed && window.Read > cycle.PendingLowAt {
+					cycle.clearPendingEarlyReset()
 				}
-				book.applyEarlyResetToLedger(nil, "", "", nil, 0, ev)
-				cycle = &book.Current
-				cycle.PendingLowAt = 0
-				cycle.PendingLowMin = 0
-			} else if cycle.PendingLowAt == 0 {
+			} else if cycle.Used >= earlyResetMinPrevUsed &&
+				*window.Used <= earlyResetMaxCurUsed && cycle.Used-*window.Used >= earlyResetMinDrop &&
+				window.Read > cycle.Read {
+				cycle.PendingHighRead = cycle.Read
+				cycle.PendingHighUsed = cycle.Used
 				cycle.PendingLowAt = window.Read
 				cycle.PendingLowMin = *window.Used
 			}
-		} else if window.Used != nil && *window.Used > earlyResetMaxCurUsed && window.Read > cycle.Read {
-			cycle.PendingLowAt = 0
-			cycle.PendingLowMin = 0
 		}
 		accepted = cycle.putDeviceWithSince(member, deviceID, at, window, usageSince)
 	case window.Conflict || window.Read <= cycle.Read:
@@ -959,13 +981,21 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		History:           []Closed{},
 		Members:           []Member{},
 		earlyResetFloorMS: cycle.CycleFloorMS,
+		ownerEmail:        group.Owner,
 	}
 	if cycle.CycleFloorMS > 0 {
 		pool.CycleStart = naturalStart
 		pool.EarlyResets = book.earlyResetFloorsForReset(cycle.Reset)
 	}
 	if now >= cycle.Reset {
-		past := archive{Start: pool.Start, End: cycle.Reset, Entries: cycle.Entries, Uncertain: book.Pending != nil, Estimate: cycleClosingEstimate(cycle)}
+		past := archive{
+			Start:     pool.Start,
+			End:       cycle.Reset,
+			Reset:     cycle.Reset,
+			Entries:   cycle.clippedEntries(),
+			Uncertain: book.Pending != nil,
+			Estimate:  cycleClosingEstimate(cycle),
+		}
 		closed := past.summary(group)
 		pool.History = append(pool.History, closed)
 		pool.Start, pool.Reset, pool.Read = 0, 0, 0
@@ -1091,6 +1121,7 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		}
 
 		member.At, member.Codes, member.Amount = entry.At, slices.Clone(entry.Codes), cloneAmount(entry.Amount)
+		member.AtRead = entry.AtRead
 		if len(entry.Buckets) > 0 {
 			member.buckets = slices.Clone(entry.Buckets)
 		}
