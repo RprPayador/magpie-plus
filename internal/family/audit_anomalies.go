@@ -243,10 +243,98 @@ func poolCycleBaselineEstimate(pool *Pool) (float64, int) {
 	return poolCycleBaselineEstimateFromData(pool.Observations, pool.History, pool.Members, nil, pool.Start, pool.Reset, pool.Used, nil, "")
 }
 
-func detectPrejoinPollution(
+// resolveSteadyBaselineEstimate arbitrates the steady-state full-window baseline
+// with a unified priority shared by member metrics and structured audit:
+// 1. Cycle observation median (poolCycleBaselineEstimateFromData)
+// 2. Clean rest anchor fRest (unconditional override when fRest > 0 && restCount >= 1)
+// 3. Same-cycle early-reset baseline only during cold start (cleanUsed < earlyResetAnchorCleanUsedPct || baselineEst == 0).
+func resolveSteadyBaselineEstimate(
+	observations []QuotaObservation,
+	history []Closed,
 	members []Member,
+	points []QuotaPoint,
 	poolStart, poolReset int64,
 	poolUsed *float64,
+	memberJoinAt map[string]int64,
+	ownerEmail string,
+	resMeta reserveEstimate,
+	cleanUsed float64,
+) (baselineEst float64, earlyBaseline float64) {
+	baselineEst, _ = poolCycleBaselineEstimateFromData(
+		observations,
+		history,
+		members,
+		points,
+		poolStart,
+		poolReset,
+		poolUsed,
+		memberJoinAt,
+		ownerEmail,
+	)
+	if resMeta.fRest > 0 && resMeta.restCount >= 1 {
+		baselineEst = resMeta.fRest
+	}
+	earlyBaseline = sameCycleEarlyResetBaseline(history, poolReset)
+	if earlyBaseline > 0 {
+		if cleanUsed < earlyResetAnchorCleanUsedPct || baselineEst == 0 {
+			baselineEst = earlyBaseline
+		}
+	}
+	return baselineEst, earlyBaseline
+}
+
+func resolveAuditBaselineAndEstimate(input QuotaInput) (baselineEst, earlyBaseline, cleanUsed, currentEst float64) {
+	rawUsed := 0.0
+	if input.Used != nil && *input.Used > 0 && *input.Used <= 100 {
+		rawUsed = *input.Used
+	}
+	reserveDeduct := 0.0
+	if !input.reserve.leakSuspect && input.reserve.total > 0 && rawUsed-input.reserve.total >= minReservedUsedLeft {
+		reserveDeduct = input.reserve.total
+	}
+	cleanUsed = max(0.0, rawUsed-reserveDeduct)
+
+	baselineEst, earlyBaseline = resolveSteadyBaselineEstimate(
+		input.Observations,
+		input.History,
+		input.Members,
+		input.Points,
+		input.Start,
+		input.Reset,
+		input.Used,
+		input.MemberJoinAt,
+		input.Owner,
+		input.reserve,
+		cleanUsed,
+	)
+
+	// Compute reserve-cleaned single-pool estimate so open active-window
+	// reservations never cause estimate_anomaly to evaluate an un-deducted value.
+	currentEst = input.Estimate
+	if reserveDeduct > 0 && cleanUsed > 0 && !(input.Reason == "recovered" && cleanUsed < 1) {
+		switch {
+		case input.AtRead > 0:
+			currentEst = roundMoney2(input.AtRead / (cleanUsed / 100.0))
+		case input.Total.USD() > 0:
+			currentEst = roundMoney2(input.Total.USD() / (cleanUsed / 100.0))
+		}
+	} else if currentEst <= 0 && cleanUsed > 0 && cleanUsed <= 100 &&
+		!(input.Reason == "recovered" && cleanUsed < 1) {
+		switch {
+		case input.AtRead > 0:
+			currentEst = roundMoney2(input.AtRead / (cleanUsed / 100.0))
+		case input.Total.USD() > 0:
+			currentEst = roundMoney2(input.Total.USD() / (cleanUsed / 100.0))
+		}
+	}
+	return baselineEst, earlyBaseline, cleanUsed, currentEst
+}
+
+func detectPrejoinPollution(
+	members []Member,
+	poolStart, poolReset, poolRead int64,
+	poolUsed *float64,
+	quotaBehindUsage bool,
 	poolTotalUSD, baselineEst float64,
 	observations []QuotaObservation,
 	memberJoinAt map[string]int64,
@@ -274,10 +362,25 @@ func detectPrejoinPollution(
 		var reasons []string
 
 		// Check A: single member's baseline-implied share exceeds entire pool's official used% by >15%.
-		if baselineEst > 0 && poolUsed != nil && *poolUsed > 0 && memberUSD > 20 {
-			impliedPct := (memberUSD / baselineEst) * 100.0
-			if impliedPct > *poolUsed*1.15 {
-				reasons = append(reasons, fmt.Sprintf("单人上报 $%.2f（按稳态基线 $%.0f 折算占 %.1f%%）已超过全组官方已用 %.1f%%", memberUSD, baselineEst, impliedPct, *poolUsed))
+		// Exempt the family owner (consistent with Check B/C) and align spend to official quota read
+		// time when the member's upload is newer than the official reading or quota is lagging.
+		if !isOwner && baselineEst > 0 && poolUsed != nil && *poolUsed > 0 {
+			lagged := quotaBehindUsage || (poolRead > 0 && m.At > poolRead)
+			checkAUSD := memberUSD
+			if lagged {
+				if m.AtRead > 0 {
+					checkAUSD = min(m.AtRead, memberUSD)
+				} else {
+					checkAUSD = 0
+				}
+			} else if m.AtRead > 0 && m.AtRead+quotaEpsilon < memberUSD {
+				checkAUSD = m.AtRead
+			}
+			if checkAUSD > 20 {
+				impliedPct := (checkAUSD / baselineEst) * 100.0
+				if impliedPct > *poolUsed*1.15 {
+					reasons = append(reasons, fmt.Sprintf("单人上报 $%.2f（按稳态基线 $%.0f 折算占 %.1f%%）已超过全组官方已用 %.1f%%", checkAUSD, baselineEst, impliedPct, *poolUsed))
+				}
 			}
 		}
 
@@ -339,53 +442,7 @@ func (audit *QuotaAudit) applyStructuredAnomalies(input QuotaInput) {
 	if audit == nil {
 		return
 	}
-	baselineEst, _ := poolCycleBaselineEstimateFromData(
-		input.Observations,
-		input.History,
-		input.Members,
-		input.Points,
-		input.Start,
-		input.Reset,
-		input.Used,
-		input.MemberJoinAt,
-		input.Owner,
-	)
-	rawUsed := 0.0
-	if input.Used != nil && *input.Used > 0 && *input.Used <= 100 {
-		rawUsed = *input.Used
-	}
-	reserveDeduct := 0.0
-	if !input.reserve.leakSuspect && input.reserve.total > 0 && rawUsed-input.reserve.total >= minReservedUsedLeft {
-		reserveDeduct = input.reserve.total
-	}
-	cleanUsed := max(0.0, rawUsed-reserveDeduct)
-
-	earlyBaseline := sameCycleEarlyResetBaseline(input.History, input.Reset)
-	if earlyBaseline > 0 {
-		if cleanUsed < earlyResetAnchorCleanUsedPct || baselineEst == 0 {
-			baselineEst = earlyBaseline
-		}
-	}
-
-	// Compute reserve-cleaned single-pool estimate so open active-window
-	// reservations never cause estimate_anomaly to evaluate an un-deducted value.
-	currentEst := input.Estimate
-	if reserveDeduct > 0 && cleanUsed > 0 && !(input.Reason == "recovered" && cleanUsed < 1) {
-		switch {
-		case input.AtRead > 0:
-			currentEst = roundMoney2(input.AtRead / (cleanUsed / 100.0))
-		case input.Total.USD() > 0:
-			currentEst = roundMoney2(input.Total.USD() / (cleanUsed / 100.0))
-		}
-	} else if currentEst <= 0 && cleanUsed > 0 && cleanUsed <= 100 &&
-		!(input.Reason == "recovered" && cleanUsed < 1) {
-		switch {
-		case input.AtRead > 0:
-			currentEst = roundMoney2(input.AtRead / (cleanUsed / 100.0))
-		case input.Total.USD() > 0:
-			currentEst = roundMoney2(input.Total.USD() / (cleanUsed / 100.0))
-		}
-	}
+	baselineEst, earlyBaseline, cleanUsed, currentEst := resolveAuditBaselineAndEstimate(input)
 
 	var highSignals []QuotaSignal
 	var otherSignals []QuotaSignal
@@ -402,9 +459,6 @@ func (audit *QuotaAudit) applyStructuredAnomalies(input QuotaInput) {
 	// 1. estimate_anomaly: current clean single-pool estimate deviates >+30% or <-25%
 	// from steady baseline. Suppress during the cold-start early-reset anchor/blend
 	// window (cleanUsed < 3%) where singlePoolEstimate has not yet converged 100% to live.
-	if input.reserve.fRest > 0 && input.reserve.restCount >= 1 && baselineEst == 0 {
-		baselineEst = input.reserve.fRest
-	}
 	earlyAnchorPhase := earlyBaseline > 0 && cleanUsed < earlyResetFullLiveCleanUsedPct
 	if !earlyAnchorPhase && baselineEst > 0 && currentEst > 0 {
 		ratio := (currentEst - baselineEst) / baselineEst
@@ -431,7 +485,9 @@ func (audit *QuotaAudit) applyStructuredAnomalies(input QuotaInput) {
 		input.Members,
 		input.Start,
 		input.Reset,
+		input.Read,
 		input.Used,
+		input.QuotaBehindUsage,
 		input.Total.USD(),
 		baselineEst,
 		input.Observations,
@@ -528,7 +584,7 @@ func (audit *QuotaAudit) applyStructuredAnomalies(input QuotaInput) {
 	audit.Signals = merged[:min(16, len(merged))]
 }
 
-func poolHasPrejoinSuspect(pool *Pool, baselineEst float64) bool {
+func poolHasPrejoinSuspect(pool *Pool, baselineEst float64, ownerEmail string) bool {
 	if pool == nil {
 		return false
 	}
@@ -537,5 +593,8 @@ func poolHasPrejoinSuspect(pool *Pool, baselineEst float64) bool {
 	}) {
 		return true
 	}
-	return len(detectPrejoinPollution(pool.Members, pool.Start, pool.Reset, pool.Used, pool.Total.USD(), baselineEst, pool.Observations, nil, "")) > 0
+	if ownerEmail == "" {
+		ownerEmail = pool.ownerEmail
+	}
+	return len(detectPrejoinPollution(pool.Members, pool.Start, pool.Reset, pool.Read, pool.Used, pool.QuotaBehindUsage, pool.Total.USD(), baselineEst, pool.Observations, nil, ownerEmail)) > 0
 }

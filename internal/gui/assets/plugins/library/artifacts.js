@@ -17,6 +17,7 @@ function artifactsPage() {
   const family = { id: "builtin:family", versions: [] };
   let canJoin = false, canAdmin = false, locked = false;
   let savingCapacity = false;
+  let capacityBound = false, themeObserver = null, headObserver = null;
   let setup = new URLSearchParams(location.search).get("family") === "setup";
   const DOC = "M4.5 2.5h5l3 3v8h-8zM9.5 2.5v3h3M6.5 8.5h4M6.5 11h3";
   const BIN = "M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5M7 7v4M9 7v4";
@@ -1650,7 +1651,18 @@ function artifactsPage() {
 `,
     mount(m) {
       main = m;
-      window.addEventListener("message", saveCapacity);
+      if (!capacityBound) {
+        window.addEventListener("message", saveCapacity);
+        capacityBound = true;
+      }
+      if (themeObserver) {
+        themeObserver.disconnect();
+        themeObserver = null;
+      }
+      if (headObserver) {
+        headObserver.disconnect();
+        headObserver = null;
+      }
       if (typeof MutationObserver === "function") {
         let lastAppearance = "";
         const syncAppearance = () => {
@@ -1662,12 +1674,14 @@ function artifactsPage() {
           const frame = main.querySelector("#artStage > #artFrame[sandbox][srcdoc]");
           frame?.contentWindow?.postMessage({ type: "family:theme", ...next }, "*");
         };
-        new MutationObserver(syncAppearance).observe(document.documentElement, {
+        themeObserver = new MutationObserver(syncAppearance);
+        themeObserver.observe(document.documentElement, {
           attributes: true,
           attributeFilter: ["data-theme", "data-contrast", "data-colorblind"],
         });
         if (document.head) {
-          new MutationObserver(syncAppearance).observe(document.head, {
+          headObserver = new MutationObserver(syncAppearance);
+          headObserver.observe(document.head, {
             childList: true,
             subtree: true,
             characterData: true,
@@ -1842,6 +1856,20 @@ function artifactsPage() {
         if (document.querySelector("dialog[open], .row-menu, .proto-menu")) return;
         closePreview();
       });
+    },
+    unmount() {
+      if (themeObserver) {
+        themeObserver.disconnect();
+        themeObserver = null;
+      }
+      if (headObserver) {
+        headObserver.disconnect();
+        headObserver = null;
+      }
+      if (capacityBound) {
+        window.removeEventListener("message", saveCapacity);
+        capacityBound = false;
+      }
     },
     open() { return load(); },
     refresh() { return load(); },

@@ -1527,7 +1527,7 @@ body.window #view-artifacts.art-previewing, #view-artifacts.art-previewing { pad
 #familyDesk .fd-tools .fd-family-filter { flex: 0 1 170px; min-width: 140px; }
 #familyDesk .fd-tools input[type=search] { flex: 1 1 220px; }
 #familyDesk .fd-tool-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-left: auto; }
-#familyDesk .fd-scroll { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; margin-bottom: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--card, #8881); }
+#familyDesk .fd-scroll { width: 100%; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; margin-bottom: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--card, #8881); }
 #familyDesk table { width: 100%; min-width: 940px; border-collapse: collapse; text-align: left; font-variant-numeric: tabular-nums; }
 #familyDesk thead th { position: sticky; top: 0; z-index: 1; background: var(--card-2, #1d2228); color: var(--muted); font-size: 11.5px; font-weight: 600; letter-spacing: .02em; padding: 10px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 #familyDesk tbody td { padding: 12px; border-bottom: 1px solid var(--line-2, var(--line)); vertical-align: top; white-space: normal; min-width: 0; }
@@ -1566,9 +1566,9 @@ body.window #view-artifacts.art-previewing, #view-artifacts.art-previewing { pad
 #familyDesk .fd-plugin-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 7px; }
 #familyDesk .fd-plugin-name { font-weight: 600; font-size: 12px; color: var(--fg); }
 #familyDesk .fd-version { font-family: var(--code, ui-monospace, monospace); font-size: 11px; color: var(--muted); background: var(--pill, #8881); padding: 2px 6px; border-radius: 6px; }
-#familyDesk .fd-mini { margin-top: 6px; padding: 4px 9px; font-size: 12px; }
+#familyDesk .fd-mini { margin-top: 6px; padding: 4px 9px; font-size: 12px; min-height: 24px; }
 #familyDesk .fd-action-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
-#familyDesk .fd-action-wrap button { padding: 5px 9px; font-size: 12px; }
+#familyDesk .fd-action-wrap button { padding: 5px 9px; font-size: 12px; min-height: 24px; }
 #familyDesk .fd-empty { margin: 8px 0 12px; padding: 28px 16px; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: 12px; }
 #familyDesk .fd-footnote { display: block; color: var(--muted); font-size: 11.5px; line-height: 1.6; }
 @media (max-width: 900px) {
@@ -1589,6 +1589,11 @@ body.window #view-artifacts.art-previewing, #view-artifacts.art-previewing { pad
   #familyDesk .fd-tool-actions { width: 100%; margin-left: 0; }
   #familyDesk .fd-tool-actions button { flex: 1 1 auto; }
   #familyDesk .fd-picker div { position: static; box-shadow: none; }
+  #familyDesk table { min-width: 560px; }
+  #familyDesk thead th { padding: 8px 9px; }
+  #familyDesk tbody td { padding: 9px; }
+  #familyDesk .fd-customer, #familyDesk .fd-product, #familyDesk .fd-access { min-width: 120px; }
+  #familyDesk .fd-due { min-width: 88px; }
 }
 .art-family summary { cursor: pointer; width: fit-content; }
 .art-family p { margin: 8px 0; line-height: 1.6; }

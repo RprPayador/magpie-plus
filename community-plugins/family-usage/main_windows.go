@@ -38,7 +38,7 @@ func panel(address, key string, dirs paths, commands chan<- action) http.Handler
 		headers.Set("Cache-Control", "no-store")
 		headers.Set("Referrer-Policy", "no-referrer")
 		headers.Set("X-Content-Type-Options", "nosniff")
-		headers.Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src http://"+address+"; base-uri 'none'; form-action 'none'; frame-ancestors http://127.0.0.1:* http://localhost:* http://wails.localhost:* http://wails.localhost")
+		headers.Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src http://"+address+"; base-uri 'none'; form-action 'none'")
 		if request.Host != address || request.URL.RawQuery != "" || request.URL.ForceQuery {
 			writer.WriteHeader(403)
 			return

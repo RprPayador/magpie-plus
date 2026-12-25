@@ -8,64 +8,23 @@
   color-scheme: light dark;
   --ring-w: 2px;
   --ring-off: 1px;
-  --paper: light-dark(#f4f4f6, #1a1a1e);
-  --card: light-dark(#ffffff, #232327);
-  --card-2: light-dark(#f9f9fb, #1f1f23);
-  --fg: light-dark(#1c1c21, #ededf1);
-  --fg-2: light-dark(#4b4b53, #b9b9c1);
-  --muted: light-dark(#68686f, #9c9ca6);
-  --faint: light-dark(#6e6e76, #90909a);
-  --line: light-dark(#e3e3e8, rgba(255, 255, 255, .09));
-  --line-2: light-dark(#ececf0, rgba(255, 255, 255, .055));
-  --pill: light-dark(#f1f1f4, #2d2d33);
-  --seg-track: light-dark(#e6e6eb, rgba(255, 255, 255, .05));
-  --seg-thumb: light-dark(#ffffff, rgba(255, 255, 255, .14));
-  --seg-edge: light-dark(0 1px 2px rgba(0, 0, 0, .12), inset 0 .5px 0 rgba(255, 255, 255, .08));
-  --pop-bg: light-dark(rgba(255, 255, 255, .97), rgba(36, 36, 41, .97));
-  --shadow-pop: light-dark(0 10px 28px rgba(20, 22, 30, .14), 0 14px 34px rgba(0, 0, 0, .52));
-
-  /* Restrained chart series palette */
-  --member-0: light-dark(#577bb7, #809ee0);
-  --member-1: light-dark(#338c80, #58b7a8);
-  --member-2: light-dark(#bd862b, #e4ac4a);
-  --member-3: light-dark(#9261b9, #bd91e2);
-  --member-4: light-dark(#ca6658, #ee897b);
-  --member-5: light-dark(#5e9968, #7dc288);
-  --tone-5: light-dark(#868693, #92929f);
-
-  /* Chart bar/series fills */
-  --input: var(--member-0);
-  --output: var(--member-1);
-  --cache: var(--member-2);
-
-  /* Semantic text & UI accent tokens (WCAG AA >= 4.5:1 on --paper, --card, --card-2) */
-  --accent: light-dark(#4f46e5, #a5b4fc);
-  --good: light-dark(#1d7367, #58b7a8);
-  --warn: light-dark(#9f4807, #f2b544);
-  --danger: light-dark(#b83b32, #f28b82);
-  --soft: light-dark(rgba(79, 70, 229, .10), rgba(165, 180, 252, .16));
-  --warm: light-dark(rgba(159, 72, 7, .11), rgba(242, 181, 68, .16));
-  --danger-soft: light-dark(rgba(184, 59, 50, .11), rgba(242, 139, 130, .16));
-  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
-}
-
-:root[data-theme="light"] {
-  color-scheme: light only;
-  --paper: #f4f4f6;
-  --card: #ffffff;
+  --paper: var(--magpie-bg, #f4f4f6);
+  --card: var(--magpie-pane, var(--magpie-card, #ffffff));
   --card-2: #f9f9fb;
-  --fg: #1c1c21;
-  --fg-2: #4b4b53;
-  --muted: #68686f;
-  --faint: #6e6e76;
-  --line: #e3e3e8;
+  --fg: var(--magpie-fg, #1c1c21);
+  --fg-2: var(--magpie-fg-2, #4b4b53);
+  --muted: var(--magpie-muted, #68686f);
+  --faint: var(--magpie-faint, #6e6e76);
+  --line: var(--magpie-line, #e3e3e8);
   --line-2: #ececf0;
   --pill: #f1f1f4;
   --seg-track: #e6e6eb;
   --seg-thumb: #ffffff;
   --seg-edge: 0 1px 2px rgba(0, 0, 0, .12);
-  --pop-bg: rgba(255, 255, 255, .97);
+  --pop-bg: var(--magpie-card, rgba(255, 255, 255, .97));
   --shadow-pop: 0 10px 28px rgba(20, 22, 30, .14);
+
+  /* Restrained chart series palette */
   --member-0: #577bb7;
   --member-1: #338c80;
   --member-2: #bd862b;
@@ -73,31 +32,77 @@
   --member-4: #ca6658;
   --member-5: #5e9968;
   --tone-5: #868693;
-  --accent: #4f46e5;
-  --good: #1d7367;
-  --warn: #9f4807;
-  --danger: #b83b32;
-  --soft: rgba(79, 70, 229, .10);
+
+  /* Chart bar/series fills */
+  --input: var(--member-0);
+  --output: var(--member-1);
+  --cache: var(--member-2);
+
+  /* Semantic text & UI accent tokens (WCAG AA >= 4.5:1 on --paper, --card, --card-2) */
+  --accent: var(--magpie-accent, #4f46e5);
+  --good: var(--magpie-green, #1d7367);
+  --warn: var(--magpie-amber, #9f4807);
+  --danger: var(--magpie-red, #b83b32);
+  --soft: var(--magpie-accent-soft, rgba(79, 70, 229, .10));
   --warm: rgba(159, 72, 7, .11);
   --danger-soft: rgba(184, 59, 50, .11);
+  --font: var(--magpie-font, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --paper: var(--magpie-bg, #1a1a1e);
+    --card: var(--magpie-pane, var(--magpie-card, #232327));
+    --card-2: #1f1f23;
+    --fg: var(--magpie-fg, #ededf1);
+    --fg-2: var(--magpie-fg-2, #b9b9c1);
+    --muted: var(--magpie-muted, #9c9ca6);
+    --faint: var(--magpie-faint, #90909a);
+    --line: var(--magpie-line, rgba(255, 255, 255, .09));
+    --line-2: rgba(255, 255, 255, .055);
+    --pill: #2d2d33;
+    --seg-track: rgba(255, 255, 255, .05);
+    --seg-thumb: rgba(255, 255, 255, .14);
+    --seg-edge: inset 0 .5px 0 rgba(255, 255, 255, .08);
+    --pop-bg: var(--magpie-card, rgba(36, 36, 41, .97));
+    --shadow-pop: 0 14px 34px rgba(0, 0, 0, .52);
+    --member-0: #809ee0;
+    --member-1: #58b7a8;
+    --member-2: #e4ac4a;
+    --member-3: #bd91e2;
+    --member-4: #ee897b;
+    --member-5: #7dc288;
+    --tone-5: #92929f;
+    --accent: var(--magpie-accent, #a5b4fc);
+    --good: var(--magpie-green, #58b7a8);
+    --warn: var(--magpie-amber, #f2b544);
+    --danger: var(--magpie-red, #f28b82);
+    --soft: var(--magpie-accent-soft, rgba(165, 180, 252, .16));
+    --warm: rgba(242, 181, 68, .16);
+    --danger-soft: rgba(242, 139, 130, .16);
+  }
+}
+
+:root[data-theme="light"] {
+  color-scheme: light only;
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --paper: #1a1a1e;
-  --card: #232327;
+  --paper: var(--magpie-bg, #1a1a1e);
+  --card: var(--magpie-pane, var(--magpie-card, #232327));
   --card-2: #1f1f23;
-  --fg: #ededf1;
-  --fg-2: #b9b9c1;
-  --muted: #9c9ca6;
-  --faint: #90909a;
-  --line: rgba(255, 255, 255, .09);
+  --fg: var(--magpie-fg, #ededf1);
+  --fg-2: var(--magpie-fg-2, #b9b9c1);
+  --muted: var(--magpie-muted, #9c9ca6);
+  --faint: var(--magpie-faint, #90909a);
+  --line: var(--magpie-line, rgba(255, 255, 255, .09));
   --line-2: rgba(255, 255, 255, .055);
   --pill: #2d2d33;
   --seg-track: rgba(255, 255, 255, .05);
   --seg-thumb: rgba(255, 255, 255, .14);
   --seg-edge: inset 0 .5px 0 rgba(255, 255, 255, .08);
-  --pop-bg: rgba(36, 36, 41, .97);
+  --pop-bg: var(--magpie-card, rgba(36, 36, 41, .97));
   --shadow-pop: 0 14px 34px rgba(0, 0, 0, .52);
   --member-0: #809ee0;
   --member-1: #58b7a8;
@@ -106,24 +111,23 @@
   --member-4: #ee897b;
   --member-5: #7dc288;
   --tone-5: #92929f;
-  --accent: #a5b4fc;
-  --good: #58b7a8;
-  --warn: #f2b544;
-  --danger: #f28b82;
-  --soft: rgba(165, 180, 252, .16);
+  --accent: var(--magpie-accent, #a5b4fc);
+  --good: var(--magpie-green, #58b7a8);
+  --warn: var(--magpie-amber, #f2b544);
+  --danger: var(--magpie-red, #f28b82);
+  --soft: var(--magpie-accent-soft, rgba(165, 180, 252, .16));
   --warm: rgba(242, 181, 68, .16);
   --danger-soft: rgba(242, 139, 130, .16);
 }
 
 /* Okabe-Ito colorblind-safe chart palette (aligned with internal/gui/assets/app.css) */
 :root[data-colorblind="1"] {
-  --member-0: light-dark(#0072b2, #56b4e9);
-  --member-1: light-dark(#009e73, #2dd4bf);
-  --member-2: light-dark(#e69f00, #fbbf24);
-  --member-3: light-dark(#cc79a7, #e879f9);
-  --member-4: light-dark(#d55e00, #fb7185);
-  --member-5: light-dark(#56b4e9, #f0e442);
-  --tone-5: light-dark(#64748b, #94a3b8);
+  --member-0: #0072b2; --member-1: #009e73; --member-2: #e69f00; --member-3: #cc79a7; --member-4: #d55e00; --member-5: #56b4e9; --tone-5: #64748b;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-colorblind="1"]:not([data-theme="light"]) {
+    --member-0: #56b4e9; --member-1: #2dd4bf; --member-2: #fbbf24; --member-3: #e879f9; --member-4: #fb7185; --member-5: #f0e442; --tone-5: #94a3b8;
+  }
 }
 :root[data-theme="light"][data-colorblind="1"] {
   --member-0: #0072b2; --member-1: #009e73; --member-2: #e69f00; --member-3: #cc79a7; --member-4: #d55e00; --member-5: #56b4e9; --tone-5: #64748b;
@@ -134,18 +138,7 @@
 
 /* Increase contrast baseline (aligned with internal/gui/contrast.css) */
 @media (prefers-contrast: more) {
-  :root:not([data-contrast="normal"]) {
-    --fg: light-dark(#111114, #f4f4f7);
-    --fg-2: light-dark(#3a3a41, #d2d2d8);
-    --muted: light-dark(#55555d, #bdbdc5);
-    --faint: light-dark(#5e5e66, #b4b4bc);
-    --line: light-dark(#84848e, #77777f);
-    --line-2: light-dark(#bdbdc6, #4e4e56);
-    --seg-track: light-dark(#e2e2e8, rgba(255, 255, 255, .08));
-    --seg-edge: light-dark(0 0 0 1px var(--line), inset 0 0 0 1px var(--line));
-    --ring-w: 3px;
-  }
-  :root[data-theme="light"]:not([data-contrast="normal"]) {
+  :root:not([data-theme="dark"]):not([data-contrast="normal"]) {
     --fg: #111114; --fg-2: #3a3a41; --muted: #55555d; --faint: #5e5e66;
     --line: #84848e; --line-2: #bdbdc6; --seg-track: #e2e2e8;
     --seg-edge: 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .14);
@@ -158,22 +151,27 @@
     --ring-w: 3px;
   }
 }
-:root[data-contrast="more"] {
-  --fg: light-dark(#111114, #f4f4f7);
-  --fg-2: light-dark(#3a3a41, #d2d2d8);
-  --muted: light-dark(#55555d, #bdbdc5);
-  --faint: light-dark(#5e5e66, #b4b4bc);
-  --line: light-dark(#84848e, #77777f);
-  --line-2: light-dark(#bdbdc6, #4e4e56);
-  --seg-track: light-dark(#e2e2e8, rgba(255, 255, 255, .08));
-  --seg-edge: light-dark(0 0 0 1px var(--line), inset 0 0 0 1px var(--line));
-  --ring-w: 3px;
+@media (prefers-contrast: more) and (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not([data-contrast="normal"]) {
+    --fg: #f4f4f7; --fg-2: #d2d2d8; --muted: #bdbdc5; --faint: #b4b4bc;
+    --line: #77777f; --line-2: #4e4e56; --seg-track: rgba(255, 255, 255, .08);
+    --seg-edge: inset 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .3);
+    --ring-w: 3px;
+  }
 }
-:root[data-contrast="more"][data-theme="light"] {
+:root[data-contrast="more"]:not([data-theme="dark"]) {
   --fg: #111114; --fg-2: #3a3a41; --muted: #55555d; --faint: #5e5e66;
   --line: #84848e; --line-2: #bdbdc6; --seg-track: #e2e2e8;
   --seg-edge: 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .14);
   --ring-w: 3px;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-contrast="more"]:not([data-theme="light"]) {
+    --fg: #f4f4f7; --fg-2: #d2d2d8; --muted: #bdbdc5; --faint: #b4b4bc;
+    --line: #77777f; --line-2: #4e4e56; --seg-track: rgba(255, 255, 255, .08);
+    --seg-edge: inset 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .3);
+    --ring-w: 3px;
+  }
 }
 :root[data-contrast="more"][data-theme="dark"] {
   --fg: #f4f4f7; --fg-2: #d2d2d8; --muted: #bdbdc5; --faint: #b4b4bc;
@@ -181,6 +179,10 @@
   --seg-edge: inset 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .3);
   --ring-w: 3px;
 }
+
+html[data-magpie-wall], html[data-magpie-wall] > body { background: transparent }
+html[data-magpie-wall] section, html[data-magpie-wall] .bar { background: var(--magpie-pane, var(--card)) }
+html[data-magpie-wall] .pool-card, html[data-magpie-wall] .trend-card, html[data-magpie-wall] .mem-card { background: var(--magpie-pane, var(--card-2)) }
 
 * { box-sizing: border-box }
 [hidden] { display: none !important }
@@ -229,6 +231,7 @@ input[type=password] {
 }
 label { display: block; font-weight: 500 }
 button {
+  min-height: 26px;
   padding: 5px 11px;
   cursor: pointer;
   border: 1px solid var(--line);
@@ -244,7 +247,7 @@ button.danger, .spent { color: var(--danger) }
 button:disabled { opacity: .52; cursor: default }
 :is(button, input, select, textarea, a, [tabindex]):focus-visible { outline: var(--ring-w) solid var(--accent); outline-offset: var(--ring-off) }
 .seg { display: inline-flex; flex-wrap: wrap; padding: 2px; gap: 1px; border-radius: 7px; background: var(--seg-track) }
-.seg button { border: 0; padding: 2px 7px; font-size: 11px; color: var(--muted); background: transparent; border-radius: 5px; font-weight: 400 }
+.seg button { min-height: 24px; border: 0; padding: 3px 8px; display: inline-flex; align-items: center; justify-content: center; font-size: 11px; color: var(--muted); background: transparent; border-radius: 5px; font-weight: 400 }
 .seg button[aria-pressed=true] { background: var(--seg-thumb); color: var(--fg); font-weight: 500; box-shadow: var(--seg-edge) }
 .tag {
   display: inline-flex; align-items: center; gap: 3px; font-size: 11px; line-height: 1.35;
@@ -392,7 +395,10 @@ button:disabled { opacity: .52; cursor: default }
 }
 @media (max-width: 460px) {
   .pool-hero { grid-template-columns: minmax(0, 1fr); gap: 8px }
-  .pool-stat + .pool-stat { border-left: 0; padding-left: 0; border-top: 1px solid var(--line-2); padding-top: 6px }
+  .pool-stat + .pool-stat { border-left: 0; padding-left: 0; border-top: 1px solid var(--line-2); padding-top: 8px }
+  .mem-tl-plot { grid-template-columns: 28px minmax(0, 1fr); gap: 4px }
+  .mem-tl-yaxis { font-size: 9px }
+  .mem-tl-xwrap { padding-left: 32px }
 }
 </style>
 <main>
@@ -529,6 +535,80 @@ const validTime = t => Number.isSafeInteger(t) && t > 0 && t <= 8.64e15;
 const list = v => Array.isArray(v) ? v : [];
 const minute = 60_000, hour = 60 * minute, week = 168 * hour, SLEEP_GAP_MS = 90 * minute;
 const memberPalette = ["var(--member-0)", "var(--member-1)", "var(--member-2)", "var(--member-3)", "var(--member-4)", "var(--member-5)"];
+function memberColorKey(m, fallbackIdx = 0) {
+  if (typeof m === "string") {
+    const s = m.trim().toLowerCase();
+    return s || `member-${fallbackIdx}`;
+  }
+  const raw = m?.id || m?.name || m?.alias || m?.salutation || "";
+  const normalized = String(raw).trim().toLowerCase();
+  return normalized || `member-${fallbackIdx}`;
+}
+function hashMemberKey(key) {
+  let h = 0x811c9dc5;
+  const s = String(key || "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+function resolveMemberColor(colorMap, m, fallbackIdx = 0) {
+  if (colorMap instanceof Map) {
+    if (m && colorMap.has(m)) return colorMap.get(m);
+    if (m?.name && colorMap.has(m.name)) return colorMap.get(m.name);
+    const key = memberColorKey(m, fallbackIdx);
+    if (colorMap.has(key)) return colorMap.get(key);
+  }
+  const key = memberColorKey(m, fallbackIdx);
+  return memberPalette[hashMemberKey(key) % memberPalette.length];
+}
+function buildMemberColorMap(members) {
+  const map = new Map();
+  const byKey = new Map();
+  list(members).forEach((m, idx) => {
+    if (!m) return;
+    const key = memberColorKey(m, idx);
+    let entry = byKey.get(key);
+    if (!entry) {
+      entry = { key, active: false, members: [] };
+      byKey.set(key, entry);
+    }
+    if (!m.viewOnly) entry.active = true;
+    entry.members.push(m);
+  });
+  const cmpKey = (a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  const allEntries = [...byKey.values()].sort(cmpKey);
+  const paletteLen = memberPalette.length;
+  const ordered = allEntries.length > paletteLen
+    ? [...allEntries.filter(e => e.active), ...allEntries.filter(e => !e.active)]
+    : allEntries;
+  const usedSlots = new Set();
+  ordered.forEach((entry, idx) => {
+    let slot;
+    if (usedSlots.size < paletteLen) {
+      const pref = hashMemberKey(entry.key) % paletteLen;
+      slot = pref;
+      for (let step = 0; step < paletteLen; step++) {
+        const cand = (pref + step) % paletteLen;
+        if (!usedSlots.has(cand)) {
+          slot = cand;
+          break;
+        }
+      }
+      usedSlots.add(slot);
+    } else {
+      slot = idx % paletteLen;
+    }
+    const color = memberPalette[slot];
+    map.set(entry.key, color);
+    for (const m of entry.members) {
+      map.set(m, color);
+      if (m?.name) map.set(m.name, color);
+    }
+  });
+  return map;
+}
 const parts = ["input", "output", "cache"];
 
 const isMac = /mac/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "");
@@ -911,7 +991,7 @@ function renderFamilyTrend(host, report, pool, colorMap) {
     for (const p of rawPts) { if (p.usd < run) p.usd = run; else run = p.usd; }
     const totalUsd = useUsd(use);
     if (totalUsd <= 0 && !rawPts.length) continue;
-    members.push({ name: m.name + (m.you ? " (我)" : ""), color: colorMap.get(m) || memberPalette[members.length % memberPalette.length], totalUsd, isBuckets: use.timelineSource === "buckets", hasNative: rawPts.length >= 1, pts: rawPts, at: use.at || 0 });
+    members.push({ name: m.name + (m.you ? " (我)" : ""), color: resolveMemberColor(colorMap, m, members.length), totalUsd, isBuckets: use.timelineSource === "buckets", hasNative: rawPts.length >= 1, pts: rawPts, at: use.at || 0 });
   }
   members.sort((a, b) => b.totalUsd - a.totalUsd);
   const obs = list(pool.observations).filter(r => validTime(r.at) && (!poolStart || r.at >= poolStart)).sort((a, b) => a.at - b.at);
@@ -1321,25 +1401,17 @@ function renderSelectedPoolView(report, pools, members, now) {
   }
 
   const focusPool = pools.find(p => p.name === selectedPoolName) || pools[0] || null;
-  const ranked = [...members].sort((a, b) => {
-    const aSum = focusPool
-      ? list(a.usage).filter(u => u.pool === focusPool.name).reduce((s, u) => s + useUsd(u), 0)
-      : list(a.usage).reduce((s, u) => s + useUsd(u), 0);
-    const bSum = focusPool
-      ? list(b.usage).filter(u => u.pool === focusPool.name).reduce((s, u) => s + useUsd(u), 0)
-      : list(b.usage).reduce((s, u) => s + useUsd(u), 0);
-    return bSum - aSum;
-  });
-  const colorMap = new Map();
-  ranked.forEach((m, i) => colorMap.set(m, memberPalette[i % memberPalette.length]));
+  // Assign stable family-level member colors independent of live spend ranking or selected pool
+  const colorMap = buildMemberColorMap(members);
 
   renderFamilyTrend(get("familyTrend"), report, focusPool, colorMap);
 
   const mHost = get("familyMembers");
   mHost.replaceChildren();
-  for (const member of members) {
+  for (let mIdx = 0; mIdx < members.length; mIdx++) {
+    const member = members[mIdx];
     const card = mk("div", "", "mem-card" + (member.you ? " is-you" : ""));
-    const col = colorMap.get(member) || "var(--member-0)";
+    const col = resolveMemberColor(colorMap, member, mIdx);
     const usage = list(member.usage);
     const totalUsd = usage.reduce((s, u) => s + useUsd(u), 0);
     const focusUse = focusPool ? usage.find(u => u.pool === focusPool.name) : usage[0];
@@ -1679,6 +1751,82 @@ async function act(op, extra = {}) {
   } finally { sending = false; }
 }
 
+let hostVisible = true;
+const isPanelVisible = () => !document.hidden && hostVisible;
+const ALLOWED_HOST_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|wails\.localhost)(?::\d+)?$/;
+
+function applyHostTheme(theme) {
+  if (!theme || typeof theme !== "object") return;
+  const root = document.documentElement;
+  if (typeof theme.dark === "boolean") {
+    root.dataset.theme = theme.dark ? "dark" : "light";
+    root.style.colorScheme = theme.dark ? "dark" : "light only";
+  }
+  root.toggleAttribute("data-magpie-wall", !!theme.wall);
+  if (theme.tokens && typeof theme.tokens === "object") {
+    for (const [k, v] of Object.entries(theme.tokens)) {
+      if (!/^[a-z0-9-]+$/i.test(k)) continue;
+      if (typeof v === "string" && v.trim()) root.style.setProperty("--magpie-" + k, v.trim());
+      else root.style.removeProperty("--magpie-" + k);
+    }
+  }
+}
+
+function postToHost(payload) {
+  if (!window.parent || window.parent === window) return;
+  window.parent.postMessage({ familyBridge: 1, ...payload }, "*");
+}
+
+window.addEventListener("message", event => {
+  if (!window.parent || window.parent === window || event.source !== window.parent) return;
+  if (event.origin !== "null" && event.origin !== location.origin && !ALLOWED_HOST_ORIGIN_RE.test(event.origin)) return;
+  const msg = event.data;
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "family:theme") {
+    const root = document.documentElement;
+    const theme = msg.theme;
+    if (theme === "dark" || theme === "light") {
+      root.dataset.theme = theme;
+      root.style.colorScheme = theme === "dark" ? "dark" : "light only";
+    } else {
+      delete root.dataset.theme;
+      root.style.removeProperty("color-scheme");
+    }
+    if ("contrast" in msg) {
+      const contrast = msg.contrast;
+      if (contrast === "more" || contrast === "normal") root.dataset.contrast = contrast;
+      else delete root.dataset.contrast;
+    }
+    if ("colorblind" in msg) {
+      if (msg.colorblind === "1" || msg.colorblind === true) root.dataset.colorblind = "1";
+      else delete root.dataset.colorblind;
+    }
+    return;
+  }
+  if (msg.familyBridge !== 1) return;
+  if (msg.type === "theme") {
+    applyHostTheme(msg.theme);
+    return;
+  }
+  if (msg.type === "visibility") {
+    const nextVisible = msg.visible !== false;
+    const becameVisible = !hostVisible && nextVisible;
+    hostVisible = nextVisible;
+    if (becameVisible && !document.hidden && !sessionExpired) act("status");
+  }
+});
+
+window.addEventListener("error", event => {
+  const message = event?.error?.message || event?.message || "The page hit an error";
+  postToHost({ type: "error", message: String(message) });
+});
+
+window.addEventListener("unhandledrejection", event => {
+  const reason = event?.reason;
+  const message = reason?.message || String(reason || "The page hit an error");
+  postToHost({ type: "error", message: String(message) });
+});
+
 get("setup").oninput = preview;
 get("join").onclick = () => {
   const server = preview();
@@ -1692,23 +1840,8 @@ get("syncBtn").onclick = () => act("sync");
 get("stop").onclick = () => { get("stop").hidden = true; get("confirm").hidden = false; };
 get("cancel").onclick = () => { get("stop").hidden = false; get("confirm").hidden = true; };
 get("remove").onclick = () => { get("cancel").click(); act("stop", { consent: true }); };
-window.addEventListener("message", event => {
-  if (event.source !== parent || !event.data || event.data.type !== "family:theme") return;
-  const root = document.documentElement;
-  const theme = event.data.theme;
-  if (theme === "dark" || theme === "light") root.dataset.theme = theme;
-  else delete root.dataset.theme;
-  if ("contrast" in event.data) {
-    const contrast = event.data.contrast;
-    if (contrast === "more" || contrast === "normal") root.dataset.contrast = contrast;
-    else delete root.dataset.contrast;
-  }
-  if ("colorblind" in event.data) {
-    if (event.data.colorblind === "1" || event.data.colorblind === true) root.dataset.colorblind = "1";
-    else delete root.dataset.colorblind;
-  }
-});
+postToHost({ type: "ready" });
 act("status");
-pollTimer = setInterval(() => { if (!document.hidden && !sessionExpired) act("status"); }, 1700);
+pollTimer = setInterval(() => { if (isPanelVisible() && !sessionExpired) act("status"); }, 1700);
 </script>
 </html>

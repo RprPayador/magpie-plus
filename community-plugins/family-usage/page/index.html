@@ -48,17 +48,28 @@
 :root[data-contrast="more"]:not([data-theme="dark"]) { --fg: #111114; --muted: #55555d; --line: #84848e; --ring-w: 3px; }
 :root[data-contrast="more"][data-theme="dark"] { --fg: #f4f4f7; --muted: #bdbdc5; --line: #77777f; --ring-w: 3px; }
 * { box-sizing: border-box; }
-html, body { height: 100%; margin: 0; }
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
 body {
+  background: var(--magpie-bg, var(--bg));
+  color: var(--magpie-fg, var(--fg));
+  font: 13px/1.5 var(--font);
+  -webkit-font-smoothing: antialiased;
+}
+#shell-status {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 12px;
   padding: 24px;
-  background: var(--magpie-bg, var(--bg));
-  color: var(--magpie-fg, var(--fg));
-  font: 13px/1.5 var(--font);
-  -webkit-font-smoothing: antialiased;
+}
+#shell-status[hidden] {
+  display: none !important;
 }
 #notice { margin: 0; color: var(--magpie-fg, var(--fg)); }
 #retry {
@@ -70,13 +81,27 @@ body {
   border: 1px solid var(--magpie-line, var(--line));
   border-radius: 7px;
   padding: 6px 12px;
+  min-height: 24px;
   cursor: pointer;
 }
 #retry:hover { background: var(--magpie-pill, var(--pill)); }
 #retry:focus-visible { outline: var(--ring-w) solid var(--magpie-accent, var(--accent)); outline-offset: 1px; }
+#panel-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: transparent;
+}
+#panel-frame[hidden] {
+  display: none !important;
+}
 </style>
-<p id="notice">正在连接本机家庭组插件…</p>
-<button id="retry">重新连接</button>
+<div id="shell-status">
+  <p id="notice">正在连接本机家庭组插件…</p>
+  <button id="retry" type="button">重新连接</button>
+</div>
+<iframe id="panel-frame" title="家庭组用量" hidden></iframe>
 <script src="_magpie/bridge.js"></script>
 <script src="boot.js"></script>
 </html>
