@@ -239,13 +239,18 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 	var accessID string
 	var deviceID string
 	var activeSlot deviceAccess
+	unlockAccess := func() {}
+	defer func() { unlockAccess() }()
 	if access.group == nil {
 		loaded, unlock, err := srv.lockAccess()
 		if err != nil {
 			rw.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		defer unlock()
+		unlockAccess = func() {
+			unlock()
+			unlockAccess = func() {}
+		}
 		records = loaded
 		now = srv.Now()
 		if req.URL.Path == "/v1/redeem" && req.Method == http.MethodPost && req.ContentLength == 0 {
@@ -269,26 +274,31 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 	// Enforce client hash integrity policy on /v1/check and /v1/usage for member devices.
 	if accessID != "" && (req.URL.Path == "/v1/check" || req.URL.Path == "/v1/usage") && req.Method == http.MethodPost {
 		policy, pErr := srv.readPolicy()
-		if pErr == nil {
-			verdict := srv.evaluateClientIntegrity(req, nil, activeSlot, policy)
-			if verdict.ShouldRecord {
-				rec := records[accessID]
-				slots := rec.slots()
-				for i := range slots {
-					if slots[i].DeviceID == deviceID {
-						if applyIntegrityToSlot(&slots[i], verdict, now.UnixMilli()) {
-							rec.setDevices(slots)
-							records[accessID] = rec
-							_ = srv.storeAccess(records)
+		if pErr != nil {
+			rw.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		verdict := srv.evaluateClientIntegrity(req, nil, activeSlot, policy)
+		if verdict.ShouldRecord {
+			rec := records[accessID]
+			slots := rec.slots()
+			for i := range slots {
+				if slots[i].DeviceID == deviceID {
+					if applyIntegrityToSlot(&slots[i], verdict, now.UnixMilli()) {
+						rec.setDevices(slots)
+						records[accessID] = rec
+						if srv.storeAccess(records) != nil {
+							rw.WriteHeader(http.StatusServiceUnavailable)
+							return
 						}
-						break
 					}
+					break
 				}
 			}
-			if !verdict.Allowed {
-				writeIntegrityRejection(rw, verdict)
-				return
-			}
+		}
+		if !verdict.Allowed {
+			writeIntegrityRejection(rw, verdict)
+			return
 		}
 	}
 	if req.URL.Path == "/v1/check" && req.Method == http.MethodPost && req.ContentLength == 0 &&
@@ -325,6 +335,10 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		rw.WriteHeader(http.StatusForbidden)
 		return
 	}
+	// Release access.json.lock before ledger I/O and onUsageSaved callbacks, which
+	// acquire manager.mu.RLock() and would otherwise invert lock order against
+	// admin/agent handlers that hold manager.mu before calling lockAccess().
+	unlockAccess()
 	switch {
 	case req.URL.Path == "/v1/check" && req.Method == http.MethodPost && access.writer != "" && req.ContentLength == 0:
 		rw.Header().Set("Content-Type", "application/json")

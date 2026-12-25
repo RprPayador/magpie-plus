@@ -198,14 +198,18 @@ func NewManaged(dir string) (*Managed, error) {
 	path := filepath.Join(dir, "admin.key")
 	key, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		key = []byte(randomKey())
-		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		unlock, held := filelock.Lock(path+".lock", filelock.Wait)
+		if !held {
+			return nil, errUnavailable
+		}
+		key, err = os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			key = []byte(randomKey())
+			err = steady.WriteFile(path, key, 0600)
+		}
+		unlock()
 		if err != nil {
 			return nil, err
-		}
-		_, err = file.Write(key)
-		if closeErr := file.Close(); err != nil || closeErr != nil {
-			return nil, errUnavailable
 		}
 	} else if err != nil {
 		return nil, err

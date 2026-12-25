@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -51,7 +53,9 @@ func (bucket UsageBucket) valid() bool {
 	if !(usdVal >= 0 && usdVal <= 1e8) {
 		return false
 	}
-	if bucket.InputTokens < 0 || bucket.OutputTokens < 0 || bucket.CacheTokens < 0 || bucket.TotalTokens() > 1e14 {
+	if bucket.InputTokens < 0 || bucket.OutputTokens < 0 || bucket.CacheTokens < 0 ||
+		bucket.InputTokens > 1e14 || bucket.OutputTokens > 1e14 || bucket.CacheTokens > 1e14 ||
+		bucket.TotalTokens() > 1e14 {
 		return false
 	}
 	return true
@@ -460,6 +464,9 @@ type Report struct {
 }
 
 func decode(data []byte, into any) error {
+	if !utf8.Valid(data) {
+		return errors.New("invalid family data")
+	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(into) != nil || decoder.Decode(new(any)) != io.EOF {
@@ -495,14 +502,16 @@ func validCodes(codes []string) bool {
 func (amount Amount) valid() bool {
 	seen := map[string]bool{}
 	for _, model := range amount.Models {
-		if model.Model == "" || len(model.Model) > 200 || seen[model.Model] || !model.Amount.valid() {
+		if model.Model == "" || len(model.Model) > 200 || !utf8.ValidString(model.Model) || seen[model.Model] || len(model.Models) > 0 || !model.Amount.valid() {
 			return false
 		}
 		seen[model.Model] = true
 	}
 	return len(amount.Models) <= 128 &&
 		amount.Unpriced >= 0 && amount.Unpriced <= 1e8 && min(amount.Input, amount.Output, amount.Cache) >= 0 && amount.USD() <= 1e8 &&
-		amount.InputTokens >= 0 && amount.OutputTokens >= 0 && amount.CacheTokens >= 0 && amount.TotalTokens() <= 1e14 &&
+		amount.InputTokens >= 0 && amount.OutputTokens >= 0 && amount.CacheTokens >= 0 &&
+		amount.InputTokens <= 1e14 && amount.OutputTokens <= 1e14 && amount.CacheTokens <= 1e14 &&
+		amount.TotalTokens() <= 1e14 &&
 		(amount.Incomplete || !amount.Overlap && !amount.Retained)
 }
 
@@ -528,7 +537,7 @@ func (snap Snapshot) valid() bool {
 			var bucketUSD float64
 			var bucketTokens int64
 			for _, b := range window.Buckets {
-				if !b.valid() || b.At <= prevAt || b.At < minBucketAt || b.At*1000 >= window.Reset || b.At*1000 > snap.At {
+				if !b.valid() || b.At <= prevAt || b.At < minBucketAt || b.At > math.MaxInt64/1000 || b.At*1000 >= window.Reset || b.At*1000 > snap.At {
 					return false
 				}
 				prevAt = b.At

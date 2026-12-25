@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+
+	"github.com/yetone/magpie/internal/steady"
 )
 
 func Initialize(dir, address, name string, members []string) error {
@@ -28,7 +30,7 @@ func Initialize(dir, address, name string, members []string) error {
 	if err := os.Mkdir(dir, 0700); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "groups.json"), config, 0600); err != nil {
+	if err := steady.WriteFile(filepath.Join(dir, "groups.json"), config, 0600); err != nil {
 		return err
 	}
 	return (Client{base: base, view: view}).save(filepath.Join(dir, "viewer.json"))
