@@ -674,3 +674,103 @@ func TestAgentAPIWriteDryRunOptimisticLockIdempotencyAndCooldown(t *testing.T) {
 		t.Fatalf("unexpected AdminResult: %+v", adminOut)
 	}
 }
+
+func TestAgentAPIAuditAndProxyEnvBlockedAlert(t *testing.T) {
+	env := newAgentTestEnv(t)
+
+	// Create family and customer.
+	rw, _ := env.do(http.MethodPost, "/v1/agent/families", map[string]any{"name": "Ultra-Audit"}, nil, true)
+	if rw.Code != http.StatusCreated && rw.Code != http.StatusOK {
+		t.Fatalf("create family failed: %d", rw.Code)
+	}
+	rw, _ = env.do(http.MethodPost, "/v1/agent/customers", map[string]any{
+		"email":  "blocked@example.invalid",
+		"family": "Ultra-Audit",
+		"source": "web",
+		"intent": "active",
+		"term":   map[string]any{"start": "2026-12-01", "end": "2027-01-01", "fen": 9900},
+	}, nil, true)
+	if rw.Code != http.StatusCreated && rw.Code != http.StatusOK {
+		t.Fatalf("add customer failed: %d", rw.Code)
+	}
+	env.bindClock()
+
+	now := env.now()
+	records, unlock, err := env.manager.service.lockAccess()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := env.manager.book.Customers[0].person().id("Ultra-Audit")
+	permit := Permit{
+		Salt:  strings.Repeat("a", 64),
+		Code:  strings.Repeat("b", 16),
+		From:  now.Add(-time.Hour).UnixMilli(),
+		Until: now.Add(24 * time.Hour).UnixMilli(),
+	}
+	records[id] = authorization{
+		Devices: []deviceAccess{
+			{
+				DeviceID: "dev-blocked", Label: "Workstation", Upload: "u-blocked", Permit: permit,
+				Client: "agy", Version: "0.4.20", State: "proxy-env-blocked", LastSeen: now.UnixMilli(),
+				Audit: []string{"endpoint-override:CODE_ASSIST_ENDPOINT", "proxy-env:HTTPS_PROXY"},
+			},
+		},
+	}
+	if err := env.manager.service.storeAccess(records); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	unlock()
+
+	// Verify /v1/agent/customers exposes client.audit and devices[0].audit.
+	rw, custResp := env.do(http.MethodGet, "/v1/agent/customers", nil, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("get customers failed: %d %v", rw.Code, custResp)
+	}
+	items := custResp["data"].(map[string]any)["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 customer, got %d", len(items))
+	}
+	c0 := items[0].(map[string]any)
+	clientObj := c0["client"].(map[string]any)
+	if clientObj["state"] != "proxy-env-blocked" {
+		t.Fatalf("expected client.state proxy-env-blocked, got %v", clientObj["state"])
+	}
+	clientAudit := clientObj["audit"].([]any)
+	if len(clientAudit) != 2 || clientAudit[0] != "endpoint-override:CODE_ASSIST_ENDPOINT" || clientAudit[1] != "proxy-env:HTTPS_PROXY" {
+		t.Fatalf("unexpected client.audit: %v", clientAudit)
+	}
+	devs := c0["devices"].([]any)
+	dev0 := devs[0].(map[string]any)
+	if dev0["clientState"] != "proxy-env-blocked" {
+		t.Fatalf("expected device clientState proxy-env-blocked, got %v", dev0["clientState"])
+	}
+	devAudit := dev0["audit"].([]any)
+	if len(devAudit) != 2 || devAudit[0] != "endpoint-override:CODE_ASSIST_ENDPOINT" {
+		t.Fatalf("unexpected device audit: %v", devAudit)
+	}
+
+	// Verify /v1/agent/alerts emits high-severity client_proxy_env_blocked alert.
+	rw, alertResp := env.do(http.MethodGet, "/v1/agent/alerts", nil, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("get alerts failed: %d %v", rw.Code, alertResp)
+	}
+	alertItems := alertResp["data"].(map[string]any)["items"].([]any)
+	found := false
+	for _, raw := range alertItems {
+		a := raw.(map[string]any)
+		if a["code"] == "client_proxy_env_blocked" {
+			found = true
+			if a["severity"] != "high" {
+				t.Fatalf("expected high severity, got %v", a["severity"])
+			}
+			details := a["details"].(map[string]any)
+			if details["deviceId"] != "dev-blocked" || details["clientState"] != "proxy-env-blocked" {
+				t.Fatalf("unexpected alert details: %v", details)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected client_proxy_env_blocked alert, got %v", alertItems)
+	}
+}

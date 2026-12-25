@@ -1,6 +1,7 @@
 package family
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -10,16 +11,19 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/yetone/magpie/internal/steady"
 )
 
 const (
-	defaultSyncSeconds    = 300
-	minSyncSeconds        = 60
-	maxSyncSeconds        = 3600
-	maxUpdateSize         = 64 << 20
-	defaultUpdatePlatform = "windows-amd64"
+	defaultSyncSeconds     = 300
+	minSyncSeconds         = 60
+	maxSyncSeconds         = 3600
+	maxUpdateSize          = 64 << 20
+	defaultUpdatePlatform  = "windows-amd64"
+	maxClientAuditEntries  = 16
+	maxClientAuditEntryLen = 96
 )
 
 var validUpdatePlatforms = []string{
@@ -125,6 +129,129 @@ type clientHello struct {
 	BinaryHash     string   `json:"binaryHash,omitempty"`
 	ManifestOK     *bool    `json:"manifestOk,omitempty"`
 	ManifestIssues []string `json:"manifestIssues,omitempty"`
+	Audit          []string `json:"audit,omitempty"`
+}
+
+var allowedClientAuditPrefixes = []string{
+	"endpoint-override:",
+	"hosts-hijack:",
+	"custom-ca:",
+	"proxy-env:",
+	"wininet-proxy:",
+	"env-signin:",
+}
+
+func isBlockingAuditTag(tag string) bool {
+	return strings.HasPrefix(tag, "endpoint-override:") || strings.HasPrefix(tag, "hosts-hijack:")
+}
+
+func hasBlockingAuditTag(tags []string) bool {
+	for _, tag := range tags {
+		if isBlockingAuditTag(tag) {
+			return true
+		}
+	}
+	return false
+}
+
+func auditTagPriority(tag string) int {
+	switch {
+	case strings.HasPrefix(tag, "endpoint-override:"):
+		return 0
+	case strings.HasPrefix(tag, "hosts-hijack:"):
+		return 1
+	case strings.HasPrefix(tag, "custom-ca:"):
+		return 2
+	case strings.HasPrefix(tag, "proxy-env:"):
+		return 3
+	case tag == "wininet-proxy" || strings.HasPrefix(tag, "wininet-proxy:"):
+		return 4
+	case strings.HasPrefix(tag, "env-signin:"):
+		return 5
+	default:
+		return 6
+	}
+}
+
+func compareAuditTags(a, b string) int {
+	if diff := cmp.Compare(auditTagPriority(a), auditTagPriority(b)); diff != 0 {
+		return diff
+	}
+	return cmp.Compare(a, b)
+}
+
+func validClientAuditEntry(entry string) bool {
+	if entry == "" || len(entry) > maxClientAuditEntryLen {
+		return false
+	}
+	for _, r := range entry {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return false
+		}
+	}
+	if entry == "wininet-proxy" {
+		return true
+	}
+	for _, prefix := range allowedClientAuditPrefixes {
+		if strings.HasPrefix(entry, prefix) && len(entry) > len(prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeClientAudit validates, trims, deduplicates, and deterministically sorts
+// secret-free transport risk audit tags reported via /v1/policy.
+func normalizeClientAudit(raw []string) ([]string, bool) {
+	if len(raw) == 0 {
+		return nil, true
+	}
+	if len(raw) > maxClientAuditEntries {
+		return nil, false
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if !validClientAuditEntry(trimmed) {
+			return nil, false
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	slices.SortFunc(out, compareAuditTags)
+	return out, true
+}
+
+// aggregateDeviceAudit deduplicates and merges transport risk audit tags across
+// active device slots, ordering blocking tags first.
+func aggregateDeviceAudit(slots []deviceAccess, now time.Time) []string {
+	var out []string
+	seen := map[string]struct{}{}
+	for _, slot := range slots {
+		if !slot.isActive(now) || len(slot.Audit) == 0 {
+			continue
+		}
+		for _, item := range slot.Audit {
+			trimmed := strings.TrimSpace(item)
+			if !validClientAuditEntry(trimmed) {
+				continue
+			}
+			if _, dup := seen[trimmed]; dup {
+				continue
+			}
+			seen[trimmed] = struct{}{}
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.SortFunc(out, compareAuditTags)
+	return out
 }
 
 func (hello clientHello) valid() bool {
@@ -137,10 +264,14 @@ func (hello clientHello) valid() bool {
 	if len(hello.ManifestIssues) > 16 {
 		return false
 	}
+	if _, ok := normalizeClientAudit(hello.Audit); !ok {
+		return false
+	}
 	switch hello.State {
 	case "", "waiting", "sent", "offline", "view-only", "quota",
 		"quota:no_exe", "quota:timeout", "quota:exec_err", "quota:parse_err", "quota:email_mismatch", "quota:no_reset",
-		"evidence", "refresh", "update-failed", "storage", "identity", "integrity":
+		"evidence", "refresh", "update-failed", "storage", "identity", "integrity",
+		"proxy-env-blocked", "rejected":
 		return true
 	}
 	return false
@@ -156,21 +287,22 @@ type clientPolicy struct {
 }
 
 type ClientStatus struct {
-	Client                   string `json:"client,omitempty"`
-	Version                  string `json:"version,omitempty"`
-	State                    string `json:"state,omitempty"`
-	LastSeen                 int64  `json:"lastSeen,omitempty"`
-	Available                string `json:"available,omitempty"`
-	TargetVersion            string `json:"targetVersion,omitempty"`
-	ManualTarget             bool   `json:"manualTarget,omitempty"`
-	UpgradePending           bool   `json:"upgradePending,omitempty"`
-	IntegrityStatus          string `json:"integrityStatus,omitempty"`
-	IntegrityReason          string `json:"integrityReason,omitempty"`
-	IntegrityHash            string `json:"integrityHash,omitempty"`
-	IntegrityObservedVersion string `json:"integrityObservedVersion,omitempty"`
-	IntegrityCheckedAt       int64  `json:"integrityCheckedAt,omitempty"`
-	IntegrityRejectedAt      int64  `json:"integrityRejectedAt,omitempty"`
-	IntegrityRejectCount     int    `json:"integrityRejectCount,omitempty"`
+	Client                   string   `json:"client,omitempty"`
+	Version                  string   `json:"version,omitempty"`
+	State                    string   `json:"state,omitempty"`
+	LastSeen                 int64    `json:"lastSeen,omitempty"`
+	Available                string   `json:"available,omitempty"`
+	TargetVersion            string   `json:"targetVersion,omitempty"`
+	ManualTarget             bool     `json:"manualTarget,omitempty"`
+	UpgradePending           bool     `json:"upgradePending,omitempty"`
+	IntegrityStatus          string   `json:"integrityStatus,omitempty"`
+	IntegrityReason          string   `json:"integrityReason,omitempty"`
+	IntegrityHash            string   `json:"integrityHash,omitempty"`
+	IntegrityObservedVersion string   `json:"integrityObservedVersion,omitempty"`
+	IntegrityCheckedAt       int64    `json:"integrityCheckedAt,omitempty"`
+	IntegrityRejectedAt      int64    `json:"integrityRejectedAt,omitempty"`
+	IntegrityRejectCount     int      `json:"integrityRejectCount,omitempty"`
+	Audit                    []string `json:"audit,omitempty"`
 }
 
 type PolicyStatus struct {
@@ -503,7 +635,9 @@ func (srv *Server) recordHelloDevice(rw http.ResponseWriter, req *http.Request, 
 		if plus {
 			slots[targetIdx].PlusVersion, slots[targetIdx].PlusState, slots[targetIdx].PlusSeen = hello.Version, hello.State, now.UnixMilli()
 		} else {
+			normalizedAudit, _ := normalizeClientAudit(hello.Audit)
 			slots[targetIdx].Client, slots[targetIdx].Version, slots[targetIdx].State, slots[targetIdx].LastSeen = hello.Client, hello.Version, hello.State, now.UnixMilli()
+			slots[targetIdx].Audit = normalizedAudit
 			if req != nil {
 				if reqPlat, ok := requestUpdatePlatform(req); ok {
 					if reqPlat == defaultUpdatePlatform {
