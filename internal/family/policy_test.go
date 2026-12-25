@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -254,6 +255,207 @@ func TestPolicyAcceptsStructuredQuotaDiagnosticStates(t *testing.T) {
 		if out.Code != 400 {
 			t.Fatalf("expected 400 for rejected state %q, got %d", bad, out.Code)
 		}
+	}
+}
+
+func TestPolicyStateWhitelistAndAuditNormalization(t *testing.T) {
+	dir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAMILY_RELEASE_PUBLIC_KEY", hex.EncodeToString(pub))
+
+	request := func(method, path, token string, body any) *httptest.ResponseRecorder {
+		t.Helper()
+		var data []byte
+		if body != nil {
+			data, _ = json.Marshal(body)
+		}
+		req := httptest.NewRequest(method, path, bytes.NewReader(data))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", adminMediaType)
+		out := httptest.NewRecorder()
+		manager.ServeHTTP(out, req)
+		return out
+	}
+	var admin AdminResult
+	change := func(input AdminRequest) {
+		t.Helper()
+		input.Revision = admin.Revision
+		out := request("POST", "/v1/admin", manager.key, input)
+		if out.Code != 200 || decode(out.Body.Bytes(), &admin) != nil {
+			t.Fatalf("%s returned %d", input.Action, out.Code)
+		}
+	}
+	change(AdminRequest{Action: "list"})
+	const alice = "alice@example.invalid"
+	group := "Home"
+	viewOnly := false
+	change(AdminRequest{Action: "create", Name: group})
+	change(AdminRequest{
+		Action: "add", Email: alice, Source: "web", Intent: "active",
+		Term: Term{Start: "2026-12-01", End: "2027-01-01", Product: "AGY"}, Family: &group, ViewOnly: &viewOnly,
+	})
+	change(AdminRequest{Action: "invite", Email: alice, History: true})
+	secret := admin.Invite[:64]
+	redeemReq := httptest.NewRequest("POST", "/v1/redeem", nil)
+	redeemReq.Header.Set("Authorization", "Bearer "+identityTag(secret, alice))
+	redeemOut := httptest.NewRecorder()
+	manager.ServeHTTP(redeemOut, redeemReq)
+	var res redemption
+	if redeemOut.Code != 200 || decode(redeemOut.Body.Bytes(), &res) != nil {
+		t.Fatalf("redeem returned %d", redeemOut.Code)
+	}
+
+	program := []byte("signed agy 0.4.20 fixture")
+	binHash := digest(string(program))
+	relSig := hex.EncodeToString(ed25519.Sign(priv, releaseSignMessage("agy", "0.4.20", int64(len(program)), binHash)))
+	relRaw, _ := json.Marshal(updateRelease{
+		Client: "agy", Version: "0.4.20", Size: int64(len(program)), SHA256: binHash, Signature: relSig,
+	})
+	updDir := filepath.Join(dir, "updates", "agy")
+	if os.MkdirAll(updDir, 0700) != nil ||
+		os.WriteFile(filepath.Join(updDir, "0.4.20.exe"), program, 0600) != nil ||
+		os.WriteFile(filepath.Join(updDir, "0.4.20.json"), relRaw, 0600) != nil {
+		t.Fatal("write signed 0.4.20 release fixture")
+	}
+	manifestHash := digest("manifest-fixture-0.4.20")
+	manifestSig := hex.EncodeToString(ed25519.Sign(priv, manifestSignMessage("agy", "0.4.20", binHash, manifestHash)))
+
+	rawPolicyReq := func(rawJSON []byte) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/v1/policy", bytes.NewReader(rawJSON))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Authorization", "Bearer "+res.Upload)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(hdrClientVersion, "0.4.20")
+		req.Header.Set(hdrClientHash, binHash)
+		req.Header.Set(hdrClientManifestHash, manifestHash)
+		req.Header.Set(hdrClientManifestSig, manifestSig)
+		out := httptest.NewRecorder()
+		manager.ServeHTTP(out, req)
+		return out
+	}
+
+	// 1. Accept proxy-env-blocked + valid audit with trimming, dedup, and blocking-first sorting.
+	okVal := true
+	validPayload, _ := json.Marshal(clientHello{
+		Client: "agy", Version: "0.4.20", State: "proxy-env-blocked",
+		BinaryHash: binHash, ManifestOK: &okVal,
+		Audit: []string{
+			" env-signin:GEMINI_API_KEY ",
+			"wininet-proxy",
+			"proxy-env:HTTPS_PROXY",
+			"hosts-hijack:googleapis.com=loopback",
+			"endpoint-override:CODE_ASSIST_ENDPOINT",
+			"custom-ca:SSL_CERT_FILE",
+			"wininet-proxy:127.0.0.1:7890",
+			"proxy-env:HTTPS_PROXY",
+		},
+	})
+	out := rawPolicyReq(validPayload)
+	if out.Code != 200 {
+		t.Fatalf("expected 200 for proxy-env-blocked with valid audit, got %d: %s", out.Code, out.Body.String())
+	}
+	wantAudit := []string{
+		"endpoint-override:CODE_ASSIST_ENDPOINT",
+		"hosts-hijack:googleapis.com=loopback",
+		"custom-ca:SSL_CERT_FILE",
+		"proxy-env:HTTPS_PROXY",
+		"wininet-proxy",
+		"wininet-proxy:127.0.0.1:7890",
+		"env-signin:GEMINI_API_KEY",
+	}
+	change(AdminRequest{Action: "list"})
+	if got := admin.Clients[alice].State; got != "proxy-env-blocked" {
+		t.Fatalf("expected client state proxy-env-blocked, got %q", got)
+	}
+	if !slices.Equal(admin.Clients[alice].Audit, wantAudit) {
+		t.Fatalf("client audit = %v, want %v", admin.Clients[alice].Audit, wantAudit)
+	}
+	if len(admin.Devices[alice]) != 1 || !slices.Equal(admin.Devices[alice][0].Audit, wantAudit) {
+		t.Fatalf("device audit = %+v, want %v", admin.Devices[alice], wantAudit)
+	}
+
+	// 2. magpie-plus heartbeat must not overwrite device Audit.
+	plusPayload, _ := json.Marshal(clientHello{Client: "magpie-plus", Version: "0.4.20", State: "sent"})
+	if out := rawPolicyReq(plusPayload); out.Code != 200 {
+		t.Fatalf("expected 200 for magpie-plus hello, got %d", out.Code)
+	}
+	change(AdminRequest{Action: "list"})
+	if !slices.Equal(admin.Clients[alice].Audit, wantAudit) {
+		t.Fatalf("magpie-plus overwrote device audit: got %v", admin.Clients[alice].Audit)
+	}
+
+	// 3. Accept rejected state.
+	rejPayload, _ := json.Marshal(clientHello{
+		Client: "agy", Version: "0.4.20", State: "rejected",
+		BinaryHash: binHash, ManifestOK: &okVal,
+	})
+	if out := rawPolicyReq(rejPayload); out.Code != 200 {
+		t.Fatalf("expected 200 for rejected state, got %d", out.Code)
+	}
+	change(AdminRequest{Action: "list"})
+	if got := admin.Clients[alice].State; got != "rejected" {
+		t.Fatalf("expected client state rejected, got %q", got)
+	}
+	if len(admin.Clients[alice].Audit) != 0 {
+		t.Fatalf("expected cleared audit after heartbeat without audit, got %v", admin.Clients[alice].Audit)
+	}
+
+	// 4. Reject invalid audit entries with HTTP 400.
+	tooMany := make([]string, 17)
+	for i := range tooMany {
+		tooMany[i] = "proxy-env:VAR"
+	}
+	badAudits := [][]string{
+		{""},
+		{"   "},
+		{"unknown-prefix:FOO"},
+		{"proxy-env:"},
+		{"proxy-env:FOO\nBAR"},
+		{"proxy-env:" + strings.Repeat("A", 90)},
+		tooMany,
+	}
+	for _, bad := range badAudits {
+		raw, _ := json.Marshal(clientHello{
+			Client: "agy", Version: "0.4.20", State: "sent",
+			BinaryHash: binHash, ManifestOK: &okVal, Audit: bad,
+		})
+		if out := rawPolicyReq(raw); out.Code != 400 {
+			t.Fatalf("expected 400 for bad audit %v, got %d", bad, out.Code)
+		}
+	}
+
+	// 5. Unknown JSON field still rejected by DisallowUnknownFields().
+	if out := rawPolicyReq([]byte(`{"client":"agy","version":"0.4.20","state":"sent","unknownField":1}`)); out.Code != 400 {
+		t.Fatalf("expected 400 for unknown field, got %d", out.Code)
+	}
+
+	// 6. Legacy v0.4.20 payload without audit succeeds and returns exact legacy clientPolicy fields.
+	legacyRaw := []byte(`{"client":"agy","version":"0.4.20","state":"sent","binaryHash":"` + binHash + `","manifestOk":true}`)
+	legacyOut := rawPolicyReq(legacyRaw)
+	if legacyOut.Code != 200 {
+		t.Fatalf("expected 200 for legacy v0.4.20 hello, got %d: %s", legacyOut.Code, legacyOut.Body.String())
+	}
+	type legacyClientPolicy struct {
+		IntervalSeconds int            `json:"intervalSeconds"`
+		UploadAllowed   bool           `json:"uploadAllowed"`
+		Update          *updateRelease `json:"update,omitempty"`
+	}
+	var strictPolicy legacyClientPolicy
+	if err := decode(legacyOut.Body.Bytes(), &strictPolicy); err != nil {
+		t.Fatalf("legacy clientPolicy strict decode failed: %v body=%s", err, legacyOut.Body.String())
+	}
+	if strictPolicy.IntervalSeconds != 300 || !strictPolicy.UploadAllowed {
+		t.Fatalf("unexpected legacy clientPolicy: %+v", strictPolicy)
 	}
 }
 
