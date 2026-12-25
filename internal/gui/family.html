@@ -461,6 +461,9 @@ button.text:hover:not(:disabled) { background: var(--pill); color: var(--fg); }
   border-radius: var(--radius);
   overflow: hidden;
 }
+.summary-strip.single-family {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
 .summary-cell {
   padding: 10px 14px 9px;
   min-width: 0;
@@ -1573,6 +1576,27 @@ section.card.pad {
   gap: 6px;
   white-space: nowrap;
   color: var(--fg-2);
+}
+.mem-term-inline.is-warn {
+  color: var(--tone-1);
+  background: color-mix(in srgb, var(--tone-1) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--tone-1) 36%, transparent);
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-weight: 600;
+}
+.mem-term-inline.is-danger {
+  color: var(--tone-0);
+  background: color-mix(in srgb, var(--tone-0) 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--tone-0) 40%, transparent);
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-weight: 600;
+}
+.mem-sub-meta, .mem-meta-quiet {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
 }
 .mem-term-mini {
   width: 38px;
@@ -4133,9 +4157,18 @@ function capacityEditor(target, trigger, report, pool) {
       trigger.focus({ preventScroll: true });
       flushPendingPollUpdate();
     };
+    editor.onkeydown = event => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        cancel.click();
+      }
+    };
     input.onkeydown = event => {
-      if (event.key === "Enter") save.click();
-      if (event.key === "Escape") cancel.click();
+      if (event.key === "Enter") {
+        event.preventDefault();
+        save.click();
+      }
     };
     save.onclick = () => {
       if (saving || !input.validity.valid) return;
@@ -4171,11 +4204,19 @@ function attachMemberLimitEditor(slot, trigger, member, pool) {
     return;
   }
   trigger.onclick = () => {
-    if (slot.childElementCount > 0) {
+    const closeEditor = (restoreFocus = false) => {
       slot.replaceChildren();
+      slot.hidden = true;
       flushPendingPollUpdate();
+      if (restoreFocus && trigger && !trigger.disabled) {
+        trigger.focus({ preventScroll: true });
+      }
+    };
+    if (slot.childElementCount > 0) {
+      closeEditor(false);
       return;
     }
+    slot.hidden = false;
     slot.replaceChildren();
     const bar = add(slot, "div", "", "limit-editor-bar");
     let unit = member.quotaLimitX > 0 ? "x" : (member.quotaLimitPct > 0 ? "pct" : "x");
@@ -4194,15 +4235,21 @@ function attachMemberLimitEditor(slot, trigger, member, pool) {
     else if (unit === "pct" && member.quotaLimitPct > 0) input.value = String(member.quotaLimitPct);
 
     const scopeNote = add(bar, "small", scope === "cycle" ? "仅本轮生效，自然重置后自动恢复常规上限" : "仅标记提示，不拦截使用");
+    let clearBtn = null;
     const updateScope = next => {
       scope = next;
       lab.firstChild.textContent = scope === "cycle" ? "本轮临时上限" : "软上限标记";
       scopeNote.textContent = scope === "cycle" ? "仅本轮生效，自然重置后自动恢复常规上限" : "仅标记提示，不拦截使用";
+      if (clearBtn) clearBtn.textContent = scope === "cycle" ? "清除临时" : "清除";
       for (const b of sSeg.children) b.setAttribute("aria-pressed", String(b.dataset.scope === scope));
       if (scope === "base" && member.cycleQuotaLimitActive) {
         if (unit === "x") input.value = member.baseQuotaLimitX > 0 ? String(member.baseQuotaLimitX) : "";
         else input.value = member.baseQuotaLimitPct > 0 ? String(member.baseQuotaLimitPct) : "";
+      } else if (scope === "cycle" && member.cycleQuotaLimitActive) {
+        if (unit === "x") input.value = member.quotaLimitX > 0 ? String(member.quotaLimitX) : "";
+        else input.value = member.quotaLimitPct > 0 ? String(member.quotaLimitPct) : "";
       }
+      validate();
     };
     for (const [sc, txt] of [["cycle", "本轮临时"], ["base", "长期合约"]]) {
       const sb = add(sSeg, "button", txt, "opt");
@@ -4213,7 +4260,24 @@ function attachMemberLimitEditor(slot, trigger, member, pool) {
     }
 
     const updateUnit = next => {
+      if (next === unit) return;
+      const prevUnit = unit;
       unit = next;
+      const raw = input.value.trim();
+      if (raw !== "") {
+        const num = Number(raw);
+        const cap = numeric(pool?.audit?.capacityX) && pool.audit.capacityX > 0 ? pool.audit.capacityX : 0;
+        if (Number.isFinite(num) && num > 0 && cap > 0) {
+          const converted = prevUnit === "x" && unit === "pct"
+            ? Math.min(100, Number(((num / cap) * 100).toFixed(2)))
+            : prevUnit === "pct" && unit === "x"
+              ? Number(((num / 100) * cap).toFixed(2))
+              : null;
+          input.value = converted !== null && Number.isFinite(converted) && converted > 0 ? String(converted) : "";
+        } else {
+          input.value = "";
+        }
+      }
       input.max = unit === "pct" ? "100" : "10000";
       input.placeholder = unit === "pct" ? "0–100 %" : "如 0.5 / 1 / 4";
       for (const b of uSeg.children) b.setAttribute("aria-pressed", String(b.dataset.unit === unit));
@@ -4229,7 +4293,7 @@ function attachMemberLimitEditor(slot, trigger, member, pool) {
 
     const save = add(bar, "button", "保存", "primary");
     save.type = "button";
-    const clearBtn = add(bar, "button", scope === "cycle" ? "清除临时" : "清除");
+    clearBtn = add(bar, "button", scope === "cycle" ? "清除临时" : "清除");
     clearBtn.type = "button";
     const cancel = add(bar, "button", "取消");
     cancel.type = "button";
@@ -4255,8 +4319,7 @@ function attachMemberLimitEditor(slot, trigger, member, pool) {
         clearTimeout(timer);
         savingLimit = null;
         if (ok) {
-          slot.replaceChildren();
-          flushPendingPollUpdate();
+          closeEditor(true);
         } else {
           for (const c of controls) c.disabled = false;
           validate();
@@ -4287,10 +4350,19 @@ function attachMemberLimitEditor(slot, trigger, member, pool) {
       else submit(0, Math.min(100, val), scope === "cycle");
     };
     clearBtn.onclick = () => submit(0, 0, scope === "cycle");
-    cancel.onclick = () => { slot.replaceChildren(); flushPendingPollUpdate(); };
+    cancel.onclick = () => closeEditor(true);
+    bar.onkeydown = ev => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        cancel.click();
+      }
+    };
     input.onkeydown = ev => {
-      if (ev.key === "Enter") save.click();
-      if (ev.key === "Escape") cancel.click();
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        save.click();
+      }
     };
     input.focus({ preventScroll: true });
   };
@@ -4625,6 +4697,58 @@ function renderTopHeaderAndSummary(selected) {
     }
   }
   const globalTotal = usd(globalAmount) || 0;
+  const singleFamilyOverview = selected.length === 1 && view === "overview";
+
+  if (singleFamilyOverview) {
+    const rep = selected[0];
+    let expiringSoon = 0, expiredCount = 0;
+    const seenMembers = new Set();
+    for (const p of shownPools(rep)) {
+      for (const m of p.members || []) {
+        if (!m?.name || seenMembers.has(m.name)) continue;
+        seenMembers.add(m.name);
+        const tp = termProgress(m.termStart, m.termEnd, rep.now);
+        if (tp) {
+          if (tp.daysLeft <= 0) expiredCount++;
+          else if (tp.tone === "warn" || tp.tone === "danger") expiringSoon++;
+        }
+      }
+    }
+    const strip = add(ribbon, "div", "", "summary-strip single-family");
+
+    const cRisk = add(strip, "div", "", "summary-cell");
+    const hRisk = add(cRisk, "div", "", "sum-head");
+    add(hRisk, "span", "风险与成员关注");
+    if (totalPaid > 0) add(hRisk, "span", `${totalPaid} 位付费`);
+    const vRisk = add(cRisk, "div", "", "sum-val");
+    const riskBadges = [];
+    if (overLimitCount > 0) riskBadges.push([`${overLimitCount} 人超限`, "danger"]);
+    if (expiredCount > 0) riskBadges.push([`${expiredCount} 人已到期`, "danger"]);
+    if (expiringSoon > 0) riskBadges.push([`${expiringSoon} 人临期`, "warn"]);
+    if (riskBadges.length) {
+      for (const [txt, tone] of riskBadges) {
+        add(vRisk, "span", txt, "usage-source " + tone);
+      }
+    } else {
+      vRisk.append("无超限与临期风险");
+    }
+    add(cRisk, "div", `共 ${seenMembers.size} 位成员 · 点击成员可调整软上限`, "sum-sub");
+
+    const c4 = add(strip, "div", "", "summary-cell");
+    const h4 = add(c4, "div", "", "sum-head");
+    add(h4, "span", "同步与审计");
+    const auditCls = anomalyCount > 0 ? "danger" : reviewCount > 0 ? "warn" : okCount > 0 ? "good" : "";
+    const auditText = anomalyCount > 0 ? `${anomalyCount} 组异常告警` : reviewCount > 0 ? `${reviewCount} 组待核查` : okCount > 0 ? "核查正常" : "常规监测";
+    const st = add(h4, "span", "", "status-txt " + auditCls);
+    add(st, "i", "", "s-dot " + (auditCls || "good"));
+    st.append(auditText);
+    const v4 = add(c4, "div", "", "sum-val");
+    const intervalMin = policyInterval > 0 ? Math.round(policyInterval / 60) : 5;
+    v4.append(`${intervalMin}m`);
+    add(v4, "small", autoUpgrade === false ? "手动升级" : "自动升级");
+    add(c4, "div", latestSync > 0 ? `最新同步 ${date(latestSync)}` : "等待首次同步", "sum-sub");
+    return;
+  }
 
   const strip = add(ribbon, "div", "", "summary-strip");
 
@@ -4793,13 +4917,6 @@ function renderHeroAndAux(parent, report, pool, allPools, capBtn) {
     const remWrap = add(h2SAux, "span");
     remWrap.append("约剩 ");
     add(remWrap, "span", times(cap * rem / 100));
-  }
-  if (admin && !capBtn.disabled) {
-    const quickCap = add(h2SAux, "button", cap > 0 ? "调倍数" : "设倍数", "text");
-    quickCap.type = "button";
-    quickCap.style.padding = "0 5px";
-    quickCap.style.fontSize = "11px";
-    quickCap.onclick = () => capBtn.click();
   }
 
   // Hero 3: Weekly Priced Cost & Tokens (Single place for I/O/C breakdown!) OR Dual-Pool Glance for quota-only
@@ -6435,20 +6552,16 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
   const b = add(ntop, "b", displayName);
   b.title = m.name;
   if (showGroupBadge) add(ntop, "span", `${report.group} · ${poolLabel(pool.name)}`, "usage-source");
-  if (m.product) add(ntop, "span", m.product, "usage-source");
   const multiDevs = Array.isArray(m.devices) && m.devices.length > 1 ? m.devices : null;
-  if (multiDevs) {
-    const db = add(ntop, "span", `${multiDevs.length} 台设备汇总`, "usage-source accent");
-    db.title = "同一成员多台设备独立防回落并自动累加合并";
-  }
-  if (numeric(estX)) add(ntop, "span", `约 ${times(estX)}`, "usage-source");
-  if (softLimit) {
-    const lp = add(ntop, "span", softLimit.over ? `超标记上限 · ${softLimit.shortTag}` : softLimit.shortTag, "usage-source " + (softLimit.over ? "danger" : "warn"));
+  if (softLimit?.over) {
+    const lp = add(ntop, "span", `超限 · ${softLimit.shortTag}`, "usage-source danger");
     lp.title = `${softLimit.badgeText}（仅标记提示，不拦截使用）`;
   }
-  if (hasEarly && preResetUsd > 0) {
-    const prPill = add(ntop, "span", `重置前归档 ${money(preResetUsd)}`, "mem-prereset-pill");
-    prPill.title = `本自然周期在官方提前重置（${date(pool.earlyResetAt)}）前的已计价归档消费；本周期合计 ${money(cycleSumUsd)}`;
+  const subParts = [];
+  if (m.product) subParts.push(m.product);
+  if (numeric(estX)) subParts.push(`约 ${times(estX)}`);
+  if (subParts.length) {
+    add(ntop, "span", subParts.join(" · "), "mem-sub-meta");
   }
   if (m.name && m.name !== displayName) {
     const em = add(ncol, "span", maskEmail(m.name), "mem-email");
@@ -6458,7 +6571,8 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
   const meta = add(head, "div", "", "mem-p-meta");
   const tp = termProgress(m.termStart, m.termEnd, report.now);
   if (tp) {
-    const tWrap = add(meta, "span", "", "mem-term-inline");
+    const termRiskCls = tp.tone === "danger" ? " is-danger" : tp.tone === "warn" ? " is-warn" : "";
+    const tWrap = add(meta, "span", "", "mem-term-inline" + termRiskCls);
     add(tWrap, "span", `${tp.daysLeft <= 0 ? "已到期" : `剩 ${tp.daysLeft} 天`} · ${tp.shortStart} → ${tp.shortEnd}`);
     const mini = add(tWrap, "span", "", "mem-term-mini");
     addSimpleTrack(mini, tp.pct, toneColor(tp.tone === "good" ? "neutral" : tp.tone), true);
@@ -6467,7 +6581,7 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
     const dt = new Date(m.effectiveUsageSince);
     if (!Number.isNaN(dt.getTime())) {
       const pad2 = n => String(n).padStart(2, "0");
-      const sTag = add(meta, "span", `用量自 ${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())} 起计`, "usage-source");
+      const sTag = add(meta, "span", `自 ${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())} 起计`, "mem-meta-quiet");
       sTag.title = "服务端防串账起算时间（取订单开始时间与显式 usageSince 的较晚值；早于此时间点的分桶不计入）";
     }
   }
@@ -6478,8 +6592,13 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
   st.append(m.at > 0 ? `${stLabel} · ${date(m.at)}` : stLabel);
   if (m.client) {
     const online = m.clientState === "online";
-    const cTag = add(meta, "span", m.client, "usage-source");
-    cTag.title = m.lastSeen > 0 ? `${online ? "在线" : "离线"} · 最后心跳 ${date(m.lastSeen)} (${relAgo(m.lastSeen, report.now)})` : m.client;
+    const verifiedSuffix = m.integrityStatus === "verified" ? " · 已校验" : "";
+    const cTag = add(meta, "span", m.client + verifiedSuffix, "mem-meta-quiet");
+    const tipParts = [m.lastSeen > 0 ? `${online ? "在线" : "离线"} · 最后心跳 ${date(m.lastSeen)} (${relAgo(m.lastSeen, report.now)})` : m.client];
+    if (m.integrityStatus === "verified") {
+      tipParts.push(m.integrityHash ? `已通过官方签名与 SHA-256 校验 (${m.integrityHash.slice(0, 12)}…)` : "已通过官方签名与 SHA-256 校验");
+    }
+    cTag.title = tipParts.join(" · ");
   }
   const diagSummary = renderMemberDiagBadges(meta, m, report);
   if (m.integrityStatus === "tampered") {
@@ -6489,13 +6608,11 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
   } else if (m.integrityStatus === "legacy") {
     const iTag = add(meta, "span", "旧版待升级", "usage-source warn");
     iTag.title = m.integrityReason || "旧版未启用哈希校验，建议升级到官方 0.4.6+";
-  } else if (m.integrityStatus === "verified") {
-    const iTag = add(meta, "span", "官方校验", "usage-source good");
-    iTag.title = m.integrityHash ? `已通过官方签名与 SHA-256 校验 (${m.integrityHash.slice(0, 12)}…)` : "已通过官方签名与 SHA-256 校验";
   }
   const limBtn = add(meta, "button", softLimit ? "改上限" : "设上限", "text mem-limit-btn");
   limBtn.type = "button";
   const limSlot = add(panel, "div");
+  limSlot.hidden = true;
   attachMemberLimitEditor(limSlot, limBtn, m, pool);
 
   // 1b. Compact per-device breakdown line when > 1 reporting devices merged, or single-device diagnostic line when abnormal
@@ -6547,7 +6664,7 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
       : `超标记上限（占上限 ${percent(softLimit.usedPct)}）`;
     add(k1, "div", overMsg, "mem-kpi-sub over-warn").title = overMsg;
   } else if (softLimit && numeric(softLimit.usedPct)) {
-    add(k1, "div", `占个人上限 ${percent(softLimit.usedPct)} · ${softLimit.shortTag}`, "mem-kpi-sub");
+    add(k1, "div", `占个人上限 ${percent(softLimit.usedPct)}`, "mem-kpi-sub");
   } else {
     add(k1, "div", numeric(sharePct) ? `占已上报 ${percent(sharePct)}` : "待对齐整窗基准", "mem-kpi-sub");
   }
@@ -6661,20 +6778,19 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
   const wTitle = add(wHead, "span", "", "mem-win-title");
   add(wTitle, "span", "累计消耗条");
   add(wTitle, "small", winInfo ? "整窗 0%–100% 同尺标尺" : "按已上报占比");
-  const wSum = add(wHead, "span", "", "mem-win-summary");
-  if (winInfo) {
-    add(wSum, "b", `占整窗 ${percent(winInfo.pct)}`);
-    wSum.append(` · ${money(mUsd)}`);
-  } else {
-    add(wSum, "b", money(mUsd));
+  const poolUsed = numeric(pool.used) ? Math.max(0, Math.min(100, pool.used)) : null;
+  if (winInfo && numeric(poolUsed) && poolUsed > 0) {
+    const wSum = add(wHead, "span", "", "mem-win-summary");
+    wSum.append(`全组已用 ${percent(poolUsed)}`);
+    if (numeric(sharePct)) wSum.append(` · 占已上报 ${percent(sharePct)}`);
+  } else if (numeric(sharePct)) {
+    const wSum = add(wHead, "span", `占已上报 ${percent(sharePct)}`, "mem-win-summary");
   }
-  if (tokInfo.total > 0) wSum.append(` · ${formatTokens(tokInfo.total, tokInfo.estimated)} tokens`);
 
   const hasLimitMarker = !!(softLimit && softLimit.limitPct > 0);
   const trackWrap = add(winBar, "div", "", "mem-win-track-wrap" + (hasLimitMarker ? " has-limit" : ""));
   const track = add(trackWrap, "div", "", "mem-win-track");
   const clip = add(track, "div", "", "mem-win-clip");
-  const poolUsed = numeric(pool.used) ? Math.max(0, Math.min(100, pool.used)) : null;
   if (winInfo && numeric(poolUsed) && poolUsed > 0) {
     const bg = add(clip, "div", "", "mem-win-pool-bg");
     bg.style.width = poolUsed.toFixed(2) + "%";
@@ -6767,15 +6883,7 @@ function renderExemptMemberRow(parent, report, pool, m) {
   limBtn.type = "button";
   const limSlot = add(wrap, "div", "", "mem-exempt-editor");
   limSlot.hidden = true;
-  const origClick = () => {};
   attachMemberLimitEditor(limSlot, limBtn, m, pool);
-  const prevHandler = limBtn.onclick;
-  if (prevHandler) {
-    limBtn.onclick = () => {
-      prevHandler();
-      limSlot.hidden = limSlot.childElementCount === 0;
-    };
-  }
   renderMemberAuditFold(wrap, m, "mem-exempt-audit");
 }
 
@@ -6791,11 +6899,10 @@ function renderMemberList(parent, report, pool, memberColors) {
   const seat = seatBreakdown(report, pool);
   const colors = memberColors || buildMemberColorMap(report || pool, pool).map;
 
-  add(left, "h3", "成员与席位");
+  add(left, "h3", "成员明细");
   const metaParts = [`${people.length} 位成员`];
   if (activeMembers.length > 0) metaParts.push(`${activeMembers.length} 位活跃上报`);
   if (exemptN > 0) metaParts.push(`${exemptN} 位免报`);
-  if (seat.open > 0) metaParts.push(`空余 ${seat.open} 席可售`);
   add(left, "small", metaParts.join(" · "));
 
   const right = add(head, "div", "", "member-head-right");
@@ -6833,13 +6940,6 @@ function renderMemberList(parent, report, pool, memberColors) {
       for (const m of showPassive) {
         renderExemptMemberRow(list, report, pool, m);
       }
-    }
-    if (seat.open > 0) {
-      const openBar = add(bodyBox, "div", "", "mem-open-summary");
-      const l = add(openBar, "span");
-      add(l, "b", `空余 ${seat.open} 席可售`);
-      l.append(` · 已占 ${seat.occupied}/${seat.limit} 席`);
-      add(openBar, "small", "可在「客户台账」分配新客户");
     }
   };
 

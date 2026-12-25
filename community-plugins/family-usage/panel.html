@@ -221,6 +221,11 @@ section {
   color: var(--muted);
 }
 #state[data-ok=true] { color: var(--good); border-color: color-mix(in srgb, var(--good) 32%, var(--line)) }
+#state[data-err=true] { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 38%, var(--line)); background: var(--danger-soft) }
+.empty-note {
+  margin: 0; padding: 18px 14px; text-align: center; color: var(--muted); font-size: 12px;
+  border: 1px dashed var(--line); border-radius: 9px; background: var(--card-2);
+}
 input, button { font: inherit; color: inherit; min-width: 0; max-width: 100% }
 input[type=password] {
   padding: 9px 11px;
@@ -246,9 +251,9 @@ button.primary:hover:not(:disabled) { opacity: .88; background: var(--fg) }
 button.danger, .spent { color: var(--danger) }
 button:disabled { opacity: .52; cursor: default }
 :is(button, input, select, textarea, a, [tabindex]):focus-visible { outline: var(--ring-w) solid var(--accent); outline-offset: var(--ring-off) }
-.seg { display: inline-flex; flex-wrap: wrap; padding: 2px; gap: 1px; border-radius: 7px; background: var(--seg-track) }
+.seg { display: inline-flex; flex-wrap: wrap; padding: 2px; gap: 1px; border-radius: 7px; background: var(--seg-track); justify-self: start }
 .seg button { min-height: 24px; border: 0; padding: 3px 8px; display: inline-flex; align-items: center; justify-content: center; font-size: 11px; color: var(--muted); background: transparent; border-radius: 5px; font-weight: 400 }
-.seg button[aria-pressed=true] { background: var(--seg-thumb); color: var(--fg); font-weight: 500; box-shadow: var(--seg-edge) }
+.seg button[aria-pressed=true], .seg button[aria-selected=true] { background: var(--seg-thumb); color: var(--fg); font-weight: 500; box-shadow: var(--seg-edge) }
 .tag {
   display: inline-flex; align-items: center; gap: 3px; font-size: 11px; line-height: 1.35;
   padding: 1px 6px; border-radius: 5px; color: var(--accent); background: var(--soft);
@@ -859,11 +864,28 @@ const formatCountdown = (reset, now) => {
 };
 const useUsd = u => u && parts.every(k => numeric(u[k])) ? u.input + u.output + u.cache : 0;
 
-let busy = false, sending = false, reportLoaded = false, hasRenderedReport = false, reportAllowed = true, pollTimer = null, sessionExpired = false;
+let busy = false, sending = false, readingFamily = false, reportLoaded = false, hasRenderedReport = false, reportAllowed = true, pollTimer = null, sessionExpired = false;
 const trendModeByPool = new Map();
 const memberMetricByKey = new Map();
 const chartHoverByKey = new Map();
 let selectedPoolName = "", selectedTrendMode = "", selectedMemberTimelineMode = "";
+let pinnedError = "", pinnedErrorUntil = 0;
+const ERROR_HOLD_MS = 10000;
+const ERROR_STATES = new Set(["denied", "expired", "identity", "invite", "storage", "refresh", "offline"]);
+
+function showErrorState(msg) {
+  pinnedError = msg;
+  pinnedErrorUntil = Date.now() + ERROR_HOLD_MS;
+  const st = get("state");
+  st.textContent = msg;
+  st.dataset.ok = "false";
+  st.dataset.err = "true";
+}
+
+function clearPinnedError() {
+  pinnedError = "";
+  pinnedErrorUntil = 0;
+}
 
 function markSessionExpired() {
   sessionExpired = true;
@@ -1786,6 +1808,10 @@ function renderSelectedPoolView(report, pools, members, now) {
 
   const mHost = get("familyMembers");
   mHost.replaceChildren();
+  if (!members.length) {
+    mHost.append(mk("p", "当前家庭组暂无成员上报记录。", "empty-note"));
+    return;
+  }
   for (let mIdx = 0; mIdx < members.length; mIdx++) {
     const member = members[mIdx];
     const card = mk("div", "", "mem-card" + (member.you ? " is-you" : ""));
@@ -1885,6 +1911,9 @@ function renderFamilyReport(report) {
   const pHost = get("familyPools");
   pHost.replaceChildren();
   const limits = report.limits || {};
+  if (!pools.length) {
+    pHost.append(mk("p", "当前暂无额度池数据，请等待首次同步或点击「刷新报表」。", "empty-note"));
+  }
   for (const pool of pools) {
     const card = mk("div", "", "pool-card");
     const stale = validTime(pool.reset) && pool.reset <= now;
@@ -2017,10 +2046,19 @@ function renderFamilyReport(report) {
   renderSelectedPoolView(report, pools, members, now);
 }
 
-function render(data) {
+function render(data, fromPoll = false) {
   busy = data.busy;
-  get("state").textContent = resolveStateMessage(data.state);
-  get("state").dataset.ok = data.state === "sent";
+  const st = get("state");
+  const holdError = fromPoll && pinnedError && Date.now() < pinnedErrorUntil;
+  if (!fromPoll && (data.state === "sent" || data.state === "view-only")) {
+    clearPinnedError();
+  }
+  if (!holdError) {
+    if (pinnedError && Date.now() >= pinnedErrorUntil) clearPinnedError();
+    st.textContent = resolveStateMessage(data.state);
+    st.dataset.ok = String(data.state === "sent");
+    st.dataset.err = String(ERROR_STATES.has(data.state));
+  }
   get("member").hidden = !data.server;
   get("familyReport").hidden = !data.server;
   get("readFamily").hidden = !data.server;
@@ -2070,6 +2108,11 @@ function render(data) {
 }
 
 async function readFamily() {
+  if (readingFamily) return;
+  readingFamily = true;
+  const btn = get("readFamily");
+  btn.disabled = true;
+  btn.textContent = "刷新中…";
   get("familyState").textContent = "正在读取…";
   try {
     const response = await fetch("/member", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: '{"op":"report"}', credentials: "omit", redirect: "error" });
@@ -2104,12 +2147,26 @@ async function readFamily() {
     renderFamilyReport(report);
   } catch {
     get("familyState").textContent = hasRenderedReport ? "更新失败（暂保留上次数据），请稍后重试。" : "暂时无法读取家庭报表。";
+  } finally {
+    readingFamily = false;
+    btn.disabled = false;
+    btn.textContent = "刷新报表";
   }
 }
 
-async function act(op, extra = {}) {
-  if (sending && op === "status") return;
+async function act(op, extra = {}, fromPoll = false) {
+  if (sending) return null;
   sending = true;
+  if (!fromPoll && op !== "status") clearPinnedError();
+  const syncBtn = get("syncBtn");
+  const joinBtn = get("join");
+  if (op === "sync") {
+    syncBtn.disabled = true;
+    syncBtn.textContent = "同步中…";
+  } else if (op === "join") {
+    joinBtn.disabled = true;
+    joinBtn.textContent = "加入中…";
+  }
   try {
     const response = await fetch("/member", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: JSON.stringify({ op, ...extra }), credentials: "omit", redirect: "error" });
     if (response.status === 403) {
@@ -2123,11 +2180,29 @@ async function act(op, extra = {}) {
     }
     if (!response.ok) throw Error();
     sessionExpired = false;
-    render(await response.json());
+    const data = await response.json();
+    render(data, fromPoll);
+    if (op === "join" && !data.server) {
+      showErrorState(resolveStateMessage(data.state, "加入家庭失败，请核对邀请码与服务地址后重试。"));
+    } else if (op === "sync" && ERROR_STATES.has(data.state)) {
+      showErrorState(resolveStateMessage(data.state, "同步失败，请稍后重试。"));
+    }
+    return data;
   } catch {
-    get("state").dataset.ok = "false";
-    get("state").textContent = "无法连接本机插件。请确认插件已启用并重新打开本页。";
-  } finally { sending = false; }
+    if (!fromPoll || !(pinnedError && Date.now() < pinnedErrorUntil)) {
+      showErrorState("无法连接本机插件。请确认插件已启用并重新打开本页。");
+    }
+    return null;
+  } finally {
+    sending = false;
+    if (op === "sync") {
+      syncBtn.disabled = false;
+      syncBtn.textContent = "立即同步";
+    } else if (op === "join") {
+      joinBtn.textContent = "加入家庭";
+      preview();
+    }
+  }
 }
 
 let hostVisible = true;
@@ -2191,7 +2266,7 @@ window.addEventListener("message", event => {
     const nextVisible = msg.visible !== false;
     const becameVisible = !hostVisible && nextVisible;
     hostVisible = nextVisible;
-    if (becameVisible && !document.hidden && !sessionExpired) act("status");
+    if (becameVisible && !document.hidden && !sessionExpired) act("status", {}, true);
   }
 });
 
@@ -2206,13 +2281,19 @@ window.addEventListener("unhandledrejection", event => {
   postToHost({ type: "error", message: String(message) });
 });
 
-get("setup").oninput = preview;
-get("join").onclick = () => {
-  const server = preview();
-  if (get("join").disabled) return;
-  act("join", { invite: get("invite").value.trim(), server });
-  get("invite").value = "";
+get("setup").oninput = () => {
+  clearPinnedError();
   preview();
+};
+get("join").onclick = async () => {
+  const server = preview();
+  if (get("join").disabled || sending) return;
+  const invite = get("invite").value.trim();
+  const data = await act("join", { invite, server });
+  if (data && data.server) {
+    get("invite").value = "";
+    preview();
+  }
 };
 get("readFamily").onclick = readFamily;
 get("syncBtn").onclick = () => act("sync");
@@ -2221,6 +2302,6 @@ get("cancel").onclick = () => { get("stop").hidden = false; get("confirm").hidde
 get("remove").onclick = () => { get("cancel").click(); act("stop", { consent: true }); };
 postToHost({ type: "ready" });
 act("status");
-pollTimer = setInterval(() => { if (isPanelVisible() && !sessionExpired) act("status"); }, 1700);
+pollTimer = setInterval(() => { if (isPanelVisible() && !sessionExpired) act("status", {}, true); }, 1700);
 </script>
 </html>

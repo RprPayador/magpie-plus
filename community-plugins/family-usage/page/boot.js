@@ -2,7 +2,9 @@ const statusBox = document.getElementById("shell-status")
 const notice = document.getElementById("notice")
 const frame = document.getElementById("panel-frame")
 const retryBtn = document.getElementById("retry")
-retryBtn.onclick = () => location.reload()
+const MAX_ATTEMPTS = 12
+let runConnect = null
+if (retryBtn) retryBtn.onclick = () => { if (runConnect) runConnect() }
 
 const ENDPOINT_RE = /^http:\/\/127\.0\.0\.1:\d+\/#([a-f0-9]{64})$/
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "wails.localhost"])
@@ -36,6 +38,7 @@ magpie.ready.then(async initialTheme => {
   let latestVisible = magpie.visible !== false
   let panelOrigin = ""
   let frameMounted = false
+  let connecting = false
 
   const postToPanel = payload => {
     if (!frameMounted || !frame.contentWindow) return
@@ -77,15 +80,6 @@ magpie.ready.then(async initialTheme => {
   })
 
   const serviceBase = parseServiceBase(magpie.service)
-  if (!serviceBase && !LOOPBACK_HOSTS.has(location.hostname)) {
-    notice.textContent = "请在本机 Windows 版 Magpie 打开家庭组。"
-    return
-  }
-  if (!serviceBase && isExplicitlyNonWindows()) {
-    notice.textContent = "当前家庭组插件仅支持 Windows x64 平台。"
-    return
-  }
-
   let activeScript = null
   const removeActiveScript = () => {
     if (activeScript) {
@@ -95,37 +89,69 @@ magpie.ready.then(async initialTheme => {
     }
   }
 
-  for (let attempt = 0; attempt < 12; attempt++) {
-    removeActiveScript()
-    globalThis.familyPanel = ""
-    await new Promise(resolve => {
-      const script = document.createElement("script")
-      activeScript = script
-      script.src = `endpoint.js?time=${Date.now()}`
-      script.onload = script.onerror = resolve
-      document.head.appendChild(script)
-    })
-    removeActiveScript()
-    const rawEndpoint = typeof globalThis.familyPanel === "string" ? globalThis.familyPanel : ""
-    const match = ENDPOINT_RE.exec(rawEndpoint)
-    if (match) {
-      const panelUrl = serviceBase ? `${serviceBase}#${match[1]}` : rawEndpoint
-      try {
-        panelOrigin = new URL(panelUrl, location.href).origin
-      } catch {
-        notice.textContent = "插件地址无效，请重试。"
+  const connect = async () => {
+    if (connecting) return
+    connecting = true
+    if (retryBtn) {
+      retryBtn.disabled = true
+      retryBtn.textContent = `连接中 (1/${MAX_ATTEMPTS})…`
+    }
+    try {
+      if (!serviceBase && !LOOPBACK_HOSTS.has(location.hostname)) {
+        notice.textContent = "请在本机 Windows 版 Magpie 打开家庭组。"
         return
       }
-      frameMounted = true
-      frame.onload = syncStateToPanel
-      frame.src = panelUrl
-      frame.hidden = false
-      statusBox.hidden = true
-      return
-    }
-    if (attempt < 11) {
-      await new Promise(resolve => setTimeout(resolve, 750))
+      if (!serviceBase && isExplicitlyNonWindows()) {
+        notice.textContent = "当前家庭组插件仅支持 Windows x64 平台。"
+        return
+      }
+
+      for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+        const step = attempt + 1
+        notice.textContent = `正在连接本机家庭组插件（第 ${step}/${MAX_ATTEMPTS} 次尝试）…`
+        if (retryBtn) retryBtn.textContent = `连接中 (${step}/${MAX_ATTEMPTS})…`
+        removeActiveScript()
+        globalThis.familyPanel = ""
+        await new Promise(resolve => {
+          const script = document.createElement("script")
+          activeScript = script
+          script.src = `endpoint.js?time=${Date.now()}`
+          script.onload = script.onerror = resolve
+          document.head.appendChild(script)
+        })
+        removeActiveScript()
+        const rawEndpoint = typeof globalThis.familyPanel === "string" ? globalThis.familyPanel : ""
+        const match = ENDPOINT_RE.exec(rawEndpoint)
+        if (match) {
+          const panelUrl = serviceBase ? `${serviceBase}#${match[1]}` : rawEndpoint
+          try {
+            panelOrigin = new URL(panelUrl, location.href).origin
+          } catch {
+            notice.textContent = "插件地址无效，请重试。"
+            return
+          }
+          notice.textContent = "已连接，正在打开家庭组面板…"
+          frameMounted = true
+          frame.onload = syncStateToPanel
+          frame.src = panelUrl
+          frame.hidden = false
+          statusBox.hidden = true
+          return
+        }
+        if (step < MAX_ATTEMPTS) {
+          await new Promise(resolve => setTimeout(resolve, 750))
+        }
+      }
+      notice.textContent = "插件进程未就绪。请检查 Windows x64 插件是否已启用、目录可写、Magpie 插件运行时是否已就绪。"
+    } finally {
+      connecting = false
+      if (retryBtn) {
+        retryBtn.disabled = false
+        retryBtn.textContent = "重新连接"
+      }
     }
   }
-  notice.textContent = "插件进程未就绪。请检查 Windows x64 插件是否已启用、目录可写、Magpie 插件运行时是否已就绪。"
+
+  runConnect = connect
+  await connect()
 })

@@ -446,14 +446,17 @@ test("panel.html pauses status polling while document.hidden is true and resumes
 
 test("page/boot.js enforces localhost allowlist, validates familyPanel token URL, and mounts iframe bridge or falls back after retries", async () => {
   async function runBoot({ hostname, endpointUrl }) {
+    let currentEndpointUrl = endpointUrl;
     const statusBox = { hidden: false };
     const notice = { textContent: "" };
     const frame = { src: "", hidden: true, onload: null, contentWindow: { postMessage() {} } };
-    const retry = { onclick: null };
+    const retry = { onclick: null, disabled: false, textContent: "" };
     let reloaded = false;
+    let scriptLoads = 0;
     const head = {
       appendChild(script) {
-        if (typeof endpointUrl === "string") sandbox.familyPanel = endpointUrl;
+        scriptLoads++;
+        if (typeof currentEndpointUrl === "string") sandbox.familyPanel = currentEndpointUrl;
         queueMicrotask(() => script.onload && script.onload());
       }
     };
@@ -489,18 +492,35 @@ test("page/boot.js enforces localhost allowlist, validates familyPanel token URL
     sandbox.window = sandbox;
     sandbox.globalThis = sandbox;
     new vm.Script(bootJs, { filename: "community-plugins/family-usage/page/boot.js" }).runInContext(vm.createContext(sandbox));
-    for (let i = 0; i < 40; i++) await new Promise(r => setImmediate(r));
-    retry.onclick();
-    return { notice: notice.textContent, frame, statusBox, reloaded };
+    async function flush() {
+      for (let i = 0; i < 40; i++) await new Promise(r => setImmediate(r));
+    }
+    await flush();
+    return {
+      get notice() { return notice.textContent; },
+      frame,
+      statusBox,
+      retry,
+      get reloaded() { return reloaded; },
+      get scriptLoads() { return scriptLoads; },
+      setEndpointUrl(url) { currentEndpointUrl = url; },
+      async triggerRetry() {
+        retry.onclick();
+        await flush();
+      }
+    };
   }
 
-  // Non-local hostname blocked
+  // Non-local hostname blocked; clicking retry retries in-place without full-page reload
   const remote = await runBoot({ hostname: "evil.example", endpointUrl: `http://127.0.0.1:4321/#${"a".repeat(64)}` });
   assert.equal(remote.frame.src, "");
   assert.equal(remote.frame.hidden, true);
   assert.equal(remote.statusBox.hidden, false);
   assert.match(remote.notice, /本机 Windows 版 Magpie/);
-  assert.equal(remote.reloaded, true);
+  await remote.triggerRetry();
+  assert.equal(remote.reloaded, false);
+  assert.equal(remote.scriptLoads, 0);
+  assert.equal(remote.retry.disabled, false);
 
   // Valid loopback endpoint with 64-hex token mounts iframe bridge and hides shell status
   const validUrl = `http://127.0.0.1:4321/#${"f".repeat(64)}`;
@@ -509,12 +529,20 @@ test("page/boot.js enforces localhost allowlist, validates familyPanel token URL
   assert.equal(ok.frame.hidden, false);
   assert.equal(ok.statusBox.hidden, true);
 
-  // Malicious or invalid familyPanel URL is rejected and times out with guidance
+  // Malicious or invalid familyPanel URL is rejected and times out with guidance; retry reconnects in-place
   const bad = await runBoot({ hostname: "127.0.0.1", endpointUrl: "https://evil.example/#" + "f".repeat(64) });
   assert.equal(bad.frame.src, "");
   assert.equal(bad.frame.hidden, true);
   assert.equal(bad.statusBox.hidden, false);
   assert.match(bad.notice, /插件进程未就绪/);
+  assert.equal(bad.scriptLoads, 12);
+  bad.setEndpointUrl(validUrl);
+  await bad.triggerRetry();
+  assert.equal(bad.reloaded, false);
+  assert.equal(bad.scriptLoads, 13);
+  assert.equal(bad.frame.src, validUrl);
+  assert.equal(bad.frame.hidden, false);
+  assert.equal(bad.statusBox.hidden, true);
 });
 
 test("host.mjs exports default async function and safely returns {} when magpie is absent or non-win32", async () => {
