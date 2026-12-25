@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -259,5 +260,271 @@ func TestFamilyWindowScope(t *testing.T) {
 	snap.Windows = []Window{window}
 	if snap.valid() {
 		t.Fatal("accepted duplicate accounts")
+	}
+}
+
+func TestAmountAndSnapshotProtocolBoundaries(t *testing.T) {
+	now := time.Now()
+	reset := now.Add(time.Hour)
+
+	amountCases := []struct {
+		name   string
+		amount Amount
+		want   bool
+	}{
+		{
+			name: "valid single-level model with internal spaces",
+			amount: Amount{
+				Input:        1,
+				InputTokens:  5e13,
+				OutputTokens: 5e13,
+				Models: []ModelAmount{
+					{Model: "Claude 3.5 Sonnet", Amount: Amount{Input: 1, InputTokens: 5e13, OutputTokens: 5e13}},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "reject nested models",
+			amount: Amount{
+				Input: 1,
+				Models: []ModelAmount{
+					{
+						Model: "claude-3.5",
+						Amount: Amount{
+							Input: 1,
+							Models: []ModelAmount{
+								{Model: "nested-model", Amount: Amount{Input: 1}},
+							},
+						},
+					},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "reject whitespace-only model name",
+			amount: Amount{
+				Models: []ModelAmount{
+					{Model: "   ", Amount: Amount{Input: 1}},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "reject invalid UTF-8 model name",
+			amount: Amount{
+				Models: []ModelAmount{
+					{Model: "gpt-\xff\xfe", Amount: Amount{Input: 1}},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "reject control char newline in model name",
+			amount: Amount{
+				Models: []ModelAmount{
+					{Model: "claude\n3.5", Amount: Amount{Input: 1}},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "reject control char NUL in model name",
+			amount: Amount{
+				Models: []ModelAmount{
+					{Model: "claude\x003.5", Amount: Amount{Input: 1}},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "reject control char tab in model name",
+			amount: Amount{
+				Models: []ModelAmount{
+					{Model: "claude\t3.5", Amount: Amount{Input: 1}},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "reject overlong model name",
+			amount: Amount{
+				Models: []ModelAmount{
+					{Model: strings.Repeat("a", 201), Amount: Amount{Input: 1}},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "reject case and whitespace duplicate model names",
+			amount: Amount{
+				Models: []ModelAmount{
+					{Model: "Claude-3.5", Amount: Amount{Input: 1}},
+					{Model: " claude-3.5 ", Amount: Amount{Input: 1}},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "reject int64 overflow in Amount token sum",
+			amount: Amount{
+				InputTokens:  math.MaxInt64,
+				OutputTokens: 1,
+			},
+			want: false,
+		},
+		{
+			name: "reject int64 overflow across two half-max fields in Amount",
+			amount: Amount{
+				InputTokens:  math.MaxInt64/2 + 1,
+				OutputTokens: math.MaxInt64/2 + 1,
+			},
+			want: false,
+		},
+		{
+			name: "reject Amount token sum above maxTokens",
+			amount: Amount{
+				InputTokens:  1e14,
+				OutputTokens: 1,
+			},
+			want: false,
+		},
+	}
+
+	for _, tc := range amountCases {
+		t.Run("Amount/"+tc.name, func(t *testing.T) {
+			if got := tc.amount.valid(); got != tc.want {
+				t.Fatalf("Amount.valid() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	bucketCases := []struct {
+		name   string
+		bucket UsageBucket
+		want   bool
+	}{
+		{
+			name: "valid bucket at maxTokens",
+			bucket: UsageBucket{
+				At:           now.Unix(),
+				Input:        1,
+				InputTokens:  5e13,
+				OutputTokens: 5e13,
+			},
+			want: true,
+		},
+		{
+			name: "reject int64 overflow in UsageBucket token sum",
+			bucket: UsageBucket{
+				At:           now.Unix(),
+				InputTokens:  math.MaxInt64,
+				OutputTokens: 1,
+			},
+			want: false,
+		},
+		{
+			name: "reject UsageBucket.At multiplication overflow",
+			bucket: UsageBucket{
+				At:    math.MaxInt64/1000 + 1,
+				Input: 1,
+			},
+			want: false,
+		},
+	}
+
+	for _, tc := range bucketCases {
+		t.Run("UsageBucket/"+tc.name, func(t *testing.T) {
+			if got := tc.bucket.valid(); got != tc.want {
+				t.Fatalf("UsageBucket.valid() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	snapCases := []struct {
+		name   string
+		mutate func(*Window)
+		want   bool
+	}{
+		{
+			name: "reject nested models in snapshot window",
+			mutate: func(w *Window) {
+				w.Models = []ModelAmount{
+					{
+						Model: "claude-3.5",
+						Amount: Amount{
+							Input: 0.54,
+							Models: []ModelAmount{
+								{Model: "nested", Amount: Amount{Input: 0.54}},
+							},
+						},
+					},
+				}
+			},
+			want: false,
+		},
+		{
+			name: "reject bucket.At multiplication overflow in snapshot",
+			mutate: func(w *Window) {
+				w.Buckets = []UsageBucket{
+					{At: math.MaxInt64/1000 + 1, Input: 0.1},
+				}
+			},
+			want: false,
+		},
+		{
+			name: "reject bucket token accumulation exceeding maxTokens",
+			mutate: func(w *Window) {
+				baseSec := now.Add(-2 * time.Hour).Unix()
+				w.Buckets = []UsageBucket{
+					{At: baseSec, Input: 0.1, InputTokens: 6e13},
+					{At: baseSec + BucketSeconds, Input: 0.1, InputTokens: 6e13},
+				}
+			},
+			want: false,
+		},
+		{
+			name: "reject bucket token accumulation int64 overflow",
+			mutate: func(w *Window) {
+				baseSec := now.Add(-2 * time.Hour).Unix()
+				w.Buckets = []UsageBucket{
+					{At: baseSec, Input: 0.1, InputTokens: math.MaxInt64, OutputTokens: 1},
+					{At: baseSec + BucketSeconds, Input: 0.1, InputTokens: 1e14},
+				}
+			},
+			want: false,
+		},
+		{
+			name: "reject duplicate normalized model names in snapshot window",
+			mutate: func(w *Window) {
+				w.Models = []ModelAmount{
+					{Model: "Gemini-2.5", Amount: Amount{Input: 0.2}},
+					{Model: " gemini-2.5 ", Amount: Amount{Input: 0.34}},
+				}
+			},
+			want: false,
+		},
+		{
+			name: "accept valid buckets within maxTokens",
+			mutate: func(w *Window) {
+				baseSec := now.Add(-2 * time.Hour).Unix()
+				w.Buckets = []UsageBucket{
+					{At: baseSec, Input: 0.2, InputTokens: 5e13},
+					{At: baseSec + BucketSeconds, Input: 0.3, InputTokens: 5e13},
+				}
+			},
+			want: true,
+		},
+	}
+
+	for _, tc := range snapCases {
+		t.Run("Snapshot/"+tc.name, func(t *testing.T) {
+			snap := weekly(now, reset, 30, 0.54)
+			tc.mutate(&snap.Windows[0])
+			if got := snap.valid(); got != tc.want {
+				t.Fatalf("Snapshot.valid() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
