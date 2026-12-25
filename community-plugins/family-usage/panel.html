@@ -735,14 +735,14 @@ function evalAt(pts, at, isBuckets) {
   return a.usd + (b.usd - a.usd) * ((at - a.at) / dt);
 }
 
-function continuousLine(pts, xOf, yOf, baseY) {
+function continuousLine(pts, xOf, yOf, baseY, gapMS = SLEEP_GAP_MS) {
   if (!pts.length) return { area: "", solid: "", gap: "" };
   const fx = xOf(pts[0].at).toFixed(1), fy = yOf(pts[0].val).toFixed(1);
   let area = `M${fx},${fy}`, solid = "", gap = "", run = `M${fx},${fy}`, has = false;
   for (let i = 1; i < pts.length; i++) {
     const p = pts[i - 1], c = pts[i];
     const px = xOf(p.at).toFixed(1), py = yOf(p.val).toFixed(1), cx = xOf(c.at).toFixed(1), cy = yOf(c.val).toFixed(1);
-    if (c.at - p.at > SLEEP_GAP_MS) {
+    if (c.at - p.at > gapMS) {
       if (has) { solid += run; has = false; }
       area += `L${cx},${py}L${cx},${cy}`;
       gap += `M${px},${py}L${cx},${py}`;
@@ -771,7 +771,7 @@ function renderFamilyTrend(host, report, pool, colorMap) {
     for (const p of rawPts) { if (p.usd < run) p.usd = run; else run = p.usd; }
     const totalUsd = useUsd(use);
     if (totalUsd <= 0 && !rawPts.length) continue;
-    members.push({ name: m.name + (m.you ? " (我)" : ""), color: colorMap.get(m) || memberPalette[members.length % memberPalette.length], totalUsd, isBuckets: use.timelineSource === "buckets", hasNative: rawPts.length >= 2, pts: rawPts, at: use.at || 0 });
+    members.push({ name: m.name + (m.you ? " (我)" : ""), color: colorMap.get(m) || memberPalette[members.length % memberPalette.length], totalUsd, isBuckets: use.timelineSource === "buckets", hasNative: rawPts.length >= 1, pts: rawPts, at: use.at || 0 });
   }
   members.sort((a, b) => b.totalUsd - a.totalUsd);
   const obs = list(pool.observations).filter(r => validTime(r.at) && (!poolStart || r.at >= poolStart)).sort((a, b) => a.at - b.at);
@@ -796,7 +796,7 @@ function renderFamilyTrend(host, report, pool, colorMap) {
   });
   for (let j = 0; j < members.length; j++) { let best = 0; for (const g of grid) { if (g.vals[j] < best) g.vals[j] = best; else best = g.vals[j]; } }
   for (const g of grid) g.total = g.vals.reduce((a, b) => a + b, 0);
-  const isSleep = grid.map((g, i) => i > 0 && g.at - grid[i - 1].at > SLEEP_GAP_MS && (Math.abs(g.total - grid[i - 1].total) <= 1e-4 || !anyNative));
+  const isSleep = grid.map((g, i) => i > 0 && g.at - grid[i - 1].at > SLEEP_GAP_MS);
   const usedPts = obs.filter(r => numeric(r.used)).map(r => ({ at: r.at, val: r.used }));
   const hasUsed = usedPts.length >= 2, hasUsd = members.length > 0 && grid.some(g => g.total > 0);
   if (!hasUsed && !hasUsd) return;
@@ -828,7 +828,7 @@ function renderFamilyTrend(host, report, pool, colorMap) {
       body.append(leg);
     }
     const first = grid[0].at, last = grid.at(-1).at, span = Math.max(1, last - first);
-    const maxUsed = Math.max(10, Math.ceil(Math.max(0, ...usedPts.map(p => p.val)) / 10) * 10);
+    const maxUsed = Math.min(100, Math.max(10, Math.ceil(Math.max(0, ...usedPts.map(p => p.val)) / 10) * 10));
     const maxUsd = Math.max(0, ...grid.map(g => g.total)) * 1.12 || 1;
     const leftLabels = [0, 0.5, 1].map(f => isUsed ? pct(maxUsed * f) : moneyAxis(maxUsd * f));
     const rightLabels = isDual ? [0, 0.5, 1].map(f => moneyAxis(maxUsd * f)) : [];
@@ -1010,7 +1010,10 @@ function renderMemberTimeline(host, use, pool, color, softLimit, now) {
   const poolStart = validTime(pool?.start) ? pool.start : 0;
   const pts = list(use?.timeline)
     .filter(p => validTime(p.at) && (!poolStart || p.at >= poolStart))
-    .sort((a, b) => a.at - b.at);
+    .sort((a, b) => a.at - b.at)
+    .map(p => ({ ...p, usd: Math.max(0, numeric(p.usd) ? p.usd : 0) }));
+  let run = 0;
+  for (const p of pts) { if (p.usd < run) p.usd = run; else run = p.usd; }
   if (pts.length < 2) return;
   const reset = validTime(pool?.reset) ? pool.reset : pts.at(-1).at + hour;
   const start = validTime(pool?.start) ? pool.start : Math.min(pts[0].at, reset - week);
@@ -1116,10 +1119,11 @@ function renderMemberTimeline(host, use, pool, color, softLimit, now) {
         const nx = xOf(now);
         svgEl(svg, "line", { x1: nx.toFixed(1), y1: padT, x2: nx.toFixed(1), y2: padT + plotH, stroke: "var(--muted)", "stroke-width": 1, "stroke-dasharray": "2 2", opacity: ".5" });
       }
-      let d = "";
-      pts.forEach((p, i) => { d += (i === 0 ? "M" : "L") + `${xOf(p.at).toFixed(1)},${yOf(valOf(p)).toFixed(1)}`; });
-      svgEl(svg, "path", { d: `${d}L${xOf(pts.at(-1).at).toFixed(1)},${(padT + plotH).toFixed(1)}L${xOf(pts[0].at).toFixed(1)},${(padT + plotH).toFixed(1)}Z`, fill: col, "fill-opacity": ".12", stroke: "none" });
-      svgEl(svg, "path", { d, fill: "none", stroke: col, "stroke-width": 1.7, "stroke-linecap": "round", "stroke-linejoin": "round" });
+      const seriesPts = pts.map(p => ({ at: p.at, val: valOf(p) }));
+      const p = continuousLine(seriesPts, xOf, yOf, padT + plotH, use.timelineSource === "buckets" ? Infinity : SLEEP_GAP_MS);
+      if (p.area) svgEl(svg, "path", { d: p.area, fill: col, "fill-opacity": ".12", stroke: "none" });
+      if (p.gap) svgEl(svg, "path", { d: p.gap, fill: "none", stroke: col, "stroke-width": 1.25, "stroke-dasharray": "3 3", "stroke-opacity": ".48" });
+      if (p.solid) svgEl(svg, "path", { d: p.solid, fill: "none", stroke: col, "stroke-width": 1.7, "stroke-linecap": "round", "stroke-linejoin": "round" });
       const cross = svgEl(svg, "line", { x1: 0, y1: padT, x2: 0, y2: padT + plotH, class: "chart-crosshair", opacity: "0" });
       cur = { W, H, yOf, cross };
       show(activeIdx, tipVisible);
