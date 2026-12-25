@@ -358,11 +358,12 @@ func (srv *Server) populatePoolAlignment(group string, pool *Pool) {
 		pool.QuotaBehindUsage = false
 		pool.QuotaLagSeconds = 0
 	}
-	if pool.QuotaBehindUsage && pool.AtRead <= 0 && pool.Used != nil && *pool.Used > 0 && pool.Read > 0 {
+	if pool.QuotaBehindUsage && pool.Read > 0 {
 		var alignedSum float64
 		allAligned := true
 		hasActive := false
-		for _, m := range pool.Members {
+		for i := range pool.Members {
+			m := pool.Members[i]
 			if m.Coverage == "exempt" {
 				continue
 			}
@@ -372,11 +373,14 @@ func (srv *Server) populatePoolAlignment(group string, pool *Pool) {
 			v, ok := srv.alignedMemberUSDAtRead(group, pool, m, pool.Read)
 			if !ok {
 				allAligned = false
-				break
+				continue
+			}
+			if pool.Members[i].AtRead <= 0 || m.At > pool.Read {
+				pool.Members[i].AtRead = v
 			}
 			alignedSum += v
 		}
-		if hasActive && allAligned && alignedSum > 0 && alignedSum <= pool.Total.USD()+1e-6 {
+		if pool.AtRead <= 0 && pool.Used != nil && *pool.Used > 0 && hasActive && allAligned && alignedSum > 0 && alignedSum <= pool.Total.USD()+1e-6 {
 			pool.AtRead = math.Round(alignedSum*10000) / 10000
 		}
 	}
@@ -761,16 +765,24 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 	isRecovered := pool.Reason == "recovered"
 	incomplete := poolHasIncompleteOrMissing(pool)
 	behind := pool.QuotaBehindUsage
-	baselineEst, _ := poolCycleBaselineEstimate(pool)
-	if resMeta.fRest > 0 && resMeta.restCount >= 1 {
-		baselineEst = resMeta.fRest
+	ownerEmail := pool.ownerEmail
+	if ownerEmail == "" && srv != nil && srv.groups != nil && srv.groups[group] != nil {
+		ownerEmail = srv.groups[group].Owner
 	}
-	if earlyBaseline := sameCycleEarlyResetBaseline(pool.History, pool.Reset); earlyBaseline > 0 {
-		if used < earlyResetAnchorCleanUsedPct || baselineEst == 0 {
-			baselineEst = earlyBaseline
-		}
-	}
-	hasPrejoin := poolHasPrejoinSuspect(pool, baselineEst)
+	baselineEst, _ := resolveSteadyBaselineEstimate(
+		pool.Observations,
+		pool.History,
+		pool.Members,
+		nil,
+		pool.Start,
+		pool.Reset,
+		pool.Used,
+		nil,
+		ownerEmail,
+		resMeta,
+		used,
+	)
+	hasPrejoin := poolHasPrejoinSuspect(pool, baselineEst, ownerEmail)
 
 	// Tier 1: aligned (exact real-time aligned reading, complete coverage, no recovery/lag).
 	if used > 0 && used <= 100 && atRead > 0 && !behind && !isRecovered && !incomplete {

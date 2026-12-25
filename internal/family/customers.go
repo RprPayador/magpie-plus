@@ -7,13 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
@@ -122,30 +125,62 @@ type directory struct {
 	Capacities map[string]map[string]float64 `json:"capacities,omitempty"`
 }
 
+func cloneCapacities(src map[string]map[string]float64) map[string]map[string]float64 {
+	if len(src) == 0 {
+		return nil
+	}
+	copied := make(map[string]map[string]float64, len(src))
+	for fam, pools := range src {
+		copied[fam] = maps.Clone(pools)
+	}
+	return copied
+}
+
+func cloneDirectory(book directory) directory {
+	copied := directory{
+		Name:     book.Name,
+		Revision: book.Revision,
+		Families: slices.Clone(book.Families),
+	}
+	if book.Customers != nil {
+		copied.Customers = make([]Customer, len(book.Customers))
+		for i, c := range book.Customers {
+			c.Terms = slices.Clone(c.Terms)
+			copied.Customers[i] = c
+		}
+	}
+	if len(book.Owners) > 0 {
+		copied.Owners = maps.Clone(book.Owners)
+	}
+	copied.Capacities = cloneCapacities(book.Capacities)
+	return copied
+}
+
 type AdminDeviceStatus struct {
-	DeviceID                 string `json:"deviceId"`
-	Label                    string `json:"label,omitempty"`
-	State                    string `json:"state"`
-	IssuedAt                 int64  `json:"issuedAt,omitempty"`
-	RedeemedAt               int64  `json:"redeemedAt,omitempty"`
-	ExpiresAt                int64  `json:"expiresAt,omitempty"`
-	Until                    int64  `json:"until,omitempty"`
-	Client                   string `json:"client,omitempty"`
-	Version                  string `json:"version,omitempty"`
-	ClientState              string `json:"clientState,omitempty"`
-	Online                   bool   `json:"online"`
-	LastSeen                 int64  `json:"lastSeen,omitempty"`
-	Available                string `json:"available,omitempty"`
-	TargetVersion            string `json:"targetVersion,omitempty"`
-	ManualTarget             bool   `json:"manualTarget,omitempty"`
-	UpgradePending           bool   `json:"upgradePending,omitempty"`
-	IntegrityStatus          string `json:"integrityStatus,omitempty"`
-	IntegrityReason          string `json:"integrityReason,omitempty"`
-	IntegrityHash            string `json:"integrityHash,omitempty"`
-	IntegrityObservedVersion string `json:"integrityObservedVersion,omitempty"`
-	IntegrityCheckedAt       int64  `json:"integrityCheckedAt,omitempty"`
-	IntegrityRejectedAt      int64  `json:"integrityRejectedAt,omitempty"`
-	IntegrityRejectCount     int    `json:"integrityRejectCount,omitempty"`
+	DeviceID                 string   `json:"deviceId"`
+	Label                    string   `json:"label,omitempty"`
+	State                    string   `json:"state"`
+	IssuedAt                 int64    `json:"issuedAt,omitempty"`
+	RedeemedAt               int64    `json:"redeemedAt,omitempty"`
+	ExpiresAt                int64    `json:"expiresAt,omitempty"`
+	Until                    int64    `json:"until,omitempty"`
+	Client                   string   `json:"client,omitempty"`
+	Version                  string   `json:"version,omitempty"`
+	ClientState              string   `json:"clientState,omitempty"`
+	Online                   bool     `json:"online"`
+	LastSeen                 int64    `json:"lastSeen,omitempty"`
+	Available                string   `json:"available,omitempty"`
+	TargetVersion            string   `json:"targetVersion,omitempty"`
+	ManualTarget             bool     `json:"manualTarget,omitempty"`
+	UpgradePending           bool     `json:"upgradePending,omitempty"`
+	IntegrityStatus          string   `json:"integrityStatus,omitempty"`
+	IntegrityReason          string   `json:"integrityReason,omitempty"`
+	IntegrityHash            string   `json:"integrityHash,omitempty"`
+	IntegrityObservedVersion string   `json:"integrityObservedVersion,omitempty"`
+	IntegrityCheckedAt       int64    `json:"integrityCheckedAt,omitempty"`
+	IntegrityRejectedAt      int64    `json:"integrityRejectedAt,omitempty"`
+	IntegrityRejectCount     int      `json:"integrityRejectCount,omitempty"`
+	Audit                    []string `json:"audit,omitempty"`
 }
 
 type AdminResult struct {
@@ -176,11 +211,19 @@ type AdminReports struct {
 	RefreshStatuses    map[string]FamilyRefreshStatus `json:"refreshStatuses,omitempty"`
 }
 
+// Managed coordinates directory mutations, Server reloads, and admin/agent endpoints.
+// Lock hierarchy:
+//   - Managed.mu must always be acquired strictly before access.json.lock or ledgerMu.
+//   - Managed.mu must never be acquired while holding access.json.lock or ledgerMu.
+//   - ledgerMu is shared across all Server instances built by this Managed to serialize
+//     in-flight ledger writes with reloads and scrubMemberUsageSince.
 type Managed struct {
 	mu               sync.RWMutex
 	dir, key         string
 	book             directory
 	service          *Server
+	ledgerMu         *sync.RWMutex
+	clock            atomic.Pointer[func() time.Time]
 	refresher        *VPSRefresher
 	limiter          *rateLimiter
 	challenges       *challengeStore
@@ -211,7 +254,16 @@ func NewManaged(dir string) (*Managed, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	manager := &Managed{dir: dir, key: strings.TrimSpace(string(key)), book: directory{Families: []string{}}, limiter: newRateLimiter(), challenges: newChallengeStore()}
+	defaultClock := time.Now
+	manager := &Managed{
+		dir:        dir,
+		key:        strings.TrimSpace(string(key)),
+		book:       directory{Families: []string{}},
+		ledgerMu:   &sync.RWMutex{},
+		limiter:    newRateLimiter(),
+		challenges: newChallengeStore(),
+	}
+	manager.clock.Store(&defaultClock)
 	manager.refresher = NewVPSRefresherFromEnv(manager.onVPSRefreshDone)
 	if !validHex(manager.key, 64) {
 		return nil, ErrDenied
@@ -287,7 +339,11 @@ func (manager *Managed) build(book directory) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	service.capacities = book.Capacities
+	if manager.ledgerMu == nil {
+		manager.ledgerMu = &sync.RWMutex{}
+	}
+	service.mu = manager.ledgerMu
+	service.capacities = cloneCapacities(book.Capacities)
 	service.onUsageSaved = manager.onUsageSaved
 	service.agentHandler = manager.serveAgent
 	if manager.limiter != nil {
@@ -296,9 +352,17 @@ func (manager *Managed) build(book directory) (*Server, error) {
 	if manager.challenges != nil {
 		service.challenges = manager.challenges
 	}
-	if manager.service != nil && manager.service.Now != nil {
-		service.Now = manager.service.Now
+	clockFn := time.Now
+	if fnPtr := manager.clock.Load(); fnPtr != nil && *fnPtr != nil {
+		clockFn = *fnPtr
 	}
+	if manager.service != nil && manager.service.Now != nil {
+		if reflect.ValueOf(manager.service.Now).Pointer() != reflect.ValueOf(time.Now).Pointer() {
+			clockFn = manager.service.Now
+			manager.clock.Store(&clockFn)
+		}
+	}
+	service.Now = clockFn
 	service.releasePublicKey = manager.releasePublicKey
 	return service, nil
 }
@@ -421,9 +485,23 @@ func (manager *Managed) collectAutoRefreshCandidates() []VPSAutoRefreshCandidate
 	return candidates
 }
 
-func (manager *Managed) now() time.Time {
+// SetNow configures the clock source used by Managed and its current/future
+// Server instances without racing concurrent readers.
+func (manager *Managed) SetNow(fn func() time.Time) {
+	if fn == nil {
+		fn = time.Now
+	}
+	manager.clock.Store(&fn)
+	manager.mu.Lock()
 	if manager.service != nil {
-		return manager.service.Now()
+		manager.service.Now = fn
+	}
+	manager.mu.Unlock()
+}
+
+func (manager *Managed) now() time.Time {
+	if fnPtr := manager.clock.Load(); fnPtr != nil && *fnPtr != nil {
+		return (*fnPtr)()
 	}
 	return time.Now()
 }
@@ -530,7 +608,7 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 		return
 	}
 	manager.mu.RLock()
-	book, service := manager.book, manager.service
+	book, service := cloneDirectory(manager.book), manager.service
 	snapshots, snapErr := readQuotaSnapshots(manager.dir)
 	refreshState, refreshErr := readQuotaRefreshState(manager.dir)
 	manager.mu.RUnlock()
@@ -608,11 +686,15 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 					continue
 				}
 				if service != nil && service.groups[report.Group] != nil {
+					pool.memberJoinAt = joinAt
+					if pool.ownerEmail == "" {
+						pool.ownerEmail = book.Owners[report.Group]
+					}
 					service.populatePoolAlignment(report.Group, pool)
 					qIn := service.quotaInput(report.Group, pool, book.Capacities[report.Group][pool.Name], interval)
 					obs := mergeOfficialQuotaObservationsWithJoin(manager.dir, report.Group, pool, quotaObservations(qIn), joinAt, book.Owners[report.Group])
 					pool.Observations = obs
-					annotateActiveReserve(manager.dir, report.Group, pool)
+					annotateActiveReserveFiltered(manager.dir, report.Group, pool, joinAt, book.Owners[report.Group])
 					qIn.Observations = obs
 					qIn.reserve = pool.reserve
 					qIn.Owner = book.Owners[report.Group]
@@ -717,13 +799,12 @@ func (manager *Managed) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		rw.Header().Set("X-Content-Type-Options", "nosniff")
 		manager.mu.RLock()
 		service := manager.service
+		manager.mu.RUnlock()
 		if service == nil {
-			manager.mu.RUnlock()
 			rw.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		file, modified, filename := service.openUpdate(rw, req)
-		manager.mu.RUnlock()
 		sendUpdate(rw, req, file, modified, filename)
 		return
 	}
@@ -885,7 +966,7 @@ func (result AdminResult) legacy() map[string]any {
 
 func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 	result := AdminResult{Access: map[string]string{}, Until: map[string]int64{}, Clients: map[string]ClientStatus{}}
-	book := manager.book
+	book := cloneDirectory(manager.book)
 	email := strings.ToLower(strings.TrimSpace(input.Email))
 	index := -1
 	for pos, customer := range book.Customers {
@@ -1444,7 +1525,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 	default:
 		return result, ErrDenied
 	}
-	result.directory = manager.book
+	result.directory = cloneDirectory(manager.book)
 	result.Capacities = nil
 	effMap := map[string]int64{}
 	for _, customer := range book.Customers {
@@ -1512,6 +1593,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			}
 		}
 		worstStatus, worstReason, worstHash, worstVer, worstRejAt, worstRejCnt := worstIntegrityStatus(record.slots())
+		aggAudit := aggregateDeviceAudit(record.slots(), now)
 		if primary := record.primaryClientSlot(now, interval); primary != nil {
 			clientName, version, st, lastSeen, _ := primary.clientInfo(now, interval)
 			if clientName != "" {
@@ -1527,6 +1609,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 					IntegrityCheckedAt:       primary.IntegrityCheckedAt,
 					IntegrityRejectedAt:      worstRejAt,
 					IntegrityRejectCount:     worstRejCnt,
+					Audit:                    aggAudit,
 				}
 				if primary.Client != "" {
 					if target := policy.selected(primary.Client); policy.release(primary.Client, target) != nil &&
@@ -1539,7 +1622,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				}
 				result.Clients[customer.Email] = client
 			}
-		} else if worstStatus != "" {
+		} else if worstStatus != "" || len(aggAudit) > 0 {
 			result.Clients[customer.Email] = ClientStatus{
 				IntegrityStatus:          worstStatus,
 				IntegrityReason:          worstReason,
@@ -1547,6 +1630,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				IntegrityObservedVersion: worstVer,
 				IntegrityRejectedAt:      worstRejAt,
 				IntegrityRejectCount:     worstRejCnt,
+				Audit:                    aggAudit,
 			}
 		}
 		var devStatuses []AdminDeviceStatus
@@ -1578,6 +1662,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				IntegrityCheckedAt:       slot.IntegrityCheckedAt,
 				IntegrityRejectedAt:      slot.IntegrityRejectedAt,
 				IntegrityRejectCount:     slot.IntegrityRejectCount,
+				Audit:                    slices.Clone(slot.Audit),
 			}
 			if slot.isActive(now) {
 				ds.Until = slot.Permit.Until

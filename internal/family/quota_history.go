@@ -142,7 +142,7 @@ func mergeOfficialQuotaObservationsWithJoin(dir, group string, pool *Pool, membe
 		return memberObs
 	}
 	if dir != "" && group != "" {
-		annotateActiveReserve(dir, group, pool)
+		annotateActiveReserveFiltered(dir, group, pool, memberJoinAt, ownerEmail)
 	}
 	var raw []byte
 	if dir != "" && group != "" {
@@ -371,7 +371,7 @@ func (srv *Server) recordQuota(group, member string, entry sample) error {
 	if len(history) > 0 {
 		line, rest, _ := bytes.Cut(history, []byte{'\n'})
 		var latest sample
-		if decode(line, &latest) != nil || latest.Reset != entry.Reset || !slices.Equal(latest.Codes, entry.Codes) {
+		if decode(line, &latest) != nil || latest.Reset != entry.Reset {
 			history = nil
 		} else if entry.At < latest.At {
 			return nil
@@ -568,31 +568,41 @@ func (srv *Server) quotaInput(group string, pool *Pool, capacity float64, interv
 		tracked = append(tracked, member)
 	}
 	input := QuotaInput{
-		Group:           group,
-		Pool:            pool.Name,
-		Start:           pool.Start,
-		Reset:           pool.Reset,
-		CapacityX:       capacity,
-		Used:            cloneFloat(pool.Used),
-		AtRead:          pool.AtRead,
-		Estimate:        pool.Estimate,
-		Total:           pool.Total,
-		Reason:          pool.Reason,
-		History:         pool.History,
-		Members:         tracked,
-		IntervalSeconds: interval,
-		Limited:         pool.Used == nil || interval == 0 || len(tracked) == 0,
+		Group:            group,
+		Pool:             pool.Name,
+		Start:            pool.Start,
+		Reset:            pool.Reset,
+		Read:             pool.Read,
+		QuotaBehindUsage: pool.QuotaBehindUsage,
+		CapacityX:        capacity,
+		Used:             cloneFloat(pool.Used),
+		AtRead:           pool.AtRead,
+		Estimate:         pool.Estimate,
+		Total:            pool.Total,
+		Reason:           pool.Reason,
+		History:          pool.History,
+		Members:          tracked,
+		IntervalSeconds:  interval,
+		Limited:          pool.Used == nil || pool.Start == 0 || interval <= 0 || len(tracked) == 0,
 	}
 	if pool.Start == 0 {
 		return input
 	}
+	exclude := func(name, reason string) {
+		if input.Excluded == nil {
+			input.Excluded = make(map[string]string)
+		}
+		if _, exists := input.Excluded[name]; !exists {
+			input.Excluded[name] = reason
+		}
+	}
 	for _, member := range tracked {
 		if member.At == 0 {
-			input.Limited = true
+			exclude(member.Name, "waiting")
 			continue
 		}
 		if member.Coverage == "stale" || member.Coverage == "waiting" {
-			input.Limited = true
+			exclude(member.Name, member.Coverage)
 		}
 		usageSince := int64(0)
 		if srv != nil && srv.groups != nil {
@@ -600,10 +610,11 @@ func (srv *Server) quotaInput(group string, pool *Pool, capacity float64, interv
 		}
 		history, err := readQuotaHistory(srv.quotaPath(group, member.Name, pool.Name))
 		if err != nil {
-			input.Limited = true
+			exclude(member.Name, "history_missing")
 			continue
 		}
 		first := len(input.Points)
+		memberValid := true
 		for line := range bytes.Lines(history) {
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) == 0 {
@@ -611,9 +622,10 @@ func (srv *Server) quotaInput(group string, pool *Pool, capacity float64, interv
 			}
 			var entry sample
 			if json.Unmarshal(trimmed, &entry) != nil || entry.Used == nil || entry.Pool != pool.Name ||
-				entry.Reset != pool.Reset || !slices.Equal(entry.Codes, member.Codes) ||
+				entry.Reset != pool.Reset || entry.Read <= 0 ||
 				entry.Read >= pool.Reset || entry.Read > entry.At {
-				input.Limited = true
+				exclude(member.Name, "history_invalid")
+				memberValid = false
 				break
 			}
 			if entry.Read < pool.Start {
@@ -621,7 +633,8 @@ func (srv *Server) quotaInput(group string, pool *Pool, capacity float64, interv
 					// Pre-reset readings in the same natural Reset are expected after an early reset.
 					break
 				}
-				input.Limited = true
+				exclude(member.Name, "history_invalid")
+				memberValid = false
 				break
 			}
 			if entry.At > member.At {
@@ -635,10 +648,13 @@ func (srv *Server) quotaInput(group string, pool *Pool, capacity float64, interv
 			}
 			input.Points = append(input.Points, QuotaPoint{Name: member.Name, At: entry.At, Window: entry.Window})
 		}
-		if len(input.Points) == first || input.Points[first].At != member.At {
-			input.Limited = true
+		if memberValid && (len(input.Points) == first || input.Points[first].At != member.At) {
+			exclude(member.Name, "history_mismatch")
 		}
 		slices.Reverse(input.Points[first:])
+	}
+	if len(tracked) == 0 || len(input.Excluded) >= len(tracked) {
+		input.Limited = true
 	}
 	slices.SortStableFunc(input.Points, func(left, right QuotaPoint) int {
 		return cmp.Compare(left.At, right.At)
