@@ -70,6 +70,18 @@ type grant struct {
 	viewOnly bool
 }
 
+// Lock hierarchy across internal/family:
+//  1. Managed.mu (directory/service management lock)
+//  2. access.json.lock (file lock acquired via Server.lockAccess)
+//  3. ledgerMu (Server.mu, shared across Managed reloads)
+//
+// Rules:
+//   - Managed.mu must always be acquired strictly before access.json.lock or ledgerMu.
+//   - Never acquire Managed.mu while holding access.json.lock or ledgerMu.
+//   - Never nest access.json.lock and ledgerMu in either order.
+//   - Server.onUsageSaved must only be invoked after releasing both access.json.lock and ledgerMu.
+var fallbackLedgerMu sync.RWMutex
+
 type Server struct {
 	dir              string
 	capacities       map[string]map[string]float64
@@ -83,7 +95,14 @@ type Server struct {
 	limiter          *rateLimiter
 	challenges       *challengeStore
 	attestClockSkew  time.Duration
-	mu               sync.RWMutex
+	mu               *sync.RWMutex
+}
+
+func (srv *Server) ledgerLock() *sync.RWMutex {
+	if srv != nil && srv.mu != nil {
+		return srv.mu
+	}
+	return &fallbackLedgerMu
 }
 
 func digest(text string) string {
@@ -103,7 +122,7 @@ func NewServer(config []byte, dir string) (*Server, error) {
 	if decode(config, &groups) != nil || len(groups) == 0 {
 		return nil, bad
 	}
-	srv := &Server{dir: dir, grants: map[string]grant{}, people: map[string]grant{}, groups: map[string]*group{}, Now: time.Now, limiter: newRateLimiter(), challenges: newChallengeStore()}
+	srv := &Server{dir: dir, grants: map[string]grant{}, people: map[string]grant{}, groups: map[string]*group{}, Now: time.Now, limiter: newRateLimiter(), challenges: newChallengeStore(), mu: &sync.RWMutex{}}
 	bind := func(hash string, access grant) bool {
 		hash = strings.ToLower(hash)
 		if !validHex(hash, 64) || srv.grants[hash].group != nil {
@@ -242,7 +261,8 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 	}
 	access := srv.grants[digest(token)]
 	var permit Permit
-	var records map[string]authorization
+	var reportRecords map[string]authorization
+	var activeDevs int
 	var accessID string
 	var deviceID string
 	var activeSlot deviceAccess
@@ -252,8 +272,15 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 			rw.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		defer unlock()
-		records = loaded
+		unlocked := false
+		releaseAccess := func() {
+			if !unlocked {
+				unlocked = true
+				unlock()
+			}
+		}
+		defer releaseAccess()
+		records := loaded
 		now = srv.Now()
 		if req.URL.Path == "/v1/redeem" && req.Method == http.MethodPost && req.ContentLength == 0 {
 			srv.redeem(rw, records, token, now, req.Header.Get("X-Magpie-Family-History") == "allow")
@@ -268,44 +295,53 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 			return
 		}
 		permit = activeSlot.Permit
-	}
-	if req.URL.Path == "/v1/policy" && req.Method == http.MethodPost && accessID != "" {
-		srv.recordHelloDevice(rw, req, upload, token, records, accessID, deviceID, access, now)
-		return
-	}
-	// Enforce client hash integrity policy on /v1/check and /v1/usage for member devices.
-	if accessID != "" && (req.URL.Path == "/v1/check" || req.URL.Path == "/v1/usage") && req.Method == http.MethodPost {
-		policy, pErr := srv.readPolicy()
-		if pErr != nil {
-			rw.Header().Set("Retry-After", "5")
-			rw.WriteHeader(http.StatusServiceUnavailable)
+		if req.URL.Path == "/v1/policy" && req.Method == http.MethodPost && accessID != "" {
+			srv.recordHelloDevice(rw, req, upload, token, records, accessID, deviceID, access, now)
 			return
 		}
-		verdict := srv.evaluateClientIntegrity(req, nil, activeSlot, policy, attestVerifyInput{
-			accessID:    accessID,
-			deviceID:    deviceID,
-			uploadToken: token,
-			rawBody:     upload,
-			now:         now,
-		})
-		if verdict.ShouldRecord {
-			rec := records[accessID]
-			slots := rec.slots()
-			for i := range slots {
-				if slots[i].DeviceID == deviceID {
-					if applyIntegrityToSlot(&slots[i], verdict, now.UnixMilli()) {
-						rec.setDevices(slots)
-						records[accessID] = rec
-						_ = srv.storeAccess(records)
+		// Enforce client hash integrity policy on /v1/check and /v1/usage for member devices.
+		if accessID != "" && (req.URL.Path == "/v1/check" || req.URL.Path == "/v1/usage") && req.Method == http.MethodPost {
+			policy, pErr := srv.readPolicy()
+			if pErr != nil {
+				rw.Header().Set("Retry-After", "5")
+				rw.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			verdict := srv.evaluateClientIntegrity(req, nil, activeSlot, policy, attestVerifyInput{
+				accessID:    accessID,
+				deviceID:    deviceID,
+				uploadToken: token,
+				rawBody:     upload,
+				now:         now,
+			})
+			if verdict.ShouldRecord {
+				rec := records[accessID]
+				slots := rec.slots()
+				for i := range slots {
+					if slots[i].DeviceID == deviceID {
+						if applyIntegrityToSlot(&slots[i], verdict, now.UnixMilli()) {
+							rec.setDevices(slots)
+							records[accessID] = rec
+							_ = srv.storeAccess(records)
+						}
+						break
 					}
-					break
 				}
 			}
+			if !verdict.Allowed {
+				writeIntegrityRejection(rw, verdict)
+				return
+			}
 		}
-		if !verdict.Allowed {
-			writeIntegrityRejection(rw, verdict)
-			return
+		if req.URL.Path == "/v1/check" && req.Method == http.MethodPost && req.ContentLength == 0 &&
+			access.writer != "" && req.Header.Get("Accept") == "application/vnd.magpie.family-report+json" {
+			// records is a freshly unmarshaled map owned solely by this request.
+			reportRecords = records
+			if accessID != "" {
+				activeDevs = records[accessID].activeCount(now)
+			}
 		}
+		releaseAccess()
 	}
 	if req.URL.Path == "/v1/check" && req.Method == http.MethodPost && req.ContentLength == 0 &&
 		access.writer != "" && req.Header.Get("Accept") == "application/vnd.magpie.family-report+json" {
@@ -314,7 +350,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		includeLimits := req.Header.Get("X-Magpie-Family-Limits") == "1"
 		includeDevicesJSON := metricsHeader == "2" || req.Header.Get("X-Magpie-Family-Devices") == "1"
 		includeEstimateMeta := req.Header.Get(hdrEstimateMeta) == "1"
-		report, myDeviceCount, err := srv.memberReportWithRecords(access, now, includeLimits && !includeMetrics, includeMetrics, includeDevicesJSON, includeEstimateMeta, records)
+		report, myDeviceCount, err := srv.memberReportWithRecords(access, now, includeLimits && !includeMetrics, includeMetrics, includeDevicesJSON, includeEstimateMeta, reportRecords)
 		if err != nil {
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
@@ -323,10 +359,6 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 			report.Limits = nil
 		}
 		if includeMetrics {
-			activeDevs := 0
-			if records != nil && accessID != "" {
-				activeDevs = records[accessID].activeCount(now)
-			}
 			reportedCount := max(myDeviceCount, activeDevs)
 			if reportedCount > 0 {
 				rw.Header().Set("X-Magpie-Family-Device-Count", strconv.Itoa(reportedCount))
@@ -415,8 +447,9 @@ func (srv *Server) saveDevice(access grant, deviceID string, snap Snapshot, cove
 	var deltaUSD float64
 	var maxLastMS int64
 	err := func() error {
-		srv.mu.Lock()
-		defer srv.mu.Unlock()
+		mu := srv.ledgerLock()
+		mu.Lock()
+		defer mu.Unlock()
 		path := srv.path(access.group.Name)
 		pools, err := srv.read(path)
 		if err != nil {
@@ -506,8 +539,9 @@ func (srv *Server) scrubMemberUsageSince(groupName, memberName string, usageSinc
 	if srv == nil || srv.dir == "" || groupName == "" || memberName == "" || usageSince <= 0 {
 		return false, nil
 	}
-	srv.mu.Lock()
-	defer srv.mu.Unlock()
+	mu := srv.ledgerLock()
+	mu.Lock()
+	defer mu.Unlock()
 	path := srv.path(groupName)
 	pools, err := srv.read(path)
 	if err != nil {
@@ -548,8 +582,9 @@ func (srv *Server) scrubMemberUsageSince(groupName, memberName string, usageSinc
 
 func (srv *Server) report(current *group, now time.Time) (Report, error) {
 	srv.reconcileGroupEarlyResets(current)
-	srv.mu.RLock()
-	defer srv.mu.RUnlock()
+	mu := srv.ledgerLock()
+	mu.RLock()
+	defer mu.RUnlock()
 	report := Report{Basis: Basis, Group: current.Name, Now: now.UnixMilli(), Pools: []Pool{}}
 	pools, err := srv.read(srv.path(current.Name))
 	if err != nil {
@@ -571,7 +606,8 @@ func (srv *Server) reconcileGroupEarlyResets(current *group) {
 	}
 	path := srv.path(current.Name)
 	needsWrite := false
-	srv.mu.RLock()
+	mu := srv.ledgerLock()
+	mu.RLock()
 	pools, err := srv.read(path)
 	if err == nil {
 		for poolName, book := range pools {
@@ -584,12 +620,12 @@ func (srv *Server) reconcileGroupEarlyResets(current *group) {
 			}
 		}
 	}
-	srv.mu.RUnlock()
+	mu.RUnlock()
 	if !needsWrite {
 		return
 	}
-	srv.mu.Lock()
-	defer srv.mu.Unlock()
+	mu.Lock()
+	defer mu.Unlock()
 	pools, err = srv.read(path)
 	if err != nil {
 		return

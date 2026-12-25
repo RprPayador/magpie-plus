@@ -8,24 +8,27 @@ import (
 )
 
 type QuotaInput struct {
-	Group, Pool     string
-	Start           int64
-	Reset           int64
-	CapacityX       float64
-	IntervalSeconds int
-	Limited         bool
-	Used            *float64
-	AtRead          float64
-	Estimate        float64
-	Total           Amount
-	Reason          string
-	Owner           string
-	Points          []QuotaPoint
-	Members         []Member
-	Observations    []QuotaObservation
-	History         []Closed
-	MemberJoinAt    map[string]int64
-	reserve         reserveEstimate
+	Group, Pool      string
+	Start            int64
+	Reset            int64
+	Read             int64
+	QuotaBehindUsage bool
+	CapacityX        float64
+	IntervalSeconds  int
+	Limited          bool
+	Excluded         map[string]string
+	Used             *float64
+	AtRead           float64
+	Estimate         float64
+	Total            Amount
+	Reason           string
+	Owner            string
+	Points           []QuotaPoint
+	Members          []Member
+	Observations     []QuotaObservation
+	History          []Closed
+	MemberJoinAt     map[string]int64
+	reserve          reserveEstimate
 }
 
 type QuotaPoint struct {
@@ -146,15 +149,15 @@ type quotaDelta struct {
 	pending    bool
 }
 
-func (cut quotaCut) since(before quotaCut, input QuotaInput) (quotaDelta, bool) {
+func (cut quotaCut) since(before quotaCut, input QuotaInput, active []int) (quotaDelta, bool) {
 	change := quotaDelta{
 		start: before.read, end: cut.read,
 		observed: (cut.used - before.used) * (input.CapacityX / 100),
 		bill:     quotaBill{},
 	}
-	active := 0
-	for index, bill := range cut.bills {
-		prior := before.bills[index]
+	changedCount := 0
+	for pos, bill := range cut.bills {
+		prior := before.bills[pos]
 		if !bill.covers(prior) {
 			return quotaDelta{}, false
 		}
@@ -166,11 +169,11 @@ func (cut quotaCut) since(before quotaCut, input QuotaInput) (quotaDelta, bool) 
 			}
 		}
 		if changed {
-			active++
-			change.member = input.Members[index].Name
+			changedCount++
+			change.member = input.Members[active[pos]].Name
 		}
 	}
-	if active != 1 {
+	if changedCount != 1 {
 		change.member = ""
 	}
 	for _, model := range slices.Sorted(maps.Keys(change.bill)) {
@@ -188,12 +191,42 @@ func quotaPeriod(input QuotaInput) int64 {
 }
 
 type quotaTimeline struct {
-	series  [][]quotaRecord
-	used    map[int64]float64
-	gaps    map[int64]bool
-	lastAt  int64
-	limited bool
-	partial bool
+	series   [][]quotaRecord
+	active   []int
+	excluded map[string]string
+	used     map[int64]float64
+	gaps     map[int64]bool
+	lastAt   int64
+	limited  bool
+	partial  bool
+}
+
+func memberExclusionReason(member Member) string {
+	switch {
+	case member.Coverage == "exempt":
+		return "exempt"
+	case member.Coverage == "stale":
+		return "stale"
+	case member.Coverage == "waiting" || member.At == 0:
+		return "waiting"
+	case member.Unpriced > 0:
+		return "unpriced"
+	case member.Retained:
+		return "retained"
+	case member.Overlap:
+		return "overlap"
+	}
+	for _, part := range member.Models {
+		switch {
+		case part.Unpriced > 0:
+			return "unpriced"
+		case part.Retained:
+			return "retained"
+		case part.Overlap:
+			return "overlap"
+		}
+	}
+	return "incomplete"
 }
 
 func quotaCurrent(member Member) (quotaBill, bool) {
@@ -206,10 +239,19 @@ func quotaCurrent(member Member) (quotaBill, bool) {
 }
 
 func quotaSeries(input QuotaInput) quotaTimeline {
+	excluded := make(map[string]string, len(input.Excluded))
+	maps.Copy(excluded, input.Excluded)
 	timeline := quotaTimeline{
-		series: make([][]quotaRecord, len(input.Members)),
-		used:   map[int64]float64{}, gaps: map[int64]bool{},
-		limited: input.Limited,
+		series:   make([][]quotaRecord, len(input.Members)),
+		excluded: excluded,
+		used:     map[int64]float64{},
+		gaps:     map[int64]bool{},
+		limited:  input.Limited,
+	}
+	exclude := func(name, reason string) {
+		if _, exists := timeline.excluded[name]; !exists {
+			timeline.excluded[name] = reason
+		}
 	}
 	roster := make(map[string]int, len(input.Members))
 	for index, member := range input.Members {
@@ -218,6 +260,21 @@ func quotaSeries(input QuotaInput) quotaTimeline {
 		}
 		roster[member.Name] = index
 		timeline.partial = timeline.partial || member.Coverage == "partial"
+		if member.Coverage == "exempt" {
+			exclude(member.Name, "exempt")
+			continue
+		}
+		if member.Coverage == "stale" || member.Coverage == "waiting" {
+			exclude(member.Name, member.Coverage)
+			continue
+		}
+		if member.At == 0 && len(input.Points) > 0 {
+			exclude(member.Name, "waiting")
+			continue
+		}
+		if _, priced := quotaCurrent(member); !priced {
+			exclude(member.Name, memberExclusionReason(member))
+		}
 	}
 	for _, point := range input.Points {
 		window := point.Window
@@ -242,8 +299,15 @@ func quotaSeries(input QuotaInput) quotaTimeline {
 			timeline.partial = true
 		}
 		index, known := roster[point.Name]
+		if !known {
+			timeline.gaps[read] = true
+			continue
+		}
+		if timeline.excluded[point.Name] != "" {
+			continue
+		}
 		bill, priced := quotaModels(window.Amount)
-		if !known || !priced || window.Recovered || window.Last > point.At ||
+		if !priced || window.Recovered || window.Last > point.At ||
 			window.Last != 0 && window.Last <= read && math.Abs(window.AtRead-window.USD()) > quotaEpsilon ||
 			window.CoverageFrom > read || !(window.AtRead >= 0 && window.AtRead <= window.USD()+quotaEpsilon) {
 			timeline.gaps[read] = true
@@ -252,6 +316,10 @@ func quotaSeries(input QuotaInput) quotaTimeline {
 		timeline.series[index] = append(timeline.series[index], quotaRecord{point.At, read, window.Last, window.CoverageFrom, window.AtRead, bill})
 	}
 	for index, records := range timeline.series {
+		name := input.Members[index].Name
+		if timeline.excluded[name] != "" {
+			continue
+		}
 		slices.SortFunc(records, func(left, right quotaRecord) int { return cmp.Compare(left.at, right.at) })
 		for pos := 1; pos < len(records); pos++ {
 			last, next := records[pos-1], records[pos]
@@ -265,16 +333,30 @@ func quotaSeries(input QuotaInput) quotaTimeline {
 			}
 		}
 		current, priced := quotaCurrent(input.Members[index])
-		if !priced || len(timeline.used) > 0 && (len(records) == 0 || !current.covers(records[len(records)-1].bill)) {
-			timeline.limited = true
+		if !priced {
+			exclude(name, memberExclusionReason(input.Members[index]))
+		} else if len(timeline.used) > 0 && (len(records) == 0 || !current.covers(records[len(records)-1].bill)) {
+			exclude(name, "history_mismatch")
 		}
+	}
+	timeline.active = make([]int, 0, len(input.Members))
+	for index, member := range input.Members {
+		if timeline.excluded[member.Name] == "" {
+			timeline.active = append(timeline.active, index)
+		} else {
+			timeline.partial = true
+		}
+	}
+	if len(timeline.active) == 0 {
+		timeline.limited = true
 	}
 	return timeline
 }
 
 func (timeline *quotaTimeline) align(read, period int64) quotaCut {
-	cut := quotaCut{read: read, used: timeline.used[read], bills: make([]quotaBill, 0, len(timeline.series))}
-	for index, records := range timeline.series {
+	cut := quotaCut{read: read, used: timeline.used[read], bills: make([]quotaBill, 0, len(timeline.active))}
+	for _, index := range timeline.active {
+		records := timeline.series[index]
 		for len(records) > 0 && records[0].at < read {
 			records = records[1:]
 		}
@@ -340,7 +422,7 @@ func (timeline *quotaTimeline) changes(input QuotaInput, audit *QuotaAudit, step
 		}
 		aligned = read
 		if anchor.read != 0 {
-			change, ok := cut.since(anchor, input)
+			change, ok := cut.since(anchor, input, timeline.active)
 			if !ok {
 				timeline.partial = true
 				anchor, waiting = quotaCut{}, 0

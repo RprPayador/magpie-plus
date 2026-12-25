@@ -17,6 +17,7 @@ function artifactsPage() {
   const family = { id: "builtin:family", versions: [] };
   let canJoin = false, canAdmin = false, locked = false;
   let savingCapacity = false;
+  let capacityBound = false, themeObserver = null, headObserver = null;
   let setup = new URLSearchParams(location.search).get("family") === "setup";
   const DOC = "M4.5 2.5h5l3 3v8h-8zM9.5 2.5v3h3M6.5 8.5h4M6.5 11h3";
   const BIN = "M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5M7 7v4M9 7v4";
@@ -279,6 +280,29 @@ function artifactsPage() {
     }
   }
 
+  function hostContrast() {
+    const attr = document.documentElement.dataset.contrast;
+    if (attr === "more" || attr === "normal") return attr;
+    const pref = typeof state !== "undefined" ? state?.settings?.contrast : "";
+    if (pref === "more" || pref === "normal") return pref;
+    const style = document.getElementById("lookCSS");
+    if (!style) return "";
+    const css = style.textContent || "";
+    if (css.includes("outline-width: 3px")) {
+      return css.includes("@media (prefers-contrast: more)") ? "" : "more";
+    }
+    return "normal";
+  }
+
+  function familyAppearance() {
+    const root = document.documentElement;
+    return {
+      theme: root.dataset.theme || "",
+      contrast: hostContrast(),
+      colorblind: root.dataset.colorblind === "1" ? "1" : "",
+    };
+  }
+
   // mountFrame replaces the <iframe> node so navigating or refreshing never
   // pushes entries onto the window's history and always reloads cross-origin.
   function mountFrame(a, force) {
@@ -320,9 +344,14 @@ function artifactsPage() {
         const target = existing || f;
         target.dataset.hasError = hasValid ? "" : "1";
         target.dataset.loaded = "1";
-        const theme = document.documentElement.dataset.theme;
-        target.srcdoc = (theme === "dark" || theme === "light")
-          ? page.html.replace('<html lang="zh-CN">', `<html lang="zh-CN" data-theme="${theme}">`)
+        const { theme, contrast, colorblind } = familyAppearance();
+        const rootAttrs = [
+          theme === "dark" || theme === "light" ? `data-theme="${theme}"` : "",
+          contrast === "more" || contrast === "normal" ? `data-contrast="${contrast}"` : "",
+          colorblind === "1" ? 'data-colorblind="1"' : "",
+        ].filter(Boolean).join(" ");
+        target.srcdoc = rootAttrs
+          ? page.html.replace('<html lang="zh-CN">', `<html lang="zh-CN" ${rootAttrs}>`)
           : page.html;
         if (!existing) stage.replaceChildren(bar, target);
       }).catch(() => {
@@ -1622,13 +1651,42 @@ function artifactsPage() {
 `,
     mount(m) {
       main = m;
-      window.addEventListener("message", saveCapacity);
+      if (!capacityBound) {
+        window.addEventListener("message", saveCapacity);
+        capacityBound = true;
+      }
+      if (themeObserver) {
+        themeObserver.disconnect();
+        themeObserver = null;
+      }
+      if (headObserver) {
+        headObserver.disconnect();
+        headObserver = null;
+      }
       if (typeof MutationObserver === "function") {
-        new MutationObserver(() => {
+        let lastAppearance = "";
+        const syncAppearance = () => {
           if (!main?.isConnected || main.hidden || activeItem() !== family) return;
+          const next = familyAppearance();
+          const key = `${next.theme}|${next.contrast}|${next.colorblind}`;
+          if (key === lastAppearance) return;
+          lastAppearance = key;
           const frame = main.querySelector("#artStage > #artFrame[sandbox][srcdoc]");
-          frame?.contentWindow?.postMessage({ type: "family:theme", theme: document.documentElement.dataset.theme || "" }, "*");
-        }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+          frame?.contentWindow?.postMessage({ type: "family:theme", ...next }, "*");
+        };
+        themeObserver = new MutationObserver(syncAppearance);
+        themeObserver.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ["data-theme", "data-contrast", "data-colorblind"],
+        });
+        if (document.head) {
+          headObserver = new MutationObserver(syncAppearance);
+          headObserver.observe(document.head, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+          });
+        }
       }
       familyOffice();
       const join = main.querySelector("#artFamily");
@@ -1798,6 +1856,20 @@ function artifactsPage() {
         if (document.querySelector("dialog[open], .row-menu, .proto-menu")) return;
         closePreview();
       });
+    },
+    unmount() {
+      if (themeObserver) {
+        themeObserver.disconnect();
+        themeObserver = null;
+      }
+      if (headObserver) {
+        headObserver.disconnect();
+        headObserver = null;
+      }
+      if (capacityBound) {
+        window.removeEventListener("message", saveCapacity);
+        capacityBound = false;
+      }
     },
     open() { return load(); },
     refresh() { return load(); },
