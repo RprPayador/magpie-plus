@@ -167,7 +167,7 @@ function bootPanel(fetchHandler) {
   };
   for (const id of [
     "syncBtn", "readFamily", "state", "setup", "invite", "server", "join",
-    "familyReport", "familyName", "familyState", "familyPools", "familyTrend", "familyMembers",
+    "familyReport", "familyName", "familyState", "familyPools", "familyPoolPick", "familyTrend", "familyMembers",
     "member", "remote", "until", "scope", "sent", "pools", "stopBox", "stop", "confirm", "cancel", "remove"
   ]) {
     const el = new FakeElement("div", doc);
@@ -273,15 +273,15 @@ test("panel.html estimate fallback chain and bias tags cover all priorities with
   assert.equal(cards.length, 6);
 
   assert.match(cards[0].textContent, /≈ \$2600\.00/);
-  assert.equal(cards[0].querySelectorAll(".tag.danger").length, 1);
+  assert.equal(cards[0].querySelectorAll(".est-bias.severe").length, 1);
   assert.match(cards[1].textContent, /≈ \$1500\.00/);
   assert.match(cards[1].textContent, /20× Ultra/);
-  assert.match(cards[2].textContent, /≈ \$1600\.00/);
+  assert.match(cards[2].textContent, /至少 \$1600\.00/);
   assert.match(cards[2].textContent, /落后消费 5m/);
   assert.match(cards[3].textContent, /≈ \$200\.00/);
   assert.match(cards[4].textContent, /≈ \$1800\.00/);
-  assert.match(cards[4].textContent, /参考估值 · 沿用本周期历史/);
-  assert.match(cards[5].textContent, /暂无历史估值/);
+  assert.match(cards[4].textContent, /参考估值 · 沿用历史读数/);
+  assert.match(cards[5].textContent, /缺少证据/);
   assert.doesNotMatch(env.byId.get("familyPools").textContent, /待计价估值|NaN|Infinity/);
 });
 

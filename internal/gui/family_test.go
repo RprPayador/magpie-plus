@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -829,5 +830,365 @@ func TestFamilyPagePreservesDataAndScrollOnTransientError(t *testing.T) {
 	}
 	if !strings.Contains(string(familyGo), `strings.ReplaceAll(string(data), "</", `+"`<\\/`)") {
 		t.Fatal("family.go must escape </ in embedded JSON report")
+	}
+}
+
+func TestFamilyClipboardProxyAndCommandEscaping(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatal("node is needed to validate family.html and artifacts.js: ", err)
+	}
+
+	// 1. Validate CSS on .vps-auth-cmd code no longer truncates with ellipsis.
+	cssStart := strings.Index(familyPage, ".vps-auth-cmd code {")
+	if cssStart < 0 {
+		t.Fatal("family.html missing .vps-auth-cmd code rule")
+	}
+	cssEnd := strings.Index(familyPage[cssStart:], "}")
+	if cssEnd < 0 {
+		t.Fatal("unterminated .vps-auth-cmd code CSS rule")
+	}
+	cmdCodeCSS := familyPage[cssStart : cssStart+cssEnd+1]
+	for _, forbidden := range []string{"text-overflow: ellipsis", "overflow: hidden", "white-space: nowrap"} {
+		if strings.Contains(cmdCodeCSS, forbidden) {
+			t.Fatalf(".vps-auth-cmd code must not contain %q, got:\n%s", forbidden, cmdCodeCSS)
+		}
+	}
+
+	// 2. Validate inline <script> syntax in family.html and artifacts.js via node --check.
+	scriptTag := "<script>"
+	sIdx := strings.Index(familyPage, scriptTag)
+	eIdx := strings.LastIndex(familyPage, "</script>")
+	if sIdx < 0 || eIdx <= sIdx {
+		t.Fatal("could not locate inline <script> in family.html")
+	}
+	inlineJS := familyPage[sIdx+len(scriptTag) : eIdx]
+	checkJS := strings.ReplaceAll(inlineJS, "__REPORT__", "{}")
+	tmpDir := t.TempDir()
+	familyJSPath := filepath.Join(tmpDir, "family_inline.js")
+	if err := os.WriteFile(familyJSPath, []byte(checkJS), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(node, "--check", familyJSPath).CombinedOutput(); err != nil {
+		t.Fatalf("family.html inline script syntax error: %v\n%s", err, out)
+	}
+	artifactsPath := filepath.Join("assets", "plugins", "library", "artifacts.js")
+	if out, err := exec.Command(node, "--check", artifactsPath).CombinedOutput(); err != nil {
+		t.Fatalf("artifacts.js syntax error: %v\n%s", err, out)
+	}
+
+	// 3. Verify #familyDesk .fd-copy includes synchronous execCommand fallback and selection preservation.
+	artifactsBytes, err := os.ReadFile(artifactsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifactsSrc := string(artifactsBytes)
+	fdIdx := strings.Index(artifactsSrc, `find(".fd-copy").onclick`)
+	if fdIdx < 0 {
+		t.Fatal("artifacts.js missing .fd-copy click handler")
+	}
+	fdBlock := artifactsSrc[fdIdx:min(len(artifactsSrc), fdIdx+900)]
+	for _, want := range []string{`document.execCommand("copy")`, "code.select()", "Ctrl+C"} {
+		if !strings.Contains(fdBlock, want) {
+			t.Fatalf(".fd-copy handler missing %q", want)
+		}
+	}
+	// Ensure #artFrame keeps sandbox="allow-scripts" without weakening isolation.
+	if !strings.Contains(artifactsSrc, `f.setAttribute("sandbox", "allow-scripts")`) {
+		t.Fatal("artifacts.js must keep #artFrame sandbox=\"allow-scripts\"")
+	}
+
+	// 4. Behavioral Node test: extract vpsLoginCmd, copyText/fallbackCopy/showCopyFeedback/copyViaParent,
+	//    and artifacts.js saveCapacity family:copy handler, and verify all runtime semantics.
+	harness := `
+const fs = require("fs");
+const assert = require("assert");
+const vm = require("vm");
+const cp = require("child_process");
+
+const familyJS = fs.readFileSync(process.argv[2], "utf8");
+const artifactsJS = fs.readFileSync(process.argv[3], "utf8");
+const isUnix = process.argv[4] === "unix";
+
+function extractSlice(src, startMarker, endMarker) {
+  const s = src.indexOf(startMarker);
+  assert.ok(s >= 0, "missing start marker: " + startMarker);
+  const e = src.indexOf(endMarker, s);
+  assert.ok(e > s, "missing end marker: " + endMarker);
+  return src.slice(s, e);
+}
+
+// --- Part A: vpsLoginCmd escaping & control-char stripping ---
+const vpsLoginSrc = extractSlice(familyJS, "function vpsLoginCmd(owner)", "function vpsRefreshBadge(report)");
+const vpsCtx = vm.createContext({});
+vm.runInContext(vpsLoginSrc, vpsCtx);
+const { vpsLoginCmd } = vpsCtx;
+
+assert.strictEqual(vpsLoginCmd("owner@example.com"), "family-owner-login -Email 'owner@example.com'");
+assert.strictEqual(vpsLoginCmd("  owner+tag@example.com  "), "family-owner-login -Email 'owner+tag@example.com'");
+assert.strictEqual(vpsLoginCmd("a\r\nb\x00@example.com"), "family-owner-login -Email 'ab@example.com'");
+assert.strictEqual(vpsLoginCmd(""), "");
+assert.strictEqual(vpsLoginCmd("\r\n\t\x00  "), "");
+
+const malicious = [
+  "a' ; touch /tmp/pwned ; echo '",
+  "owner@example.com; whoami",
+  "owner@example.com | cat /etc/passwd",
+  "$(id)",
+  "` + "`id`" + `",
+  "foo bar baz",
+  "a'b'c\nrm -rf /",
+];
+for (const payload of malicious) {
+  const cmd = vpsLoginCmd(payload);
+  assert.ok(cmd.startsWith("family-owner-login -Email '") && cmd.endsWith("'"), "must be single-quoted: " + cmd);
+  assert.ok(!/[\r\n\x00]/.test(cmd), "must not contain control chars: " + cmd);
+  if (isUnix) {
+    // Verify POSIX /bin/sh parses the command into exactly 2 args with zero command execution.
+    const binDir = fs.mkdtempSync(require("path").join(require("os").tmpdir(), "fam-cmd-"));
+    const stubPath = require("path").join(binDir, "family-owner-login");
+    fs.writeFileSync(stubPath, '#!/bin/sh\nprintf "ARGC=%d\\nARG1=%s\\nARG2=%s\\n" "$#" "$1" "$2"\n', { mode: 0o700 });
+    try {
+      const out = cp.execFileSync("/bin/sh", ["-c", cmd], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: binDir + ":" + (process.env.PATH || "") },
+      });
+      assert.ok(out.startsWith("ARGC=2\nARG1=-Email\nARG2="), "unexpected sh tokenization for " + payload + ": " + out);
+    } finally {
+      fs.rmSync(binDir, { recursive: true, force: true });
+    }
+  }
+}
+
+// --- Part B: copyText, fallbackCopy, showCopyFeedback rapid-click & parent proxy ---
+const copySrc = extractSlice(familyJS, "const copyTimers = new WeakMap();", "/* ---- Capacity & Member Limit Editors + Parent Bridge ---- */");
+const msgHandlerStart = familyJS.indexOf('window.addEventListener("message", event => {');
+const msgHandlerEnd = familyJS.indexOf('if (event.data.type === "family:theme")', msgHandlerStart);
+assert.ok(msgHandlerStart >= 0 && msgHandlerEnd > msgHandlerStart, "missing family:copy-result handler");
+const msgCopyBlock = familyJS.slice(msgHandlerStart, msgHandlerEnd) + "});";
+
+async function testFamilyCopy() {
+  let execResult = false;
+  let clipboardImpl = null;
+  let messageListener = null;
+  let postedToParent = [];
+  let timers = [];
+  let nextTimerId = 1;
+
+  const fakeParent = {
+    postMessage(msg, target) {
+      postedToParent.push({ msg, target });
+    },
+  };
+  const ctxObj = {
+    Map, WeakMap, Promise, Boolean, String,
+    navigator: { get clipboard() { return clipboardImpl; } },
+    document: {
+      createElement() {
+        return {
+          value: "",
+          style: {},
+          setAttribute() {},
+          focus() {},
+          select() {},
+          setSelectionRange() {},
+          remove() {},
+        };
+      },
+      body: { append() {} },
+      execCommand(cmd) {
+        assert.strictEqual(cmd, "copy");
+        return execResult;
+      },
+    },
+    setTimeout(fn, ms) {
+      const id = nextTimerId++;
+      timers.push({ id, fn, ms, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const t = timers.find(x => x.id === id);
+      if (t) t.cleared = true;
+    },
+    addEventListener(ev, fn) {
+      if (ev === "message") messageListener = fn;
+    },
+  };
+  ctxObj.window = ctxObj;
+  ctxObj.parent = ctxObj; // standalone initially
+  const ctx = vm.createContext(ctxObj);
+  vm.runInContext(copySrc + "\n" + msgCopyBlock, ctx);
+
+  function makeBtn(label) {
+    return { textContent: label, title: "", dataset: {} };
+  }
+
+  // 1. Standalone: execCommand returns false -> must NOT claim "已复制"
+  execResult = false;
+  let btn = makeBtn("复制");
+  let ok = await ctx.copyText("hello", btn);
+  assert.strictEqual(ok, false);
+  assert.strictEqual(btn.textContent, "复制失败，请手动选中复制");
+  assert.strictEqual(btn.dataset.origLabel, "复制");
+
+  // 2. Standalone: execCommand returns true + rapid double click within 1.4s restores origLabel
+  execResult = true;
+  btn = makeBtn("复制");
+  timers = [];
+  assert.strictEqual(await ctx.copyText("hello", btn), true);
+  assert.strictEqual(btn.textContent, "已复制");
+  assert.strictEqual(btn.dataset.origLabel, "复制");
+  const firstTimer = timers[timers.length - 1];
+  // Second click before first timer fires:
+  assert.strictEqual(await ctx.copyText("hello", btn), true);
+  assert.strictEqual(firstTimer.cleared, true, "rapid click must clear previous timer");
+  assert.strictEqual(btn.dataset.origLabel, "复制", "rapid click must not overwrite origLabel");
+  assert.strictEqual(btn.textContent, "已复制");
+  // Fire latest timer -> restores original label
+  timers[timers.length - 1].fn();
+  assert.strictEqual(btn.textContent, "复制");
+
+  // 3. Embedded iframe: routes via family:copy -> family:copy-result (ok: true)
+  ctxObj.parent = fakeParent;
+  postedToParent = [];
+  timers = [];
+  btn = makeBtn("复制");
+  const p1 = ctx.copyText("cmd-1", btn);
+  assert.strictEqual(postedToParent.length, 1);
+  assert.strictEqual(postedToParent[0].msg.type, "family:copy");
+  assert.strictEqual(postedToParent[0].msg.text, "cmd-1");
+  messageListener({ source: fakeParent, data: { type: "family:copy-result", id: postedToParent[0].msg.id, ok: true } });
+  assert.strictEqual(await p1, true);
+  assert.strictEqual(btn.textContent, "已复制");
+
+  // 4. Embedded iframe: parent returns ok: false and local fallback returns false -> failure hint
+  execResult = false;
+  postedToParent = [];
+  btn = makeBtn("复制");
+  const p2 = ctx.copyText("cmd-2", btn);
+  assert.strictEqual(postedToParent.length, 1);
+  messageListener({ source: fakeParent, data: { type: "family:copy-result", id: postedToParent[0].msg.id, ok: false } });
+  assert.strictEqual(await p2, false);
+  assert.strictEqual(btn.textContent, "复制失败，请手动选中复制");
+
+  // 5. Embedded iframe: parent timeout gracefully degrades without hanging
+  execResult = false;
+  postedToParent = [];
+  timers = [];
+  btn = makeBtn("复制");
+  const p3 = ctx.copyText("cmd-3", btn);
+  assert.strictEqual(postedToParent.length, 1);
+  // Trigger copyViaParent timeout timer
+  const timeoutTimer = timers.find(t => !t.cleared && t.ms === 800);
+  assert.ok(timeoutTimer, "expected 800ms timeout timer");
+  timeoutTimer.fn();
+  assert.strictEqual(await p3, false);
+  assert.strictEqual(btn.textContent, "复制失败，请手动选中复制");
+}
+
+// --- Part C: artifacts.js saveCapacity family:copy origin/source validation ---
+const hostCopySrc = extractSlice(artifactsJS, "  const MAX_FAMILY_COPY_LEN = 4096;", '    if (event.data?.type === "family:refresh")');
+
+async function testHostProxy() {
+  let replies = [];
+  let clipboardWrites = [];
+  let clipboardShouldFail = false;
+  let execCopyResult = true;
+  const familyObj = { id: "builtin:family" };
+  const frameWin = {
+    postMessage(msg, target) {
+      replies.push({ msg, target });
+    },
+  };
+  const fakeFrame = { isConnected: true, contentWindow: frameWin };
+  const hostCtxObj = {
+    Boolean, String,
+    main: {
+      isConnected: true,
+      hidden: false,
+      querySelector(sel) {
+        return sel === "#artStage > #artFrame[sandbox][srcdoc]" ? fakeFrame : null;
+      },
+    },
+    family: familyObj,
+    activeItem: () => familyObj,
+    navigator: {
+      clipboard: {
+        async writeText(t) {
+          if (clipboardShouldFail) throw new Error("denied");
+          clipboardWrites.push(t);
+        },
+      },
+    },
+    document: {
+      createElement() {
+        return {
+          value: "",
+          style: {},
+          setAttribute() {},
+          focus() {},
+          select() {},
+          setSelectionRange() {},
+          remove() {},
+        };
+      },
+      body: { append() {} },
+      execCommand() { return execCopyResult; },
+    },
+  };
+  const hostCtx = vm.createContext(hostCtxObj);
+  vm.runInContext(hostCopySrc + "\n  }\n  globalThis.saveCapacity = saveCapacity;", hostCtx);
+
+  // Wrong origin -> ignored
+  await hostCtx.saveCapacity({ origin: "https://evil.example", source: frameWin, data: { type: "family:copy", id: 1, text: "abc" } });
+  assert.strictEqual(replies.length, 0);
+  assert.strictEqual(clipboardWrites.length, 0);
+
+  // Wrong source -> ignored
+  await hostCtx.saveCapacity({ origin: "null", source: {}, data: { type: "family:copy", id: 2, text: "abc" } });
+  assert.strictEqual(replies.length, 0);
+  assert.strictEqual(clipboardWrites.length, 0);
+
+  // Overlong text -> rejected with ok: false
+  await hostCtx.saveCapacity({ origin: "null", source: frameWin, data: { type: "family:copy", id: 3, text: "x".repeat(5000) } });
+  assert.deepStrictEqual({ ...replies[0].msg }, { type: "family:copy-result", id: 3, ok: false });
+  assert.strictEqual(clipboardWrites.length, 0);
+
+  // Valid request with clipboard.writeText succeeding
+  replies = [];
+  await hostCtx.saveCapacity({ origin: "null", source: frameWin, data: { type: "family:copy", id: 4, text: "family-owner-login -Email 'a@b.com'" } });
+  assert.deepStrictEqual(clipboardWrites, ["family-owner-login -Email 'a@b.com'"]);
+  assert.deepStrictEqual({ ...replies[0].msg }, { type: "family:copy-result", id: 4, ok: true });
+
+  // Clipboard rejects, hostExecCopy falls back and returns real boolean (true then false)
+  clipboardShouldFail = true;
+  execCopyResult = true;
+  replies = [];
+  await hostCtx.saveCapacity({ origin: "null", source: frameWin, data: { type: "family:copy", id: 5, text: "fallback-ok" } });
+  assert.deepStrictEqual({ ...replies[0].msg }, { type: "family:copy-result", id: 5, ok: true });
+
+  execCopyResult = false;
+  replies = [];
+  await hostCtx.saveCapacity({ origin: "null", source: frameWin, data: { type: "family:copy", id: 6, text: "fallback-fail" } });
+  assert.deepStrictEqual({ ...replies[0].msg }, { type: "family:copy-result", id: 6, ok: false });
+}
+
+Promise.resolve()
+  .then(testFamilyCopy)
+  .then(testHostProxy)
+  .then(() => { console.log("OK"); })
+  .catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "family_clipboard_test.cjs")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	platformFlag := "unix"
+	if runtime.GOOS == "windows" {
+		platformFlag = "windows"
+	}
+	out, err := exec.Command(node, harnessPath, familyJSPath, artifactsPath, platformFlag).CombinedOutput()
+	if err != nil {
+		t.Fatalf("family clipboard/command regression harness failed: %v\n%s", err, out)
 	}
 }

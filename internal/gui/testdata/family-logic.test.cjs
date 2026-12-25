@@ -629,52 +629,84 @@ test("transient report errors preserve rendered data while fresh errors show emp
   assert.equal(env.exports.getState().refreshBanner, null);
 });
 
-test("sandboxed clipboard copy checks document.execCommand('copy') return value", async () => {
-  // Case 1: navigator.clipboard rejects AND execCommand('copy') returns false (sandboxed iframe)
+test("sandboxed clipboard copy proxies via parent and checks document.execCommand('copy') return value", async () => {
+  // Case 1: parent copy returns false, navigator.clipboard rejects, AND execCommand('copy') returns false (sandboxed iframe)
   const envFail = bootFamily(baseReport([]), {
     clipboard: { writeText: () => Promise.reject(new Error("blocked")) },
     execCopyResult: false
   });
   const btn1 = envFail.doc.createElement("button");
   btn1.textContent = "复制";
-  envFail.exports.copyText("secret-cmd", btn1);
-  await new Promise(r => setImmediate(r));
+  const p1 = envFail.exports.copyText("secret-cmd", btn1);
+  // Simulate parent rejecting copy request
+  const copyReq1 = envFail.postedMessages.find(m => m.msg && m.msg.type === "family:copy")?.msg;
+  assert.ok(copyReq1, "copyText should request parent proxy copy inside iframe");
+  envFail.dispatchParentMessage({ type: "family:copy-result", id: copyReq1.id, ok: false });
+  const ok1 = await p1;
+  assert.equal(ok1, false);
   assert.equal(envFail.getExecCopyCalls(), 1);
-  assert.equal(btn1.textContent, "复制", "must NOT show '已复制' when execCommand('copy') returns false");
+  assert.notEqual(btn1.textContent, "已复制", "must NOT show '已复制' when execCommand('copy') returns false");
+  assert.equal(btn1.textContent, "复制失败，请手动选中复制");
   assert.equal(envFail.doc.body.querySelectorAll("textarea").length, 0, "temporary textarea must be cleaned up");
+  envFail.flushTimers();
+  assert.equal(btn1.textContent, "复制");
 
-  // Case 2: fallbackCopy succeeds when execCommand('copy') returns true
+  // Case 2: parent proxy fails, fallbackCopy succeeds when execCommand('copy') returns true
   const envOk = bootFamily(baseReport([]), {
     clipboard: undefined,
     execCopyResult: true
   });
   const btn2 = envOk.doc.createElement("button");
   btn2.textContent = "复制";
-  envOk.exports.copyText("family-owner-login -Email owner@example.com", btn2);
+  const p2 = envOk.exports.copyText("family-owner-login -Email 'owner@example.com'", btn2);
+  const copyReq2 = envOk.postedMessages.find(m => m.msg && m.msg.type === "family:copy")?.msg;
+  envOk.dispatchParentMessage({ type: "family:copy-result", id: copyReq2.id, ok: false });
+  const ok2 = await p2;
+  assert.equal(ok2, true);
   assert.equal(envOk.getExecCopyCalls(), 1);
   assert.equal(btn2.textContent, "已复制");
   envOk.flushTimers();
   assert.equal(btn2.textContent, "复制");
 
-  // Case 3: navigator.clipboard.writeText resolves
+  // Case 3: parent proxy fails, navigator.clipboard.writeText resolves
   let written = "";
   const envClip = bootFamily(baseReport([]), {
     clipboard: { writeText: txt => { written = txt; return Promise.resolve(); } }
   });
   const btn3 = envClip.doc.createElement("button");
   btn3.textContent = "复制";
-  envClip.exports.copyText("hello", btn3);
-  await new Promise(r => setImmediate(r));
+  const p3 = envClip.exports.copyText("hello", btn3);
+  const copyReq3 = envClip.postedMessages.find(m => m.msg && m.msg.type === "family:copy")?.msg;
+  envClip.dispatchParentMessage({ type: "family:copy-result", id: copyReq3.id, ok: false });
+  const ok3 = await p3;
+  assert.equal(ok3, true);
   assert.equal(written, "hello");
   assert.equal(btn3.textContent, "已复制");
+
+  // Case 4: parent proxy succeeds directly without needing clipboard or execCommand
+  const envProxy = bootFamily(baseReport([]), {
+    clipboard: undefined,
+    execCopyResult: false
+  });
+  const btn4 = envProxy.doc.createElement("button");
+  btn4.textContent = "复制";
+  const p4 = envProxy.exports.copyText("proxied-text", btn4);
+  const copyReq4 = envProxy.postedMessages.find(m => m.msg && m.msg.type === "family:copy")?.msg;
+  envProxy.dispatchParentMessage({ type: "family:copy-result", id: copyReq4.id, ok: true });
+  const ok4 = await p4;
+  assert.equal(ok4, true);
+  assert.equal(envProxy.getExecCopyCalls(), 0);
+  assert.equal(btn4.textContent, "已复制");
 });
 
-test("vpsLoginCmd escapes special characters and strips newlines while keeping clean emails readable", () => {
+test("vpsLoginCmd escapes special characters, single-quotes emails, and strips control characters", () => {
   const env = bootFamily(baseReport([]));
   const { vpsLoginCmd } = env.exports;
 
-  assert.equal(vpsLoginCmd("owner@example.com"), "family-owner-login -Email owner@example.com");
-  assert.equal(vpsLoginCmd("  owner+tag@sub.example.com  "), "family-owner-login -Email owner+tag@sub.example.com");
+  assert.equal(vpsLoginCmd(""), "");
+  assert.equal(vpsLoginCmd("   \r\n  "), "");
+  assert.equal(vpsLoginCmd("owner@example.com"), "family-owner-login -Email 'owner@example.com'");
+  assert.equal(vpsLoginCmd("  owner+tag@sub.example.com  "), "family-owner-login -Email 'owner+tag@sub.example.com'");
   assert.equal(vpsLoginCmd("a b@example.com"), "family-owner-login -Email 'a b@example.com'");
   assert.equal(vpsLoginCmd("o'hara@example.com; whoami"), "family-owner-login -Email 'o''hara@example.com; whoami'");
   assert.equal(vpsLoginCmd("$(calc)@example.com\r\nwhoami"), "family-owner-login -Email '$(calc)@example.comwhoami'");
