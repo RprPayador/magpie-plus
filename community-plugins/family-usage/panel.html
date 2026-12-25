@@ -234,6 +234,22 @@ button:disabled { opacity: .52; cursor: default }
 
 .local-pools { display: grid; gap: 8px }
 .local-pool-item { border-top: 1px solid var(--line-2); padding-top: 8px; display: grid; gap: 3px }
+.local-diag {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--card-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.local-diag-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
 @media (max-width: 460px) {
   .pool-hero { grid-template-columns: minmax(0, 1fr); gap: 8px }
   .pool-stat + .pool-stat { border-left: 0; padding-left: 0; border-top: 1px solid var(--line-2); padding-top: 6px }
@@ -276,6 +292,7 @@ button:disabled { opacity: .52; cursor: default }
     <div class="row"><h2 id="remote"></h2><small id="until"></small></div>
     <small id="scope"></small>
     <small id="sent"></small>
+    <div id="localDiag" class="local-diag" hidden></div>
     <div id="pools" class="local-pools"></div>
     <small>关闭本页后，插件宿主运行时继续同步。金额为按本机目录价折算的 API 等值。</small>
   </section>
@@ -448,16 +465,96 @@ function buildMemberColorMap(members) {
 }
 const parts = ["input", "output", "cache"];
 
+const isMac = /mac/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "");
 const messages = {
   off: "尚未开启上报", waiting: "正在等待首次同步", syncing: "正在核验授权并同步…",
   sent: "同步成功 · 仅含已核验记录", identity: "已暂停。请确认 AGY 登录的是邀请登记账号，已允许账号发现，且没有环境变量覆盖。",
   invite: "请检查完整邀请和服务地址。", denied: "邀请失效、授权已撤销或绑定发生变化。请向管理员索取新邀请。",
   expired: "授权已到期，请重新申请邀请。", storage: "本机加密记录无法读写，请检查目录权限。需要重新加入时可先清除授权。",
   "view-only": "已加入家庭，可以查看组内用量。", "report-unavailable": "服务暂未开启成员报表。",
-  quota: "正在等待有效的 AGY 周额度读数，插件会自动重试。", evidence: "正在等待本周期可核验的用量。",
+  quota: "正在等待有效的 AGY 周额度读数，插件会自动重试。",
+  "quota:no_exe": isMac
+    ? "未找到 agy，无法读取本机周额度。请确认已安装 Antigravity CLI（~/.local/bin/agy、/opt/homebrew/bin/agy 或 /usr/local/bin/agy）后刷新重试。"
+    : "未找到 agy.exe，无法读取本机周额度。请确认已安装 Antigravity CLI（%LOCALAPPDATA%\\agy\\bin\\agy.exe 或 %USERPROFILE%\\.local\\bin\\agy.exe）后刷新重试。",
+  "quota:timeout": "读取本机周额度超时（agy usage 无响应）。请检查网络代理 / TUN 模式或 HTTP_PROXY / HTTPS_PROXY 环境变量后点击同步重试。",
+  "quota:exec_err": "执行 agy usage 失败。请检查网络代理 / TUN 是否连通并确认已执行 agy login 登录，然后点击同步重试。",
+  "quota:parse_err": "本机 agy usage 返回结果无法解析或状态异常。请确认 Antigravity CLI 状态正常并重新登录后重试。",
+  "quota:email_mismatch": "本机 agy usage 登录的 Google 账号与家庭授权账号不一致。请切换到已授权的 Google 账号后重试。",
+  "quota:no_reset": "本机与服务端目前均未检测到已激活的共享周额度周期（尚未触发 7 天重置）。开始正常使用模型后将自动恢复同步。",
+  evidence: "正在等待本周期可核验的用量。",
   refresh: "暂时无法读取 AGY 周额度，插件会自动重试。",
-  offline: "未收到服务确认。请检查网络和证书，已有授权会自动重试。"
+  offline: "未收到服务确认。请检查网络和证书，已有授权会自动重试。",
+  rejected: "本机上报快照被服务端校验拒绝（常见原因为系统时间偏差或快照数据异常），已跳过无效缓存，将在下次同步重新采集。",
+  "proxy-env-blocked": "检测到异常的 API 端点覆盖或 hosts 劫持配置，已暂停采集与上报。请清理异常环境变量或 hosts 条目后重试。",
+  integrity: "客户端完整性校验未通过（疑似修改或非官方构建）。请前往 https://github.com/RprPayador/agy-family-usage 重新安装官方签名版本，如需功能改进欢迎提交 Issue 或 PR。",
+  busy: "插件正在同步，请稍后刷新。"
 };
+const expiredSessionMessage = "当前面板会话令牌已失效（本机插件可能已重启）。请从 Magpie 重新打开家庭组面板以获取新的会话令牌。";
+const skipReasonLabels = {
+  "unverified-conversation": "未核验会话",
+  "db-timeout": "数据库超时",
+  "db-read-error": "数据库读取失败",
+  "gen-metadata-missing": "缺少生成元数据",
+  "steps-row-limit": "步骤行数截断",
+  "gen-metadata-budget": "元数据预算截断",
+  "conflicting-duplicate": "冲突重复记录",
+  "proxy-env-blocked": "代理环境拦截"
+};
+function resolveStateMessage(state, fallback = "状态未知，已暂停。") {
+  if (typeof state === "string" && Object.hasOwn(messages, state)) return messages[state];
+  if (typeof state === "string" && state.startsWith("quota:")) return messages.quota;
+  return fallback;
+}
+function formatAuditEntry(entry) {
+  const raw = String(entry).trim();
+  const idx = raw.indexOf(":");
+  const prefix = idx > 0 ? raw.slice(0, idx) : raw;
+  const detail = idx > 0 ? raw.slice(idx + 1).trim() : "";
+  if (prefix === "endpoint-override") return { text: detail ? `端点覆盖 ${detail}` : "端点覆盖", tone: "danger" };
+  if (prefix === "hosts-hijack") return { text: detail ? `Hosts 劫持 ${detail}` : "Hosts 劫持", tone: "danger" };
+  if (prefix === "custom-ca") return { text: detail ? `自定义 CA ${detail}` : "自定义 CA", tone: "warning" };
+  if (prefix === "proxy-env") return { text: detail ? `代理环境变量 ${detail}` : "代理环境变量", tone: "warning" };
+  if (prefix === "wininet-proxy") return { text: detail ? `系统代理 ${detail}` : "系统代理", tone: "warning" };
+  if (prefix === "env-signin") return { text: detail ? `环境变量登录 ${detail}` : "环境变量登录", tone: "warning" };
+  return { text: raw, tone: "" };
+}
+function renderLocalDiagnostics(data) {
+  const host = get("localDiag");
+  if (!host) return;
+  host.replaceChildren();
+  const localObj = data && typeof data.local === "object" && data.local !== null ? data.local : null;
+  const rawAudit = Array.isArray(data?.audit) ? data.audit : (Array.isArray(localObj?.audit) ? localObj.audit : []);
+  const auditItems = rawAudit.filter(item => typeof item === "string" && item.trim() !== "");
+  const rawSkipped = (data?.skipped && typeof data.skipped === "object" && !Array.isArray(data.skipped))
+    ? data.skipped
+    : ((localObj?.skipped && typeof localObj.skipped === "object" && !Array.isArray(localObj.skipped)) ? localObj.skipped : null);
+  const skippedItems = rawSkipped
+    ? Object.entries(rawSkipped).filter(([key, count]) => typeof key === "string" && key.trim() !== "" && numeric(count) && count > 0)
+    : [];
+  if (!auditItems.length && !skippedItems.length) {
+    host.hidden = true;
+    return;
+  }
+  if (auditItems.length) {
+    const row = mk("div", "", "local-diag-row");
+    row.append(mk("span", "传输与环境审计："));
+    for (const entry of auditItems) {
+      const info = formatAuditEntry(entry);
+      row.append(mk("span", info.text, info.tone ? `tag ${info.tone}` : "tag"));
+    }
+    host.append(row);
+  }
+  if (skippedItems.length) {
+    const row = mk("div", "", "local-diag-row");
+    row.append(mk("span", "本地证据跳过："));
+    for (const [key, count] of skippedItems) {
+      const label = Object.hasOwn(skipReasonLabels, key) ? skipReasonLabels[key] : key;
+      row.append(mk("span", `${label} ×${Math.round(count)}`, "tag warning"));
+    }
+    host.append(row);
+  }
+  host.hidden = false;
+}
 const sourceLabels = { "vps-gcp-agy": "官方直刷", "agy-live": "官方直刷", orca: "Orca 读数", "orca-cache": "Orca 缓存", "agy-cli": "AGY 读数", member: "成员同步" };
 const token = location.hash.slice(1);
 const two = v => String(v).padStart(2, "0");
@@ -493,8 +590,23 @@ const formatCountdown = (reset, now) => {
 };
 const useUsd = u => u && parts.every(k => numeric(u[k])) ? u.input + u.output + u.cache : 0;
 
-let busy = false, sending = false, reportLoaded = false, hasRenderedReport = false, reportAllowed = true;
+let busy = false, sending = false, reportLoaded = false, hasRenderedReport = false, reportAllowed = true, pollTimer = null, sessionExpired = false;
 let selectedPoolName = "", selectedTrendMode = "", selectedMemberTimelineMode = "";
+
+function markSessionExpired() {
+  sessionExpired = true;
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  get("state").dataset.ok = "false";
+  get("state").textContent = expiredSessionMessage;
+  if (get("familyState")) {
+    get("familyState").textContent = hasRenderedReport
+      ? "会话令牌已失效（暂保留上次数据），请从 Magpie 重新打开面板。"
+      : "会话令牌已失效，请从 Magpie 重新打开面板。";
+  }
+}
 
 function knownAmount(part) {
   if (parts.every(key => Number.isFinite(part?.[key]) && part[key] >= 0)) return part.input + part.output + part.cache;
@@ -1378,7 +1490,7 @@ function renderFamilyReport(report) {
 
 function render(data) {
   busy = data.busy;
-  get("state").textContent = messages[data.state] || "状态未知，已暂停。";
+  get("state").textContent = resolveStateMessage(data.state);
   get("state").dataset.ok = data.state === "sent";
   get("member").hidden = !data.server;
   get("familyReport").hidden = !data.server;
@@ -1388,6 +1500,7 @@ function render(data) {
   get("stopBox").hidden = !data.server && data.state !== "storage";
   preview();
   if (!data.server) {
+    renderLocalDiagnostics(null);
     if (reportLoaded) {
       get("familyPools").replaceChildren();
       get("familyPoolPick").replaceChildren();
@@ -1405,10 +1518,11 @@ function render(data) {
   if (!reportLoaded) { reportLoaded = true; readFamily(); }
   get("remote").textContent = data.server;
   get("until").textContent = "授权截止 " + date(data.until);
-  get("scope").textContent = [data.scope.cli && "CLI / Orca", data.scope.desktop && (data.observing ? "桌面观察中" : "桌面缺少连续登录证据"), data.scope.gateway && "本机网关"].filter(Boolean).join(" · ");
+  get("scope").textContent = [data.scope?.cli && "CLI / Orca", data.scope?.desktop && (data.observing ? "桌面观察中" : "桌面缺少连续登录证据"), data.scope?.gateway && "本机网关"].filter(Boolean).join(" · ");
   get("sent").textContent = (data.sent ? "最近成功同步 " + date(data.sent) : "尚无成功同步记录") +
     (data.intervalSeconds && data.state !== "view-only" && reportAllowed ? ` · 每 ${Math.max(1, Math.round(data.intervalSeconds / 60))} 分钟自动同步` : "") +
     (data.version ? ` · 插件 ${data.version}${data.update === "failed" ? " · 升级失败，将重试" : data.update ? ` · 已下载 ${data.update}` : ""}` : "");
+  renderLocalDiagnostics(data);
   const poolsEl = get("pools");
   poolsEl.replaceChildren();
   for (const pool of data.windows || []) {
@@ -1430,10 +1544,20 @@ async function readFamily() {
   get("familyState").textContent = "正在读取…";
   try {
     const response = await fetch("/member", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: '{"op":"report"}', credentials: "omit", redirect: "error" });
+    if (response.status === 403) {
+      markSessionExpired();
+      return;
+    }
+    if (response.status === 503) {
+      get("familyState").textContent = hasRenderedReport
+        ? `更新失败（暂保留上次数据）· ${messages.busy}`
+        : messages.busy;
+      return;
+    }
     if (!response.ok) throw Error();
     const report = await response.json();
     if (!report || report.state) {
-      const msg = (report && messages[report.state]) || "暂时无法读取家庭报表。";
+      const msg = resolveStateMessage(report?.state, "暂时无法读取家庭报表。");
       if (hasRenderedReport && report?.state !== "denied") {
         get("familyState").textContent = `更新失败（暂保留上次数据）· ${msg}`;
         return;
@@ -1459,9 +1583,20 @@ async function act(op, extra = {}) {
   sending = true;
   try {
     const response = await fetch("/member", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: JSON.stringify({ op, ...extra }), credentials: "omit", redirect: "error" });
+    if (response.status === 403) {
+      markSessionExpired();
+      return;
+    }
+    if (response.status === 503) {
+      get("state").dataset.ok = "false";
+      get("state").textContent = messages.busy;
+      return;
+    }
     if (!response.ok) throw Error();
+    sessionExpired = false;
     render(await response.json());
   } catch {
+    get("state").dataset.ok = "false";
     get("state").textContent = "无法连接本机插件。请确认插件已启用并重新打开本页。";
   } finally { sending = false; }
 }
@@ -1480,6 +1615,6 @@ get("stop").onclick = () => { get("stop").hidden = true; get("confirm").hidden =
 get("cancel").onclick = () => { get("stop").hidden = false; get("confirm").hidden = true; };
 get("remove").onclick = () => { get("cancel").click(); act("stop", { consent: true }); };
 act("status");
-setInterval(() => { if (!document.hidden) act("status"); }, 1700);
+pollTimer = setInterval(() => { if (!document.hidden && !sessionExpired) act("status"); }, 1700);
 </script>
 </html>
