@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -711,6 +712,40 @@ func TestFamilyArtifact(t *testing.T) {
 				}
 			}
 		}
+		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+		cmd := proc.CommandContext(ctx, node, "testdata/family-dashboard.cjs")
+		output, err := cmd.CombinedOutput()
+		cancel()
+		if err != nil {
+			t.Fatalf("browser family-dashboard: %v\n%s", err, output)
+		}
+		t.Logf("%s", output)
+	}
+}
+
+func TestFamilyFrontendNodeSuites(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node executable not found in PATH; skipping zero-dependency frontend JS syntax and logic tests")
+	}
+	suites := []struct {
+		name string
+		file string
+	}{
+		{name: "syntax", file: filepath.Join("testdata", "family-syntax.test.cjs")},
+		{name: "family-logic", file: filepath.Join("testdata", "family-logic.test.cjs")},
+		{name: "plugin-logic", file: filepath.Join("..", "..", "community-plugins", "family-usage", "panel.logic.test.cjs")},
+	}
+	for _, suite := range suites {
+		t.Run(suite.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			defer cancel()
+			cmd := proc.CommandContext(ctx, node, "--test", suite.file)
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s (%s) failed: %v\n%s", suite.name, suite.file, err, output)
+			}
+		})
 	}
 }
 

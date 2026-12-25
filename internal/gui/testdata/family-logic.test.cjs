@@ -1,0 +1,682 @@
+// Zero-external-dependency logic & lightweight DOM regression suite for internal/gui/family.html.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { test } = require("node:test");
+const vm = require("node:vm");
+const { fixture: dashboardFixture } = require("./family-dashboard.cjs");
+
+const familyHtmlPath = path.join(__dirname, "../family.html");
+const familyHtml = fs.readFileSync(familyHtmlPath, "utf8");
+
+function extractScript(html) {
+  const match = html.match(/<script\b[^>]*>([\s\S]*?)<\/script>/i);
+  assert.ok(match, "family.html must have an inline <script>");
+  return match[1];
+}
+
+const familyScriptSource = extractScript(familyHtml);
+
+class FakeClassList {
+  constructor(el) { this.el = el; }
+  _list() { return (this.el.className || "").split(/\s+/).filter(Boolean); }
+  contains(cls) { return this._list().includes(cls); }
+  add(...names) {
+    const s = new Set(this._list());
+    for (const n of names) if (n) s.add(n);
+    this.el.className = [...s].join(" ");
+  }
+  remove(...names) {
+    const s = new Set(this._list());
+    for (const n of names) s.delete(n);
+    this.el.className = [...s].join(" ");
+  }
+  toggle(name, force) {
+    const has = this.contains(name);
+    const next = force === undefined ? !has : !!force;
+    if (next) this.add(name); else this.remove(name);
+    return next;
+  }
+}
+
+class FakeElement {
+  constructor(tagName, ownerDocument, ns = null) {
+    this.tagName = String(tagName || "div").toUpperCase();
+    this.nodeName = this.tagName;
+    this.namespaceURI = ns;
+    this.ownerDocument = ownerDocument;
+    this.children = [];
+    this.childNodes = this.children;
+    this.parentNode = null;
+    this.parentElement = null;
+    this.attributes = new Map();
+    this.dataset = {};
+    this.style = {
+      _props: new Map(),
+      setProperty(k, v) { this._props.set(k, String(v)); },
+      getPropertyValue(k) { return this._props.get(k) || ""; },
+      removeProperty(k) { this._props.delete(k); }
+    };
+    this.classList = new FakeClassList(this);
+    this._text = "";
+    this.hidden = false;
+    this.disabled = false;
+    this.value = "";
+    this.title = "";
+    this.type = "";
+    this.id = "";
+    this.className = "";
+    this.clientWidth = 800;
+    this.clientHeight = 200;
+    this.offsetWidth = 800;
+    this.offsetHeight = 200;
+    this.scrollWidth = 800;
+    this._listeners = new Map();
+    this.onclick = null;
+    this.onchange = null;
+    this.oninput = null;
+    this.selected = false;
+    this.checked = false;
+  }
+
+  get isConnected() {
+    let cur = this;
+    while (cur) {
+      if (cur === this.ownerDocument?.documentElement || cur === this.ownerDocument?.body) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  get childElementCount() {
+    return this.children.filter(c => c instanceof FakeElement).length;
+  }
+
+  get firstChild() { return this.children[0] || null; }
+  get firstElementChild() { return this.children.find(c => c instanceof FakeElement) || null; }
+  get lastChild() { return this.children[this.children.length - 1] || null; }
+
+  get textContent() {
+    if (!this.children.length) return this._text;
+    return this.children.map(c => (typeof c === "string" ? c : c.textContent)).join("");
+  }
+
+  set textContent(val) {
+    this.children.length = 0;
+    this._text = val === null || val === undefined ? "" : String(val);
+  }
+
+  get innerText() {
+    if (this.hidden) return "";
+    if (!this.children.length) return this._text;
+    return this.children.map(c => (typeof c === "string" ? c : c.innerText)).filter(Boolean).join(" ");
+  }
+
+  set innerHTML(val) {
+    this.children.length = 0;
+    this._text = String(val || "");
+  }
+
+  _normalize(nodes) {
+    const out = [];
+    for (const n of nodes) {
+      if (n === null || n === undefined) continue;
+      if (typeof n === "string" || typeof n === "number") {
+        out.push(String(n));
+      } else {
+        if (n.parentNode) n.remove();
+        n.parentNode = this;
+        n.parentElement = this;
+        out.push(n);
+      }
+    }
+    return out;
+  }
+
+  append(...nodes) {
+    if (this._text && nodes.length) {
+      this.children.push(this._text);
+      this._text = "";
+    }
+    this.children.push(...this._normalize(nodes));
+  }
+
+  appendChild(node) {
+    this.append(node);
+    return node;
+  }
+
+  prepend(...nodes) {
+    if (this._text && nodes.length) {
+      this.children.push(this._text);
+      this._text = "";
+    }
+    this.children.unshift(...this._normalize(nodes));
+  }
+
+  replaceChildren(...nodes) {
+    for (const c of this.children) {
+      if (c && typeof c === "object") { c.parentNode = null; c.parentElement = null; }
+    }
+    this.children.length = 0;
+    this._text = "";
+    this.children.push(...this._normalize(nodes));
+  }
+
+  remove() {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx >= 0) this.parentNode.children.splice(idx, 1);
+    this.parentNode = null;
+    this.parentElement = null;
+  }
+
+  setAttribute(k, v) {
+    const val = String(v);
+    this.attributes.set(k, val);
+    if (k === "id") this.id = val;
+    if (k === "class") this.className = val;
+    if (k === "title") this.title = val;
+    if (k.startsWith("data-")) {
+      const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+      this.dataset[camel] = val;
+    }
+  }
+
+  getAttribute(k) {
+    if (k === "id") return this.id || null;
+    if (k === "class") return this.className || null;
+    return this.attributes.has(k) ? this.attributes.get(k) : null;
+  }
+
+  removeAttribute(k) {
+    this.attributes.delete(k);
+    if (k === "id") this.id = "";
+    if (k === "class") this.className = "";
+  }
+
+  addEventListener(type, fn) {
+    if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+    this._listeners.get(type).add(fn);
+  }
+
+  removeEventListener(type, fn) {
+    this._listeners.get(type)?.delete(fn);
+  }
+
+  dispatchEvent(ev) {
+    const listeners = [...(this._listeners.get(ev.type) || [])];
+    for (const fn of listeners) fn.call(this, ev);
+  }
+
+  click() {
+    if (this.disabled) return;
+    const ev = { type: "click", target: this, currentTarget: this, preventDefault() {}, stopPropagation() {} };
+    if (typeof this.onclick === "function") this.onclick(ev);
+    this.dispatchEvent(ev);
+  }
+
+  select() { this.selected = true; }
+  focus() {}
+  scrollIntoView() {}
+  getBoundingClientRect() {
+    return { left: 0, top: 0, right: this.clientWidth, bottom: this.clientHeight, width: this.clientWidth, height: this.clientHeight };
+  }
+
+  _matchesSimple(sel) {
+    sel = sel.trim();
+    if (!sel) return false;
+    if (sel.startsWith("#")) return this.id === sel.slice(1);
+    if (sel.startsWith(".")) {
+      const classes = sel.slice(1).split(".");
+      return classes.every(c => this.classList.contains(c));
+    }
+    const attrMatch = sel.match(/^\[([^=\]]+)(?:=["']?([^"'\]]*)["']?)?\]$/);
+    if (attrMatch) {
+      const val = this.getAttribute(attrMatch[1]);
+      return attrMatch[2] === undefined ? val !== null : val === attrMatch[2];
+    }
+    const tagAndClass = sel.match(/^([a-zA-Z0-9_-]+)\.(.+)$/);
+    if (tagAndClass) {
+      if (this.tagName !== tagAndClass[1].toUpperCase()) return false;
+      return tagAndClass[2].split(".").every(c => this.classList.contains(c));
+    }
+    return this.tagName === sel.toUpperCase();
+  }
+
+  querySelectorAll(selector) {
+    const groups = selector.split(",").map(s => s.trim()).filter(Boolean);
+    const results = [];
+    const walk = node => {
+      for (const child of node.children) {
+        if (!(child instanceof FakeElement)) continue;
+        for (const g of groups) {
+          const parts = g.split(/\s+/).filter(Boolean);
+          if (parts.length === 1 && child._matchesSimple(parts[0])) {
+            results.push(child);
+            break;
+          } else if (parts.length === 2 && child._matchesSimple(parts[1])) {
+            let p = child.parentNode;
+            while (p && p instanceof FakeElement) {
+              if (p._matchesSimple(parts[0])) { results.push(child); break; }
+              p = p.parentNode;
+            }
+          }
+        }
+        walk(child);
+      }
+    };
+    walk(this);
+    return results;
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+}
+
+function bootFamily(initialPayload, opts = {}) {
+  const postedMessages = [];
+  const windowListeners = new Map();
+  const timers = [];
+  let nextTimerId = 1;
+  let execCopyResult = opts.execCopyResult ?? false;
+  let execCopyCalls = 0;
+
+  const doc = {
+    hidden: false,
+    documentElement: null,
+    body: null,
+    head: null,
+    createElement(tag) { return new FakeElement(tag, doc); },
+    createElementNS(ns, tag) { return new FakeElement(tag, doc, ns); },
+    createTextNode(text) { return String(text ?? ""); },
+    getElementById(id) { return doc.documentElement.querySelector(`#${id}`); },
+    querySelector(sel) { return doc.documentElement.querySelector(sel); },
+    querySelectorAll(sel) { return doc.documentElement.querySelectorAll(sel); },
+    execCommand(cmd) {
+      if (cmd === "copy") execCopyCalls++;
+      return execCopyResult;
+    }
+  };
+  doc.documentElement = new FakeElement("html", doc);
+  doc.head = new FakeElement("head", doc);
+  doc.body = new FakeElement("body", doc);
+  const mainEl = new FakeElement("main", doc);
+  mainEl.id = "root";
+  doc.body.append(mainEl);
+  doc.documentElement.append(doc.head, doc.body);
+
+  const parentObj = {
+    postMessage(msg, targetOrigin) { postedMessages.push({ msg, targetOrigin }); }
+  };
+
+  const sandbox = {
+    console,
+    Math, Date, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error, TypeError, RangeError, Infinity, NaN, isFinite, isNaN, parseFloat, parseInt, encodeURIComponent, decodeURIComponent,
+    queueMicrotask,
+    performance: { now: () => Date.now() },
+    document: doc,
+    parent: parentObj,
+    navigator: {
+      clipboard: opts.clipboard !== undefined ? opts.clipboard : undefined
+    },
+    location: { hash: "", href: "http://127.0.0.1/", hostname: "127.0.0.1" },
+    scrollX: 0,
+    scrollY: 0,
+    innerWidth: 1440,
+    innerHeight: 1000,
+    scrollTo(a, b) {
+      if (typeof a === "object" && a) { sandbox.scrollX = a.left || 0; sandbox.scrollY = a.top || 0; }
+      else { sandbox.scrollX = a || 0; sandbox.scrollY = b || 0; }
+    },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { windowListeners.get(type)?.delete(fn); },
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      timers.push({ id, fn, delay, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const t = timers.find(x => x.id === id);
+      if (t) t.cleared = true;
+    },
+    requestAnimationFrame(fn) {
+      const id = nextTimerId++;
+      timers.push({ id, fn, delay: 16, cleared: false });
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      const t = timers.find(x => x.id === id);
+      if (t) t.cleared = true;
+    },
+    ResizeObserver: undefined
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.__REPORT__ = initialPayload;
+
+  const ctx = vm.createContext(sandbox);
+  const exportsHook = `
+;globalThis.__testExports = {
+  vpsLoginCmd,
+  copyText,
+  fallbackCopy,
+  wholeEstimate,
+  localPoolEstimateNoCross,
+  deriveEstimateBiasNote,
+  cycleBaselineEstimate,
+  buildStackedMemberData,
+  evalMemberTimelineAt,
+  unpricedModelSummary,
+  isValidReportPayload,
+  getState: () => ({ payload, hasValidData, admin, reports, refreshBanner, view }),
+  setView: v => { view = v; draw(); }
+};`;
+  new vm.Script(familyScriptSource + exportsHook, { filename: "internal/gui/family.html" }).runInContext(ctx);
+
+  return {
+    ctx,
+    doc,
+    mainEl,
+    parentObj,
+    postedMessages,
+    timers,
+    exports: sandbox.__testExports,
+    setExecCopyResult(v) { execCopyResult = v; },
+    getExecCopyCalls() { return execCopyCalls; },
+    dispatchParentMessage(data) {
+      for (const fn of [...(windowListeners.get("message") || [])]) {
+        fn({ source: parentObj, data });
+      }
+    },
+    flushTimers() {
+      const pending = timers.splice(0, timers.length);
+      for (const t of pending) if (!t.cleared) t.fn();
+    }
+  };
+}
+
+const HOUR = 3600_000;
+const NOW = Date.UTC(2026, 11, 19, 10, 0, 0);
+const START = NOW - 48 * HOUR;
+const RESET = START + 168 * HOUR;
+
+function baseReport(pools, extra = {}) {
+  return { group: "晴空家庭", now: NOW, pools, ...extra };
+}
+
+test("wholeEstimate & deriveEstimateBiasNote cover multi-level fallbacks and anomaly rules", () => {
+  const env = bootFamily(baseReport([]));
+  const { wholeEstimate, deriveEstimateBiasNote } = env.exports;
+
+  // 1. Aligned server estimate -> normal bias, empty note
+  const aligned = wholeEstimate({
+    name: "Gemini", used: 20, atRead: 400, estimate: 2000,
+    estimateBasis: "aligned", estimateBias: "normal", estimateNote: "",
+    total: { input: 150, output: 220, cache: 30, unpriced: 0 }, coverage: "complete"
+  }, []);
+  assert.equal(aligned.value, 2000);
+  assert.equal(aligned.basis, "aligned");
+  assert.equal(aligned.bias, "normal");
+  assert.equal(aligned.note, "");
+
+  // 2. Server estimate omitted -> Priority 2: used > 0 && atRead > 0 (recovered)
+  const recovered = wholeEstimate({
+    name: "Gemini", used: 25, atRead: 420, reason: "recovered",
+    total: { input: 200, output: 200, cache: 50, unpriced: 0 }
+  }, []);
+  assert.equal(recovered.value, 1680);
+  assert.equal(recovered.basis, "live_at_read");
+  assert.equal(recovered.bias, "uncertain");
+  assert.match(recovered.note, /回升/);
+
+  // 3. Priority 3: used > 0 && total > 0 with quotaBehindUsage -> live_total high bias
+  const behind = wholeEstimate({
+    name: "Claude & GPT", used: 20, atRead: 0, quotaBehindUsage: true,
+    total: { input: 200, output: 250, cache: 40, unpriced: 0 }, coverage: "complete"
+  }, []);
+  assert.equal(behind.value, 2450);
+  assert.equal(behind.basis, "live_total");
+  assert.equal(behind.bias, "high");
+  assert.match(behind.note, /可能偏高.*落后于用量/);
+
+  // 4. Unpriced calls lower-bound bias
+  const unpricedPool = wholeEstimate({
+    name: "Gemini", used: 25, atRead: 0,
+    total: { input: 100, output: 100, cache: 0, unpriced: 4 }, coverage: "complete"
+  }, []);
+  assert.equal(unpricedPool.value, 800);
+  assert.equal(unpricedPool.bias, "low");
+  assert.equal(unpricedPool.lowerBound, true);
+  assert.match(unpricedPool.note, /未定价/);
+
+  // 5. Priority 4: used === 0 falls back to observations (cycle_history)
+  const fromObs = wholeEstimate({
+    name: "GPT", used: 0, atRead: 0,
+    total: { input: 0, output: 0, cache: 0, unpriced: 0 },
+    observations: [
+      { at: START + HOUR, used: 10, usd: 180 },
+      { at: START + 2 * HOUR, used: 25, usd: 475 }
+    ]
+  }, []);
+  assert.equal(fromObs.value, 1900);
+  assert.equal(fromObs.basis, "cycle_history");
+  assert.equal(fromObs.bias, "uncertain");
+
+  // 6. Priority 5: prior_cycle from history.estimate
+  const fromHist = wholeEstimate({
+    name: "GPT", used: 0, atRead: 0, observations: [],
+    total: { input: 0, output: 0, cache: 0, unpriced: 0 },
+    history: [{ start: START - 168 * HOUR, end: START, estimate: 1850, input: 100, output: 100, cache: 0 }]
+  }, []);
+  assert.equal(fromHist.value, 1850);
+  assert.equal(fromHist.basis, "prior_cycle");
+  assert.equal(fromHist.bias, "uncertain");
+
+  // 7. Priority 6: cross-family plan_history (scaled by capacityX)
+  const targetPool = {
+    name: "Gemini", used: 0, atRead: 0, observations: [], history: [],
+    total: { input: 0, output: 0, cache: 0, unpriced: 0 },
+    audit: { capacityX: 20 }
+  };
+  const donorPool = {
+    name: "Gemini", used: 50, atRead: 500, read: NOW,
+    total: { input: 200, output: 250, cache: 50, unpriced: 0 },
+    audit: { capacityX: 10 }
+  };
+  const fromCross = wholeEstimate(targetPool, [{ group: "海风家庭", pools: [donorPool] }]);
+  assert.equal(fromCross.value, 2000);
+  assert.equal(fromCross.basis, "plan_history");
+  assert.equal(fromCross.bias, "uncertain");
+
+  // 8. Anomaly: prejoin_pollution -> severe high bias
+  const prejoin = deriveEstimateBiasNote("live_total", {
+    name: "Gemini", used: 20,
+    audit: { signals: [{ kind: "prejoin_pollution", detail: "入组前旧账" }] }
+  }, 5000);
+  assert.equal(prejoin.bias, "high");
+  assert.match(prejoin.note, /异常偏高/);
+
+  // 9. All-zero no-data fallback renders "暂无历史估值", never "待计价估值" or "NaN"
+  const emptyEnv = bootFamily(baseReport([{
+    name: "Gemini", start: START, reset: RESET, read: NOW, used: 0,
+    total: { input: 0, output: 0, cache: 0, unpriced: 0 },
+    members: [], observations: [], history: []
+  }]));
+  const text = emptyEnv.mainEl.textContent;
+  assert.match(text, /暂无历史估值/);
+  assert.doesNotMatch(text, /待计价估值|NaN|Infinity/);
+});
+
+test("buildStackedMemberData handles early-reset full vs post scopes and sleep-gap interpolation", () => {
+  const earlyAt = NOW - 4 * HOUR;
+  const pool = {
+    name: "Gemini", start: START, reset: RESET, read: NOW, used: 10,
+    earlyResetCount: 1, earlyResetAt: earlyAt,
+    members: [
+      {
+        name: "小林", input: 10, output: 20, cache: 5,
+        preResetTotal: { input: 40, output: 60, cache: 10 },
+        timelineSource: "buckets",
+        timeline: [
+          { at: earlyAt + 10 * 60_000, usd: 15, deltaUsd: 15 },
+          { at: NOW - 10 * 60_000, usd: 35, deltaUsd: 20 }
+        ],
+        cycleTimeline: [
+          { at: START + HOUR, usd: 50, deltaUsd: 50 },
+          { at: earlyAt - HOUR, usd: 110, deltaUsd: 60 },
+          { at: NOW - 10 * 60_000, usd: 145, deltaUsd: 35 }
+        ]
+      },
+      {
+        name: "子墨", input: 0, output: 0, cache: 0,
+        preResetTotal: { input: 30, output: 20, cache: 0 },
+        timelineSource: "buckets",
+        timeline: [
+          { at: earlyAt + 10 * 60_000, usd: 164.2, deltaUsd: 0 },
+          { at: NOW - 10 * 60_000, usd: 164.2, deltaUsd: 0 }
+        ],
+        cycleTimeline: [
+          { at: START + HOUR, usd: 50, deltaUsd: 50 },
+          { at: earlyAt - HOUR, usd: 50, deltaUsd: 0 }
+        ]
+      },
+      { name: "免报成员", coverage: "exempt", input: 0, output: 0, cache: 0 }
+    ]
+  };
+  const env = bootFamily(baseReport([pool]));
+  const { buildStackedMemberData, evalMemberTimelineAt } = env.exports;
+
+  // Post-reset scope must exclude $0 member ("子墨") and exempt member
+  const post = buildStackedMemberData(pool, [{ at: earlyAt, used: 0, usd: 0 }, { at: NOW, used: 10, usd: 35 }], [], null, "post");
+  assert.ok(post);
+  assert.deepEqual(Array.from(post.members, m => m.name), ["小林"]);
+  assert.equal(post.grid.at(-1).total, 35);
+
+  // Full-cycle scope includes both active members with archived pre-reset spend, still excludes exempt
+  const full = buildStackedMemberData(pool, [{ at: START, used: 0, usd: 0 }, { at: NOW, used: 10, usd: 195 }], [], null, "full");
+  assert.ok(full);
+  assert.deepEqual(Array.from(full.members, m => m.name), ["小林", "子墨"]);
+  assert.equal(full.grid.at(-1).total, 195);
+
+  // Sleep gap (>90m) holds flat instead of linearly interpolating
+  const pts = [{ at: START, usd: 10 }, { at: START + 3 * HOUR, usd: 40 }];
+  assert.equal(evalMemberTimelineAt(pts, START + HOUR, false), 10);
+  // Short gap (30m) interpolates linearly
+  const closePts = [{ at: START, usd: 10 }, { at: START + 30 * 60_000, usd: 40 }];
+  assert.equal(evalMemberTimelineAt(closePts, START + 15 * 60_000, false), 25);
+});
+
+test("unpricedModelSummary surfaces named unpriced models and unnamed remainder", () => {
+  const env = bootFamily(baseReport([{
+    name: "Gemini", start: START, reset: RESET, read: NOW, used: 20, estimate: 1000,
+    total: { input: 10, output: 20, cache: 0, unpriced: 5 },
+    members: [{
+      name: "林尘", at: NOW, coverage: "complete", input: 10, output: 20, cache: 0, unpriced: 5,
+      models: [
+        { model: "gemini-4-neon", input: 10, output: 20, cache: 0, unpriced: 0 },
+        { model: "gemini-future-x", input: 0, output: 0, cache: 0, unpriced: 3 }
+      ]
+    }]
+  }]));
+  const { unpricedModelSummary, setView } = env.exports;
+  assert.equal(
+    unpricedModelSummary({
+      unpriced: 5,
+      models: [{ model: "gemini-future-x", unpriced: 3 }]
+    }),
+    "gemini-future-x ×3、另有 2 次未上报模型名"
+  );
+  assert.match(env.mainEl.textContent, /gemini-future-x/);
+  assert.match(env.mainEl.textContent, /未定价 ×3/);
+  setView("models");
+  assert.match(env.mainEl.textContent, /gemini-future-x/);
+  assert.match(env.mainEl.textContent, /未上报模型名/);
+});
+
+test("transient report errors preserve rendered data while fresh errors show empty state", () => {
+  // 1. Fresh error -> empty state
+  const deniedEnv = bootFamily({ error: "denied" });
+  assert.match(deniedEnv.mainEl.textContent, /没有家庭组查看权限/);
+
+  const unavailEnv = bootFamily({ error: "unavailable" });
+  assert.match(unavailEnv.mainEl.textContent, /家庭组报表暂不可用/);
+
+  // 2. Valid report -> transient error preserves DOM and sets stale banner
+  const validPayload = dashboardFixture();
+  const env = bootFamily(validPayload);
+  assert.equal(env.exports.getState().hasValidData, true);
+  assert.match(env.mainEl.textContent, /晴空家庭/);
+  const beforeSections = env.mainEl.querySelectorAll("section.family").length;
+  assert.equal(beforeSections, 3);
+
+  env.dispatchParentMessage({ type: "family:report-update-error", error: "unavailable" });
+  assert.equal(env.mainEl.querySelectorAll("section.family").length, 3, "transient error must not wipe rendered sections");
+  assert.equal(env.exports.getState().refreshBanner?.staleNotice, true);
+  assert.match(env.exports.getState().refreshBanner?.text || "", /暂保留上次数据/);
+
+  // Invalid report-update payload also preserves previously rendered data
+  env.dispatchParentMessage({ type: "family:report-update", payload: { error: "offline" } });
+  assert.equal(env.mainEl.querySelectorAll("section.family").length, 3);
+
+  // Subsequent valid update clears stale banner
+  env.dispatchParentMessage({ type: "family:report-update", payload: validPayload });
+  assert.equal(env.exports.getState().refreshBanner, null);
+});
+
+test("sandboxed clipboard copy checks document.execCommand('copy') return value", async () => {
+  // Case 1: navigator.clipboard rejects AND execCommand('copy') returns false (sandboxed iframe)
+  const envFail = bootFamily(baseReport([]), {
+    clipboard: { writeText: () => Promise.reject(new Error("blocked")) },
+    execCopyResult: false
+  });
+  const btn1 = envFail.doc.createElement("button");
+  btn1.textContent = "复制";
+  envFail.exports.copyText("secret-cmd", btn1);
+  await new Promise(r => setImmediate(r));
+  assert.equal(envFail.getExecCopyCalls(), 1);
+  assert.equal(btn1.textContent, "复制", "must NOT show '已复制' when execCommand('copy') returns false");
+  assert.equal(envFail.doc.body.querySelectorAll("textarea").length, 0, "temporary textarea must be cleaned up");
+
+  // Case 2: fallbackCopy succeeds when execCommand('copy') returns true
+  const envOk = bootFamily(baseReport([]), {
+    clipboard: undefined,
+    execCopyResult: true
+  });
+  const btn2 = envOk.doc.createElement("button");
+  btn2.textContent = "复制";
+  envOk.exports.copyText("family-owner-login -Email owner@example.com", btn2);
+  assert.equal(envOk.getExecCopyCalls(), 1);
+  assert.equal(btn2.textContent, "已复制");
+  envOk.flushTimers();
+  assert.equal(btn2.textContent, "复制");
+
+  // Case 3: navigator.clipboard.writeText resolves
+  let written = "";
+  const envClip = bootFamily(baseReport([]), {
+    clipboard: { writeText: txt => { written = txt; return Promise.resolve(); } }
+  });
+  const btn3 = envClip.doc.createElement("button");
+  btn3.textContent = "复制";
+  envClip.exports.copyText("hello", btn3);
+  await new Promise(r => setImmediate(r));
+  assert.equal(written, "hello");
+  assert.equal(btn3.textContent, "已复制");
+});
+
+test("vpsLoginCmd escapes special characters and strips newlines while keeping clean emails readable", () => {
+  const env = bootFamily(baseReport([]));
+  const { vpsLoginCmd } = env.exports;
+
+  assert.equal(vpsLoginCmd("owner@example.com"), "family-owner-login -Email owner@example.com");
+  assert.equal(vpsLoginCmd("  owner+tag@sub.example.com  "), "family-owner-login -Email owner+tag@sub.example.com");
+  assert.equal(vpsLoginCmd("a b@example.com"), "family-owner-login -Email 'a b@example.com'");
+  assert.equal(vpsLoginCmd("o'hara@example.com; whoami"), "family-owner-login -Email 'o''hara@example.com; whoami'");
+  assert.equal(vpsLoginCmd("$(calc)@example.com\r\nwhoami"), "family-owner-login -Email '$(calc)@example.comwhoami'");
+  assert.doesNotMatch(vpsLoginCmd("x@y.com\nrm -rf /"), /[\r\n]/);
+});

@@ -2570,7 +2570,11 @@ const formatReadStamp = (pool, nowMs) => {
   };
 };
 function vpsLoginCmd(owner) {
-  return `family-owner-login -Email ${owner}`;
+  const clean = String(owner ?? "").replace(/[\r\n]+/g, "").trim();
+  const arg = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/.test(clean)
+    ? clean
+    : `'${clean.replace(/'/g, "''")}'`;
+  return `family-owner-login -Email ${arg}`;
 }
 function vpsRefreshBadge(report) {
   const rs = report?.refreshStatus;
@@ -3122,8 +3126,11 @@ function fallbackCopy(text, onDone) {
   ta.style.opacity = "0";
   document.body.append(ta);
   ta.select();
-  try { document.execCommand("copy"); onDone(); } catch {}
+  let ok = false;
+  try { ok = !!document.execCommand("copy"); } catch {}
   ta.remove();
+  if (ok) onDone();
+  return ok;
 }
 
 /* ---- Capacity & Member Limit Editors + Parent Bridge ---- */
