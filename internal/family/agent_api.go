@@ -4392,6 +4392,7 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		Email           string `json:"email,omitempty"`
 		Backfill7d      bool   `json:"backfill7d,omitempty"`
 		History         bool   `json:"history,omitempty"`
+		HistoryFrom     int64  `json:"historyFrom,omitempty"`
 		TTL             string `json:"ttl,omitempty"`
 		TTLMinutes      int    `json:"ttlMinutes,omitempty"`
 		Mode            string `json:"mode,omitempty"`
@@ -4452,6 +4453,10 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "deviceId is only supported for action=revoke", nil)
 			return
 		}
+		if input.HistoryFrom < 0 {
+			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "historyFrom must be >= 0 (Unix ms)", nil)
+			return
+		}
 	} else {
 		if strings.TrimSpace(input.TTL) != "" || input.TTLMinutes != 0 {
 			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "ttl and ttlMinutes are only supported for action=issue", nil)
@@ -4461,13 +4466,18 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "mode, replaceExisting, and deviceLabel are only supported for action=issue", nil)
 			return
 		}
+		if input.HistoryFrom != 0 {
+			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "historyFrom is only supported for action=issue", nil)
+			return
+		}
 	}
 	backfill := input.Backfill7d || input.History
 
 	actionKey := "POST /v1/agent/invites"
 	payloadHash := hashAgentPayload(map[string]any{
 		"action": action, "target": strings.ToLower(target), "backfill7d": backfill,
-		"ttlSeconds": int(ttl / time.Second), "mode": requestedMode,
+		"historyFrom": input.HistoryFrom,
+		"ttlSeconds":  int(ttl / time.Second), "mode": requestedMode,
 		"deviceLabel": deviceLabel, "deviceId": deviceID, "expectedRevision": expectedRev,
 	})
 
@@ -4557,7 +4567,7 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 			})
 			return
 		}
-		previewRes, err := manager.service.previewIssueDevice(pid, customer.Email, ttl, requestedMode, deviceLabel)
+		previewRes, err := manager.service.previewIssueDeviceWithHistory(pid, customer.Email, ttl, requestedMode, deviceLabel, input.HistoryFrom)
 		if err != nil {
 			if errors.Is(err, errValidation) {
 				writeAgentError(rw, http.StatusBadRequest, manager.book.Revision, "validation_error", strings.TrimPrefix(err.Error(), errValidation.Error()+": "), nil)
@@ -4572,39 +4582,45 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		}
 		ttlSeconds := int(ttl / time.Second)
 		ttlMinutes := int(ttl / time.Minute)
+		diff := map[string]any{
+			"action":             action,
+			"customerId":         strconv.Itoa(idx + 1),
+			"family":             customer.Family,
+			"backfill7d":         effectiveBackfill,
+			"mode":               previewRes.Mode,
+			"deviceLabel":        previewRes.Label,
+			"activeDeviceCount":  previewRes.ActiveCount,
+			"pendingDeviceCount": previewRes.PendingCount,
+			"expiresAt":          previewRes.ExpiresAt.UnixMilli(),
+			"expiresAtISO":       previewRes.ExpiresAt.UTC().Format(time.RFC3339),
+			"ttlSeconds":         ttlSeconds,
+			"ttlMinutes":         ttlMinutes,
+		}
+		preview := map[string]any{
+			"action":             "issue",
+			"customerId":         strconv.Itoa(idx + 1),
+			"stableId":           agentCustomerStableID(customer.Email),
+			"family":             customer.Family,
+			"backfill7d":         effectiveBackfill,
+			"mode":               previewRes.Mode,
+			"deviceLabel":        previewRes.Label,
+			"activeDeviceCount":  previewRes.ActiveCount,
+			"pendingDeviceCount": previewRes.PendingCount,
+			"expiresAt":          previewRes.ExpiresAt.UnixMilli(),
+			"expiresAtISO":       previewRes.ExpiresAt.UTC().Format(time.RFC3339),
+			"ttlSeconds":         ttlSeconds,
+			"ttlMinutes":         ttlMinutes,
+		}
+		if previewRes.HistoryFrom > 0 {
+			diff["historyFrom"] = previewRes.HistoryFrom
+			preview["historyFrom"] = previewRes.HistoryFrom
+		}
 		writeAgentOK(rw, manager.book.Revision, now, map[string]any{
 			"dryRun":       true,
 			"wouldChange":  true,
 			"nextRevision": manager.book.Revision,
-			"diff": map[string]any{
-				"action":             action,
-				"customerId":         strconv.Itoa(idx + 1),
-				"family":             customer.Family,
-				"backfill7d":         effectiveBackfill,
-				"mode":               previewRes.Mode,
-				"deviceLabel":        previewRes.Label,
-				"activeDeviceCount":  previewRes.ActiveCount,
-				"pendingDeviceCount": previewRes.PendingCount,
-				"expiresAt":          previewRes.ExpiresAt.UnixMilli(),
-				"expiresAtISO":       previewRes.ExpiresAt.UTC().Format(time.RFC3339),
-				"ttlSeconds":         ttlSeconds,
-				"ttlMinutes":         ttlMinutes,
-			},
-			"preview": map[string]any{
-				"action":             "issue",
-				"customerId":         strconv.Itoa(idx + 1),
-				"stableId":           agentCustomerStableID(customer.Email),
-				"family":             customer.Family,
-				"backfill7d":         effectiveBackfill,
-				"mode":               previewRes.Mode,
-				"deviceLabel":        previewRes.Label,
-				"activeDeviceCount":  previewRes.ActiveCount,
-				"pendingDeviceCount": previewRes.PendingCount,
-				"expiresAt":          previewRes.ExpiresAt.UnixMilli(),
-				"expiresAtISO":       previewRes.ExpiresAt.UTC().Format(time.RFC3339),
-				"ttlSeconds":         ttlSeconds,
-				"ttlMinutes":         ttlMinutes,
-			},
+			"diff":         diff,
+			"preview":      preview,
 		})
 		return
 	}
@@ -4640,7 +4656,7 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		return
 	}
 
-	issued, err := manager.service.issueDevice(pid, customer.Email, false, effectiveBackfill, ttl, requestedMode, deviceLabel)
+	issued, err := manager.service.issueDeviceWithHistory(pid, customer.Email, false, effectiveBackfill, input.HistoryFrom, ttl, requestedMode, deviceLabel)
 	if err != nil {
 		if errors.Is(err, errValidation) {
 			writeAgentError(rw, http.StatusBadRequest, manager.book.Revision, "validation_error", strings.TrimPrefix(err.Error(), errValidation.Error()+": "), nil)
@@ -4670,6 +4686,9 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		"expiresAtISO":       issued.ExpiresAt.UTC().Format(time.RFC3339),
 		"ttlSeconds":         int(ttl / time.Second),
 		"ttlMinutes":         int(ttl / time.Minute),
+	}
+	if issued.HistoryFrom > 0 {
+		bodyData["historyFrom"] = issued.HistoryFrom
 	}
 	if effSince > 0 {
 		bodyData["effectiveUsageSince"] = effSince
@@ -5039,6 +5058,7 @@ func agentSchemaDocument() map[string]any {
 					"deviceLabel":      "string? (optional human label for the device, <=40 chars)",
 					"deviceId":         "string? (action=revoke only; omit to revoke all devices of the member)",
 					"backfill7d":       "bool? (换绑已有旧订阅消费的账号时应设置 backfill7d: false 或配合客户 usageSince 截断入组前历史消费)",
+					"historyFrom":      "int64? (可选 Unix ms 精确回填起点，须满足 [now-7d, now)；非主号自动钳制至 >= effectiveUsageSince；设置后优先于 backfill7d 精确写入 Permit.HistoryFrom)",
 					"ttl":              "string? (Go duration, e.g. 15m, 12h, 72h; default 15m; range 5m-72h)",
 					"ttlMinutes":       "int? (minutes, default 15; range 5-4320; must match ttl if both set)",
 					"expectedRevision": "int?",

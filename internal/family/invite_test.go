@@ -3,6 +3,7 @@ package family
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -159,5 +160,322 @@ func TestFamilyInvitation(t *testing.T) {
 	clock.Store(now.UnixMilli())
 	if _, err := client.Check(t.Context(), login, now); err == nil {
 		t.Fatal("expired membership")
+	}
+}
+
+func TestExplicitHistoryFromInviteAndRedeem(t *testing.T) {
+	env := newAgentTestEnv(t)
+	// Fixed deterministic time: 2026-12-25 13:30:00 +08:00
+	baseNow := time.Date(2026, 12, 25, 13, 30, 0, 0, businessTZ)
+	env.clock.Store(baseNow.UnixMilli())
+
+	// Seed family with owner, veteran member (order started 2026-11-15), and new member (order started 2026-12-25 00:00 +08:00).
+	rw, resp := env.do(http.MethodPost, "/v1/agent/families", map[string]any{
+		"name":  "Ultra-Exact",
+		"owner": "owner@example.invalid",
+	}, nil, true)
+	if rw.Code != http.StatusOK || resp["ok"] != true {
+		t.Fatalf("create family failed: %d %+v", rw.Code, resp)
+	}
+	const (
+		veteranEmail = "veteran@example.invalid"
+		newbieEmail  = "newbie@example.invalid"
+		inplaceEmail = "inplace@example.invalid"
+	)
+	for _, cust := range []map[string]any{
+		{
+			"email":  veteranEmail,
+			"family": "Ultra-Exact",
+			"alias":  "vet",
+			"order":  map[string]any{"start": "2026-11-15", "end": "2027-01-15", "fen": 20000, "product": "AGY 家庭组"},
+		},
+		{
+			"email":  newbieEmail,
+			"family": "Ultra-Exact",
+			"alias":  "new",
+			"order":  map[string]any{"start": "2026-12-25", "end": "2027-01-25", "fen": 20000, "product": "AGY 家庭组"},
+		},
+		{
+			"email":  inplaceEmail,
+			"family": "Ultra-Exact",
+			"alias":  "inp",
+			"order":  map[string]any{"start": "2026-11-20", "end": "2027-01-20", "fen": 20000, "product": "AGY 家庭组"},
+		},
+	} {
+		rw, resp = env.do(http.MethodPost, "/v1/agent/customers", cust, nil, true)
+		if rw.Code != http.StatusOK || resp["ok"] != true {
+			t.Fatalf("create customer %v failed: %d %+v", cust["email"], rw.Code, resp)
+		}
+	}
+	env.bindClock()
+
+	redeem := func(code, email string, allowHistory bool) redemption {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/redeem", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Authorization", "Bearer "+identityTag(code[:64], email))
+		if allowHistory {
+			req.Header.Set("X-Magpie-Family-History", "allow")
+		}
+		rec := httptest.NewRecorder()
+		env.manager.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("redeem %s (allowHistory=%v) failed: %d %s", email, allowHistory, rec.Code, rec.Body.String())
+		}
+		var out redemption
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	readAccess := func() map[string]authorization {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(env.dir, "access.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var records map[string]authorization
+		if err := json.Unmarshal(raw, &records); err != nil {
+			t.Fatal(err)
+		}
+		return records
+	}
+
+	// (e-0) GET /v1/agent/schema documents historyFrom on /v1/agent/invites.
+	rw, schResp := env.do(http.MethodGet, "/v1/agent/schema", nil, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("schema failed: %d", rw.Code)
+	}
+	foundHistoryFrom := false
+	for _, rawEp := range schResp["data"].(map[string]any)["endpoints"].([]any) {
+		ep := rawEp.(map[string]any)
+		if ep["path"] == "/v1/agent/invites" {
+			rb := ep["requestBody"].(map[string]any)
+			if _, ok := rb["historyFrom"]; ok {
+				foundHistoryFrom = true
+			}
+		}
+	}
+	if !foundHistoryFrom {
+		t.Fatal("schema missing historyFrom field on /v1/agent/invites")
+	}
+
+	// (e-1) Out-of-range and invalid historyFrom validation checks -> 400 validation_error.
+	exactDisconnect := time.Date(2026, 12, 25, 13, 1, 32, 0, businessTZ).UnixMilli()
+	for _, bad := range []struct {
+		name string
+		body map[string]any
+	}{
+		{"negative", map[string]any{"email": veteranEmail, "historyFrom": -1}},
+		{"seconds_not_ms", map[string]any{"email": veteranEmail, "historyFrom": exactDisconnect / 1000}},
+		{"older_than_7d", map[string]any{"email": veteranEmail, "historyFrom": baseNow.UnixMilli() - weekMS - 1}},
+		{"equal_to_now", map[string]any{"email": veteranEmail, "historyFrom": baseNow.UnixMilli()}},
+		{"future", map[string]any{"email": veteranEmail, "historyFrom": baseNow.UnixMilli() + 60_000}},
+		{"revoke_with_historyFrom", map[string]any{"action": "revoke", "email": veteranEmail, "historyFrom": exactDisconnect}},
+	} {
+		rw, resp = env.do(http.MethodPost, "/v1/agent/invites", bad.body, nil, true)
+		if rw.Code != http.StatusBadRequest || resp["error"].(map[string]any)["code"] != "validation_error" {
+			t.Fatalf("case %s: expected 400 validation_error, got %d %+v", bad.name, rw.Code, resp)
+		}
+	}
+
+	// (e-2) dryRun with valid historyFrom does not write access.json and previews historyFrom.
+	accessPath := filepath.Join(env.dir, "access.json")
+	rw, resp = env.do(http.MethodPost, "/v1/agent/invites", map[string]any{
+		"email":       veteranEmail,
+		"historyFrom": exactDisconnect,
+		"ttl":         "24h",
+		"dryRun":      true,
+	}, nil, true)
+	if rw.Code != http.StatusOK || resp["ok"] != true {
+		t.Fatalf("dryRun failed: %d %+v", rw.Code, resp)
+	}
+	if _, err := os.Stat(accessPath); !os.IsNotExist(err) {
+		t.Fatalf("dryRun should not write access.json, err=%v", err)
+	}
+	dryData := resp["data"].(map[string]any)
+	for _, section := range []string{"diff", "preview"} {
+		gotHF := int64(dryData[section].(map[string]any)["historyFrom"].(float64))
+		if gotHF != exactDisconnect {
+			t.Fatalf("dryRun %s historyFrom: got %d want %d", section, gotHF, exactDisconnect)
+		}
+	}
+
+	// (a) Issue with explicitHistoryFrom via /v1/agent/invites (with idempotencyKey):
+	// veteran member would normally backfill 7d, but explicitHistoryFrom pins Permit.HistoryFrom exactly!
+	rw, resp = env.do(http.MethodPost, "/v1/agent/invites", map[string]any{
+		"email":          veteranEmail,
+		"historyFrom":    exactDisconnect,
+		"ttl":            "24h",
+		"idempotencyKey": "exact-hf-vet-1",
+	}, nil, true)
+	if rw.Code != http.StatusOK || resp["ok"] != true {
+		t.Fatalf("issue veteran failed: %d %+v", rw.Code, resp)
+	}
+	vetData := resp["data"].(map[string]any)
+	if gotHF := int64(vetData["historyFrom"].(float64)); gotHF != exactDisconnect {
+		t.Fatalf("issue response historyFrom: got %d want %d", gotHF, exactDisconnect)
+	}
+	vetCode := vetData["inviteCode"].(string)
+
+	// Idempotency check: same key with different historyFrom -> 409 idempotency_conflict.
+	rw, resp = env.do(http.MethodPost, "/v1/agent/invites", map[string]any{
+		"email":          veteranEmail,
+		"historyFrom":    exactDisconnect + 60_000,
+		"ttl":            "24h",
+		"idempotencyKey": "exact-hf-vet-1",
+	}, nil, true)
+	if rw.Code != http.StatusConflict || resp["error"].(map[string]any)["code"] != "idempotency_conflict" {
+		t.Fatalf("expected 409 idempotency_conflict for different historyFrom, got %d %+v", rw.Code, resp)
+	}
+
+	// Advance 5 minutes and redeem with history=true -> exact Permit.HistoryFrom == exactDisconnect.
+	env.clock.Store(baseNow.Add(5 * time.Minute).UnixMilli())
+	vetRedeem := redeem(vetCode, veteranEmail, true)
+	if vetRedeem.Permit.HistoryFrom != exactDisconnect {
+		t.Fatalf("veteran Permit.HistoryFrom: got %d want exact %d (permit.From=%d)", vetRedeem.Permit.HistoryFrom, exactDisconnect, vetRedeem.Permit.From)
+	}
+	if !vetRedeem.Permit.active(env.now()) {
+		t.Fatalf("veteran permit not active after redeem: %+v", vetRedeem.Permit)
+	}
+	// Verify slot.History and slot.ExplicitHistoryFrom are cleared after redeem.
+	for _, rec := range readAccess() {
+		for _, slot := range rec.slots() {
+			if slot.RedeemedAt > 0 && (slot.History || slot.ExplicitHistoryFrom != 0) {
+				t.Fatalf("redeemed slot did not clear history/explicitHistoryFrom: %+v", slot)
+			}
+		}
+	}
+
+	// (b) Client redeems with history=false -> Permit.HistoryFrom MUST be 0 (never triggers client denied).
+	rw, resp = env.do(http.MethodPost, "/v1/agent/invites", map[string]any{
+		"email":       veteranEmail,
+		"mode":        "add_device",
+		"historyFrom": exactDisconnect,
+	}, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("issue veteran dev2 failed: %d %+v", rw.Code, resp)
+	}
+	vetDev2Code := resp["data"].(map[string]any)["inviteCode"].(string)
+	vetDev2Redeem := redeem(vetDev2Code, veteranEmail, false)
+	if vetDev2Redeem.Permit.HistoryFrom != 0 {
+		t.Fatalf("redeem with history=false must return HistoryFrom=0, got %d", vetDev2Redeem.Permit.HistoryFrom)
+	}
+	if !vetDev2Redeem.Permit.active(env.now()) {
+		t.Fatalf("veteran dev2 permit not active: %+v", vetDev2Redeem.Permit)
+	}
+
+	// (c) Non-owner passing explicitHistoryFrom earlier than effectiveUsageSince is clamped to effectiveUsageSince.
+	newbieStartMS := time.Date(2026, 12, 25, 0, 0, 0, 0, businessTZ).UnixMilli()
+	beforeOrderStart := time.Date(2026, 12, 24, 12, 0, 0, 0, businessTZ).UnixMilli()
+	rw, resp = env.do(http.MethodPost, "/v1/agent/invites", map[string]any{
+		"email":       newbieEmail,
+		"historyFrom": beforeOrderStart,
+	}, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("issue newbie with earlier historyFrom failed: %d %+v", rw.Code, resp)
+	}
+	newbieData := resp["data"].(map[string]any)
+	if gotHF := int64(newbieData["historyFrom"].(float64)); gotHF != newbieStartMS {
+		t.Fatalf("newbie historyFrom should be clamped to effectiveUsageSince (%d), got %d", newbieStartMS, gotHF)
+	}
+	newbieCode := newbieData["inviteCode"].(string)
+	newbieRedeem := redeem(newbieCode, newbieEmail, true)
+	if newbieRedeem.Permit.HistoryFrom != newbieStartMS {
+		t.Fatalf("newbie Permit.HistoryFrom should be clamped to %d, got %d", newbieStartMS, newbieRedeem.Permit.HistoryFrom)
+	}
+
+	// (d) In-place upgrade of an already-issued pending slot in access.json:
+	// issue a normal invite without explicitHistoryFrom, patch access.json in-place
+	// (leaving exchange/permit/expires untouched), then redeem with the EXACT SAME original invite code.
+	rw, resp = env.do(http.MethodPost, "/v1/agent/invites", map[string]any{
+		"email":      inplaceEmail,
+		"backfill7d": false,
+		"ttl":        "24h",
+	}, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("issue inplace failed: %d %+v", rw.Code, resp)
+	}
+	inplaceOrigCode := resp["data"].(map[string]any)["inviteCode"].(string)
+	inplaceDevID := resp["data"].(map[string]any)["deviceId"].(string)
+	exactInplaceFrom := time.Date(2026, 12, 25, 13, 3, 21, 0, businessTZ).UnixMilli()
+
+	// Patch access.json in-place (preserving exchange, expires, permit byte-for-byte).
+	records := readAccess()
+	patched := false
+	for pid, rec := range records {
+		slots := rec.slots()
+		for i := range slots {
+			if slots[i].DeviceID == inplaceDevID && slots[i].Exchange != "" && slots[i].RedeemedAt == 0 {
+				slots[i].History = true
+				slots[i].ExplicitHistoryFrom = exactInplaceFrom
+				rec.setDevices(slots)
+				records[pid] = rec
+				patched = true
+			}
+		}
+	}
+	if !patched {
+		t.Fatalf("failed to find pending slot %s in access.json", inplaceDevID)
+	}
+	patchedRaw, err := json.Marshal(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(accessPath, patchedRaw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Redeem with the ORIGINAL invite code after 10 minutes -> succeeds with exact HistoryFrom!
+	env.clock.Store(baseNow.Add(15 * time.Minute).UnixMilli())
+	inplaceRedeem := redeem(inplaceOrigCode, inplaceEmail, true)
+	if inplaceRedeem.Permit.HistoryFrom != exactInplaceFrom {
+		t.Fatalf("in-place patched slot Permit.HistoryFrom: got %d want %d", inplaceRedeem.Permit.HistoryFrom, exactInplaceFrom)
+	}
+	if !inplaceRedeem.Permit.active(env.now()) {
+		t.Fatalf("in-place patched permit not active: %+v", inplaceRedeem.Permit)
+	}
+
+	// Verify /v1/check and /v1/usage work cleanly with the exact HistoryFrom permit.
+	checkReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/check", nil)
+	checkReq.Header.Set("Authorization", "Bearer "+inplaceRedeem.Upload)
+	checkRec := httptest.NewRecorder()
+	env.manager.ServeHTTP(checkRec, checkReq)
+	if checkRec.Code != http.StatusOK {
+		t.Fatalf("/v1/check failed: %d", checkRec.Code)
+	}
+	var checkedPermit Permit
+	if err := json.Unmarshal(checkRec.Body.Bytes(), &checkedPermit); err != nil {
+		t.Fatal(err)
+	}
+	if checkedPermit.HistoryFrom != exactInplaceFrom {
+		t.Fatalf("/v1/check returned wrong HistoryFrom: got %d want %d", checkedPermit.HistoryFrom, exactInplaceFrom)
+	}
+
+	used := 5.0
+	bucketAt := time.Date(2026, 12, 25, 13, 10, 0, 0, businessTZ).Unix()
+	snapRaw, _ := json.Marshal(Snapshot{
+		Basis: Basis,
+		At:    env.now().UnixMilli(),
+		Windows: []Window{{
+			Pool:    "Gemini",
+			Codes:   []string{inplaceRedeem.Permit.Code},
+			Read:    env.now().UnixMilli(),
+			Reset:   env.now().Add(5 * 24 * time.Hour).UnixMilli(),
+			Used:    &used,
+			Last:    bucketAt * 1000,
+			AtRead:  1.25,
+			Buckets: []UsageBucket{{At: bucketAt, Input: 1.0, Output: 0.25}},
+			Amount:  Amount{Input: 1.0, Output: 0.25, Incomplete: true},
+		}},
+	})
+	upReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/usage", bytes.NewReader(snapRaw))
+	upReq.Header.Set("Authorization", "Bearer "+inplaceRedeem.Upload)
+	upReq.Header.Set("Content-Type", "application/json")
+	upRec := httptest.NewRecorder()
+	env.manager.ServeHTTP(upRec, upReq)
+	if upRec.Code != http.StatusNoContent {
+		t.Fatalf("/v1/usage with exact HistoryFrom failed: %d %s", upRec.Code, upRec.Body.String())
 	}
 }

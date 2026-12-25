@@ -128,6 +128,7 @@ type deviceAccess struct {
 	Upload                   string `json:"upload,omitempty"`
 	Permit                   Permit `json:"permit"`
 	History                  bool   `json:"history,omitempty"`
+	ExplicitHistoryFrom      int64  `json:"explicitHistoryFrom,omitempty"`
 	IssuedAt                 int64  `json:"issuedAt,omitempty"`
 	RedeemedAt               int64  `json:"redeemedAt,omitempty"`
 	Revoked                  bool   `json:"revoked,omitempty"`
@@ -381,6 +382,7 @@ type issueResult struct {
 	ExpiresAt    time.Time
 	ActiveCount  int
 	PendingCount int
+	HistoryFrom  int64
 }
 
 type redemption struct {
@@ -534,7 +536,41 @@ func (srv *Server) prepareIssueSlots(records map[string]authorization, id, login
 	return kept, effectiveMode, effectiveLabel, activeCount, nil
 }
 
+func resolveExplicitHistoryFrom(access grant, explicitHistoryFrom int64, now time.Time) (int64, error) {
+	if explicitHistoryFrom == 0 {
+		return 0, nil
+	}
+	if explicitHistoryFrom < 0 {
+		return 0, fmt.Errorf("%w: historyFrom must be >= 0 (Unix ms)", errValidation)
+	}
+	nowMS := now.UnixMilli()
+	if explicitHistoryFrom < nowMS-weekMS || explicitHistoryFrom >= nowMS {
+		return 0, fmt.Errorf("%w: historyFrom must be within the past 7 days and earlier than now (Unix ms)", errValidation)
+	}
+	if access.viewOnly {
+		return 0, nil
+	}
+	if access.group != nil {
+		for _, m := range access.group.Members {
+			if m.Name == access.writer {
+				if effSince := memberEffectiveUsageSince(access.group, m); effSince > explicitHistoryFrom {
+					explicitHistoryFrom = effSince
+				}
+				break
+			}
+		}
+	}
+	if explicitHistoryFrom >= nowMS {
+		return 0, nil
+	}
+	return explicitHistoryFrom, nil
+}
+
 func (srv *Server) previewIssueDevice(id, login string, ttl time.Duration, mode, label string) (issueResult, error) {
+	return srv.previewIssueDeviceWithHistory(id, login, ttl, mode, label, 0)
+}
+
+func (srv *Server) previewIssueDeviceWithHistory(id, login string, ttl time.Duration, mode, label string, explicitHistoryFrom int64) (issueResult, error) {
 	if ttl == 0 {
 		ttl = defaultInviteTTL
 	}
@@ -545,7 +581,8 @@ func (srv *Server) previewIssueDevice(id, login string, ttl time.Duration, mode,
 	if err != nil {
 		return issueResult{}, err
 	}
-	if srv.people[id].group == nil || identityTag("validate", login) == "" {
+	access := srv.people[id]
+	if access.group == nil || identityTag("validate", login) == "" {
 		return issueResult{}, ErrDenied
 	}
 	records, unlock, err := srv.lockAccess()
@@ -554,6 +591,10 @@ func (srv *Server) previewIssueDevice(id, login string, ttl time.Duration, mode,
 	}
 	defer unlock()
 	now := srv.Now()
+	resolvedHistoryFrom, err := resolveExplicitHistoryFrom(access, explicitHistoryFrom, now)
+	if err != nil {
+		return issueResult{}, err
+	}
 	kept, effectiveMode, effectiveLabel, activeCount, err := srv.prepareIssueSlots(records, id, login, now, mode, normLabel)
 	if err != nil {
 		return issueResult{}, err
@@ -570,10 +611,15 @@ func (srv *Server) previewIssueDevice(id, login string, ttl time.Duration, mode,
 		ExpiresAt:    now.Add(ttl),
 		ActiveCount:  activeCount,
 		PendingCount: pendingCount,
+		HistoryFrom:  resolvedHistoryFrom,
 	}, nil
 }
 
 func (srv *Server) issueDevice(id, login string, fullLedger, history bool, ttl time.Duration, mode, label string) (issueResult, error) {
+	return srv.issueDeviceWithHistory(id, login, fullLedger, history, 0, ttl, mode, label)
+}
+
+func (srv *Server) issueDeviceWithHistory(id, login string, fullLedger, history bool, explicitHistoryFrom int64, ttl time.Duration, mode, label string) (issueResult, error) {
 	if ttl == 0 {
 		ttl = defaultInviteTTL
 	}
@@ -586,7 +632,8 @@ func (srv *Server) issueDevice(id, login string, fullLedger, history bool, ttl t
 	}
 	secret := randomKey()
 	proof := identityTag(secret, login)
-	if srv.people[id].group == nil || proof == "" {
+	access := srv.people[id]
+	if access.group == nil || proof == "" {
 		return issueResult{}, ErrDenied
 	}
 	records, unlock, err := srv.lockAccess()
@@ -595,6 +642,13 @@ func (srv *Server) issueDevice(id, login string, fullLedger, history bool, ttl t
 	}
 	defer unlock()
 	now := srv.Now()
+	resolvedHistoryFrom, err := resolveExplicitHistoryFrom(access, explicitHistoryFrom, now)
+	if err != nil {
+		return issueResult{}, err
+	}
+	if resolvedHistoryFrom > 0 {
+		history = true
+	}
 	kept, effectiveMode, effectiveLabel, activeCount, err := srv.prepareIssueSlots(records, id, login, now, mode, normLabel)
 	if err != nil {
 		return issueResult{}, err
@@ -604,13 +658,14 @@ func (srv *Server) issueDevice(id, login string, fullLedger, history bool, ttl t
 	expiresAt := now.Add(ttl)
 	devID := newDeviceID(kept)
 	newSlot := deviceAccess{
-		DeviceID: devID,
-		Label:    effectiveLabel,
-		Exchange: digest(proof),
-		Expires:  expiresAt.UnixMilli(),
-		History:  history,
-		IssuedAt: now.UnixMilli(),
-		Permit:   Permit{Salt: salt, Code: code, From: now.UnixMilli(), Until: now.Add(30 * 24 * time.Hour).UnixMilli(), FullLedger: fullLedger},
+		DeviceID:            devID,
+		Label:               effectiveLabel,
+		Exchange:            digest(proof),
+		Expires:             expiresAt.UnixMilli(),
+		History:             history,
+		ExplicitHistoryFrom: resolvedHistoryFrom,
+		IssuedAt:            now.UnixMilli(),
+		Permit:              Permit{Salt: salt, Code: code, From: now.UnixMilli(), Until: now.Add(30 * 24 * time.Hour).UnixMilli(), FullLedger: fullLedger},
 	}
 	nextSlots := append(kept, newSlot)
 	var updated authorization
@@ -633,6 +688,7 @@ func (srv *Server) issueDevice(id, login string, fullLedger, history bool, ttl t
 		ExpiresAt:    expiresAt,
 		ActiveCount:  activeCount,
 		PendingCount: pendingCount,
+		HistoryFrom:  resolvedHistoryFrom,
 	}, nil
 }
 
@@ -701,7 +757,7 @@ func (srv *Server) redeem(rw http.ResponseWriter, records map[string]authorizati
 			key := randomKey()
 			slot.Upload, slot.Exchange, slot.Expires = digest(key), "", 0
 			slot.RedeemedAt = now.UnixMilli()
-			if history && slot.History && !access.viewOnly {
+			if history && !access.viewOnly {
 				var person memberSpec
 				for _, m := range access.group.Members {
 					if m.Name == access.writer {
@@ -709,9 +765,17 @@ func (srv *Server) redeem(rw http.ResponseWriter, records map[string]authorizati
 						break
 					}
 				}
-				slot.Permit.HistoryFrom = permitHistoryFromMS(access.group, person, slots, i)
+				if slot.ExplicitHistoryFrom > 0 {
+					target := max(slot.ExplicitHistoryFrom, slot.Permit.From-weekMS, memberEffectiveUsageSince(access.group, person))
+					if target < slot.Permit.From {
+						slot.Permit.HistoryFrom = target
+					}
+				} else if slot.History {
+					slot.Permit.HistoryFrom = permitHistoryFromMS(access.group, person, slots, i)
+				}
 			}
 			slot.History = false
+			slot.ExplicitHistoryFrom = 0
 			record.setDevices(slots)
 			records[id] = record
 			if srv.storeAccess(records) != nil {
