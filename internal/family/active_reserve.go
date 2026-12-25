@@ -566,21 +566,24 @@ func buildReserveTimelineWithUSD(samples []officialQuotaSample, usdAt func(int64
 
 			// Layer 2 release: if weekly drops and q falls materially below the
 			// new window's opening q, a carried-over reservation was refunded.
-			// Remove positive session-consumption amplification on q and step by
-			// reserveUnit (1.0%) capped by actual weekly drop -du so a single
-			// -1.0% refund alongside concurrent spend releases only 1 unit.
+			// Remove positive session-consumption amplification on q, normalize
+			// netBelow (q-space, 0.75/unit) and -du (weekly-space, 1.0/unit) to
+			// reservation units before taking min so a single -1.0% refund
+			// alongside concurrent spend releases 1 unit while 2/3-unit
+			// simultaneous pure refunds release 2/3 units accurately.
 			if carry > 0 && du < -0.05 {
 				belowRaw := qStartRaw - qRaw
 				belowAdj := qStartAdj - qAdj
 				below := max(belowRaw, belowAdj)
 				netBelow := below - max(0, ds)/sessionScale
-				dropBasis := min(-du, netBelow)
-				if dropBasis >= 0.40 {
-					released := math.Floor((dropBasis+0.35)/reserveUnit + 1e-9)
+				netUnits := netBelow / reserveStep
+				dropUnits := min(-du/reserveUnit, netUnits)
+				if dropUnits >= 0.40/reserveStep {
+					released := math.Floor(dropUnits + 0.35 + 1e-9)
 					if released < 1 {
 						released = 1
 					}
-					carry = max(0, carry-released)
+					carry = max(0, carry-released*reserveUnit)
 					if carry <= 0 {
 						resetCarry()
 					}

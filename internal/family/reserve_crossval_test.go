@@ -721,6 +721,78 @@ func TestCrossWindowCarrySingleRefundWithPositiveSessionSpend(t *testing.T) {
 	}
 }
 
+func TestCrossWindowCarryMultiUnitSimultaneousPureRefund(t *testing.T) {
+	sr1 := bjtMS(12, 24, 14, 0)
+	sr2 := bjtMS(12, 24, 19, 0)
+	t0 := bjtMS(12, 24, 13, 0)
+
+	t.Run("two_unit_pure_refund_releases_two_units", func(t *testing.T) {
+		samples := []officialQuotaSample{
+			// Window sr1: open 2 reservations (+2.0% weekly, +2.0% session -> dq = +1.50 = 2 * reserveStep).
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 38.0, SessionUsed: f64(0.0), SessionReset: sr1},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 15*60000, Used: 38.0, SessionUsed: f64(0.0), SessionReset: sr1},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 30*60000, Used: 40.0, SessionUsed: f64(2.0), SessionReset: sr1},
+			// Window sr2: carry = 2.0 survives reset.
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 75*60000, Used: 40.0, SessionUsed: f64(2.2), SessionReset: sr2},
+			// Simultaneous 2-unit pure refund (du = -2.0, ds = -2.0 -> below = 1.50 = 2 * reserveStep) releases 2 units.
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 90*60000, Used: 38.0, SessionUsed: f64(0.2), SessionReset: sr2},
+		}
+		states := buildReserveTimeline(samples, nil, 0)
+		if states[2].same != 2 || states[2].total != 2 {
+			t.Fatalf("sr1 open reserve: got %+v, want same=2 total=2", states[2])
+		}
+		if states[3].carry != 2 || states[3].total != 2 {
+			t.Fatalf("sr2 open carry: got %+v, want carry=2 total=2", states[3])
+		}
+		if states[4].carry != 0 || states[4].total != 0 {
+			t.Fatalf("sr2 after 2-unit pure refund (du=-2, ds=-2): got carry=%v total=%v, want 0", states[4].carry, states[4].total)
+		}
+	})
+
+	t.Run("two_unit_pure_refund_from_three_carry_leaves_one", func(t *testing.T) {
+		samples := []officialQuotaSample{
+			// Window sr1: open 3 reservations (+3.0% weekly, +3.0% session -> dq = +2.25 = 3 * reserveStep).
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 38.0, SessionUsed: f64(0.0), SessionReset: sr1},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 15*60000, Used: 38.0, SessionUsed: f64(0.0), SessionReset: sr1},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 30*60000, Used: 41.0, SessionUsed: f64(3.0), SessionReset: sr1},
+			// Window sr2: carry = 3.0 survives reset.
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 75*60000, Used: 41.0, SessionUsed: f64(3.2), SessionReset: sr2},
+			// Simultaneous 2-unit pure refund (du = -2.0, ds = -2.0) releases 2 units (carry 3 -> 1).
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 90*60000, Used: 39.0, SessionUsed: f64(1.2), SessionReset: sr2},
+		}
+		states := buildReserveTimeline(samples, nil, 0)
+		if states[3].carry != 3 || states[3].total != 3 {
+			t.Fatalf("sr2 open carry: got %+v, want carry=3 total=3", states[3])
+		}
+		if states[4].carry != 1 || states[4].total != 1 {
+			t.Fatalf("sr2 after 2-unit pure refund from carry=3: got carry=%v total=%v, want carry=1 total=1", states[4].carry, states[4].total)
+		}
+	})
+
+	t.Run("three_unit_pure_refund_releases_three_units", func(t *testing.T) {
+		samples := []officialQuotaSample{
+			// Window sr1: open 3 reservations (+3.0% weekly, +3.0% session -> dq = +2.25 = 3 * reserveStep).
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 38.0, SessionUsed: f64(0.0), SessionReset: sr1},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 15*60000, Used: 38.0, SessionUsed: f64(0.0), SessionReset: sr1},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 30*60000, Used: 41.0, SessionUsed: f64(3.0), SessionReset: sr1},
+			// Window sr2: carry = 3.0 survives reset.
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 75*60000, Used: 41.0, SessionUsed: f64(3.2), SessionReset: sr2},
+			// Simultaneous 3-unit pure refund (du = -3.0, ds = -3.0 -> below = 2.25 = 3 * reserveStep) releases 3 units.
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 90*60000, Used: 38.0, SessionUsed: f64(0.2), SessionReset: sr2},
+		}
+		states := buildReserveTimeline(samples, nil, 0)
+		if states[2].same != 3 || states[2].total != 3 {
+			t.Fatalf("sr1 open reserve: got %+v, want same=3 total=3", states[2])
+		}
+		if states[3].carry != 3 || states[3].total != 3 {
+			t.Fatalf("sr2 open carry: got %+v, want carry=3 total=3", states[3])
+		}
+		if states[4].carry != 0 || states[4].total != 0 {
+			t.Fatalf("sr2 after 3-unit pure refund (du=-3, ds=-3): got carry=%v total=%v, want 0", states[4].carry, states[4].total)
+		}
+	})
+}
+
 func TestDetectLeakRiskAcrossFiveHourResetAndAbsorption(t *testing.T) {
 	sr1 := bjtMS(12, 24, 19, 0)
 	sr2 := bjtMS(12, 25, 0, 0)
