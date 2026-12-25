@@ -827,9 +827,10 @@ section.card.pad {
   border: 1px solid var(--line);
 }
 .vps-auth-cmd code {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
   user-select: text;
 }
 .vps-auth-cmd button.text {
@@ -2570,7 +2571,10 @@ const formatReadStamp = (pool, nowMs) => {
   };
 };
 function vpsLoginCmd(owner) {
-  return `family-owner-login -Email ${owner}`;
+  const clean = String(owner ?? "").replace(/[\u0000-\u001f\u007f]+/g, "").trim();
+  if (!clean) return "";
+  const safe = clean.replace(/'/g, "''");
+  return `family-owner-login -Email '${safe}'`;
 }
 function vpsRefreshBadge(report) {
   const rs = report?.refreshStatus;
@@ -2602,11 +2606,12 @@ function vpsRefreshBadge(report) {
     };
   }
   if (rs?.mode === "unauthenticated" || (rs?.needsLogin && report?.owner)) {
+    const loginCmd = report?.owner ? vpsLoginCmd(report.owner) : "";
     return {
       text: "待 VPS 授权 · 暂用缓存",
       tone: "warn",
-      title: rs?.message || (report?.owner ? `请在电脑运行 ${vpsLoginCmd(report.owner)} 完成一次性授权` : "待在 VPS 完成官方授权"),
-      needsVpsLogin: !!report?.owner,
+      title: rs?.message || (loginCmd ? `请在电脑运行 ${loginCmd} 完成一次性授权` : "待在 VPS 完成官方授权"),
+      needsVpsLogin: !!loginCmd,
       isRefreshing: false,
       cooldownSecs: 0
     };
@@ -3103,27 +3108,85 @@ function collectPoolModelsDetailed(pool, scope = "full") {
   if (usd(other) > 1e-7) rows.push({ model: "未分类", amount: other, usd: usd(other) });
   return rows;
 }
-function copyText(text, btn) {
-  const done = () => {
-    const old = btn.textContent;
-    btn.textContent = "已复制";
-    setTimeout(() => { btn.textContent = old; }, 1400);
-  };
-  if (navigator.clipboard?.writeText) {
-    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
-  } else {
-    fallbackCopy(text, done);
+const copyTimers = new WeakMap();
+let copyReqSeq = 0;
+const pendingCopies = new Map();
+
+function showCopyFeedback(btn, ok) {
+  if (!btn) return;
+  if (btn.dataset.origLabel === undefined) {
+    btn.dataset.origLabel = btn.textContent;
   }
+  const prevTimer = copyTimers.get(btn);
+  if (prevTimer) clearTimeout(prevTimer);
+  btn.textContent = ok ? "已复制" : "复制失败，请手动选中复制";
+  btn.title = ok ? "已复制到剪贴板" : "自动复制失败，请手动选中命令复制";
+  const timer = setTimeout(() => {
+    btn.textContent = btn.dataset.origLabel;
+    copyTimers.delete(btn);
+  }, ok ? 1400 : 2600);
+  copyTimers.set(btn, timer);
 }
-function fallbackCopy(text, onDone) {
+
+function copyViaParent(text, timeoutMs = 800) {
+  return new Promise(resolve => {
+    const id = ++copyReqSeq;
+    const timer = setTimeout(() => {
+      if (pendingCopies.delete(id)) resolve(false);
+    }, timeoutMs);
+    pendingCopies.set(id, ok => {
+      clearTimeout(timer);
+      resolve(Boolean(ok));
+    });
+    try {
+      parent.postMessage({ type: "family:copy", id, text }, "*");
+    } catch {
+      clearTimeout(timer);
+      pendingCopies.delete(id);
+      resolve(false);
+    }
+  });
+}
+
+async function copyText(text, btn) {
+  if (typeof text !== "string" || !text) {
+    showCopyFeedback(btn, false);
+    return false;
+  }
+  if (window.parent && window.parent !== window) {
+    const parentOk = await copyViaParent(text);
+    if (parentOk) {
+      showCopyFeedback(btn, true);
+      return true;
+    }
+  }
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showCopyFeedback(btn, true);
+      return true;
+    } catch {}
+  }
+  const ok = fallbackCopy(text);
+  showCopyFeedback(btn, ok);
+  return ok;
+}
+
+function fallbackCopy(text) {
   const ta = document.createElement("textarea");
   ta.value = text;
+  ta.setAttribute("readonly", "");
   ta.style.position = "fixed";
   ta.style.opacity = "0";
+  ta.style.pointerEvents = "none";
   document.body.append(ta);
+  ta.focus({ preventScroll: true });
   ta.select();
-  try { document.execCommand("copy"); onDone(); } catch {}
+  try { ta.setSelectionRange(0, text.length); } catch {}
+  let ok = false;
+  try { ok = Boolean(document.execCommand("copy")); } catch { ok = false; }
   ta.remove();
+  return ok;
 }
 
 /* ---- Capacity & Member Limit Editors + Parent Bridge ---- */
@@ -3348,6 +3411,14 @@ function scheduleRefreshPoll(resetCounter = false) {
 
 window.addEventListener("message", event => {
   if (event.source !== parent || !event.data) return;
+  if (event.data.type === "family:copy-result") {
+    const resolver = pendingCopies.get(event.data.id);
+    if (resolver) {
+      pendingCopies.delete(event.data.id);
+      resolver(Boolean(event.data.ok));
+    }
+    return;
+  }
   if (event.data.type === "family:theme") {
     const theme = event.data.theme;
     if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
@@ -3890,17 +3961,19 @@ function renderHeroAndAux(parent, report, pool, allPools, capBtn) {
   add(aRight, "span", stamp.text);
 
   if (badge.needsVpsLogin && report.owner) {
-    const authBar = add(parent, "div", "", "vps-auth-bar");
-    const aLeft = add(authBar, "span", "", "vps-auth-left");
-    add(aLeft, "i", "", "s-dot warn");
-    add(aLeft, "span", "VPS 美区直刷 · 待一次性授权");
     const cmdStr = vpsLoginCmd(report.owner);
-    const aCmd = add(authBar, "div", "", "vps-auth-cmd");
-    const aCode = add(aCmd, "code", cmdStr);
-    aCode.title = cmdStr;
-    const copyBtn = add(aCmd, "button", "复制", "text");
-    copyBtn.type = "button";
-    copyBtn.onclick = () => copyText(cmdStr, copyBtn);
+    if (cmdStr) {
+      const authBar = add(parent, "div", "", "vps-auth-bar");
+      const aLeft = add(authBar, "span", "", "vps-auth-left");
+      add(aLeft, "i", "", "s-dot warn");
+      add(aLeft, "span", "VPS 美区直刷 · 待一次性授权");
+      const aCmd = add(authBar, "div", "", "vps-auth-cmd");
+      const aCode = add(aCmd, "code", cmdStr);
+      aCode.title = cmdStr;
+      const copyBtn = add(aCmd, "button", "复制", "text");
+      copyBtn.type = "button";
+      copyBtn.onclick = () => copyText(cmdStr, copyBtn);
+    }
   }
 }
 
