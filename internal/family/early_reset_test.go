@@ -2050,3 +2050,301 @@ func TestEarlyResetLiveConvergenceAt9PctWithActiveReserveAndNoPriorCycleLock(t *
 		t.Fatalf("cold-start (<1%%) EstimateNote=%q, want updated <1%% text", coldPool.EstimateNote)
 	}
 }
+
+func TestMemberSideEarlyResetHighWatermarkAndEdgeCases(t *testing.T) {
+	resetMS := bjtTime(2026, 12, 27, 17, 37, 26).UnixMilli()
+	floorExpected := bjtTime(2026, 12, 25, 7, 30, 0).UnixMilli()
+	tHigh := bjtTime(2026, 12, 25, 7, 24, 47).UnixMilli()
+	tLow1 := bjtTime(2026, 12, 25, 7, 43, 46).UnixMilli()
+	tLow2 := bjtTime(2026, 12, 25, 9, 14, 0).UnixMilli()
+
+	t.Run("two_consecutive_low_reads_without_official_snapshots", func(t *testing.T) {
+		dir := t.TempDir()
+		owner := "owner@example.invalid"
+		member := "m1@example.invalid"
+		cfg := []group{{
+			Name:    "Fallback-01",
+			Owner:   owner,
+			Viewers: []string{digest(strings.Repeat("v", 64))},
+			Members: []memberSpec{
+				{Name: owner, Alias: "主号"},
+				{Name: member, Alias: "成员A", QuotaLimitX: 3},
+			},
+		}}
+		cfgBytes, _ := json.Marshal(cfg)
+		srv, err := NewServer(cfgBytes, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.capacities = map[string]map[string]float64{
+			"Fallback-01": {"Gemini": 20},
+		}
+		srv.Now = func() time.Time { return time.UnixMilli(tLow2) }
+
+		saveWin := func(email string, at int64, w Window) {
+			t.Helper()
+			if err := srv.save(grant{group: &cfg[0], writer: email}, Snapshot{
+				Basis: Basis, At: at, Windows: []Window{w},
+			}, resetMS-weekMS); err != nil {
+				t.Fatalf("save %s failed: %v", email, err)
+			}
+		}
+
+		ownerPre := UsageBucket{At: bjtTime(2026, 12, 25, 7, 0, 0).Unix(), Input: 400.0, Output: 200.0, Cache: 30.946}
+		ownerPost := UsageBucket{At: bjtTime(2026, 12, 25, 9, 0, 0).Unix(), Input: 3.0, Output: 1.5, Cache: 0.5}
+		m1Pre := UsageBucket{At: bjtTime(2026, 12, 25, 6, 0, 0).Unix(), Input: 100.0, Output: 50.0, Cache: 14.2019}
+
+		// High-watermark pre-reset readings (no official quota JSONL files exist).
+		saveWin(owner, tHigh, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tHigh, Reset: resetMS, Used: testFloatPtr(47.954),
+			Last: tHigh - 1000, AtRead: 630.946, Buckets: []UsageBucket{ownerPre},
+			Amount: Amount{Input: 400.0, Output: 200.0, Cache: 30.946},
+		})
+		saveWin(member, tHigh, Window{
+			Pool: "Gemini", Codes: []string{"2222222222222222"}, Read: tHigh, Reset: resetMS, Used: testFloatPtr(47.954),
+			Last: tHigh - 2000, AtRead: 164.2019, Buckets: []UsageBucket{m1Pre},
+			Amount: Amount{Input: 100.0, Output: 50.0, Cache: 14.2019},
+		})
+
+		// First low reading: opens pending confirmation window and preserves high-watermark baseline.
+		saveWin(owner, tLow1, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tLow1, Reset: resetMS, Used: testFloatPtr(0.0),
+			Last: tHigh - 1000, AtRead: 630.946, Buckets: []UsageBucket{ownerPre},
+			Amount: Amount{Input: 400.0, Output: 200.0, Cache: 30.946},
+		})
+
+		persisted, err := srv.read(srv.path("Fallback-01"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		book := persisted["Gemini"]
+		if len(book.History) != 0 || book.Current.CycleFloorMS != 0 {
+			t.Fatalf("first low read must not split yet: history=%d floor=%d", len(book.History), book.Current.CycleFloorMS)
+		}
+		if book.Current.PendingLowAt != tLow1 || book.Current.PendingLowMin != 0.0 ||
+			book.Current.PendingHighRead != tHigh || math.Abs(book.Current.PendingHighUsed-47.954) > 1e-6 {
+			t.Fatalf("unexpected pending state after first low read: %+v", book.Current)
+		}
+
+		// Second consecutive low reading: confirms early reset and archives pre-reset usage.
+		saveWin(owner, tLow2, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tLow2, Reset: resetMS, Used: testFloatPtr(1.95),
+			Last: tLow2 - 1000, AtRead: 635.946, Buckets: []UsageBucket{ownerPre, ownerPost},
+			Amount: Amount{Input: 403.0, Output: 201.5, Cache: 31.446},
+		})
+
+		persisted, err = srv.read(srv.path("Fallback-01"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		book = persisted["Gemini"]
+		if book.Current.CycleFloorMS != floorExpected {
+			t.Fatalf("CycleFloorMS=%d, want %d", book.Current.CycleFloorMS, floorExpected)
+		}
+		if book.Current.PendingLowAt != 0 || book.Current.PendingLowMin != 0 ||
+			book.Current.PendingHighRead != 0 || book.Current.PendingHighUsed != 0 {
+			t.Fatalf("pending fields not cleared after confirmation: %+v", book.Current)
+		}
+		if len(book.History) != 1 {
+			t.Fatalf("got %d history archives, want 1", len(book.History))
+		}
+		h := book.History[0]
+		if h.Reason != earlyResetReason || h.Reset != resetMS || h.End != floorExpected {
+			t.Fatalf("unexpected archive header: reason=%q reset=%d end=%d (want %d)", h.Reason, h.Reset, h.End, floorExpected)
+		}
+		if math.Abs(h.PrevUsed-47.954) > 1e-6 {
+			t.Fatalf("archive PrevUsed=%.4f, want 47.954", h.PrevUsed)
+		}
+		wantPreUSD := 630.946 + 164.2019
+		wantEst := roundMoney2(wantPreUSD / (47.954 / 100.0))
+		if math.Abs(h.Estimate-wantEst) > 0.05 {
+			t.Fatalf("archive Estimate=%.2f, want %.2f", h.Estimate, wantEst)
+		}
+		if len(h.Members) != 2 {
+			t.Fatalf("archive Members count=%d, want 2: %+v", len(h.Members), h.Members)
+		}
+		byAlias := map[string]ArchivedMember{}
+		for _, m := range h.Members {
+			byAlias[m.Alias] = m
+		}
+		if math.Abs(byAlias["主号"].USD()-630.946) > 0.01 || math.Abs(byAlias["成员A"].USD()-164.2019) > 0.01 {
+			t.Fatalf("unexpected archived member breakdown: %+v", byAlias)
+		}
+	})
+
+	t.Run("rebound_reading_clears_pending_state", func(t *testing.T) {
+		book := &ledger{Current: newPeriod(resetMS)}
+		bPre := UsageBucket{At: bjtTime(2026, 12, 25, 7, 0, 0).Unix(), Input: 100}
+		book.acceptDeviceWithSince("m1", "dev1", tHigh, Window{
+			Pool: "Gemini", Read: tHigh, Reset: resetMS, Used: testFloatPtr(40.0),
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+		book.acceptDeviceWithSince("m1", "dev1", tLow1, Window{
+			Pool: "Gemini", Read: tLow1, Reset: resetMS, Used: testFloatPtr(1.0),
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+		if book.Current.PendingLowAt != tLow1 || book.Current.PendingHighRead != tHigh || book.Current.PendingHighUsed != 40.0 {
+			t.Fatalf("expected pending state set, got %+v", book.Current)
+		}
+		// Rebound reading > 5% cancels false alarm.
+		book.acceptDeviceWithSince("m1", "dev1", tLow2, Window{
+			Pool: "Gemini", Read: tLow2, Reset: resetMS, Used: testFloatPtr(42.0),
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+		if len(book.History) != 0 || book.Current.CycleFloorMS != 0 {
+			t.Fatalf("rebound reading falsely triggered reset: history=%d floor=%d", len(book.History), book.Current.CycleFloorMS)
+		}
+		if book.Current.PendingLowAt != 0 || book.Current.PendingLowMin != 0 ||
+			book.Current.PendingHighRead != 0 || book.Current.PendingHighUsed != 0 {
+			t.Fatalf("rebound reading did not clear pending fields: %+v", book.Current)
+		}
+	})
+
+	t.Run("duplicate_out_of_order_and_conflict_reads_do_not_trigger_or_clear", func(t *testing.T) {
+		book := &ledger{Current: newPeriod(resetMS)}
+		bPre := UsageBucket{At: bjtTime(2026, 12, 25, 7, 0, 0).Unix(), Input: 100}
+		book.acceptDeviceWithSince("m1", "dev1", tHigh, Window{
+			Pool: "Gemini", Read: tHigh, Reset: resetMS, Used: testFloatPtr(40.0),
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+		book.acceptDeviceWithSince("m1", "dev1", tLow1, Window{
+			Pool: "Gemini", Read: tLow1, Reset: resetMS, Used: testFloatPtr(1.0),
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+
+		// Duplicate Read == PendingLowAt from another member must not trigger.
+		book.acceptDeviceWithSince("m2", "dev1", tLow1+1000, Window{
+			Pool: "Gemini", Read: tLow1, Reset: resetMS, Used: testFloatPtr(1.0),
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+		// Out-of-order Read < PendingLowAt must not trigger or clear.
+		book.acceptDeviceWithSince("m2", "dev2", tLow1+2000, Window{
+			Pool: "Gemini", Read: tLow1 - 5000, Reset: resetMS, Used: testFloatPtr(35.0),
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+		// Conflicting low reading must not trigger.
+		book.acceptDeviceWithSince("m1", "dev1", tLow1+3000, Window{
+			Pool: "Gemini", Read: tLow1 + 3000, Reset: resetMS, Used: testFloatPtr(0.5), Conflict: true,
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+		// Conflicting high reading must not clear pending window.
+		book.acceptDeviceWithSince("m1", "dev1", tLow1+4000, Window{
+			Pool: "Gemini", Read: tLow1 + 4000, Reset: resetMS, Used: testFloatPtr(45.0), Conflict: true,
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+
+		if len(book.History) != 0 || book.Current.CycleFloorMS != 0 {
+			t.Fatalf("duplicate/out-of-order/conflict reads falsely triggered reset")
+		}
+		if book.Current.PendingLowAt != tLow1 || book.Current.PendingHighRead != tHigh || book.Current.PendingHighUsed != 40.0 {
+			t.Fatalf("pending window unexpectedly mutated: %+v", book.Current)
+		}
+
+		// Subsequent valid low reading confirms early reset.
+		book.acceptDeviceWithSince("m1", "dev1", tLow2, Window{
+			Pool: "Gemini", Read: tLow2, Reset: resetMS, Used: testFloatPtr(2.0),
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+		if len(book.History) != 1 || book.Current.CycleFloorMS != floorExpected {
+			t.Fatalf("valid second low read failed to trigger reset: history=%d floor=%d", len(book.History), book.Current.CycleFloorMS)
+		}
+		if book.Current.PendingLowAt != 0 || book.Current.PendingHighRead != 0 || book.Current.PendingHighUsed != 0 {
+			t.Fatalf("pending fields not cleared after confirmation: %+v", book.Current)
+		}
+	})
+
+	t.Run("legacy_persisted_pending_without_high_watermark", func(t *testing.T) {
+		book := &ledger{Current: newPeriod(resetMS)}
+		book.Current.Read = tLow1
+		book.Current.Used = 1.0
+		book.Current.PendingLowAt = tLow1
+		book.Current.PendingLowMin = 1.0
+		// PendingHighRead and PendingHighUsed are 0 (legacy persisted ledger).
+
+		// A low reading must NOT trigger early reset because PendingHighUsed == 0.
+		book.acceptDeviceWithSince("m1", "dev1", tLow2, Window{
+			Pool: "Gemini", Read: tLow2, Reset: resetMS, Used: testFloatPtr(1.5),
+		}, 0)
+		if len(book.History) != 0 || book.Current.CycleFloorMS != 0 {
+			t.Fatalf("legacy pending state falsely triggered reset")
+		}
+
+		// A subsequent high reading clears the stale pending fields.
+		tRebound := tLow2 + 60_000
+		book.acceptDeviceWithSince("m1", "dev1", tRebound, Window{
+			Pool: "Gemini", Read: tRebound, Reset: resetMS, Used: testFloatPtr(20.0),
+		}, 0)
+		if book.Current.PendingLowAt != 0 || book.Current.PendingLowMin != 0 ||
+			book.Current.PendingHighRead != 0 || book.Current.PendingHighUsed != 0 {
+			t.Fatalf("stale legacy pending fields not cleared on high read: %+v", book.Current)
+		}
+	})
+
+	t.Run("official_snapshot_reconcile_clears_member_pending_state", func(t *testing.T) {
+		dir := t.TempDir()
+		owner := "owner@example.invalid"
+		cfg := []group{{
+			Name:    "Official-First",
+			Owner:   owner,
+			Viewers: []string{digest(strings.Repeat("v", 64))},
+			Members: []memberSpec{{Name: owner, Alias: "主号"}},
+		}}
+		cfgBytes, _ := json.Marshal(cfg)
+		srv, err := NewServer(cfgBytes, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.Now = func() time.Time { return time.UnixMilli(tLow2) }
+
+		saveWin := func(at int64, w Window) {
+			t.Helper()
+			if err := srv.save(grant{group: &cfg[0], writer: owner}, Snapshot{
+				Basis: Basis, At: at, Windows: []Window{w},
+			}, resetMS-weekMS); err != nil {
+				t.Fatalf("save failed: %v", err)
+			}
+		}
+
+		bPre := UsageBucket{At: bjtTime(2026, 12, 25, 7, 0, 0).Unix(), Input: 200}
+		bPost := UsageBucket{At: bjtTime(2026, 12, 25, 9, 0, 0).Unix(), Input: 5}
+
+		// Member uploads high reading, then first low reading (opens pending window).
+		saveWin(tHigh, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tHigh, Reset: resetMS, Used: testFloatPtr(45.0),
+			Last: tHigh - 1000, AtRead: 200, Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 200},
+		})
+		saveWin(tLow1, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tLow1, Reset: resetMS, Used: testFloatPtr(0.0),
+			Last: tHigh - 1000, AtRead: 200, Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 200},
+		})
+
+		// Official snapshots arrive before the member's second low reading.
+		writeOfficialSamples(t, dir, "Official-First", "Gemini", []officialQuotaSample{
+			{Pool: "Gemini", Reset: resetMS, Read: tHigh, Used: 45.0},
+			{Pool: "Gemini", Reset: resetMS, Read: tLow1, Used: 0.0},
+		})
+
+		// Member's second low reading runs reconcileLedgerEarlyResets first, which must
+		// split once and clear all 4 Pending* fields so acceptDeviceWithSince does not double-split.
+		saveWin(tLow2, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tLow2, Reset: resetMS, Used: testFloatPtr(1.5),
+			Last: tLow2 - 1000, AtRead: 205, Buckets: []UsageBucket{bPre, bPost}, Amount: Amount{Input: 205},
+		})
+
+		persisted, err := srv.read(srv.path("Official-First"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		book := persisted["Gemini"]
+		if len(book.History) != 1 {
+			t.Fatalf("got %d archives, want 1 (no duplicate split)", len(book.History))
+		}
+		if book.Current.CycleFloorMS != floorExpected {
+			t.Fatalf("CycleFloorMS=%d, want %d", book.Current.CycleFloorMS, floorExpected)
+		}
+		if book.Current.PendingLowAt != 0 || book.Current.PendingLowMin != 0 ||
+			book.Current.PendingHighRead != 0 || book.Current.PendingHighUsed != 0 {
+			t.Fatalf("pending fields not cleared after official reconcile: %+v", book.Current)
+		}
+	})
+}
