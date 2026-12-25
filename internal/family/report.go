@@ -340,6 +340,7 @@ type MemberDeviceUsage struct {
 	IntegrityReason      string               `json:"integrityReason,omitempty"`
 	IntegrityHash        string               `json:"integrityHash,omitempty"`
 	IntegrityRejectCount int                  `json:"integrityRejectCount,omitempty"`
+	Audit                []string             `json:"audit,omitempty"`
 	amount               Amount
 }
 
@@ -362,6 +363,7 @@ type Member struct {
 	IntegrityReason         string              `json:"integrityReason,omitempty"`
 	IntegrityHash           string              `json:"integrityHash,omitempty"`
 	IntegrityRejectCount    int                 `json:"integrityRejectCount,omitempty"`
+	Audit                   []string            `json:"audit,omitempty"`
 	WindowPct               *float64            `json:"windowPct,omitempty"`
 	WindowPctBasis          string              `json:"windowPctBasis,omitempty"`
 	SharePct                *float64            `json:"sharePct,omitempty"`

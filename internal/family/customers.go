@@ -123,29 +123,30 @@ type directory struct {
 }
 
 type AdminDeviceStatus struct {
-	DeviceID                 string `json:"deviceId"`
-	Label                    string `json:"label,omitempty"`
-	State                    string `json:"state"`
-	IssuedAt                 int64  `json:"issuedAt,omitempty"`
-	RedeemedAt               int64  `json:"redeemedAt,omitempty"`
-	ExpiresAt                int64  `json:"expiresAt,omitempty"`
-	Until                    int64  `json:"until,omitempty"`
-	Client                   string `json:"client,omitempty"`
-	Version                  string `json:"version,omitempty"`
-	ClientState              string `json:"clientState,omitempty"`
-	Online                   bool   `json:"online"`
-	LastSeen                 int64  `json:"lastSeen,omitempty"`
-	Available                string `json:"available,omitempty"`
-	TargetVersion            string `json:"targetVersion,omitempty"`
-	ManualTarget             bool   `json:"manualTarget,omitempty"`
-	UpgradePending           bool   `json:"upgradePending,omitempty"`
-	IntegrityStatus          string `json:"integrityStatus,omitempty"`
-	IntegrityReason          string `json:"integrityReason,omitempty"`
-	IntegrityHash            string `json:"integrityHash,omitempty"`
-	IntegrityObservedVersion string `json:"integrityObservedVersion,omitempty"`
-	IntegrityCheckedAt       int64  `json:"integrityCheckedAt,omitempty"`
-	IntegrityRejectedAt      int64  `json:"integrityRejectedAt,omitempty"`
-	IntegrityRejectCount     int    `json:"integrityRejectCount,omitempty"`
+	DeviceID                 string   `json:"deviceId"`
+	Label                    string   `json:"label,omitempty"`
+	State                    string   `json:"state"`
+	IssuedAt                 int64    `json:"issuedAt,omitempty"`
+	RedeemedAt               int64    `json:"redeemedAt,omitempty"`
+	ExpiresAt                int64    `json:"expiresAt,omitempty"`
+	Until                    int64    `json:"until,omitempty"`
+	Client                   string   `json:"client,omitempty"`
+	Version                  string   `json:"version,omitempty"`
+	ClientState              string   `json:"clientState,omitempty"`
+	Online                   bool     `json:"online"`
+	LastSeen                 int64    `json:"lastSeen,omitempty"`
+	Available                string   `json:"available,omitempty"`
+	TargetVersion            string   `json:"targetVersion,omitempty"`
+	ManualTarget             bool     `json:"manualTarget,omitempty"`
+	UpgradePending           bool     `json:"upgradePending,omitempty"`
+	IntegrityStatus          string   `json:"integrityStatus,omitempty"`
+	IntegrityReason          string   `json:"integrityReason,omitempty"`
+	IntegrityHash            string   `json:"integrityHash,omitempty"`
+	IntegrityObservedVersion string   `json:"integrityObservedVersion,omitempty"`
+	IntegrityCheckedAt       int64    `json:"integrityCheckedAt,omitempty"`
+	IntegrityRejectedAt      int64    `json:"integrityRejectedAt,omitempty"`
+	IntegrityRejectCount     int      `json:"integrityRejectCount,omitempty"`
+	Audit                    []string `json:"audit,omitempty"`
 }
 
 type AdminResult struct {
@@ -1508,6 +1509,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			}
 		}
 		worstStatus, worstReason, worstHash, worstVer, worstRejAt, worstRejCnt := worstIntegrityStatus(record.slots())
+		aggAudit := aggregateDeviceAudit(record.slots(), now)
 		if primary := record.primaryClientSlot(now, interval); primary != nil {
 			clientName, version, st, lastSeen, _ := primary.clientInfo(now, interval)
 			if clientName != "" {
@@ -1523,6 +1525,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 					IntegrityCheckedAt:       primary.IntegrityCheckedAt,
 					IntegrityRejectedAt:      worstRejAt,
 					IntegrityRejectCount:     worstRejCnt,
+					Audit:                    aggAudit,
 				}
 				if primary.Client != "" {
 					if target := policy.selected(primary.Client); policy.release(primary.Client, target) != nil &&
@@ -1535,7 +1538,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				}
 				result.Clients[customer.Email] = client
 			}
-		} else if worstStatus != "" {
+		} else if worstStatus != "" || len(aggAudit) > 0 {
 			result.Clients[customer.Email] = ClientStatus{
 				IntegrityStatus:          worstStatus,
 				IntegrityReason:          worstReason,
@@ -1543,6 +1546,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				IntegrityObservedVersion: worstVer,
 				IntegrityRejectedAt:      worstRejAt,
 				IntegrityRejectCount:     worstRejCnt,
+				Audit:                    aggAudit,
 			}
 		}
 		var devStatuses []AdminDeviceStatus
@@ -1574,6 +1578,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				IntegrityCheckedAt:       slot.IntegrityCheckedAt,
 				IntegrityRejectedAt:      slot.IntegrityRejectedAt,
 				IntegrityRejectCount:     slot.IntegrityRejectCount,
+				Audit:                    slices.Clone(slot.Audit),
 			}
 			if slot.isActive(now) {
 				ds.Until = slot.Permit.Until

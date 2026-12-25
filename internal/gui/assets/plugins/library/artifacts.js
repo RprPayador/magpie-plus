@@ -710,6 +710,8 @@ function artifactsPage() {
         "view-only": ["仅查看", "fd-muted"],
         offline: ["离线", "fd-muted"],
         "update-failed": ["升级失败，稍后重试", "fd-warn"],
+        "proxy-env-blocked": ["反代环境阻断", "fd-danger-badge"],
+        rejected: ["上报被拒收", "fd-warn"],
       };
       if (states[plugin.state]) return states[plugin.state];
       if (typeof plugin.state === "string" && plugin.state.startsWith("quota:")) return states.quota;
@@ -1058,6 +1060,23 @@ function artifactsPage() {
           }
           return null;
         };
+        const isBlockingAudit = (tag) => typeof tag === "string" && (tag.startsWith("endpoint-override:") || tag.startsWith("hosts-hijack:"));
+        const auditBadge = (item) => {
+          const tags = Array.isArray(item?.audit) ? item.audit.filter(Boolean) : [];
+          if (!tags.length) return null;
+          const blocking = tags.filter(isBlockingAudit);
+          const b = blocking.length > 0
+            ? badge(`传输阻断 (${tags.length})`, "fd-danger-badge")
+            : badge(`传输风险 (${tags.length})`, "fd-warn");
+          b.title = `传输风险摘要：\n${tags.join("\n")}`;
+          return b;
+        };
+        const auditDetailText = (item) => {
+          const tags = Array.isArray(item?.audit) ? item.audit.filter(Boolean) : [];
+          if (!tags.length) return "";
+          const preview = tags.slice(0, 3).join(", ");
+          return tags.length > 3 ? `传输风险: ${preview} 等 ${tags.length} 项` : `传输风险: ${preview}`;
+        };
         if (devices.length > 0) {
           const devList = el("div", "fd-device-list");
           for (const dev of devices) {
@@ -1078,9 +1097,13 @@ function artifactsPage() {
             }
             const ib = integrityBadge(dev);
             if (ib) devTop.append(ib);
+            const ab = auditBadge(dev);
+            if (ab) devTop.append(ab);
             devMain.append(devTop);
             const sub = [];
             if (dev.integrityStatus === "tampered" && dev.integrityReason) sub.push(`校验拦截: ${dev.integrityReason}`);
+            const devAuditText = auditDetailText(dev);
+            if (devAuditText) sub.push(devAuditText);
             if (dev.state === "pending" && dev.expiresAt) sub.push("有效至 " + stamp(dev.expiresAt));
             else if (dev.lastSeen) sub.push("最近 " + stamp(dev.lastSeen));
             if (dev.manualTarget && dev.targetVersion) sub.push(`手动升级到 v${dev.targetVersion}`);
@@ -1101,9 +1124,13 @@ function artifactsPage() {
           line.append(badge(label, cls));
           const ib = integrityBadge(plugin);
           if (ib) line.append(ib);
+          const ab = auditBadge(plugin);
+          if (ab) line.append(ab);
           access.append(line);
           const details = [];
           if (plugin.integrityStatus === "tampered" && plugin.integrityReason) details.push(`校验拦截: ${plugin.integrityReason}`);
+          const pluginAuditText = auditDetailText(plugin);
+          if (pluginAuditText) details.push(pluginAuditText);
           if (plugin.lastSeen) details.push("最近 " + stamp(plugin.lastSeen));
           if (plugin.manualTarget && plugin.targetVersion) details.push(`手动升级到 v${plugin.targetVersion}`);
           else if (plugin.upgradePending && plugin.targetVersion) details.push(`待升级到 v${plugin.targetVersion}`);
