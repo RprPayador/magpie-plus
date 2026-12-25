@@ -331,9 +331,9 @@ button:disabled { opacity: .52; cursor: default }
 .chart-tip-sep { height: 1px; background: var(--line-2); margin: 3px 0 }
 .heartbeat-strip { padding-top: 6px; border-top: 1px solid var(--line-2); display: grid; gap: 4px }
 .heartbeat-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; font-size: 11px; color: var(--muted) }
-.heartbeat-stage { position: relative; width: 100%; height: 14px; cursor: crosshair; user-select: none }
+.heartbeat-stage { position: relative; width: 100%; height: 14px; cursor: crosshair; user-select: none; touch-action: pan-y }
 .heartbeat-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block }
-.heartbeat-tip { top: auto; bottom: calc(100% + 6px); min-width: 148px; max-width: min(250px, calc(100% - 8px)) }
+.heartbeat-tip { min-width: 148px }
 .heartbeat-tip-list { display: flex; flex-wrap: wrap; gap: 3px 8px; margin-top: 2px }
 .heartbeat-tip-item { display: inline-flex; align-items: center; gap: 4px; color: var(--fg-2); line-height: 1.45; max-width: 100% }
 .heartbeat-tip-item i { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex: none }
@@ -1398,11 +1398,12 @@ function renderFamilyTrend(host, report, pool, colorMap) {
       hbH.append(mk("span", members.length > 1 ? "成员采样心跳（留白 = 休眠无新采样）" : "采样心跳（留白 = 休眠无新采样）"), mk("span", `${shortDate(first)} → ${shortDate(last)}`));
       hb.append(hbH);
       const hbStage = mk("div", "", "heartbeat-stage");
-      const hbTip = mk("div", "", "chart-tip heartbeat-tip"); hbTip.hidden = true; hbStage.append(hbTip);
+      const hbTip = mk("div", "", "chart-tip heartbeat-tip"); hbTip.hidden = true;
       hb.append(hbStage);
       body.append(hb);
 
       let hbState = null;
+      let hbAnchor = { x: 0, y: 0 };
       const formatRange = (sMs, eMs) => {
         const s = shortDate(sMs), e = shortDate(eMs);
         return s.slice(0, 5) === e.slice(0, 5) ? `${s} – ${shortDate(eMs, true)}` : `${s} – ${e}`;
@@ -1456,6 +1457,12 @@ function renderFamilyTrend(host, report, pool, colorMap) {
       onPadChange = () => { if (hbStage.isConnected && hbState) drawHb(hbState.BW, hbState.BH); };
       watchChartBox(hbStage, drawHb, 300, 14, 160, 14);
 
+      const hideHbTip = () => {
+        hideChartTip(hbTip);
+        if (hbState) hbState.hoverRect.setAttribute("opacity", "0");
+        if (!tipVisible) show(grid.length - 1, false, false, false);
+      };
+
       hbStage.onpointermove = hbStage.onpointerdown = ev => {
         if (!hbState) return;
         const { BW, plotL, plotW, BINS, slotW, bins, hoverRect } = hbState;
@@ -1486,20 +1493,21 @@ function renderFamilyTrend(host, report, pool, colorMap) {
         } else {
           hbTip.append(mk("div", "休眠时段（无新采样）", "heartbeat-tip-empty"));
         }
-        hbTip.hidden = false;
-        hbTip.style.right = "auto";
         const stageW = hbStage.clientWidth || BW;
-        const tipW = hbTip.offsetWidth || 160;
         const anchorPx = ((plotL + (binIdx + 0.5) * slotW) / BW) * stageW;
-        const preferLeft = anchorPx - tipW / 2;
-        hbTip.style.left = Math.max(4, Math.min(Math.max(4, stageW - tipW - 4), preferLeft)).toFixed(1) + "px";
+        hbAnchor = { x: anchorPx, y: 0 };
 
         show(findClosestIdx(binMid), false, false, true);
+        setActiveTipCtrl({
+          stage: hbStage,
+          tip: hbTip,
+          reposition: () => positionChartTip(hbStage, hbTip, hbAnchor.x, hbAnchor.y),
+          dismiss: hideHbTip
+        });
+        positionChartTip(hbStage, hbTip, hbAnchor.x, hbAnchor.y);
       };
-      hbStage.onpointerleave = () => {
-        hbTip.hidden = true;
-        if (hbState) hbState.hoverRect.setAttribute("opacity", "0");
-        show(grid.length - 1, false, false, false);
+      hbStage.onpointerleave = ev => {
+        if (ev.pointerType !== "touch") hideHbTip();
       };
     }
   };
