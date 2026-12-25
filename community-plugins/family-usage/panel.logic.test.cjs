@@ -442,11 +442,12 @@ test("panel.html pauses status polling while document.hidden is true and resumes
   assert.equal(env.fetchCalls.at(-1).body.op, "status");
 });
 
-test("page/boot.js enforces localhost allowlist, validates familyPanel token URL, and falls back after retries", async () => {
+test("page/boot.js enforces localhost allowlist, validates familyPanel token URL, and mounts iframe bridge or falls back after retries", async () => {
   async function runBoot({ hostname, endpointUrl }) {
+    const statusBox = { hidden: false };
     const notice = { textContent: "" };
+    const frame = { src: "", hidden: true, onload: null, contentWindow: { postMessage() {} } };
     const retry = { onclick: null };
-    let replacedWith = null;
     let reloaded = false;
     const head = {
       appendChild(script) {
@@ -455,42 +456,62 @@ test("page/boot.js enforces localhost allowlist, validates familyPanel token URL
       }
     };
     const sandbox = {
-      Date, RegExp, Promise,
+      Date, RegExp, Promise, Set, URL,
       setTimeout: fn => { queueMicrotask(fn); return 1; },
+      addEventListener() {},
       navigator: { platform: "Win32", userAgent: "Windows" },
-      magpie: { ready: Promise.resolve() },
+      magpie: {
+        ready: Promise.resolve(),
+        onTheme() {},
+        onVisibility() {},
+        visible: true,
+        service: ""
+      },
       location: {
         hostname,
-        replace(u) { replacedWith = u; },
+        href: "http://127.0.0.1/",
         reload() { reloaded = true; }
       },
       document: {
         head,
-        getElementById(id) { return id === "notice" ? notice : id === "retry" ? retry : null; },
+        getElementById(id) {
+          if (id === "shell-status") return statusBox;
+          if (id === "notice") return notice;
+          if (id === "panel-frame") return frame;
+          if (id === "retry") return retry;
+          return null;
+        },
         createElement() { return { src: "", onload: null, onerror: null, remove() {} }; }
       }
     };
+    sandbox.window = sandbox;
     sandbox.globalThis = sandbox;
     new vm.Script(bootJs, { filename: "community-plugins/family-usage/page/boot.js" }).runInContext(vm.createContext(sandbox));
     for (let i = 0; i < 40; i++) await new Promise(r => setImmediate(r));
     retry.onclick();
-    return { notice: notice.textContent, replacedWith, reloaded };
+    return { notice: notice.textContent, frame, statusBox, reloaded };
   }
 
   // Non-local hostname blocked
   const remote = await runBoot({ hostname: "evil.example", endpointUrl: `http://127.0.0.1:4321/#${"a".repeat(64)}` });
-  assert.equal(remote.replacedWith, null);
+  assert.equal(remote.frame.src, "");
+  assert.equal(remote.frame.hidden, true);
+  assert.equal(remote.statusBox.hidden, false);
   assert.match(remote.notice, /本机 Windows 版 Magpie/);
   assert.equal(remote.reloaded, true);
 
-  // Valid loopback endpoint with 64-hex token redirects
+  // Valid loopback endpoint with 64-hex token mounts iframe bridge and hides shell status
   const validUrl = `http://127.0.0.1:4321/#${"f".repeat(64)}`;
   const ok = await runBoot({ hostname: "wails.localhost", endpointUrl: validUrl });
-  assert.equal(ok.replacedWith, validUrl);
+  assert.equal(ok.frame.src, validUrl);
+  assert.equal(ok.frame.hidden, false);
+  assert.equal(ok.statusBox.hidden, true);
 
   // Malicious or invalid familyPanel URL is rejected and times out with guidance
   const bad = await runBoot({ hostname: "127.0.0.1", endpointUrl: "https://evil.example/#" + "f".repeat(64) });
-  assert.equal(bad.replacedWith, null);
+  assert.equal(bad.frame.src, "");
+  assert.equal(bad.frame.hidden, true);
+  assert.equal(bad.statusBox.hidden, false);
   assert.match(bad.notice, /插件进程未就绪/);
 });
 
