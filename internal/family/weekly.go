@@ -629,6 +629,28 @@ func (cycle *period) putDeviceWithSince(member, deviceID string, at int64, windo
 	return true
 }
 
+func (cycle period) clippedEntries() map[string]sample {
+	if cycle.CycleFloorMS <= 0 {
+		return cycle.Entries
+	}
+	entries := make(map[string]sample, len(cycle.Entries))
+	for memberKey, entry := range cycle.Entries {
+		devs := cycle.memberDevices(memberKey)
+		if len(devs) > 0 {
+			clipped := make(map[string]sample, len(devs))
+			for devID, s := range devs {
+				cs, _ := clipSampleUsageSinceWithFloor(s, 0, cycle.CycleFloorMS)
+				clipped[devID] = cs
+			}
+			entries[memberKey] = mergeDeviceSamples(clipped)
+		} else {
+			entry, _ = clipSampleUsageSinceWithFloor(entry, 0, cycle.CycleFloorMS)
+			entries[memberKey] = entry
+		}
+	}
+	return entries
+}
+
 func cycleClosingEstimate(cycle period) float64 {
 	if cycle.Used <= 0 || cycle.Used > 100 || math.IsNaN(cycle.Used) || math.IsInf(cycle.Used, 0) {
 		return 0
@@ -637,20 +659,7 @@ func cycleClosingEstimate(cycle period) float64 {
 		return 0
 	}
 	var atReadSum, totalUSD float64
-	for memberKey, entry := range cycle.Entries {
-		if cycle.CycleFloorMS > 0 {
-			devs := cycle.memberDevices(memberKey)
-			if len(devs) > 0 {
-				clipped := make(map[string]sample, len(devs))
-				for devID, s := range devs {
-					cs, _ := clipSampleUsageSinceWithFloor(s, 0, cycle.CycleFloorMS)
-					clipped[devID] = cs
-				}
-				entry = mergeDeviceSamples(clipped)
-			} else {
-				entry, _ = clipSampleUsageSinceWithFloor(entry, 0, cycle.CycleFloorMS)
-			}
-		}
+	for _, entry := range cycle.clippedEntries() {
 		totalUSD += entry.USD()
 		switch {
 		case cycle.Read > 0 && entry.Read == cycle.Read:
@@ -965,7 +974,14 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		pool.EarlyResets = book.earlyResetFloorsForReset(cycle.Reset)
 	}
 	if now >= cycle.Reset {
-		past := archive{Start: pool.Start, End: cycle.Reset, Entries: cycle.Entries, Uncertain: book.Pending != nil, Estimate: cycleClosingEstimate(cycle)}
+		past := archive{
+			Start:     pool.Start,
+			End:       cycle.Reset,
+			Reset:     cycle.Reset,
+			Entries:   cycle.clippedEntries(),
+			Uncertain: book.Pending != nil,
+			Estimate:  cycleClosingEstimate(cycle),
+		}
 		closed := past.summary(group)
 		pool.History = append(pool.History, closed)
 		pool.Start, pool.Reset, pool.Read = 0, 0, 0

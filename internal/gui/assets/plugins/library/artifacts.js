@@ -143,10 +143,53 @@ function artifactsPage() {
     return task;
   }
 
+  const MAX_FAMILY_COPY_LEN = 4096;
+
+  function hostExecCopy(text) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.append(ta);
+    ta.focus({ preventScroll: true });
+    ta.select();
+    try { ta.setSelectionRange(0, text.length); } catch {}
+    let ok = false;
+    try { ok = Boolean(document.execCommand("copy")); } catch { ok = false; }
+    ta.remove();
+    return ok;
+  }
+
   async function saveCapacity(event) {
     if (!main?.isConnected || main.hidden || event.origin !== "null" || activeItem() !== family) return;
     const frame = main.querySelector("#artStage > #artFrame[sandbox][srcdoc]");
     if (!frame || frame.contentWindow !== event.source) return;
+    if (event.data?.type === "family:copy") {
+      const { id, text } = event.data;
+      const reply = (ok) => {
+        if (frame.isConnected && activeItem() === family) {
+          frame.contentWindow?.postMessage({ type: "family:copy-result", id, ok: Boolean(ok) }, "*");
+        }
+      };
+      if (typeof text !== "string" || !text || text.length > MAX_FAMILY_COPY_LEN) {
+        reply(false);
+        return;
+      }
+      let ok = false;
+      if (navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(text);
+          ok = true;
+        } catch {
+          ok = false;
+        }
+      }
+      if (!ok) ok = hostExecCopy(text);
+      reply(ok);
+      return;
+    }
     if (event.data?.type === "family:refresh") {
       if (frame.dataset.loaded === "1" && frame.dataset.hasError !== "1") {
         await softUpdateFamilyReport(frame, { force: true, fromPoll: false });
@@ -1323,9 +1366,29 @@ function artifactsPage() {
     };
     find(".fd-copy").onclick = async () => {
       const code = find(".fd-code");
+      code.focus({ preventScroll: true });
       code.select();
-      try { await navigator.clipboard.writeText(code.value); notice.textContent = "已复制邀请，请单独发送给对应客户。"; }
-      catch { notice.textContent = "已选中，请按 Ctrl+C 复制。"; }
+      let ok = false;
+      if (navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(code.value);
+          ok = true;
+        } catch {
+          ok = false;
+        }
+      }
+      if (!ok) {
+        code.focus({ preventScroll: true });
+        code.select();
+        try { ok = Boolean(document.execCommand("copy")); } catch { ok = false; }
+      }
+      if (ok) {
+        notice.textContent = "已复制邀请，请单独发送给对应客户。";
+      } else {
+        code.focus({ preventScroll: true });
+        code.select();
+        notice.textContent = "复制失败，已选中邀请内容，请按 Ctrl+C 复制。";
+      }
     };
     search.oninput = render;
     fields.start.onchange = fields.days.oninput = () => {

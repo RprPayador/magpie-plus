@@ -278,9 +278,12 @@ func (hello clientHello) valid() bool {
 }
 
 type clientPolicy struct {
-	IntervalSeconds int            `json:"intervalSeconds"`
-	UploadAllowed   bool           `json:"uploadAllowed"`
-	Update          *updateRelease `json:"update,omitempty"`
+	IntervalSeconds    int            `json:"intervalSeconds"`
+	UploadAllowed      bool           `json:"uploadAllowed"`
+	Update             *updateRelease `json:"update,omitempty"`
+	Challenge          string         `json:"challenge,omitempty"`
+	ChallengeExpiresAt int64          `json:"challengeExpiresAt,omitempty"`
+	ChallengeKeySalt   string         `json:"challengeKeySalt,omitempty"`
 }
 
 type ClientStatus struct {
@@ -579,10 +582,10 @@ func (policy storedPolicy) status() PolicyStatus {
 }
 
 func (srv *Server) recordHello(rw http.ResponseWriter, input []byte, records map[string]authorization, id string, access grant, now time.Time) {
-	srv.recordHelloDevice(rw, nil, input, records, id, defaultDeviceID, access, now)
+	srv.recordHelloDevice(rw, nil, input, "", records, id, defaultDeviceID, access, now)
 }
 
-func (srv *Server) recordHelloDevice(rw http.ResponseWriter, req *http.Request, input []byte, records map[string]authorization, id, deviceID string, access grant, now time.Time) {
+func (srv *Server) recordHelloDevice(rw http.ResponseWriter, req *http.Request, input []byte, token string, records map[string]authorization, id, deviceID string, access grant, now time.Time) {
 	var hello clientHello
 	if decode(input, &hello) != nil || !hello.valid() {
 		rw.WriteHeader(http.StatusBadRequest)
@@ -619,7 +622,17 @@ func (srv *Server) recordHelloDevice(rw http.ResponseWriter, req *http.Request, 
 	}
 	var verdict integrityVerdict
 	if req != nil {
-		verdict = srv.evaluateClientIntegrity(req, &hello, slots[targetIdx], policy)
+		verdict = srv.evaluateClientIntegrity(req, &hello, slots[targetIdx], policy, attestVerifyInput{
+			accessID:    id,
+			deviceID:    slots[targetIdx].DeviceID,
+			uploadToken: token,
+			rawBody:     input,
+			now:         now,
+		})
+		if !verdict.Allowed && verdict.ChallengeStatus != "" {
+			writeIntegrityRejection(rw, verdict)
+			return
+		}
 		applyIntegrityToSlot(&slots[targetIdx], verdict, now.UnixMilli())
 	} else {
 		verdict.Allowed = true
@@ -643,9 +656,16 @@ func (srv *Server) recordHelloDevice(rw http.ResponseWriter, req *http.Request, 
 		writeIntegrityRejection(rw, verdict)
 		return
 	}
+	issued := srv.issueChallenge(id, slots[targetIdx].DeviceID, now, true)
+	writeChallengeHeaders(rw, issued, true)
 	result := clientPolicy{IntervalSeconds: policy.IntervalSeconds, UploadAllowed: !access.viewOnly}
 	if !plus {
 		result.Update = policy.offerSlot(id, slots[targetIdx])
+	}
+	if isAttestV1Request(req) && issued.nonce != "" {
+		result.Challenge = issued.nonce
+		result.ChallengeExpiresAt = issued.expiresAt.Unix()
+		result.ChallengeKeySalt = issued.sessionSalt
 	}
 	rw.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(rw).Encode(result)
