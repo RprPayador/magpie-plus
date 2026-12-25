@@ -338,29 +338,6 @@ func remainingPtr(used *float64) *float64 {
 	return &rem
 }
 
-func cloneDirectory(book directory) directory {
-	copied := directory{
-		Name:      book.Name,
-		Revision:  book.Revision,
-		Families:  slices.Clone(book.Families),
-		Customers: make([]Customer, len(book.Customers)),
-	}
-	for i, c := range book.Customers {
-		c.Terms = slices.Clone(c.Terms)
-		copied.Customers[i] = c
-	}
-	if len(book.Owners) > 0 {
-		copied.Owners = maps.Clone(book.Owners)
-	}
-	if len(book.Capacities) > 0 {
-		copied.Capacities = make(map[string]map[string]float64, len(book.Capacities))
-		for fam, pools := range book.Capacities {
-			copied.Capacities[fam] = maps.Clone(pools)
-		}
-	}
-	return copied
-}
-
 type agentSnapshot struct {
 	now          time.Time
 	todayDate    time.Time
