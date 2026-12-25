@@ -451,6 +451,7 @@ func (manager *Managed) collectAgentSnapshot() (agentSnapshot, error) {
 		for pIdx := range report.Pools {
 			pool := &report.Pools[pIdx]
 			if pool.QuotaOnly {
+				applyQuotaOnlyEarlyReset(dir, report.Group, pool)
 				if capVal := book.Capacities[report.Group][pool.Name]; capVal > 0 {
 					c := capVal
 					pool.Audit = &QuotaAudit{CapacityX: &c, Status: "limited"}
