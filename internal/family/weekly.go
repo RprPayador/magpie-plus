@@ -959,6 +959,7 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		History:           []Closed{},
 		Members:           []Member{},
 		earlyResetFloorMS: cycle.CycleFloorMS,
+		ownerEmail:        group.Owner,
 	}
 	if cycle.CycleFloorMS > 0 {
 		pool.CycleStart = naturalStart
@@ -1091,6 +1092,7 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		}
 
 		member.At, member.Codes, member.Amount = entry.At, slices.Clone(entry.Codes), cloneAmount(entry.Amount)
+		member.AtRead = entry.AtRead
 		if len(entry.Buckets) > 0 {
 			member.buckets = slices.Clone(entry.Buckets)
 		}

@@ -1,9 +1,11 @@
 package family
 
 import (
+	"fmt"
 	"maps"
 	"math"
 	"slices"
+	"strings"
 )
 
 const (
@@ -90,8 +92,11 @@ func (bill quotaBill) estimated(rates map[string]float64) *float64 {
 	return &total
 }
 
-func (audit *QuotaAudit) totals(input QuotaInput, bills []quotaBill, rates map[string]float64) {
+func (audit *QuotaAudit) totals(input QuotaInput, bills []quotaBill, rates map[string]float64, excluded map[string]string) {
 	for index, member := range input.Members {
+		if excluded[member.Name] != "" {
+			continue
+		}
 		if current, ok := quotaCurrent(member); ok {
 			audit.Members[index].EstimatedX = current.estimated(rates)
 		}
@@ -155,8 +160,65 @@ func quotaReconciles(first, second QuotaInterval, tick float64) bool {
 	return math.Abs(observed-explained) <= max(tick, .05*observed)+quotaEpsilon
 }
 
-func (audit *QuotaAudit) compare(input QuotaInput, changes []quotaDelta, rates map[string]float64, tick float64) []quotaComparison {
-	var evidence []quotaComparison
+func exclusionReasonLabel(reason string) string {
+	switch reason {
+	case "waiting":
+		return "尚未上报"
+	case "stale":
+		return "离线/同步过期"
+	case "history_missing":
+		return "历史缺失"
+	case "history_invalid":
+		return "历史异常"
+	case "history_mismatch":
+		return "历史未对齐"
+	case "unpriced":
+		return "存在未定价调用"
+	case "retained":
+		return "存在保留数据"
+	case "overlap":
+		return "存在重叠统计"
+	case "exempt":
+		return "豁免统计"
+	default:
+		return "记录不完整"
+	}
+}
+
+func formatExcludedCoverageDetail(input QuotaInput, activeCount int, excluded map[string]string) string {
+	missing := make([]string, 0, len(excluded))
+	for _, member := range input.Members {
+		reason, ok := excluded[member.Name]
+		if !ok {
+			continue
+		}
+		missing = append(missing, fmt.Sprintf("%s（%s）", memberPublicDisplayName(member), exclusionReasonLabel(reason)))
+	}
+	return fmt.Sprintf("局部覆盖：当前仅对已对齐的 %d/%d 名活跃成员执行区间核验；未纳入成员：%s。", activeCount, len(input.Members), strings.Join(missing, "、"))
+}
+
+func partialPoolCrossConfirmed(input QuotaInput) bool {
+	if input.reserve.leakSuspect {
+		return true
+	}
+	baselineEst, earlyBaseline, cleanUsed, currentEst := resolveAuditBaselineAndEstimate(input)
+	earlyAnchorPhase := earlyBaseline > 0 && cleanUsed < earlyResetFullLiveCleanUsedPct
+	if !earlyAnchorPhase && baselineEst > 0 && currentEst > 0 {
+		ratio := (currentEst - baselineEst) / baselineEst
+		if ratio < -0.25 {
+			return true
+		}
+	}
+	return false
+}
+
+func (audit *QuotaAudit) compare(input QuotaInput, changes []quotaDelta, rates map[string]float64, tick float64, partialExcluded bool) []quotaComparison {
+	type evaluatedEntry struct {
+		interval  QuotaInterval
+		change    quotaDelta
+		direction int
+	}
+	entries := make([]evaluatedEntry, 0, len(changes))
 	for index := 0; index < len(changes); index++ {
 		change := changes[index]
 		interval, direction := change.evaluate(rates, tick)
@@ -169,16 +231,57 @@ func (audit *QuotaAudit) compare(input QuotaInput, changes []quotaDelta, rates m
 				interval.UnknownX = new(max(0, *interval.ObservedX-*interval.ExplainedX))
 				interval.USD = new(*interval.USD + *next.USD)
 				interval.Status = "ok"
-				audit.Intervals = append(audit.Intervals, interval)
+				entries = append(entries, evaluatedEntry{interval: interval, change: change, direction: 0})
 				index++
 				continue
 			}
+		}
+		entries = append(entries, evaluatedEntry{interval: interval, change: change, direction: direction})
+	}
+
+	type soloKey struct {
+		member string
+		model  string
+	}
+	var soloPosCount map[soloKey]int
+	poolCrossConfirmed := false
+	if partialExcluded {
+		poolCrossConfirmed = partialPoolCrossConfirmed(input)
+		soloPosCount = make(map[soloKey]int)
+		for _, entry := range entries {
+			if entry.direction > 0 && entry.change.observed >= 2*tick {
+				if model := entry.change.soloModel(); model != "" {
+					soloPosCount[soloKey{entry.change.member, model}]++
+				}
+			}
+		}
+	}
+
+	var evidence []quotaComparison
+	for _, entry := range entries {
+		interval := entry.interval
+		change := entry.change
+		direction := entry.direction
+		model := change.soloModel()
+		if partialExcluded && direction > 0 {
+			repeatedSolo := model != "" && soloPosCount[soloKey{change.member, model}] >= 2
+			if repeatedSolo || poolCrossConfirmed {
+				interval.Status = "review"
+				audit.Status = "review"
+				evidence = append(evidence, quotaComparison{model, change.member, change.end, direction})
+			} else {
+				// Under partial coverage, a single unexplained positive residual may come
+				// from an excluded/offline member; keep the interval visible without falsely
+				// escalating or attributing under-reporting to an active member.
+				interval.Status = "partial"
+			}
+			audit.Intervals = append(audit.Intervals, interval)
+			continue
 		}
 		audit.Intervals = append(audit.Intervals, interval)
 		if direction != 0 {
 			audit.Status = "review"
 		}
-		model := change.soloModel()
 		if direction != 0 || interval.Status == "ok" && model != "" && change.observed >= 2*tick {
 			evidence = append(evidence, quotaComparison{model, change.member, change.end, direction})
 		}
@@ -215,7 +318,13 @@ func analyzeQuota(inputs []QuotaInput) []QuotaAudit {
 		if audit.CapacityX == nil {
 			continue
 		}
-		if timeline.partial {
+		hasExcluded := len(timeline.excluded) > 0
+		if hasExcluded {
+			audit.Status = "partial"
+			audit.Signals = append(audit.Signals, QuotaSignal{
+				Kind: "coverage", Detail: formatExcludedCoverageDetail(input, len(timeline.active), timeline.excluded),
+			})
+		} else if timeline.partial {
 			audit.Status = "limited"
 			audit.Signals = append(audit.Signals, QuotaSignal{
 				Kind: "coverage", Detail: "仅比较授权后读数连续、成员上报完整的区间。",
@@ -223,8 +332,8 @@ func analyzeQuota(inputs []QuotaInput) []QuotaAudit {
 		}
 		tick := step * (input.CapacityX / 100)
 		rates := audit.calibrate(changes, tick)
-		audit.totals(input, completeBills, rates)
-		evidence[index] = audit.compare(input, changes, rates, tick)
+		audit.totals(input, completeBills, rates, timeline.excluded)
+		evidence[index] = audit.compare(input, changes, rates, tick, hasExcluded)
 	}
 	quotaSignals(inputs, results, evidence)
 	for index := range results {

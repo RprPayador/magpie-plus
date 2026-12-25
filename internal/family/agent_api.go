@@ -460,6 +460,9 @@ func (manager *Managed) collectAgentSnapshot() (agentSnapshot, error) {
 				continue
 			}
 			if service != nil && service.groups[report.Group] != nil {
+				if pool.ownerEmail == "" {
+					pool.ownerEmail = book.Owners[report.Group]
+				}
 				service.populatePoolAlignment(report.Group, pool)
 				qIn := service.quotaInput(report.Group, pool, book.Capacities[report.Group][pool.Name], interval)
 				obs := mergeOfficialQuotaObservationsWithJoin(dir, report.Group, pool, quotaObservations(qIn), joinAt, book.Owners[report.Group])
