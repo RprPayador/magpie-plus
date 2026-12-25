@@ -19,21 +19,16 @@ function parseServiceBase(raw) {
   }
 }
 
-function loadEndpointOnce() {
-  globalThis.familyPanel = ""
-  return new Promise(resolve => {
-    const script = document.createElement("script")
-    const finish = () => {
-      script.onload = null
-      script.onerror = null
-      script.remove()
-      resolve()
-    }
-    script.src = `endpoint.js?time=${Date.now()}`
-    script.onload = finish
-    script.onerror = finish
-    document.head.appendChild(script)
-  })
+function isExplicitlyNonWindows() {
+  const uaPlatform = typeof navigator !== "undefined" && navigator.userAgentData && typeof navigator.userAgentData.platform === "string"
+    ? navigator.userAgentData.platform
+    : ""
+  const platform = typeof navigator !== "undefined" && typeof navigator.platform === "string" ? navigator.platform : ""
+  const ua = typeof navigator !== "undefined" && typeof navigator.userAgent === "string" ? navigator.userAgent : ""
+  const combined = [uaPlatform, platform, ua].filter(Boolean).join(" ")
+  if (!combined) return false
+  if (/windows|win32|win64|wow64/i.test(combined)) return false
+  return /(mac|darwin|linux|android|iphone|ipad|ipod|cros|freebsd|openbsd|netbsd)/i.test(combined)
 }
 
 magpie.ready.then(async initialTheme => {
@@ -86,9 +81,31 @@ magpie.ready.then(async initialTheme => {
     notice.textContent = "请在本机 Windows 版 Magpie 打开家庭组。"
     return
   }
+  if (!serviceBase && isExplicitlyNonWindows()) {
+    notice.textContent = "当前家庭组插件仅支持 Windows x64 平台。"
+    return
+  }
+
+  let activeScript = null
+  const removeActiveScript = () => {
+    if (activeScript) {
+      activeScript.onload = activeScript.onerror = null
+      activeScript.remove()
+      activeScript = null
+    }
+  }
 
   for (let attempt = 0; attempt < 12; attempt++) {
-    await loadEndpointOnce()
+    removeActiveScript()
+    globalThis.familyPanel = ""
+    await new Promise(resolve => {
+      const script = document.createElement("script")
+      activeScript = script
+      script.src = `endpoint.js?time=${Date.now()}`
+      script.onload = script.onerror = resolve
+      document.head.appendChild(script)
+    })
+    removeActiveScript()
     const rawEndpoint = typeof globalThis.familyPanel === "string" ? globalThis.familyPanel : ""
     const match = ENDPOINT_RE.exec(rawEndpoint)
     if (match) {
@@ -106,7 +123,9 @@ magpie.ready.then(async initialTheme => {
       statusBox.hidden = true
       return
     }
-    await new Promise(resolve => setTimeout(resolve, 750))
+    if (attempt < 11) {
+      await new Promise(resolve => setTimeout(resolve, 750))
+    }
   }
   notice.textContent = "插件进程未就绪。请检查 Windows x64 插件是否已启用、目录可写、Magpie 插件运行时是否已就绪。"
 })

@@ -832,9 +832,10 @@ section.card.pad {
   border: 1px solid var(--line);
 }
 .vps-auth-cmd code {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
   user-select: text;
 }
 .vps-auth-cmd button.text {
@@ -1267,6 +1268,71 @@ section.card.pad {
   color: var(--fg-2);
   white-space: nowrap;
 }
+.mem-dev-chip.diag-danger,
+.mem-dev-chip.diag-warn,
+.mem-dev-chip.diag-info {
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+}
+.mem-dev-chip.diag-danger {
+  border-color: color-mix(in srgb, var(--danger) 36%, var(--line));
+  background: color-mix(in srgb, var(--danger) 7%, transparent);
+}
+.mem-dev-chip.diag-warn {
+  border-color: color-mix(in srgb, var(--warn) 36%, var(--line));
+  background: color-mix(in srgb, var(--warn) 7%, transparent);
+}
+.mem-dev-chip.diag-info {
+  border-color: color-mix(in srgb, var(--tone-3) 34%, var(--line));
+  background: color-mix(in srgb, var(--tone-3) 6%, transparent);
+}
+.mem-dev-diag {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  line-height: 1.3;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  color: var(--fg-2);
+}
+.mem-dev-diag.danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 38%, var(--line));
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+}
+.mem-dev-diag.warn {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 38%, var(--line));
+  background: color-mix(in srgb, var(--warn) 8%, transparent);
+}
+.mem-dev-diag.accent {
+  color: var(--tone-3);
+  border-color: color-mix(in srgb, var(--tone-3) 36%, var(--line));
+  background: color-mix(in srgb, var(--tone-3) 7%, transparent);
+}
+.mem-dev-bar.single-diag {
+  gap: 6px 8px;
+}
+.mem-dev-bar.single-diag.danger {
+  border-color: color-mix(in srgb, var(--danger) 32%, var(--line-2));
+  background: color-mix(in srgb, var(--danger) 5%, var(--card-2));
+}
+.mem-dev-bar.single-diag.warn {
+  border-color: color-mix(in srgb, var(--warn) 32%, var(--line-2));
+  background: color-mix(in srgb, var(--warn) 5%, var(--card-2));
+}
+.mem-dev-bar.single-diag.accent {
+  border-color: color-mix(in srgb, var(--tone-3) 30%, var(--line-2));
+}
+.mem-dev-diag-detail {
+  color: var(--fg-2);
+  font-size: 11px;
+  line-height: 1.4;
+  min-width: 0;
+  white-space: normal;
+}
 .mem-dev-chip b {
   font-weight: 600;
   color: var(--fg);
@@ -1274,6 +1340,62 @@ section.card.pad {
 .mem-dev-sep {
   color: var(--line);
   user-select: none;
+}
+.mem-audit-fold {
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  background: var(--card-2);
+  font-size: 11.5px;
+  color: var(--fg-2);
+}
+.mem-audit-fold.danger {
+  border-color: color-mix(in srgb, var(--danger) 32%, var(--line-2));
+}
+.mem-audit-fold.warn {
+  border-color: color-mix(in srgb, var(--warn) 32%, var(--line-2));
+}
+.mem-audit-fold summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 10px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--fg-2);
+  user-select: none;
+}
+.mem-audit-fold summary::-webkit-details-marker { display: none; }
+.mem-audit-fold summary::after {
+  content: "展开";
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+}
+.mem-audit-fold[open] summary::after {
+  content: "收起";
+}
+.mem-audit-list {
+  border-top: 1px solid var(--line-2);
+  padding: 7px 10px;
+  display: grid;
+  gap: 5px;
+}
+.mem-audit-item {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--fg-2);
+}
+.mem-audit-item small {
+  color: var(--muted);
+  font-size: 10.5px;
+}
+.mem-exempt-audit {
+  margin: 0 16px 8px;
 }
 .mem-term-inline {
   display: inline-flex;
@@ -2148,6 +2270,340 @@ const reasons = {
   "quota-only": "仅同步剩余额度（未启成员用量上报）"
 };
 const coverageLabels = { complete: "完整上报", partial: "部分覆盖", stale: "读数偏旧", waiting: "待上报", exempt: "免报" };
+const clientDiagDict = {
+  integrity: {
+    short: "完整性异常",
+    group: "danger",
+    tone: "danger",
+    rank: 3,
+    detail: "客户端完整性校验未通过（疑似修改或非官方构建）。请前往官方仓库重新安装官方签名版本。"
+  },
+  "proxy-env-blocked": {
+    short: "代理/端点劫持",
+    group: "danger",
+    tone: "danger",
+    rank: 3,
+    detail: "检测到异常的 API 端点覆盖或 hosts 劫持配置，已暂停采集与上报。请清理异常环境变量或 hosts 条目后重试。"
+  },
+  rejected: {
+    short: "快照被拒",
+    group: "danger",
+    tone: "danger",
+    rank: 3,
+    detail: "本机上报快照被服务端校验拒绝（常见原因为系统时间偏差或快照数据异常），已跳过无效缓存，将在下次同步重新采集。"
+  },
+  identity: {
+    short: "账号不匹配",
+    group: "danger",
+    tone: "danger",
+    rank: 3,
+    detail: "当前 AGY 登录账号与家庭授权不匹配，请切换为已授权账号后重试。"
+  },
+  "quota:email_mismatch": {
+    short: "额度账号不匹配",
+    group: "danger",
+    tone: "danger",
+    rank: 3,
+    detail: "本机 agy usage 登录的 Google 账号与家庭授权账号不一致。请切换到已授权的 Google 账号后重试。"
+  },
+  storage: {
+    short: "本机存储异常",
+    group: "danger",
+    tone: "danger",
+    rank: 3,
+    detail: "无法读取或写入本机授权与状态存储，请检查客户端本地目录权限后重试。"
+  },
+  "update-failed": {
+    short: "自动更新失败",
+    group: "danger",
+    tone: "danger",
+    rank: 3,
+    detail: "客户端自动更新失败，请检查网络连接或本地权限后重试，必要时重新安装官方版本。"
+  },
+  denied: {
+    short: "授权已撤销",
+    group: "danger",
+    tone: "danger",
+    rank: 3,
+    detail: "家庭授权已撤销或失效，请向管理员索取新邀请。"
+  },
+  expired: {
+    short: "授权已到期",
+    group: "danger",
+    tone: "danger",
+    rank: 3,
+    detail: "家庭授权已到期，请续期或重新加入家庭。"
+  },
+  "quota:no_exe": {
+    short: "未找到 agy",
+    group: "warn",
+    tone: "warn",
+    rank: 2,
+    detail: "未找到 agy / agy.exe，无法读取本机周额度。请确认已安装 Antigravity CLI 后刷新重试。"
+  },
+  "quota:timeout": {
+    short: "额度超时",
+    group: "warn",
+    tone: "warn",
+    rank: 2,
+    detail: "读取本机周额度超时（agy usage 无响应）。请检查网络代理 / TUN 模式或 HTTP_PROXY / HTTPS_PROXY 环境变量后同步重试。"
+  },
+  "quota:exec_err": {
+    short: "额度执行失败",
+    group: "warn",
+    tone: "warn",
+    rank: 2,
+    detail: "执行 agy usage 失败。请检查网络代理 / TUN 是否连通并确认已执行 agy login 登录，然后同步重试。"
+  },
+  "quota:parse_err": {
+    short: "额度解析异常",
+    group: "warn",
+    tone: "warn",
+    rank: 2,
+    detail: "本机 agy usage 返回结果无法解析或状态异常。请确认 Antigravity CLI 状态正常并重新登录后重试。"
+  },
+  "quota:no_reset": {
+    short: "未激活周周期",
+    group: "warn",
+    tone: "warn",
+    rank: 2,
+    detail: "本机与服务端目前均未检测到已激活的共享周额度周期（尚未触发 7 天重置）。开始正常使用模型后将自动恢复同步。"
+  },
+  quota: {
+    short: "暂无额度读数",
+    group: "warn",
+    tone: "warn",
+    rank: 2,
+    detail: "目前没有可核验的共享周额度读数，请确认 Antigravity CLI 状态正常后同步重试。"
+  },
+  evidence: {
+    short: "无可核验调用",
+    group: "warn",
+    tone: "warn",
+    rank: 2,
+    detail: "本机暂时没有符合授权和周周期的可核验调用。"
+  },
+  offline: {
+    short: "离线/连不上",
+    group: "warn",
+    tone: "warn",
+    rank: 2,
+    detail: "家庭服务暂时无法连接，请检查网络与代理设置后重试。"
+  },
+  refresh: {
+    short: "刷新中",
+    group: "info",
+    tone: "accent",
+    rank: 1,
+    detail: "客户端正在执行额度或数据刷新同步，请稍候。"
+  },
+  waiting: {
+    short: "等待首次同步",
+    group: "info",
+    tone: "accent",
+    rank: 1,
+    detail: "已授权，等待首次同步。"
+  },
+  sent: { short: "正常", group: "normal", tone: "", rank: 0, detail: "" },
+  ok: { short: "正常", group: "normal", tone: "", rank: 0, detail: "" },
+  online: { short: "在线", group: "normal", tone: "", rank: 0, detail: "" },
+  "view-only": { short: "仅查看", group: "normal", tone: "", rank: 0, detail: "" }
+};
+const clientDiagGroupLabels = { danger: "危险", warn: "警告", info: "提示", normal: "正常" };
+
+function classifyClientDiag(rawState) {
+  const raw = typeof rawState === "string" ? rawState.trim() : "";
+  if (!raw) {
+    return { raw: "", short: "正常", detail: "", group: "normal", tone: "", rank: 0, abnormal: false };
+  }
+  const key = raw.toLowerCase();
+  const known = clientDiagDict[key];
+  if (known) {
+    return { raw, ...known, abnormal: known.group !== "normal" };
+  }
+  if (key.startsWith("quota:")) {
+    const sub = raw.slice(6).trim();
+    return {
+      raw,
+      short: sub ? `额度异常 (${sub})` : "额度异常",
+      detail: `读取本机周额度时上报状态 ${raw}，请检查 Antigravity CLI、登录账号及网络代理设置后重试。`,
+      group: "warn",
+      tone: "warn",
+      rank: 2,
+      abnormal: true
+    };
+  }
+  return {
+    raw,
+    short: `状态异常 (${raw})`,
+    detail: `客户端上报未识别诊断状态：${raw}，请检查客户端日志或重启同步后重试。`,
+    group: "warn",
+    tone: "warn",
+    rank: 2,
+    abnormal: true
+  };
+}
+
+function deviceDisplayLabel(d) {
+  if (!d) return "默认设备";
+  return d.label || (d.deviceId && d.deviceId !== "default" ? d.deviceId : "默认设备");
+}
+
+function formatDeviceDiagTip(d, diag, report, fallbackLastSeen = 0) {
+  const lbl = deviceDisplayLabel(d);
+  const parts = [lbl];
+  if (d.client) parts.push(`${d.client}${d.version ? " v" + d.version : ""}`);
+  parts.push(d.online ? "在线" : "离线");
+  if (diag?.abnormal) {
+    parts.push(`[${clientDiagGroupLabels[diag.group] || "异常"}] ${diag.short}`);
+  }
+  const lastSeen = d.lastSeen > 0 ? d.lastSeen : fallbackLastSeen;
+  if (lastSeen > 0) {
+    parts.push(`最后心跳 ${date(lastSeen)} (${relAgo(lastSeen, report?.now)})`);
+  }
+  if (d.totalTokens > 0) parts.push(`${formatTokens(d.totalTokens, d.estimatedTokens)} tokens`);
+  if (d.lastReportAt > 0) parts.push("最近上报 " + date(d.lastReportAt));
+  return diag?.abnormal && diag.detail ? `${parts.join(" · ")}\n${diag.detail}` : parts.join(" · ");
+}
+
+function summarizeMemberDeviceDiags(m, options = {}) {
+  const { suppressWaiting = false } = options;
+  const devs = Array.isArray(m?.devices) ? m.devices : [];
+  const entries = devs.map(d => ({ d, diag: classifyClientDiag(d?.state) }));
+  const abnormal = entries
+    .filter(({ diag }) => diag.abnormal && !(suppressWaiting && diag.raw.toLowerCase() === "waiting"))
+    .sort((a, b) => b.diag.rank - a.diag.rank);
+  const grouped = { danger: [], warn: [], info: [] };
+  for (const item of abnormal) {
+    if (grouped[item.diag.group]) grouped[item.diag.group].push(item);
+  }
+  return { devs, entries, abnormal, grouped };
+}
+
+function renderMemberDiagBadges(container, m, report, options = {}) {
+  const summary = summarizeMemberDeviceDiags(m, options);
+  if (!summary.abnormal.length) return summary;
+  const { devs, abnormal, grouped } = summary;
+  const fallbackLastSeen = devs.length === 1 && m?.lastSeen > 0 ? m.lastSeen : 0;
+  if (devs.length === 1) {
+    const { d, diag } = abnormal[0];
+    const badge = add(container, "span", diag.short, "usage-source" + (diag.tone ? " " + diag.tone : ""));
+    badge.title = formatDeviceDiagTip(d, diag, report, fallbackLastSeen);
+    return summary;
+  }
+  for (const grp of ["danger", "warn", "info"]) {
+    const list = grouped[grp];
+    if (!list.length) continue;
+    const tone = grp === "info" ? "accent" : grp;
+    const uniqueShorts = [...new Set(list.map(x => x.diag.short))];
+    const mainLabel = uniqueShorts.length <= 2 ? uniqueShorts.join(" / ") : `${uniqueShorts[0]} 等`;
+    const prefix = grp === "danger" ? "台异常" : grp === "warn" ? "台告警" : "台提示";
+    const text = `${list.length}/${devs.length} ${prefix} · ${mainLabel}`;
+    const badge = add(container, "span", text, "usage-source " + tone);
+    badge.title = list.map(({ d, diag }) => formatDeviceDiagTip(d, diag, report)).join("\n\n");
+  }
+  return summary;
+}
+
+function collectMemberAuditSignals(m) {
+  const signals = [];
+  const pushSignal = (scope, tone, label, detail) => {
+    if (!label && !detail) return;
+    signals.push({ scope, tone, label, detail });
+  };
+  const inspectTransport = (ta, scope) => {
+    if (!ta || typeof ta !== "object") return;
+    const endpointVars = Array.isArray(ta.endpointVars) ? ta.endpointVars.filter(Boolean) : [];
+    const hostsHijacks = Array.isArray(ta.hostsHijacks) ? ta.hostsHijacks.filter(Boolean) : [];
+    const customCAVars = Array.isArray(ta.customCAVars || ta.customCaVars) ? (ta.customCAVars || ta.customCaVars).filter(Boolean) : [];
+    const proxyVars = Array.isArray(ta.proxyVars) ? ta.proxyVars.filter(Boolean) : [];
+    const envSignInVars = Array.isArray(ta.envSignInVars) ? ta.envSignInVars.filter(Boolean) : [];
+    const winProxy = !!(ta.winINetProxy || ta.wininetProxy);
+    const winProxyHost = ta.winINetProxyHost || ta.wininetProxyHost || "";
+    const reasons = Array.isArray(ta.reasons) ? ta.reasons.filter(Boolean) : [];
+    const rawSignals = Array.isArray(ta.signals) ? ta.signals.filter(Boolean) : [];
+
+    if (endpointVars.length) {
+      pushSignal(scope, "danger", "API 端点覆盖", `检测到端点覆盖变量：${endpointVars.join(", ")}`);
+    }
+    if (hostsHijacks.length) {
+      pushSignal(scope, "danger", "hosts 劫持信号", `检测到官方域名静态劫持：${hostsHijacks.join(", ")}`);
+    }
+    if (ta.blocked && !endpointVars.length && !hostsHijacks.length) {
+      pushSignal(scope, "danger", "传输审计拦截", reasons.length ? reasons.join("；") : "检测到高风险传输篡改信号，已暂停采集与上报");
+    }
+    if (customCAVars.length) {
+      pushSignal(scope, "warn", "自定义 CA 证书", `检测到自定义根证书变量：${customCAVars.join(", ")}`);
+    }
+    if (proxyVars.length) {
+      pushSignal(scope, "accent", "代理环境变量", `检测到代理变量：${proxyVars.join(", ")}`);
+    }
+    if (winProxy) {
+      pushSignal(scope, "accent", "系统代理已启用", winProxyHost ? `WinINET 代理：${winProxyHost}` : "检测到 Windows 系统代理配置");
+    }
+    if (envSignInVars.length) {
+      pushSignal(scope, "warn", "环境变量凭据覆盖", `检测到 API Key/ADC 变量：${envSignInVars.join(", ")}`);
+    }
+    if (!endpointVars.length && !hostsHijacks.length && !customCAVars.length && !proxyVars.length && !winProxy && !envSignInVars.length && !ta.blocked) {
+      for (const s of [...reasons, ...rawSignals]) {
+        pushSignal(scope, "warn", "传输审计信号", String(s));
+      }
+    }
+  };
+  const inspectTruncation = (obj, scope) => {
+    if (!obj || typeof obj !== "object") return;
+    const tr = obj.truncationAudit || obj.evidenceTruncation || obj.localTruncation;
+    if (tr && typeof tr === "object") {
+      const count = numeric(tr.count) ? tr.count : (numeric(tr.truncatedCount) ? tr.truncatedCount : (numeric(tr.droppedCalls) ? tr.droppedCalls : 0));
+      const files = Array.isArray(tr.files) ? tr.files.filter(Boolean) : [];
+      const trSignals = Array.isArray(tr.signals) ? tr.signals.filter(Boolean) : [];
+      const hasAny = !!(tr.truncated || count > 0 || tr.reason || tr.detail || files.length || trSignals.length);
+      if (hasAny) {
+        const detailParts = [];
+        if (count > 0) detailParts.push(`累计截断/丢弃 ${count} 次`);
+        if (tr.reason) detailParts.push(String(tr.reason));
+        if (tr.detail) detailParts.push(String(tr.detail));
+        if (files.length) detailParts.push(`涉及文件：${files.join(", ")}`);
+        if (trSignals.length) detailParts.push(trSignals.join("；"));
+        if (numeric(tr.lastAt) && tr.lastAt > 0) detailParts.push(`最近记录 ${date(tr.lastAt)}`);
+        pushSignal(scope, tr.blocked || tr.severity === "danger" ? "danger" : "warn", "本地证据截断审计", detailParts.join(" · ") || "检测到本地证据日志截断或轮转记录");
+      }
+    } else if (obj.evidenceTruncated || (numeric(obj.truncationCount) && obj.truncationCount > 0)) {
+      const cnt = numeric(obj.truncationCount) && obj.truncationCount > 0 ? `（${obj.truncationCount} 次）` : "";
+      pushSignal(scope, "warn", "本地证据截断审计", `检测到本地证据日志截断记录${cnt}`);
+    }
+  };
+
+  inspectTransport(m?.transportAudit || m?.envAudit, "");
+  inspectTruncation(m, "");
+  if (Array.isArray(m?.devices)) {
+    for (const d of m.devices) {
+      const scope = deviceDisplayLabel(d);
+      inspectTransport(d?.transportAudit || d?.envAudit, scope);
+      inspectTruncation(d, scope);
+    }
+  }
+  return signals.length ? signals : null;
+}
+
+function renderMemberAuditFold(parent, m, extraClass = "") {
+  const signals = collectMemberAuditSignals(m);
+  if (!signals) return;
+  const hasDanger = signals.some(s => s.tone === "danger");
+  const hasWarn = signals.some(s => s.tone === "warn");
+  const worstTone = hasDanger ? "danger" : (hasWarn ? "warn" : "accent");
+  const det = add(parent, "details", "", `mem-audit-fold ${worstTone}${extraClass ? " " + extraClass : ""}`);
+  const sum = add(det, "summary");
+  add(sum, "i", "", "s-dot " + worstTone);
+  add(sum, "span", `传输风险与截断审计 · ${signals.length} 项信号`);
+  const list = add(det, "div", "", "mem-audit-list");
+  for (const sig of signals) {
+    const row = add(list, "div", "", "mem-audit-item");
+    add(row, "span", sig.label, "usage-source" + (sig.tone ? " " + sig.tone : ""));
+    if (sig.scope) add(row, "small", `[${sig.scope}]`);
+    if (sig.detail) add(row, "span", sig.detail);
+  }
+}
 const issueLabels = {
   waiting: "有成员尚未上报",
   stale: "有成员读数超时",
@@ -2465,17 +2921,18 @@ function resolveMemberTimeline(m, pool, winInfo, tokInfo, scope = "full") {
   const cycleStart = useFull
     ? naturalStart
     : (pool.start > 86400000 ? pool.start : naturalStart);
+  const postMinAt = hasEarly && !useFull && numeric(pool?.start) && pool.start > 86400000 ? pool.start : 0;
   const rawPts = useFull ? m.cycleTimeline : m.timeline;
   const zeroPostOnly = hasEarly && !useFull && (usd(m) || 0) <= 1e-6;
   if (!zeroPostOnly && Array.isArray(rawPts) && rawPts.length > 0) {
     const postCap = hasEarly && !useFull ? Math.max(0, usd(m) || 0) : Infinity;
     const pts = rawPts
-      .filter(p => numeric(p.at) && p.at > 0)
+      .filter(p => numeric(p.at) && p.at > 0 && (!postMinAt || p.at >= postMinAt))
       .sort((a, b) => a.at - b.at)
       .map(p => ({
         at: p.at,
-        usd: Math.min(postCap, numeric(p.usd) ? p.usd : 0),
-        deltaUsd: numeric(p.deltaUsd) ? p.deltaUsd : 0,
+        usd: Math.min(postCap, Math.max(0, numeric(p.usd) ? p.usd : 0)),
+        deltaUsd: numeric(p.deltaUsd) ? Math.max(0, p.deltaUsd) : 0,
         inputTokens: p.inputTokens || 0,
         outputTokens: p.outputTokens || 0,
         cacheTokens: p.cacheTokens || 0,
@@ -2484,6 +2941,12 @@ function resolveMemberTimeline(m, pool, winInfo, tokInfo, scope = "full") {
         windowPct: numeric(p.windowPct) ? p.windowPct : null,
         poolUsed: numeric(p.poolUsed) ? p.poolUsed : null
       }));
+    // Ensure monotonic non-decreasing cumulative USD
+    let run = 0;
+    for (const p of pts) {
+      if (p.usd < run) p.usd = run;
+      else run = p.usd;
+    }
     if (pts.length) {
       return {
         points: pts,
@@ -2494,7 +2957,7 @@ function resolveMemberTimeline(m, pool, winInfo, tokInfo, scope = "full") {
       };
     }
   }
-  const mUsd = usd(m) || 0;
+  const mUsd = Math.max(0, usd(m) || 0);
   const at = m.at > 86400000 ? m.at : (pool.read > 86400000 ? pool.read : 0);
   if (at > 0 && (reported(m) || mUsd > 0)) {
     const startAt = cycleStart && cycleStart < at ? cycleStart : Math.max(0, at - 3600000);
@@ -2579,7 +3042,10 @@ const formatReadStamp = (pool, nowMs) => {
   };
 };
 function vpsLoginCmd(owner) {
-  return `family-owner-login -Email ${owner}`;
+  const clean = String(owner ?? "").replace(/[\u0000-\u001f\u007f]+/g, "").trim();
+  if (!clean) return "";
+  const safe = clean.replace(/'/g, "''");
+  return `family-owner-login -Email '${safe}'`;
 }
 function vpsRefreshBadge(report) {
   const rs = report?.refreshStatus;
@@ -2611,11 +3077,12 @@ function vpsRefreshBadge(report) {
     };
   }
   if (rs?.mode === "unauthenticated" || (rs?.needsLogin && report?.owner)) {
+    const loginCmd = report?.owner ? vpsLoginCmd(report.owner) : "";
     return {
       text: "待 VPS 授权 · 暂用缓存",
       tone: "warn",
-      title: rs?.message || (report?.owner ? `请在电脑运行 ${vpsLoginCmd(report.owner)} 完成一次性授权` : "待在 VPS 完成官方授权"),
-      needsVpsLogin: !!report?.owner,
+      title: rs?.message || (loginCmd ? `请在电脑运行 ${loginCmd} 完成一次性授权` : "待在 VPS 完成官方授权"),
+      needsVpsLogin: !!loginCmd,
       isRefreshing: false,
       cooldownSecs: 0
     };
@@ -3112,27 +3579,85 @@ function collectPoolModelsDetailed(pool, scope = "full") {
   if (usd(other) > 1e-7) rows.push({ model: "未分类", amount: other, usd: usd(other) });
   return rows;
 }
-function copyText(text, btn) {
-  const done = () => {
-    const old = btn.textContent;
-    btn.textContent = "已复制";
-    setTimeout(() => { btn.textContent = old; }, 1400);
-  };
-  if (navigator.clipboard?.writeText) {
-    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
-  } else {
-    fallbackCopy(text, done);
+const copyTimers = new WeakMap();
+let copyReqSeq = 0;
+const pendingCopies = new Map();
+
+function showCopyFeedback(btn, ok) {
+  if (!btn) return;
+  if (btn.dataset.origLabel === undefined) {
+    btn.dataset.origLabel = btn.textContent;
   }
+  const prevTimer = copyTimers.get(btn);
+  if (prevTimer) clearTimeout(prevTimer);
+  btn.textContent = ok ? "已复制" : "复制失败，请手动选中复制";
+  btn.title = ok ? "已复制到剪贴板" : "自动复制失败，请手动选中命令复制";
+  const timer = setTimeout(() => {
+    btn.textContent = btn.dataset.origLabel;
+    copyTimers.delete(btn);
+  }, ok ? 1400 : 2600);
+  copyTimers.set(btn, timer);
 }
-function fallbackCopy(text, onDone) {
+
+function copyViaParent(text, timeoutMs = 800) {
+  return new Promise(resolve => {
+    const id = ++copyReqSeq;
+    const timer = setTimeout(() => {
+      if (pendingCopies.delete(id)) resolve(false);
+    }, timeoutMs);
+    pendingCopies.set(id, ok => {
+      clearTimeout(timer);
+      resolve(Boolean(ok));
+    });
+    try {
+      parent.postMessage({ type: "family:copy", id, text }, "*");
+    } catch {
+      clearTimeout(timer);
+      pendingCopies.delete(id);
+      resolve(false);
+    }
+  });
+}
+
+async function copyText(text, btn) {
+  if (typeof text !== "string" || !text) {
+    showCopyFeedback(btn, false);
+    return false;
+  }
+  if (window.parent && window.parent !== window) {
+    const parentOk = await copyViaParent(text);
+    if (parentOk) {
+      showCopyFeedback(btn, true);
+      return true;
+    }
+  }
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showCopyFeedback(btn, true);
+      return true;
+    } catch {}
+  }
+  const ok = fallbackCopy(text);
+  showCopyFeedback(btn, ok);
+  return ok;
+}
+
+function fallbackCopy(text) {
   const ta = document.createElement("textarea");
   ta.value = text;
+  ta.setAttribute("readonly", "");
   ta.style.position = "fixed";
   ta.style.opacity = "0";
+  ta.style.pointerEvents = "none";
   document.body.append(ta);
+  ta.focus({ preventScroll: true });
   ta.select();
-  try { document.execCommand("copy"); onDone(); } catch {}
+  try { ta.setSelectionRange(0, text.length); } catch {}
+  let ok = false;
+  try { ok = Boolean(document.execCommand("copy")); } catch { ok = false; }
   ta.remove();
+  return ok;
 }
 
 /* ---- Capacity & Member Limit Editors + Parent Bridge ---- */
@@ -3357,6 +3882,14 @@ function scheduleRefreshPoll(resetCounter = false) {
 
 window.addEventListener("message", event => {
   if (event.source !== parent || !event.data) return;
+  if (event.data.type === "family:copy-result") {
+    const resolver = pendingCopies.get(event.data.id);
+    if (resolver) {
+      pendingCopies.delete(event.data.id);
+      resolver(Boolean(event.data.ok));
+    }
+    return;
+  }
   if (event.data.type === "family:theme") {
     const theme = event.data.theme;
     if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
@@ -3899,17 +4432,19 @@ function renderHeroAndAux(parent, report, pool, allPools, capBtn) {
   add(aRight, "span", stamp.text);
 
   if (badge.needsVpsLogin && report.owner) {
-    const authBar = add(parent, "div", "", "vps-auth-bar");
-    const aLeft = add(authBar, "span", "", "vps-auth-left");
-    add(aLeft, "i", "", "s-dot warn");
-    add(aLeft, "span", "VPS 美区直刷 · 待一次性授权");
     const cmdStr = vpsLoginCmd(report.owner);
-    const aCmd = add(authBar, "div", "", "vps-auth-cmd");
-    const aCode = add(aCmd, "code", cmdStr);
-    aCode.title = cmdStr;
-    const copyBtn = add(aCmd, "button", "复制", "text");
-    copyBtn.type = "button";
-    copyBtn.onclick = () => copyText(cmdStr, copyBtn);
+    if (cmdStr) {
+      const authBar = add(parent, "div", "", "vps-auth-bar");
+      const aLeft = add(authBar, "span", "", "vps-auth-left");
+      add(aLeft, "i", "", "s-dot warn");
+      add(aLeft, "span", "VPS 美区直刷 · 待一次性授权");
+      const aCmd = add(authBar, "div", "", "vps-auth-cmd");
+      const aCode = add(aCmd, "code", cmdStr);
+      aCode.title = cmdStr;
+      const copyBtn = add(aCmd, "button", "复制", "text");
+      copyBtn.type = "button";
+      copyBtn.onclick = () => copyText(cmdStr, copyBtn);
+    }
   }
 }
 
@@ -3945,6 +4480,11 @@ function evalMemberTimelineAt(pts, at, isBuckets) {
 function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = "full") {
   const hasEarly = numeric(pool?.earlyResetCount) && pool.earlyResetCount > 0;
   const useFull = hasEarly && scope !== "post";
+  const postMinAt = hasEarly && !useFull && numeric(pool?.start) && pool.start > 86400000 ? pool.start : 0;
+  const scopedRows = postMinAt ? (rows || []).filter(r => numeric(r.at) && r.at >= postMinAt) : (rows || []);
+  const scopedBuckets = postMinAt && Array.isArray(bucketSeries)
+    ? bucketSeries.filter(b => numeric(b.at) && b.at >= postMinAt)
+    : bucketSeries;
   const active = [...(pool?.members || [])]
     .filter(m => {
       if (m.coverage === "exempt") return false;
@@ -3963,7 +4503,7 @@ function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = 
     const postCap = hasEarly && !useFull ? Math.max(0, usd(m) || 0) : Infinity;
     const pts = hasNativeTl
       ? srcTl
-          .filter(p => numeric(p.at) && p.at > 0)
+          .filter(p => numeric(p.at) && p.at > 0 && (!postMinAt || p.at >= postMinAt))
           .sort((a, b) => a.at - b.at)
           .map(p => ({ at: p.at, usd: Math.min(postCap, Math.max(0, numeric(p.usd) ? p.usd : 0)), deltaUsd: numeric(p.deltaUsd) ? p.deltaUsd : 0 }))
       : [];
@@ -3979,25 +4519,25 @@ function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = 
       color,
       totalUsd: Math.max(0, useFull ? memberCycleTotalUsd(m) : (usd(m) || 0)),
       isBuckets,
-      hasNativeTl: pts.length >= 2,
+      hasNativeTl: pts.length >= 1,
       pts
     };
   });
 
   const anyNative = memberSpecs.some(s => s.hasNativeTl);
-  const obsUsdPts = rows.filter(r => numeric(r.usd));
+  const obsUsdPts = scopedRows.filter(r => numeric(r.usd));
 
   // Build unified sorted timestamp grid
   const timeSet = new Set();
-  for (const r of rows) {
+  for (const r of scopedRows) {
     if (numeric(r.used) || numeric(r.usd)) timeSet.add(r.at);
   }
   if (anyNative) {
     for (const s of memberSpecs) {
       for (const p of s.pts) timeSet.add(p.at);
     }
-  } else if (Array.isArray(bucketSeries) && bucketSeries.length > 0) {
-    for (const b of bucketSeries) timeSet.add(b.at);
+  } else if (Array.isArray(scopedBuckets) && scopedBuckets.length > 0) {
+    for (const b of scopedBuckets) timeSet.add(b.at);
   }
   if (!timeSet.size) {
     const fallbackAt = pool.read || Math.max(0, ...active.map(m => m.at || 0));
@@ -4013,7 +4553,7 @@ function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = 
   // Carry-forward official observations along grid
   const usedByAt = new Map();
   const obsUsdByAt = new Map();
-  for (const r of rows) {
+  for (const r of scopedRows) {
     if (numeric(r.used)) usedByAt.set(r.at, r.used);
     if (numeric(r.usd)) obsUsdByAt.set(r.at, r.usd);
   }
@@ -4049,12 +4589,10 @@ function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = 
     pt.total = pt.vals.reduce((a, b) => a + b, 0);
   }
 
-  // Track which intervals [i-1 -> i] are sleep/silent flat gaps (>90m with ~0 new consumption)
+  // Track which intervals [i-1 -> i] are sleep/silent flat gaps (>90m), matching buildContinuousLineAndArea
   const isSleepGap = new Array(grid.length).fill(false);
   for (let i = 1; i < grid.length; i++) {
-    const dt = grid[i].at - grid[i - 1].at;
-    const dTotal = Math.abs(grid[i].total - grid[i - 1].total);
-    if (dt > SLEEP_GAP_MS && (dTotal <= 1e-4 || !anyNative)) {
+    if (grid[i].at - grid[i - 1].at > SLEEP_GAP_MS) {
       isSleepGap[i] = true;
     }
   }
@@ -4103,6 +4641,7 @@ function buildContinuousLineAndArea(pts, xOf, yOf, baseY, gapMS = SLEEP_GAP_MS) 
 function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, memberColors, scope = "full") {
   const hasEarly = numeric(pool?.earlyResetCount) && pool.earlyResetCount > 0;
   const useFull = hasEarly && scope !== "post";
+  const postMinAt = hasEarly && !useFull && numeric(pool?.start) && pool.start > 86400000 ? pool.start : 0;
   const active = [...(pool?.members || [])]
     .filter(isActiveMember)
     .sort((a, b) => memberCycleTotalUsd(b) - memberCycleTotalUsd(a));
@@ -4121,7 +4660,7 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
     if (Array.isArray(tl) && tl.length > 0) {
       for (let i = 0; i < tl.length; i++) {
         const p = tl[i];
-        if (!numeric(p.at) || p.at <= 0) continue;
+        if (!numeric(p.at) || p.at <= 0 || (postMinAt && p.at < postMinAt)) continue;
         const delta = numeric(p.deltaUsd) ? p.deltaUsd : (i > 0 ? Math.max(0, (p.usd || 0) - (tl[i - 1].usd || 0)) : 0);
         if (isBuckets) {
           // For 30m buckets, only mark actual active consumption buckets (delta > 0);
@@ -4133,7 +4672,7 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
         }
         memberEvents.push({ at: p.at, color, label, strong: delta > 0.5 });
       }
-    } else if (m.at > 0) {
+    } else if (m.at > 0 && (!postMinAt || m.at >= postMinAt)) {
       memberEvents.push({ at: m.at, color, label, strong: (usd(m) || 0) > 0.5 });
     }
   }
@@ -4220,22 +4759,23 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
   }, 300, 14, 160, 14);
 }
 
-function renderAnalyticsRow(parent, report, pool, memberColors) {
+function renderAnalyticsRow(parent, report, pool, memberColors, onScopeChange) {
   const hasEarly = numeric(pool?.earlyResetCount) && pool.earlyResetCount > 0;
   const scopeKey = report.group + "\u0000" + pool.name;
   let cycleScope = hasEarly ? (cycleScopeByGroup.get(scopeKey) || "full") : "post";
 
   const getScopeData = sc => {
     const useFull = hasEarly && sc !== "post";
+    const postMinAt = hasEarly && !useFull && numeric(pool?.start) && pool.start > 86400000 ? pool.start : 0;
     const srcObs = useFull && Array.isArray(pool.cycleObservations) && pool.cycleObservations.length > 0
       ? pool.cycleObservations
       : (pool.observations || []);
-    const readings = srcObs.filter(r => r.at > 0).sort((a, b) => a.at - b.at);
+    const readings = srcObs.filter(r => r.at > 0 && (!postMinAt || r.at >= postMinAt)).sort((a, b) => a.at - b.at);
     const srcBuckets = useFull && Array.isArray(pool.cycleUsageTimeline) && pool.cycleUsageTimeline.length > 0
       ? pool.cycleUsageTimeline
       : (pool.usageTimeline || []);
     const bucketSeries = Array.isArray(srcBuckets)
-      ? srcBuckets.filter(p => numeric(p.at) && p.at > 0).sort((a, b) => a.at - b.at)
+      ? srcBuckets.filter(p => numeric(p.at) && p.at > 0 && (!postMinAt || p.at >= postMinAt)).sort((a, b) => a.at - b.at)
       : [];
     const activeMembers = (pool.members || []).filter(m => {
       if (m.coverage === "exempt") return false;
@@ -4246,7 +4786,7 @@ function renderAnalyticsRow(parent, report, pool, memberColors) {
     const hasMemberTimeline = activeMembers.some(m =>
       useFull
         ? (Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0) || (Array.isArray(m.timeline) && m.timeline.length > 0)
-        : (Array.isArray(m.timeline) && m.timeline.length > 0)
+        : (Array.isArray(m.timeline) && m.timeline.some(p => numeric(p.at) && p.at > 0 && (!postMinAt || p.at >= postMinAt)))
     );
     const modelRows = collectPoolModelsDetailed(pool, sc);
     return { readings, bucketSeries, activeMembers, hasMemberTimeline, modelRows };
@@ -4362,6 +4902,7 @@ function renderAnalyticsRow(parent, report, pool, memberColors) {
           cycleScopeByGroup.set(scopeKey, sKey);
           renderTrendCol(sKey);
           renderModelsCol(sKey);
+          if (typeof onScopeChange === "function") onScopeChange(sKey);
         };
       }
     }
@@ -4451,7 +4992,7 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
   }
 
   const first = scrubValues[0].at, last = scrubValues.at(-1).at;
-  const maxUsed = Math.max(10, Math.ceil(Math.max(0, ...usedPts.map(r => r.val)) / 10) * 10);
+  const maxUsed = Math.min(100, Math.max(10, Math.ceil(Math.max(0, ...usedPts.map(r => r.val)) / 10) * 10));
   const maxUsdRaw = useStacked
     ? Math.max(0, ...stacked.grid.map(p => p.total))
     : Math.max(0, ...fallbackUsdPts.map(r => r.val));
@@ -4700,26 +5241,50 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
     }
 
     // 2. Official Quota Used % Curve (continuous area in `used` mode; crisp high-contrast overlay line in `dual` mode)
+    // Split by earlyMarkers in full-cycle mode so the curve breaks cleanly at each early-reset-line.
     if (isUsed && usedPts.length) {
-      const p = buildContinuousLineAndArea(usedPts, xOf, yUsed, baseY);
-      if (!isDual && p.area) {
-        svgEl(svg, "path", { d: p.area, fill: "var(--tone-3)", "fill-opacity": ".12", stroke: "none" });
+      const usedSegs = [];
+      if (earlyMarkers.length) {
+        let seg = [];
+        let mIdx = 0;
+        for (const pt of usedPts) {
+          while (mIdx < earlyMarkers.length && pt.at >= earlyMarkers[mIdx]) {
+            if (seg.length) { usedSegs.push(seg); seg = []; }
+            mIdx++;
+          }
+          seg.push(pt);
+        }
+        if (seg.length) usedSegs.push(seg);
+      } else {
+        usedSegs.push(usedPts);
       }
-      if (isDual && useStacked) {
-        // Subtle card-colored casing makes the official % curve pop cleanly over colored stacked layers
+      for (const segPts of usedSegs) {
+        const p = buildContinuousLineAndArea(segPts, xOf, yUsed, baseY);
+        if (!isDual && p.area) {
+          svgEl(svg, "path", { d: p.area, fill: "var(--tone-3)", "fill-opacity": ".12", stroke: "none" });
+        }
+        if (isDual && useStacked) {
+          // Subtle card-colored casing makes the official % curve pop cleanly over colored stacked layers
+          if (p.solid) svgEl(svg, "path", {
+            d: p.solid, fill: "none", stroke: "var(--card)", "stroke-width": 3.4, "stroke-opacity": ".82",
+            "stroke-linecap": "round", "stroke-linejoin": "round"
+          });
+        }
+        if (p.gap) svgEl(svg, "path", {
+          d: p.gap, fill: "none", stroke: usedStrokeColor, "stroke-width": 1.3,
+          "stroke-dasharray": "3 3", "stroke-opacity": ".45"
+        });
         if (p.solid) svgEl(svg, "path", {
-          d: p.solid, fill: "none", stroke: "var(--card)", "stroke-width": 3.4, "stroke-opacity": ".82",
+          d: p.solid, fill: "none", stroke: usedStrokeColor, "stroke-width": isDual && useStacked ? 1.9 : 1.75,
           "stroke-linecap": "round", "stroke-linejoin": "round"
         });
+        if (segPts.length === 1) {
+          svgEl(svg, "circle", {
+            cx: xOf(segPts[0].at).toFixed(1), cy: yUsed(segPts[0].val).toFixed(1), r: 2.4,
+            fill: usedStrokeColor, stroke: "var(--card)", "stroke-width": 1.2
+          });
+        }
       }
-      if (p.gap) svgEl(svg, "path", {
-        d: p.gap, fill: "none", stroke: usedStrokeColor, "stroke-width": 1.3,
-        "stroke-dasharray": "3 3", "stroke-opacity": ".45"
-      });
-      if (p.solid) svgEl(svg, "path", {
-        d: p.solid, fill: "none", stroke: usedStrokeColor, "stroke-width": isDual && useStacked ? 1.9 : 1.75,
-        "stroke-linecap": "round", "stroke-linejoin": "round"
-      });
     }
 
     // 3. Official Early Reset Vertical Divider(s) in Full-Cycle Mode
@@ -4985,20 +5550,17 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
         }
       }
 
-      // Cumulative curve + 8% area fill
-      let lineD = "";
-      for (let i = 0; i < points.length; i++) {
-        const px = xOf(points[i].at).toFixed(1), py = yOf(valOf(points[i])).toFixed(1);
-        lineD += (i === 0 ? "M" : "L") + `${px},${py}`;
-      }
+      // Cumulative curve + 8% area fill (flat-bridged dashed step across >90m sleep gaps in samples mode)
       if (points.length >= 2) {
-        const xFirst = xOf(points[0].at).toFixed(1);
-        const xLast = xOf(points.at(-1).at).toFixed(1);
-        const yBase = (padT + plotH).toFixed(1);
-        const areaD = `${lineD}L${xLast},${yBase}L${xFirst},${yBase}Z`;
-        svgEl(svg, "path", { d: areaD, fill: color, "fill-opacity": ".08", stroke: "none" });
-        svgEl(svg, "path", {
-          d: lineD, fill: "none", stroke: color, "stroke-width": 1.8,
+        const seriesPts = points.map(pt => ({ at: pt.at, val: valOf(pt) }));
+        const p = buildContinuousLineAndArea(seriesPts, xOf, yOf, padT + plotH, source === "buckets" ? Infinity : SLEEP_GAP_MS);
+        if (p.area) svgEl(svg, "path", { d: p.area, fill: color, "fill-opacity": ".08", stroke: "none" });
+        if (p.gap) svgEl(svg, "path", {
+          d: p.gap, fill: "none", stroke: color, "stroke-width": 1.35,
+          "stroke-dasharray": "3 3", "stroke-opacity": ".48"
+        });
+        if (p.solid) svgEl(svg, "path", {
+          d: p.solid, fill: "none", stroke: color, "stroke-width": 1.8,
           "stroke-linecap": "round", "stroke-linejoin": "round"
         });
       }
@@ -5137,6 +5699,7 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
     const cTag = add(meta, "span", m.client, "usage-source");
     cTag.title = m.lastSeen > 0 ? `${online ? "在线" : "离线"} · 最后心跳 ${date(m.lastSeen)} (${relAgo(m.lastSeen, report.now)})` : m.client;
   }
+  const diagSummary = renderMemberDiagBadges(meta, m, report);
   if (m.integrityStatus === "tampered") {
     const iTag = add(meta, "span", "疑似篡改/非官方版本", "usage-source danger");
     const cnt = m.integrityRejectCount > 0 ? `（已 403 拦截 ${m.integrityRejectCount} 次）` : "";
@@ -5153,25 +5716,35 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
   const limSlot = add(panel, "div");
   attachMemberLimitEditor(limSlot, limBtn, m, pool);
 
-  // 1b. Compact per-device breakdown line when > 1 reporting devices merged
+  // 1b. Compact per-device breakdown line when > 1 reporting devices merged, or single-device diagnostic line when abnormal
   if (multiDevs) {
     const devBar = add(panel, "div", "", "mem-dev-bar");
     add(devBar, "span", "多设备汇总", "mem-dev-bar-label");
     multiDevs.forEach((d, idx) => {
       if (idx > 0) add(devBar, "span", "·", "mem-dev-sep");
-      const chip = add(devBar, "span", "", "mem-dev-chip");
-      add(chip, "i", "", "s-dot" + (d.online ? " good" : ""));
-      const lbl = d.label || (d.deviceId === "default" ? "默认设备" : d.deviceId);
+      const diag = classifyClientDiag(d.state);
+      const chipCls = "mem-dev-chip" + (diag.abnormal ? ` diag-${diag.group}` : "");
+      const chip = add(devBar, "span", "", chipCls);
+      const dotTone = diag.abnormal ? diag.tone : (d.online ? "good" : "");
+      add(chip, "i", "", "s-dot" + (dotTone ? " " + dotTone : ""));
+      const lbl = deviceDisplayLabel(d);
       chip.append(lbl + " ");
       add(chip, "b", money(d.usd));
-      const tipParts = [lbl];
-      if (d.client) tipParts.push(`${d.client}${d.version ? " v" + d.version : ""}`);
-      tipParts.push(d.online ? "在线" : "离线");
-      if (d.totalTokens > 0) tipParts.push(`${formatTokens(d.totalTokens, d.estimatedTokens)} tokens`);
-      if (d.lastReportAt > 0) tipParts.push("最近上报 " + date(d.lastReportAt));
-      chip.title = tipParts.join(" · ");
+      if (diag.abnormal) {
+        add(chip, "span", diag.short, "mem-dev-diag" + (diag.tone ? " " + diag.tone : ""));
+      }
+      chip.title = formatDeviceDiagTip(d, diag, report);
     });
+  } else if (diagSummary.devs.length === 1 && diagSummary.abnormal.length === 1) {
+    const { d, diag } = diagSummary.abnormal[0];
+    const devBar = add(panel, "div", "", "mem-dev-bar single-diag" + (diag.tone ? " " + diag.tone : ""));
+    add(devBar, "i", "", "s-dot" + (diag.tone ? " " + diag.tone : ""));
+    add(devBar, "span", deviceDisplayLabel(d), "mem-dev-bar-label");
+    add(devBar, "span", diag.short, "mem-dev-diag" + (diag.tone ? " " + diag.tone : ""));
+    if (diag.detail) add(devBar, "span", diag.detail, "mem-dev-diag-detail");
+    devBar.title = formatDeviceDiagTip(d, diag, report, m.lastSeen > 0 ? m.lastSeen : 0);
   }
+  renderMemberAuditFold(panel, m);
 
   // 2. Four-Dimension Quantitative Summary Strip
   const kpi = add(panel, "div", "", "mem-kpi-strip");
@@ -5363,8 +5936,10 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
     if (numeric(sharePct)) add(foot, "span", `该成员占已上报 ${percent(sharePct)}`);
   }
 
-  // 4. Per-Member Reset-Cycle SVG Timeline (defaults to full natural cycle when early reset occurred)
-  const tl = resolveMemberTimeline(m, pool, winInfo, tokInfo, "full");
+  // 4. Per-Member Reset-Cycle SVG Timeline (follows current pool cycleScope when early reset occurred)
+  const scopeKey = report.group + "\u0000" + pool.name;
+  const memberScope = hasEarly ? (cycleScopeByGroup.get(scopeKey) || "full") : "post";
+  const tl = resolveMemberTimeline(m, pool, winInfo, tokInfo, memberScope);
   if (tl) renderMemberTimelineChart(panel, tl, report, tokInfo, softLimit, memberColor, pool);
 }
 
@@ -5401,6 +5976,7 @@ function renderExemptMemberRow(parent, report, pool, m) {
   }
 
   const rightCol = add(row, "div", "", "mem-usage quiet");
+  renderMemberDiagBadges(rightCol, m, report, { suppressWaiting: m.coverage === "waiting" });
   const statusText = m.coverage === "exempt"
     ? "免报 · 共享席位"
     : (m.coverage === "waiting" ? "待上报" : (coverageLabels[m.coverage] || "暂无计价金额"));
@@ -5418,6 +5994,7 @@ function renderExemptMemberRow(parent, report, pool, m) {
       limSlot.hidden = limSlot.childElementCount === 0;
     };
   }
+  renderMemberAuditFold(wrap, m, "mem-exempt-audit");
 }
 
 function renderMemberList(parent, report, pool, memberColors) {
@@ -5799,8 +6376,14 @@ function renderFamilyBoard(report) {
 
     const { map: memberColors } = buildMemberColorMap(pool);
 
+    const memberSlot = document.createElement("div");
+    const refreshMembers = () => {
+      memberSlot.replaceChildren();
+      renderMemberList(memberSlot, report, pool, memberColors);
+    };
+
     // Tier C: Analytics (Trend + Models ONLY — skipped cleanly for quota-only groups!)
-    renderAnalyticsRow(body, report, pool, memberColors);
+    renderAnalyticsRow(body, report, pool, memberColors, refreshMembers);
 
     const poolEst = wholeEstimate(pool);
     const coveredByEstimateNote = !!(poolEst?.value && poolEst.note && ["recovered", "coverage", "unpriced", "stale", "low", "cutoff"].includes(pool.reason || ""));
@@ -5831,7 +6414,8 @@ function renderFamilyBoard(report) {
     }
 
     // Tier D: Unified Members & Seats Section (Zero Duplication!)
-    renderMemberList(body, report, pool, memberColors);
+    body.append(memberSlot);
+    refreshMembers();
 
     // Tier E: Bottom Deep-Dive Drawer
     const drawer = add(body, "div", "", "sub-drawer");
