@@ -183,6 +183,7 @@ type Managed struct {
 	service          *Server
 	refresher        *VPSRefresher
 	limiter          *rateLimiter
+	challenges       *challengeStore
 	releasePublicKey string
 	idempotency      map[string]agentIdempotencyRecord
 	idempLoaded      bool
@@ -210,7 +211,7 @@ func NewManaged(dir string) (*Managed, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	manager := &Managed{dir: dir, key: strings.TrimSpace(string(key)), book: directory{Families: []string{}}, limiter: newRateLimiter()}
+	manager := &Managed{dir: dir, key: strings.TrimSpace(string(key)), book: directory{Families: []string{}}, limiter: newRateLimiter(), challenges: newChallengeStore()}
 	manager.refresher = NewVPSRefresherFromEnv(manager.onVPSRefreshDone)
 	if !validHex(manager.key, 64) {
 		return nil, ErrDenied
@@ -291,6 +292,9 @@ func (manager *Managed) build(book directory) (*Server, error) {
 	service.agentHandler = manager.serveAgent
 	if manager.limiter != nil {
 		service.limiter = manager.limiter
+	}
+	if manager.challenges != nil {
+		service.challenges = manager.challenges
 	}
 	if manager.service != nil && manager.service.Now != nil {
 		service.Now = manager.service.Now
