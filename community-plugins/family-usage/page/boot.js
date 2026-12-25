@@ -9,7 +9,7 @@ function isExplicitlyNonWindows() {
   const ua = typeof navigator !== "undefined" && typeof navigator.userAgent === "string" ? navigator.userAgent : ""
   const combined = [uaPlatform, platform, ua].filter(Boolean).join(" ")
   if (!combined) return false
-  if (/win/i.test(combined)) return false
+  if (/windows|win32|win64|wow64/i.test(combined)) return false
   return /(mac|darwin|linux|android|iphone|ipad|ipod|cros|freebsd|openbsd|netbsd)/i.test(combined)
 }
 
