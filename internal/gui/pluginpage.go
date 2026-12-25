@@ -249,10 +249,17 @@ func windowOf(spec string) (name string, reads []string, ok bool) {
 // keeps a page opened by itself (not in the window's frame) as shut in as
 // the frame keeps it.
 func pagePolicy(r *http.Request, tok string, hashes ...string) string {
+	return pagePolicyWithFrameSrc(r, tok, "'none'", hashes...)
+}
+
+func pagePolicyWithFrameSrc(r *http.Request, tok, frameSrc string, hashes ...string) string {
 	own := "'self'"
 	if r.Host != "" {
 		// the page's own folder: not the window's files, nor /api
 		own = strings.Join(ownSources(r, pluginPagePrefix+tok+"/"), " ")
+	}
+	if frameSrc == "" {
+		frameSrc = "'none'"
 	}
 	return strings.Join([]string{
 		"sandbox allow-scripts",
@@ -263,7 +270,7 @@ func pagePolicy(r *http.Request, tok string, hashes ...string) string {
 		"font-src " + own,
 		"media-src " + own,
 		"connect-src 'none'",
-		"frame-src 'none'",
+		"frame-src " + frameSrc,
 		"worker-src 'none'",
 		"object-src 'none'",
 		"form-action 'none'",
@@ -411,6 +418,14 @@ func servePluginPage(rw http.ResponseWriter, r *http.Request, web bool) {
 		pageHost(r.Context())
 	}
 	h := rw.Header()
+	frameSrc := "'none'"
+	if page != nil && page.hosted {
+		sources := []string{"http://127.0.0.1:*"}
+		if web && page.servicePort() != 0 && r.Host != "" {
+			sources = append(sources, ownSources(r, pluginPagePrefix+tok+"/"+pageServicePath)...)
+		}
+		frameSrc = strings.Join(sources, " ")
+	}
 	// A page in a browser comes as one document (pageinline.go): its
 	// sandboxed frame sends no cookie for its files, which a proxy that
 	// signs readers in by cookie turns away.
@@ -422,7 +437,7 @@ func servePluginPage(rw http.ResponseWriter, r *http.Request, web bool) {
 				return
 			}
 			doc, hashes := inlinePage(b, dir)
-			h.Set("Content-Security-Policy", pagePolicy(r, tok, append(hashes, "data:")...))
+			h.Set("Content-Security-Policy", pagePolicyWithFrameSrc(r, tok, frameSrc, append(hashes, "data:")...))
 			h.Set("X-Content-Type-Options", "nosniff")
 			h.Set("Referrer-Policy", "no-referrer")
 			h.Set("Cache-Control", "no-cache")
@@ -431,7 +446,7 @@ func servePluginPage(rw http.ResponseWriter, r *http.Request, web bool) {
 			return
 		}
 	}
-	h.Set("Content-Security-Policy", pagePolicy(r, tok))
+	h.Set("Content-Security-Policy", pagePolicyWithFrameSrc(r, tok, frameSrc))
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	// no Cross-Origin-Resource-Policy: to the page's sandboxed frame, an

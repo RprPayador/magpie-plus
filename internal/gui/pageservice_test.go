@@ -417,3 +417,36 @@ func TestServiceSelf(t *testing.T) {
 		}
 	}
 }
+
+func TestHostedPluginPageAllowsLoopbackFrameSrc(t *testing.T) {
+	f := newFakeService(t)
+	servicePlugins(t, `{"port": `+strconv.Itoa(f.port)+`}`, nil)
+
+	desktopMux := serviceMux(false)
+	p := listed(t, desktopMux)
+	tok := strings.Split(strings.TrimPrefix(p.URL, pluginPagePrefix), "/")[0]
+	r := httptest.NewRequest("GET", p.URL, nil)
+	r.Host = "127.0.0.1:3437"
+	w := do(desktopMux, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("desktop hosted page: %d", w.Code)
+	}
+	csp := w.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "sandbox allow-scripts") || !strings.Contains(csp, "frame-src http://127.0.0.1:*;") {
+		t.Errorf("desktop hosted page CSP = %q, want sandbox allow-scripts and frame-src http://127.0.0.1:*", csp)
+	}
+
+	webMux := serviceMux(true)
+	pWeb := listed(t, webMux)
+	rWeb := httptest.NewRequest("GET", pWeb.URL, nil)
+	rWeb.Host = "127.0.0.1:3437"
+	wWeb := do(webMux, rWeb)
+	if wWeb.Code != http.StatusOK {
+		t.Fatalf("web hosted page: %d", wWeb.Code)
+	}
+	cspWeb := wWeb.Header().Get("Content-Security-Policy")
+	wantSvc := "http://127.0.0.1:3437" + pluginPagePrefix + tok + "/" + pageServicePath
+	if !strings.Contains(cspWeb, "frame-src http://127.0.0.1:*") || !strings.Contains(cspWeb, wantSvc) {
+		t.Errorf("web hosted page CSP = %q, want loopback and %q in frame-src", cspWeb, wantSvc)
+	}
+}
