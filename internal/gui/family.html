@@ -2984,14 +2984,94 @@ const isActiveMember = m => !!m && m.coverage !== "exempt" && (
   (Array.isArray(m.timeline) && m.timeline.length > 0) ||
   (Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0)
 );
-function buildMemberColorMap(pool) {
+function memberColorKey(m, fallbackIdx = 0) {
+  if (typeof m === "string") {
+    const s = m.trim().toLowerCase();
+    return s || `member-${fallbackIdx}`;
+  }
+  const raw = m?.id || m?.name || m?.alias || m?.salutation || "";
+  const normalized = String(raw).trim().toLowerCase();
+  return normalized || `member-${fallbackIdx}`;
+}
+function hashMemberKey(key) {
+  let h = 0x811c9dc5;
+  const s = String(key || "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+function resolveMemberColor(memberColors, m, fallbackIdx = 0) {
+  if (memberColors instanceof Map) {
+    if (m && memberColors.has(m)) return memberColors.get(m);
+    if (m?.name && memberColors.has(m.name)) return memberColors.get(m.name);
+    const key = memberColorKey(m, fallbackIdx);
+    if (memberColors.has(key)) return memberColors.get(key);
+  }
+  const key = memberColorKey(m, fallbackIdx);
+  return memberPalette[hashMemberKey(key) % memberPalette.length];
+}
+function buildMemberColorMap(reportOrPool, fallbackPool = null) {
   const map = new Map();
-  const active = [...(pool?.members || [])]
+  const isReport = !!reportOrPool && Array.isArray(reportOrPool.pools);
+  const pools = isReport
+    ? [...reportOrPool.pools, ...(fallbackPool && !reportOrPool.pools.includes(fallbackPool) ? [fallbackPool] : [])]
+    : (reportOrPool ? [reportOrPool] : []);
+  const targetPool = fallbackPool || (!isReport ? reportOrPool : pools[0]);
+
+  const byKey = new Map();
+  for (const p of pools) {
+    const members = Array.isArray(p?.members) ? p.members : [];
+    members.forEach((m, idx) => {
+      if (!m) return;
+      const key = memberColorKey(m, idx);
+      let entry = byKey.get(key);
+      if (!entry) {
+        entry = { key, active: false, members: [] };
+        byKey.set(key, entry);
+      }
+      if (isActiveMember(m)) entry.active = true;
+      entry.members.push(m);
+    });
+  }
+
+  const cmpKey = (a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  const allEntries = [...byKey.values()].sort(cmpKey);
+  const paletteLen = memberPalette.length;
+  // When family size exceeds the 6-color palette, assign active members first so up to 6 active members stay distinct.
+  const ordered = allEntries.length > paletteLen
+    ? [...allEntries.filter(e => e.active), ...allEntries.filter(e => !e.active)]
+    : allEntries;
+
+  const usedSlots = new Set();
+  ordered.forEach((entry, idx) => {
+    let slot;
+    if (usedSlots.size < paletteLen) {
+      const pref = hashMemberKey(entry.key) % paletteLen;
+      slot = pref;
+      for (let step = 0; step < paletteLen; step++) {
+        const cand = (pref + step) % paletteLen;
+        if (!usedSlots.has(cand)) {
+          slot = cand;
+          break;
+        }
+      }
+      usedSlots.add(slot);
+    } else {
+      slot = idx % paletteLen;
+    }
+    const color = memberPalette[slot];
+    map.set(entry.key, color);
+    for (const m of entry.members) {
+      map.set(m, color);
+      if (m?.name) map.set(m.name, color);
+    }
+  });
+
+  const active = [...(targetPool?.members || [])]
     .filter(isActiveMember)
     .sort((a, b) => memberCycleTotalUsd(b) - memberCycleTotalUsd(a));
-  active.forEach((m, idx) => {
-    map.set(m.name, memberPalette[idx % memberPalette.length]);
-  });
   return { map, active };
 }
 const poolPriced = pool => pool.start && priced(pool.total) && (usd(pool.total) > 0 || (pool.members || []).some(reported));
@@ -3947,7 +4027,7 @@ function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = 
   if (!active.length) return null;
 
   const memberSpecs = active.map((m, idx) => {
-    const color = memberColors?.get(m.name) || memberPalette[idx % memberPalette.length];
+    const color = resolveMemberColor(memberColors, m, idx);
     const srcTl = useFull && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0 ? m.cycleTimeline : m.timeline;
     const hasNativeTl = Array.isArray(srcTl) && srcTl.length > 0;
     const isBuckets = (useFull && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0) || m.timelineSource === "buckets";
@@ -4105,7 +4185,7 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
   const memberEvents = [];
   for (let idx = 0; idx < active.length; idx++) {
     const m = active[idx];
-    const color = memberColors?.get(m.name) || memberPalette[idx % memberPalette.length];
+    const color = resolveMemberColor(memberColors, m, idx);
     const label = memberDisplayName(m);
     const tl = useFull && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0 ? m.cycleTimeline : m.timeline;
     const isBuckets = (useFull && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0) || m.timelineSource === "buckets";
@@ -5421,7 +5501,7 @@ function renderMemberList(parent, report, pool, memberColors) {
   const passiveMembers = people.filter(m => !isActiveMember(m));
   const exemptN = people.filter(m => m.coverage === "exempt").length;
   const seat = seatBreakdown(report, pool);
-  const colors = memberColors || buildMemberColorMap(pool).map;
+  const colors = memberColors || buildMemberColorMap(report || pool, pool).map;
 
   add(left, "h3", "成员与席位");
   const metaParts = [`${people.length} 位成员`];
@@ -5450,8 +5530,9 @@ function renderMemberList(parent, report, pool, memberColors) {
     }
     if (showActive.length) {
       const panels = add(bodyBox, "div", "", "mem-panels");
-      for (const m of showActive) {
-        renderActiveMemberPanel(panels, report, pool, m, { estimates, memberColor: colors.get(m.name) || "" });
+      for (let i = 0; i < showActive.length; i++) {
+        const m = showActive[i];
+        renderActiveMemberPanel(panels, report, pool, m, { estimates, memberColor: resolveMemberColor(colors, m, i) });
       }
     }
     if (showPassive.length) {
@@ -5788,7 +5869,7 @@ function renderFamilyBoard(report) {
     renderHeroAndAux(body, report, pool, pools, capBtn);
     body.append(capEditorSlot);
 
-    const { map: memberColors } = buildMemberColorMap(pool);
+    const { map: memberColors } = buildMemberColorMap(report, pool);
 
     // Tier C: Analytics (Trend + Models ONLY — skipped cleanly for quota-only groups!)
     renderAnalyticsRow(body, report, pool, memberColors);
@@ -5912,11 +5993,12 @@ function renderMembersView(selected) {
   const rows = new Map();
   for (const { report, pool } of currentPools(selected)) {
     const estimates = new Map((pool.audit?.members || []).map(item => [item.name, item.estimatedX]));
-    const { map: memberColors } = buildMemberColorMap(pool);
-    for (const member of pool.members || []) {
+    const { map: memberColors } = buildMemberColorMap(report, pool);
+    for (let mIdx = 0; mIdx < (pool.members || []).length; mIdx++) {
+      const member = pool.members[mIdx];
       const isActive = isActiveMember(member);
       if (isActive) {
-        activeEntries.push({ report, pool, member, estimates, memberColor: memberColors.get(member.name) || "", usd: usd(member) || 0 });
+        activeEntries.push({ report, pool, member, estimates, memberColor: resolveMemberColor(memberColors, member, mIdx), usd: usd(member) || 0 });
       }
       const key = report.group + "\u0000" + member.name;
       const sl = resolveMemberSoftLimit(member, pool, resolveMemberWindowPct(member, pool));
