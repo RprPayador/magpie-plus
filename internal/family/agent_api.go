@@ -462,7 +462,7 @@ func (manager *Managed) collectAgentSnapshot() (agentSnapshot, error) {
 			if service != nil && service.groups[report.Group] != nil {
 				service.populatePoolAlignment(report.Group, pool)
 				qIn := service.quotaInput(report.Group, pool, book.Capacities[report.Group][pool.Name], interval)
-				obs := mergeOfficialQuotaObservations(dir, report.Group, pool, quotaObservations(qIn))
+				obs := mergeOfficialQuotaObservationsWithJoin(dir, report.Group, pool, quotaObservations(qIn), joinAt, book.Owners[report.Group])
 				pool.Observations = obs
 				annotateActiveReserve(dir, report.Group, pool)
 				qIn.Observations = obs
@@ -604,30 +604,35 @@ type agentCustomerDevice struct {
 }
 
 type agentCustomerPoolUsage struct {
-	Pool              string               `json:"pool"`
-	USD               float64              `json:"usd"`
-	InputUSD          float64              `json:"inputUsd"`
-	OutputUSD         float64              `json:"outputUsd"`
-	CacheUSD          float64              `json:"cacheUsd"`
-	TotalTokens       int64                `json:"totalTokens"`
-	EstimatedTokens   bool                 `json:"estimatedTokens"`
-	Unpriced          int                  `json:"unpriced,omitempty"`
-	UnpricedModels    []UnpricedModelCount `json:"unpricedModels,omitempty"`
-	WindowPct         *float64             `json:"windowPct,omitempty"`
-	WindowPctBasis    string               `json:"windowPctBasis,omitempty"`
-	SharePct          *float64             `json:"sharePct,omitempty"`
-	QuotaLimitX       float64              `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct     float64              `json:"quotaLimitPct,omitempty"`
-	QuotaLimitUsedPct *float64             `json:"quotaLimitUsedPct,omitempty"`
-	OverQuotaLimit    bool                 `json:"overQuotaLimit"`
-	LastReportAt      int64                `json:"lastReportAt,omitempty"`
-	Coverage          string               `json:"coverage,omitempty"`
-	Reasons           []string             `json:"reasons,omitempty"`
-	DeviceCount       int                  `json:"deviceCount,omitempty"`
-	Devices           []MemberDeviceUsage  `json:"devices,omitempty"`
-	TimelineSource    string               `json:"timelineSource,omitempty"`
-	Timeline          []MemberPoint        `json:"timeline,omitempty"`
-	Models            []ModelAmount        `json:"models,omitempty"`
+	Pool                    string               `json:"pool"`
+	USD                     float64              `json:"usd"`
+	InputUSD                float64              `json:"inputUsd"`
+	OutputUSD               float64              `json:"outputUsd"`
+	CacheUSD                float64              `json:"cacheUsd"`
+	TotalTokens             int64                `json:"totalTokens"`
+	EstimatedTokens         bool                 `json:"estimatedTokens"`
+	Unpriced                int                  `json:"unpriced,omitempty"`
+	UnpricedModels          []UnpricedModelCount `json:"unpricedModels,omitempty"`
+	WindowPct               *float64             `json:"windowPct,omitempty"`
+	WindowPctBasis          string               `json:"windowPctBasis,omitempty"`
+	SharePct                *float64             `json:"sharePct,omitempty"`
+	QuotaLimitX             float64              `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct           float64              `json:"quotaLimitPct,omitempty"`
+	QuotaLimitUsedPct       *float64             `json:"quotaLimitUsedPct,omitempty"`
+	OverQuotaLimit          bool                 `json:"overQuotaLimit"`
+	LastReportAt            int64                `json:"lastReportAt,omitempty"`
+	Coverage                string               `json:"coverage,omitempty"`
+	Reasons                 []string             `json:"reasons,omitempty"`
+	DeviceCount             int                  `json:"deviceCount,omitempty"`
+	Devices                 []MemberDeviceUsage  `json:"devices,omitempty"`
+	TimelineSource          string               `json:"timelineSource,omitempty"`
+	Timeline                []MemberPoint        `json:"timeline,omitempty"`
+	CycleTimeline           []MemberPoint        `json:"cycleTimeline,omitempty"`
+	Models                  []ModelAmount        `json:"models,omitempty"`
+	CycleModels             []ModelAmount        `json:"cycleModels,omitempty"`
+	PreReset                *Amount              `json:"preReset,omitempty"`
+	PreResetTokens          int64                `json:"preResetTokens,omitempty"`
+	PreResetEstimatedTokens bool                 `json:"preResetEstimatedTokens,omitempty"`
 }
 
 type agentCustomerUsage struct {
@@ -700,6 +705,8 @@ type agentPoolSummary struct {
 	CycleEstimate       float64  `json:"cycleEstimate,omitempty"`
 	EarlyResetCount     int      `json:"earlyResetCount,omitempty"`
 	EarlyResetAt        int64    `json:"earlyResetAt,omitempty"`
+	EarlyResets         []int64  `json:"earlyResets,omitempty"`
+	CycleStart          int64    `json:"cycleStart,omitempty"`
 	QuotaSource         string   `json:"quotaSource,omitempty"`
 	QuotaReadAt         int64    `json:"quotaReadAt,omitempty"`
 	LastUsageAt         int64    `json:"lastUsageAt,omitempty"`
@@ -754,18 +761,21 @@ type agentFamilyMemberRow struct {
 
 type agentPoolDetail struct {
 	agentPoolSummary
-	Start         int64              `json:"start,omitempty"`
-	Read          int64              `json:"read,omitempty"`
-	AtRead        float64            `json:"atRead,omitempty"`
-	Reason        string             `json:"reason,omitempty"`
-	Coverage      string             `json:"coverage,omitempty"`
-	Issues        []string           `json:"issues,omitempty"`
-	Total         Amount             `json:"total"`
-	Audit         *QuotaAudit        `json:"audit,omitempty"`
-	UsageTimeline []MemberPoint      `json:"usageTimeline,omitempty"`
-	Members       []Member           `json:"members"`
-	History       []Closed           `json:"history"`
-	Observations  []QuotaObservation `json:"observations,omitempty"`
+	Start              int64              `json:"start,omitempty"`
+	Read               int64              `json:"read,omitempty"`
+	AtRead             float64            `json:"atRead,omitempty"`
+	Reason             string             `json:"reason,omitempty"`
+	Coverage           string             `json:"coverage,omitempty"`
+	Issues             []string           `json:"issues,omitempty"`
+	Total              Amount             `json:"total"`
+	CycleTotal         *Amount            `json:"cycleTotal,omitempty"`
+	Audit              *QuotaAudit        `json:"audit,omitempty"`
+	UsageTimeline      []MemberPoint      `json:"usageTimeline,omitempty"`
+	CycleUsageTimeline []MemberPoint      `json:"cycleUsageTimeline,omitempty"`
+	Members            []Member           `json:"members"`
+	History            []Closed           `json:"history"`
+	Observations       []QuotaObservation `json:"observations,omitempty"`
+	CycleObservations  []QuotaObservation `json:"cycleObservations,omitempty"`
 }
 
 type agentFamilyDetail struct {
@@ -1043,10 +1053,19 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 						DeviceCount:       m.DeviceCount,
 						Devices:           slices.Clone(m.Devices),
 					}
+					if m.PreReset != nil {
+						pr := *m.PreReset
+						pr.Models = slices.Clone(m.PreReset.Models)
+						pu.PreReset = &pr
+						pu.PreResetTokens = m.PreResetTokens
+						pu.PreResetEstimatedTokens = m.PreResetEstimatedTokens
+					}
 					if includeDetail {
 						pu.TimelineSource = m.TimelineSource
 						pu.Timeline = slices.Clone(m.Timeline)
+						pu.CycleTimeline = slices.Clone(m.CycleTimeline)
 						pu.Models = slices.Clone(m.Models)
+						pu.CycleModels = slices.Clone(m.CycleModels)
 					}
 					for _, md := range m.Devices {
 						if pos, exists := deviceIndex[md.DeviceID]; exists {
@@ -1207,6 +1226,8 @@ func (snap agentSnapshot) buildPoolSummary(familyName string, pool Pool) agentPo
 		CycleEstimate:       pool.CycleEstimate,
 		EarlyResetCount:     pool.EarlyResetCount,
 		EarlyResetAt:        pool.EarlyResetAt,
+		EarlyResets:         slices.Clone(pool.EarlyResets),
+		CycleStart:          pool.CycleStart,
 		QuotaSource:         pool.QuotaSource,
 		QuotaReadAt:         pool.QuotaReadAt,
 		LastUsageAt:         pool.LastUsageAt,
@@ -1290,20 +1311,29 @@ func (snap agentSnapshot) buildFamilyDetail(name string, expiringDays int, mask 
 			}
 			histCopy[hIdx] = hc
 		}
+		var cycleTotalCopy *Amount
+		if p.CycleTotal != nil {
+			ct := *p.CycleTotal
+			ct.Models = slices.Clone(p.CycleTotal.Models)
+			cycleTotalCopy = &ct
+		}
 		pools = append(pools, agentPoolDetail{
-			agentPoolSummary: snap.buildPoolSummary(name, p),
-			Start:            p.Start,
-			Read:             p.Read,
-			AtRead:           p.AtRead,
-			Reason:           p.Reason,
-			Coverage:         p.Coverage,
-			Issues:           slices.Clone(p.Issues),
-			Total:            p.Total,
-			Audit:            p.Audit,
-			UsageTimeline:    slices.Clone(p.UsageTimeline),
-			Members:          members,
-			History:          histCopy,
-			Observations:     slices.Clone(p.Observations),
+			agentPoolSummary:   snap.buildPoolSummary(name, p),
+			Start:              p.Start,
+			Read:               p.Read,
+			AtRead:             p.AtRead,
+			Reason:             p.Reason,
+			Coverage:           p.Coverage,
+			Issues:             slices.Clone(p.Issues),
+			Total:              p.Total,
+			CycleTotal:         cycleTotalCopy,
+			Audit:              p.Audit,
+			UsageTimeline:      slices.Clone(p.UsageTimeline),
+			CycleUsageTimeline: slices.Clone(p.CycleUsageTimeline),
+			Members:            members,
+			History:            histCopy,
+			Observations:       slices.Clone(p.Observations),
+			CycleObservations:  slices.Clone(p.CycleObservations),
 		})
 	}
 

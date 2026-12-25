@@ -90,13 +90,36 @@ func earliestRecordJoinAt(record authorization) int64 {
 	return earliest
 }
 
+// sameCycleEarlyResetBaseline returns the latest pre-reset single-pool steady
+// estimate archived under the same natural Reset timestamp, or 0 if none exists.
+func sameCycleEarlyResetBaseline(history []Closed, poolReset int64) float64 {
+	if poolReset <= 0 || len(history) == 0 {
+		return 0
+	}
+	var bestEnd int64
+	var bestEst float64
+	for _, h := range history {
+		if h.Reason != earlyResetReason || h.Reset != poolReset {
+			continue
+		}
+		if h.Estimate > 0 && !math.IsNaN(h.Estimate) && !math.IsInf(h.Estimate, 0) {
+			if h.End > bestEnd || bestEst == 0 {
+				bestEnd = h.End
+				bestEst = roundMoney2(h.Estimate)
+			}
+		}
+	}
+	return bestEst
+}
+
 // poolCycleBaselineEstimateFromData computes the steady-state reference
 // full-window estimate for a pool. It excludes provably incomplete early-cycle
 // observations where a major existing member had not yet reported (e.g. obs.At
 // before that member's first quota point, or obs.USD tiny relative to a major
-// non-late member's spend while pool used% is already high). When >= 3 valid
-// observations (used >= 2% and usd > 0) remain, it returns their median;
-// otherwise it falls back to the most recent closed cycle's explicit estimate.
+// non-late member's spend while pool used% is already high). When a same-cycle
+// early_reset archive exists with a robust pre-reset single-pool estimate and
+// post-reset used% is still low (< 10%), it anchors to that pre-reset baseline
+// instead of noisy low-percentage points.
 func poolCycleBaselineEstimateFromData(
 	observations []QuotaObservation,
 	history []Closed,
@@ -107,6 +130,17 @@ func poolCycleBaselineEstimateFromData(
 	memberJoinAt map[string]int64,
 	ownerEmail string,
 ) (float64, int) {
+	earlyBaseline := sameCycleEarlyResetBaseline(history, poolReset)
+	curUsed := 0.0
+	if poolUsed != nil && *poolUsed > 0 && *poolUsed <= 100 {
+		curUsed = *poolUsed
+	}
+	// Right after an official early reset, low-percentage post-reset points are
+	// dominated by active-window reservations; trust the large-sample pre-reset
+	// single-pool steady baseline instead of noisy 2%~9% points.
+	if earlyBaseline > 0 && curUsed < earlyResetAnchorCleanUsedPct {
+		return earlyBaseline, 0
+	}
 	if len(observations) > 0 {
 		cycleStart := poolStart
 		if cycleStart == 0 && poolReset > 0 {
@@ -163,14 +197,14 @@ func poolCycleBaselineEstimateFromData(
 				}
 			}
 		}
-		curUsed := 0.0
-		if poolUsed != nil && *poolUsed > 0 && *poolUsed <= 100 {
-			curUsed = *poolUsed
-		}
 
+		minObsUsed := 2.0
+		if earlyBaseline > 0 {
+			minObsUsed = 5.0
+		}
 		ests := make([]float64, 0, len(observations))
 		for _, obs := range observations {
-			if obs.Used < 2.0 || obs.Used > 100 || obs.USD == nil || *obs.USD <= 0 {
+			if obs.Used < minObsUsed || obs.Used > 100 || obs.USD == nil || *obs.USD <= 0 {
 				continue
 			}
 			if fullCoverageAt > 0 && obs.At > 0 && obs.At < fullCoverageAt {
@@ -190,6 +224,9 @@ func poolCycleBaselineEstimateFromData(
 		if len(ests) >= 3 {
 			return roundMoney2(quotaMedian(ests)), len(ests)
 		}
+	}
+	if earlyBaseline > 0 {
+		return earlyBaseline, 0
 	}
 	for _, h := range history {
 		if h.Estimate > 0 && !math.IsNaN(h.Estimate) && !math.IsInf(h.Estimate, 0) {
@@ -313,14 +350,40 @@ func (audit *QuotaAudit) applyStructuredAnomalies(input QuotaInput) {
 		input.MemberJoinAt,
 		input.Owner,
 	)
+	rawUsed := 0.0
+	if input.Used != nil && *input.Used > 0 && *input.Used <= 100 {
+		rawUsed = *input.Used
+	}
+	reserveDeduct := 0.0
+	if !input.reserve.leakSuspect && input.reserve.total > 0 && rawUsed-input.reserve.total >= minReservedUsedLeft {
+		reserveDeduct = input.reserve.total
+	}
+	cleanUsed := max(0.0, rawUsed-reserveDeduct)
+
+	earlyBaseline := sameCycleEarlyResetBaseline(input.History, input.Reset)
+	if earlyBaseline > 0 {
+		if cleanUsed < earlyResetAnchorCleanUsedPct || baselineEst == 0 || (cleanUsed < 15.0 && input.reserve.restCount == 0) {
+			baselineEst = earlyBaseline
+		}
+	}
+
+	// Compute reserve-cleaned single-pool estimate so open active-window
+	// reservations never cause estimate_anomaly to evaluate an un-deducted value.
 	currentEst := input.Estimate
-	if currentEst <= 0 && input.Used != nil && *input.Used > 0 && *input.Used <= 100 &&
-		!(input.Reason == "recovered" && *input.Used < 1) {
+	if reserveDeduct > 0 && cleanUsed > 0 && !(input.Reason == "recovered" && cleanUsed < 1) {
 		switch {
 		case input.AtRead > 0:
-			currentEst = roundMoney2(input.AtRead / (*input.Used / 100.0))
+			currentEst = roundMoney2(input.AtRead / (cleanUsed / 100.0))
 		case input.Total.USD() > 0:
-			currentEst = roundMoney2(input.Total.USD() / (*input.Used / 100.0))
+			currentEst = roundMoney2(input.Total.USD() / (cleanUsed / 100.0))
+		}
+	} else if currentEst <= 0 && cleanUsed > 0 && cleanUsed <= 100 &&
+		!(input.Reason == "recovered" && cleanUsed < 1) {
+		switch {
+		case input.AtRead > 0:
+			currentEst = roundMoney2(input.AtRead / (cleanUsed / 100.0))
+		case input.Total.USD() > 0:
+			currentEst = roundMoney2(input.Total.USD() / (cleanUsed / 100.0))
 		}
 	}
 
@@ -336,11 +399,17 @@ func (audit *QuotaAudit) applyStructuredAnomalies(input QuotaInput) {
 		})
 	}
 
-	// 1. estimate_anomaly: current full-window estimate deviates >+30% or <-25% from steady baseline.
+	// 1. estimate_anomaly: current clean single-pool estimate deviates >+30% or <-25%
+	// from steady baseline. Suppress during the low-sample early-reset anchor window
+	// (cleanUsed < 10% or high reserve noise below 15%) where singlePoolEstimate is
+	// intentionally anchored to the same-cycle pre-reset steady baseline.
 	if input.reserve.fRest > 0 && input.reserve.restCount >= 1 && baselineEst == 0 {
 		baselineEst = input.reserve.fRest
 	}
-	if baselineEst > 0 && currentEst > 0 {
+	earlyAnchorPhase := earlyBaseline > 0 && (cleanUsed < earlyResetAnchorCleanUsedPct ||
+		(reserveDeduct > 0 && rawUsed > 0 && reserveDeduct/rawUsed >= earlyResetHighReserveRatio && cleanUsed < 15.0) ||
+		(reserveDeduct > 0 && input.reserve.restCount == 0 && cleanUsed < 15.0))
+	if !earlyAnchorPhase && baselineEst > 0 && currentEst > 0 {
 		ratio := (currentEst - baselineEst) / baselineEst
 		if ratio > 0.30 {
 			highSignals = append(highSignals, QuotaSignal{

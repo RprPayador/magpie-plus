@@ -698,6 +698,11 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 	if resMeta.fRest > 0 && resMeta.restCount >= 1 {
 		baselineEst = resMeta.fRest
 	}
+	if earlyBaseline := sameCycleEarlyResetBaseline(pool.History, pool.Reset); earlyBaseline > 0 {
+		if used < earlyResetAnchorCleanUsedPct || baselineEst == 0 || (used < 15.0 && resMeta.restCount == 0) {
+			baselineEst = earlyBaseline
+		}
+	}
 	hasPrejoin := poolHasPrejoinSuspect(pool, baselineEst)
 
 	// Tier 1: aligned (exact real-time aligned reading, complete coverage, no recovery/lag).
@@ -1040,31 +1045,15 @@ func (srv *Server) enrichMemberMetrics(group string, pool *Pool) {
 	estRes := srv.resolvePoolEstimateLocal(group, pool)
 	applyEstimateToPool(pool, estRes)
 	// Strictly compute all member shares, soft-limit ratios, and timelines
-	// against the SINGLE-POOL estimate (never the combined cycleEstimate).
+	// against the SINGLE-POOL estimate (never the combined cycleEstimate), using
+	// the reserve-free cleanUsed anchor / smooth convergence rule after early reset.
 	fullWindowUSD := estRes.Value
-	if pool.Reset > 0 {
-		var latestArchEst float64
-		var latestAt int64
-		hasEarly := false
-		for _, h := range pool.History {
-			if h.Reason == earlyResetReason && h.Reset == pool.Reset {
-				hasEarly = true
-				if h.End > latestAt && h.Estimate > 0 {
-					latestAt = h.End
-					latestArchEst = roundMoney2(h.Estimate)
-				} else if latestArchEst == 0 && h.Estimate > 0 {
-					latestArchEst = roundMoney2(h.Estimate)
-				}
-			}
-		}
-		if hasEarly {
-			curUsed := 0.0
-			if pool.Used != nil && !math.IsNaN(*pool.Used) && !math.IsInf(*pool.Used, 0) {
-				curUsed = *pool.Used
-			}
-			if (curUsed < 5.0 || fullWindowUSD <= 0) && latestArchEst > 0 {
-				fullWindowUSD = latestArchEst
-			}
+	_, latestArchEst, earlyCount, _, _ := sameCycleEarlyResetStats(pool)
+	hasEarlyReset := earlyCount > 0 || pool.earlyResetFloorMS > 0
+	if earlyCount > 0 {
+		effSingle, _, _, _ := resolveEarlyResetSinglePoolEstimate(pool, estRes.Value, latestArchEst)
+		if effSingle > 0 {
+			fullWindowUSD = effSingle
 		}
 	}
 	if len(pool.Members) == 0 {
@@ -1094,8 +1083,11 @@ func (srv *Server) enrichMemberMetrics(group string, pool *Pool) {
 	}
 
 	mergedBuckets := map[int64]UsageBucket{}
+	mergedFullBuckets := map[int64]UsageBucket{}
 	var mergedTailAt int64
+	var mergedFullTailAt int64
 	hasAnyBuckets := false
+	hasAnyFullBuckets := false
 	allReportedHaveBuckets := true
 
 	for index := range pool.Members {
@@ -1153,6 +1145,30 @@ func (srv *Server) enrichMemberMetrics(group string, pool *Pool) {
 			}
 		} else if memberUSD > 0 {
 			allReportedHaveBuckets = false
+		}
+		if hasEarlyReset && len(member.fullBuckets) > 0 {
+			hasAnyFullBuckets = true
+			for _, b := range member.fullBuckets {
+				cur := mergedFullBuckets[b.At]
+				cur.At = b.At
+				cur.Input += b.Input
+				cur.Output += b.Output
+				cur.Cache += b.Cache
+				cur.InputTokens += b.InputTokens
+				cur.OutputTokens += b.OutputTokens
+				cur.CacheTokens += b.CacheTokens
+				mergedFullBuckets[b.At] = cur
+			}
+			if member.At > mergedFullTailAt {
+				mergedFullTailAt = member.At
+			}
+			fullAmt := rawAmount
+			if member.PreReset != nil {
+				fullAmt.add(*member.PreReset)
+			}
+			if ctl := bucketTimelineFullCycle(member.fullBuckets, pool, member.At, fullAmt, fullWindowUSD); len(ctl) > 0 {
+				member.CycleTimeline = ctl
+			}
 		}
 		if member.At > 0 || memberUSD > 0 || len(member.buckets) > 0 {
 			if len(member.buckets) > 0 {
@@ -1229,8 +1245,46 @@ func (srv *Server) enrichMemberMetrics(group string, pool *Pool) {
 		}
 		pool.UsageTimeline = bucketTimeline(list, pool, mergedTailAt, targetAmt, fullWindowUSD)
 	}
+	if hasEarlyReset && hasAnyFullBuckets && len(mergedFullBuckets) > 0 {
+		list := make([]UsageBucket, 0, len(mergedFullBuckets))
+		var sumAmt Amount
+		for _, b := range mergedFullBuckets {
+			list = append(list, b)
+			sumAmt.Input += b.Input
+			sumAmt.Output += b.Output
+			sumAmt.Cache += b.Cache
+			sumAmt.InputTokens += b.InputTokens
+			sumAmt.OutputTokens += b.OutputTokens
+			sumAmt.CacheTokens += b.CacheTokens
+		}
+		slices.SortFunc(list, func(left, right UsageBucket) int {
+			return cmp.Compare(left.At, right.At)
+		})
+		targetAmt := sumAmt
+		if pool.CycleTotal != nil && pool.CycleTotal.USD() > sumAmt.USD()+0.005 {
+			targetAmt = *pool.CycleTotal
+		}
+		if mergedFullTailAt < pool.Read {
+			mergedFullTailAt = pool.Read
+		}
+		pool.CycleUsageTimeline = bucketTimelineFullCycle(list, pool, mergedFullTailAt, targetAmt, fullWindowUSD)
+	}
 	// Overlay early-reset cycle total ONLY after all single-pool math finishes.
 	applyEarlyResetCycleSummary(pool, estRes.Value)
+}
+
+func bucketTimelineFullCycle(rawBuckets []UsageBucket, pool *Pool, tailAt int64, rawAmount Amount, fullWindowUSD float64) []MemberPoint {
+	if pool == nil || pool.Reset <= 0 {
+		return nil
+	}
+	naturalStart := pool.CycleStart
+	if naturalStart <= 0 {
+		naturalStart = pool.Reset - weekMS
+	}
+	fullPool := *pool
+	fullPool.Start = naturalStart
+	fullPool.earlyResetFloorMS = 0
+	return bucketTimeline(rawBuckets, &fullPool, tailAt, rawAmount, fullWindowUSD)
 }
 
 func bucketTimeline(rawBuckets []UsageBucket, pool *Pool, tailAt int64, rawAmount Amount, fullWindowUSD float64) []MemberPoint {

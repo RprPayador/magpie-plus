@@ -8,16 +8,21 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"time"
 )
 
 const (
-	earlyResetMinPrevUsed = 10.0
-	earlyResetMaxCurUsed  = 5.0
-	earlyResetMinDrop     = 10.0
-	earlyResetReason      = "early_reset"
-	earlyResetBucketMS    = int64(BucketSeconds) * 1000
-	earlyResetNoteLow     = "重置后样本积累中，暂沿用重置前单池基准"
+	earlyResetMinPrevUsed          = 10.0
+	earlyResetMaxCurUsed           = 5.0
+	earlyResetMinDrop              = 10.0
+	earlyResetReason               = "early_reset"
+	earlyResetBucketMS             = int64(BucketSeconds) * 1000
+	earlyResetNoteLow              = "重置后样本积累中，暂沿用重置前单池基准"
+	earlyResetNoteBlend            = "重置后平滑收敛中"
+	earlyResetAnchorCleanUsedPct   = 10.0
+	earlyResetFullLiveCleanUsedPct = 25.0
+	earlyResetHighReserveRatio     = 0.40
 )
 
 type earlyResetEvent struct {
@@ -356,8 +361,139 @@ func (book *ledger) hasEarlyResetArchive(reset, floorMS int64) bool {
 	return false
 }
 
-// applyEarlyResetToLedger archives book.Current as an early_reset entry in
-// book.History and isolates book.Current strictly to >= ev.FloorMS.
+// derivePostResetModels recovers exact post-reset per-model usage from a
+// member's full-natural-cycle models and archived pre-reset models so models[]
+// is never wiped to empty after an official early reset.
+func derivePostResetModels(fullModels, preModels []ModelAmount, preUSD, postUSD float64) []ModelAmount {
+	const tol = 1e-6
+	if postUSD <= tol || len(fullModels) == 0 {
+		return nil
+	}
+	var fullSum float64
+	for _, m := range fullModels {
+		fullSum += m.USD()
+	}
+	if len(preModels) == 0 {
+		if preUSD <= tol || fullSum <= postUSD*1.05+0.01 {
+			return slices.Clone(fullModels)
+		}
+		return nil
+	}
+	var preSum float64
+	preByKey := make(map[string]ModelAmount, len(preModels))
+	for _, pm := range preModels {
+		key := strings.ToLower(strings.TrimSpace(pm.Model))
+		if key == "" {
+			continue
+		}
+		cur := preByKey[key]
+		cur.Model = pm.Model
+		cur.Input += pm.Input
+		cur.Output += pm.Output
+		cur.Cache += pm.Cache
+		cur.InputTokens += pm.InputTokens
+		cur.OutputTokens += pm.OutputTokens
+		cur.CacheTokens += pm.CacheTokens
+		cur.Unpriced += pm.Unpriced
+		preByKey[key] = cur
+		preSum += pm.USD()
+	}
+	// If the reported models already only cover the post-reset segment, keep them directly.
+	if fullSum <= postUSD*1.05+0.01 && preSum > postUSD*1.5+0.01 {
+		return slices.Clone(fullModels)
+	}
+	diff := make([]ModelAmount, 0, len(fullModels))
+	var diffSum float64
+	for _, fm := range fullModels {
+		key := strings.ToLower(strings.TrimSpace(fm.Model))
+		pm := preByKey[key]
+		inUSD := max(0.0, fm.Input-pm.Input)
+		outUSD := max(0.0, fm.Output-pm.Output)
+		cacheUSD := max(0.0, fm.Cache-pm.Cache)
+		inTok := max(int64(0), fm.InputTokens-pm.InputTokens)
+		outTok := max(int64(0), fm.OutputTokens-pm.OutputTokens)
+		cacheTok := max(int64(0), fm.CacheTokens-pm.CacheTokens)
+		unp := max(0, fm.Unpriced-pm.Unpriced)
+		partUSD := inUSD + outUSD + cacheUSD
+		if partUSD <= tol && inTok+outTok+cacheTok == 0 && unp == 0 {
+			continue
+		}
+		diffSum += partUSD
+		diff = append(diff, ModelAmount{
+			Model: fm.Model,
+			Amount: Amount{
+				Input:        inUSD,
+				Output:       outUSD,
+				Cache:        cacheUSD,
+				InputTokens:  inTok,
+				OutputTokens: outTok,
+				CacheTokens:  cacheTok,
+				Unpriced:     unp,
+			},
+		})
+	}
+	if len(diff) == 0 {
+		return nil
+	}
+	if diffSum > tol && math.Abs(diffSum-postUSD) > max(0.02, postUSD*0.05) {
+		// Re-normalize tiny rounding or clock-boundary discrepancy to exact postUSD.
+		if diffSum <= postUSD*1.5+0.05 && diffSum >= postUSD*0.5-0.05 {
+			scale := postUSD / diffSum
+			for i := range diff {
+				diff[i].Input *= scale
+				diff[i].Output *= scale
+				diff[i].Cache *= scale
+			}
+		}
+	}
+	slices.SortFunc(diff, func(a, b ModelAmount) int {
+		if d := cmp.Compare(b.USD(), a.USD()); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.Model, b.Model)
+	})
+	return diff
+}
+
+func (book *ledger) archivedPreResetForMember(reset int64, memberKey string) (Amount, bool) {
+	if book == nil || reset <= 0 || memberKey == "" {
+		return Amount{}, false
+	}
+	var sum Amount
+	found := false
+	for _, h := range book.History {
+		if h.Reason != earlyResetReason || h.Reset != reset {
+			continue
+		}
+		if entry, ok := h.Entries[memberKey]; ok {
+			sum.add(entry.Amount)
+			found = true
+		}
+	}
+	return sum, found
+}
+
+func (book *ledger) earlyResetFloorsForReset(reset int64) []int64 {
+	if book == nil || reset <= 0 {
+		return nil
+	}
+	var floors []int64
+	for _, h := range book.History {
+		if h.Reason == earlyResetReason && h.Reset == reset && h.End > 0 {
+			floors = append(floors, h.End)
+		}
+	}
+	if book.Current.Reset == reset && book.Current.CycleFloorMS > 0 && !slices.Contains(floors, book.Current.CycleFloorMS) {
+		floors = append(floors, book.Current.CycleFloorMS)
+	}
+	slices.Sort(floors)
+	return slices.Compact(floors)
+}
+
+// applyEarlyResetToLedger archives the pre-reset segment [prevStart, ev.FloorMS)
+// as an early_reset entry in book.History and advances book.Current.CycleFloorMS
+// WITHOUT destructively erasing pre-reset buckets or models[] from book.Current.
+// All post-reset math is isolated logically at read/aggregate time via CycleFloorMS.
 func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName string, groupSpec *group, capX float64, ev earlyResetEvent) bool {
 	if book == nil || ev.FloorMS <= 0 || book.Current.Reset <= 0 {
 		return false
@@ -377,8 +513,6 @@ func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName str
 
 	preEntries := map[string]sample{}
 	preDevs := map[string]map[string]sample{}
-	postEntries := map[string]sample{}
-	postDevs := map[string]map[string]sample{}
 
 	memberByKey := map[string]string{}
 	if groupSpec != nil {
@@ -400,24 +534,28 @@ func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName str
 		if memberName := memberByKey[memberKey]; memberName != "" {
 			preModels, preUnpriced, hasPreSnap = srv.findPreResetQuotaSnapshot(groupName, memberName, poolName, cycle.Reset, ev.FloorMS)
 		}
+		priorArch, hasPriorArch := book.archivedPreResetForMember(cycle.Reset, memberKey)
 		mPreDevs := map[string]sample{}
-		mPostDevs := map[string]sample{}
 		for devID, s := range devs {
-			preS, postS := splitSampleAtFloor(s, ev.FloorMS, preModels, preUnpriced, hasPreSnap)
+			// For a 2nd+ early reset in the same natural cycle, isolate only the
+			// segment [prevStart, ev.FloorMS) so earlier archived segments are not double-counted.
+			segSample := s
+			if cycle.CycleFloorMS > 0 {
+				segSample, _ = clipSampleUsageSinceWithFloor(s, 0, cycle.CycleFloorMS)
+			}
+			preS, _ := splitSampleAtFloor(segSample, ev.FloorMS, preModels, preUnpriced, hasPreSnap)
+			if len(preS.Models) == 0 && preS.USD() > 0 && hasPriorArch && len(s.Models) > 0 {
+				preS.Models = derivePostResetModels(s.Models, priorArch.Models, priorArch.USD(), preS.USD())
+			}
 			if preS.USD() > 0 || preS.Unpriced > 0 || preS.TotalTokens() > 0 {
 				mPreDevs[devID] = preS
 			}
-			mPostDevs[devID] = postS
 		}
 		if len(mPreDevs) > 0 {
 			preDevs[memberKey] = mPreDevs
 			mergedPre := mergeDeviceSamples(mPreDevs)
 			preEntries[memberKey] = mergedPre
 			preTotalUSD += mergedPre.USD()
-		}
-		if len(mPostDevs) > 0 {
-			postDevs[memberKey] = mPostDevs
-			postEntries[memberKey] = mergeDeviceSamplesWithSince(mPostDevs, ev.FloorMS)
 		}
 	}
 
@@ -445,10 +583,10 @@ func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName str
 		book.History = book.History[:historyLimit]
 	}
 
+	// Non-destructive update: keep full natural-cycle Entries & DeviceEntries intact;
+	// advance CycleFloorMS so reporting/math logically splits pre- vs post-reset.
 	next := cycle
 	next.CycleFloorMS = ev.FloorMS
-	next.Entries = postEntries
-	next.DeviceEntries = postDevs
 	next.Recovered = false
 	next.Conflict = false
 	if next.FirstRead < ev.FloorMS {
@@ -487,44 +625,83 @@ func formatCycleResetLabel(ms int64) string {
 	return time.UnixMilli(ms).In(businessTZ).Format("01-02 15:04")
 }
 
-func formatEarlyResetBreakdownNote(baseNote string, usedFallback bool, archivedUSD, singleEst, cycleEst float64) string {
+func formatEarlyResetBreakdownNote(baseNote string, usedAnchor, blended bool, archivedUSD, singleEst, cycleEst float64) string {
 	var parts []string
-	if usedFallback {
+	if usedAnchor {
 		parts = append(parts, earlyResetNoteLow)
-	}
-	if baseNote != "" && !usedFallback {
+	} else if blended {
+		parts = append(parts, earlyResetNoteBlend)
+	} else if baseNote != "" {
 		parts = append(parts, baseNote)
 	}
 	parts = append(parts, fmt.Sprintf("本周期含提前重置 · 重置前归档 $%.2f + 重置后整窗 $%.0f = 合计 $%.0f", archivedUSD, singleEst, cycleEst))
-	out := ""
-	for i, p := range parts {
-		if i > 0 {
-			out += " · "
-		}
-		out += p
-	}
-	return out
+	return strings.Join(parts, " · ")
 }
 
-// applyEarlyResetCycleSummary overlays early-reset archive totals onto the
-// pool's display fields strictly AFTER all single-pool math (active_reserve,
-// leak detection, member WindowPct, QuotaLimitUsedPct, timelines) has finished.
-func applyEarlyResetCycleSummary(pool *Pool, singleEst float64) {
-	if pool == nil || pool.Reset <= 0 {
-		return
+func poolCleanUsedForEarlyReset(pool *Pool) (rawUsed, reserve, cleanUsed float64) {
+	if pool == nil || pool.Used == nil || math.IsNaN(*pool.Used) || math.IsInf(*pool.Used, 0) {
+		return 0, 0, 0
 	}
-	var (
-		archivedUSD   float64
-		latestArchEst float64
-		earlyCount    int
-		latestEarlyAt int64
-	)
+	rawUsed = *pool.Used
+	resTotal := pool.reserve.total
+	if resTotal == 0 && pool.activeReserve > 0 {
+		resTotal = pool.activeReserve
+	}
+	if !pool.reserve.leakSuspect && resTotal > 0 && rawUsed-resTotal >= minReservedUsedLeft {
+		reserve = resTotal
+	}
+	cleanUsed = max(0.0, rawUsed-reserve)
+	return rawUsed, reserve, cleanUsed
+}
+
+// resolveEarlyResetSinglePoolEstimate computes a noise-resistant post-reset
+// single-pool estimate by evaluating NET reserve-free consumption cleanUsed
+// rather than rawUsed:
+//   - cleanUsed < 10% (or open reservations dominate >= 40% of rawUsed / no rest
+//     anchor yet below 15%): firmly anchored to priorSingleEst (e.g. $2,218.54).
+//   - 10% <= cleanUsed < 25%: smoothly blends priorSingleEst -> liveSingleEst.
+//   - cleanUsed >= 25%: fully converges to liveSingleEst.
+func resolveEarlyResetSinglePoolEstimate(pool *Pool, liveSingleEst, priorSingleEst float64) (effSingle float64, usedAnchor, blended bool, liveWeight float64) {
+	if priorSingleEst <= 0 {
+		return roundMoney2(liveSingleEst), false, false, 1.0
+	}
+	if liveSingleEst <= 0 {
+		return roundMoney2(priorSingleEst), true, false, 0.0
+	}
+	rawUsed, reserve, cleanUsed := poolCleanUsedForEarlyReset(pool)
+	highReserveNoise := reserve > 0 && rawUsed > 0 && (reserve/rawUsed >= earlyResetHighReserveRatio) && cleanUsed < 15.0
+	unsettledReserve := reserve > 0 && pool != nil && pool.reserve.restCount == 0 && cleanUsed < 15.0
+	if cleanUsed < earlyResetAnchorCleanUsedPct || highReserveNoise || unsettledReserve {
+		return roundMoney2(priorSingleEst), true, false, 0.0
+	}
+	if cleanUsed < earlyResetFullLiveCleanUsedPct {
+		w := (cleanUsed - earlyResetAnchorCleanUsedPct) / (earlyResetFullLiveCleanUsedPct - earlyResetAnchorCleanUsedPct)
+		w = max(0.0, min(1.0, w))
+		if reserve > 0 && pool != nil && pool.reserve.restCount == 0 && w > 0.5 {
+			w = 0.5
+		}
+		if w <= 1e-6 {
+			return roundMoney2(priorSingleEst), true, false, 0.0
+		}
+		eff := roundMoney2((1.0-w)*priorSingleEst + w*liveSingleEst)
+		return eff, false, true, w
+	}
+	return roundMoney2(liveSingleEst), false, false, 1.0
+}
+
+func sameCycleEarlyResetStats(pool *Pool) (archivedUSD, latestArchEst float64, earlyCount int, latestEarlyAt int64, floors []int64) {
+	if pool == nil || pool.Reset <= 0 {
+		return 0, 0, 0, 0, nil
+	}
 	for _, h := range pool.History {
 		if h.Reason != earlyResetReason || h.Reset != pool.Reset {
 			continue
 		}
 		earlyCount++
 		archivedUSD += h.USD()
+		if h.End > 0 {
+			floors = append(floors, h.End)
+		}
 		if h.End > latestEarlyAt {
 			latestEarlyAt = h.End
 			if h.Estimate > 0 {
@@ -534,33 +711,38 @@ func applyEarlyResetCycleSummary(pool *Pool, singleEst float64) {
 			latestArchEst = roundMoney2(h.Estimate)
 		}
 	}
+	slices.Sort(floors)
+	floors = slices.Compact(floors)
+	return roundMoney2(archivedUSD), latestArchEst, earlyCount, latestEarlyAt, floors
+}
+
+// applyEarlyResetCycleSummary overlays early-reset archive totals onto the
+// pool's display fields strictly AFTER all single-pool math (active_reserve,
+// leak detection, member WindowPct, QuotaLimitUsedPct, timelines) has finished.
+func applyEarlyResetCycleSummary(pool *Pool, singleEst float64) {
+	if pool == nil || pool.Reset <= 0 {
+		return
+	}
+	archivedUSD, latestArchEst, earlyCount, latestEarlyAt, floors := sameCycleEarlyResetStats(pool)
 	if earlyCount == 0 {
 		pool.ArchivedPreResetUSD = 0
 		pool.SinglePoolEstimate = 0
 		pool.CycleEstimate = 0
 		pool.EarlyResetCount = 0
 		pool.EarlyResetAt = 0
+		pool.EarlyResets = nil
+		pool.CycleStart = 0
 		return
 	}
 
-	archivedUSD = roundMoney2(archivedUSD)
-	curUsed := 0.0
-	if pool.Used != nil && !math.IsNaN(*pool.Used) && !math.IsInf(*pool.Used, 0) {
-		curUsed = *pool.Used
-	}
-
-	// Short-cycle stability guard: while post-reset used% < 5% (or live single-pool
-	// estimate is unavailable), fall back to the most recent pre-reset single-pool
-	// estimate so the valuation never explodes or jitters at 0%~2%.
-	usedFallback := false
-	effSingle := singleEst
-	if (curUsed < 5.0 || effSingle <= 0) && latestArchEst > 0 {
-		effSingle = latestArchEst
-		usedFallback = true
-	}
+	effSingle, usedAnchor, blended, _ := resolveEarlyResetSinglePoolEstimate(pool, singleEst, latestArchEst)
 
 	pool.EarlyResetCount = earlyCount
 	pool.EarlyResetAt = latestEarlyAt
+	pool.EarlyResets = floors
+	if pool.CycleStart <= 0 && pool.Reset > 0 {
+		pool.CycleStart = pool.Reset - weekMS
+	}
 	pool.ArchivedPreResetUSD = archivedUSD
 	if effSingle > 0 {
 		effSingle = roundMoney2(effSingle)
@@ -568,11 +750,23 @@ func applyEarlyResetCycleSummary(pool *Pool, singleEst float64) {
 		pool.SinglePoolEstimate = effSingle
 		pool.CycleEstimate = cycleEst
 		pool.Estimate = cycleEst
-		if usedFallback {
+		if usedAnchor {
 			pool.EstimateBasis = EstimateBasisPriorCycle
 			pool.EstimateBias = EstimateBiasUncertain
+		} else if blended {
+			pool.EstimateBias = EstimateBiasUncertain
+		} else if latestArchEst > 0 && effSingle <= latestArchEst*1.30 && pool.EstimateBias == EstimateBiasHigh {
+			// Guard: a clean post-reset single-pool estimate at or below the
+			// pre-reset steady baseline can never be labeled "high" / "明显偏高".
+			bias, note := classifyEstimateBiasWithBaseline(pool, pool.EstimateBasis, effSingle, latestArchEst, poolHasPrejoinSuspect(pool, latestArchEst))
+			if bias == EstimateBiasHigh && effSingle <= latestArchEst*1.30 {
+				bias = EstimateBiasUncertain
+				note = ""
+			}
+			pool.EstimateBias = bias
+			pool.EstimateNote = note
 		}
-		pool.EstimateNote = formatEarlyResetBreakdownNote(pool.EstimateNote, usedFallback, archivedUSD, effSingle, cycleEst)
+		pool.EstimateNote = formatEarlyResetBreakdownNote(pool.EstimateNote, usedAnchor, blended, archivedUSD, effSingle, cycleEst)
 	}
 }
 
@@ -610,12 +804,22 @@ func applyQuotaOnlyEarlyReset(dir, groupName string, pool *Pool) {
 		}
 	}
 	latest := events[len(events)-1]
+	floors := make([]int64, 0, len(events))
+	for _, ev := range events {
+		if ev.FloorMS > 0 {
+			floors = append(floors, ev.FloorMS)
+		}
+	}
+	slices.Sort(floors)
+	floors = slices.Compact(floors)
 	if latest.FloorMS > pool.Start {
 		pool.Start = latest.FloorMS
 	}
+	pool.CycleStart = pool.Reset - weekMS
 	pool.earlyResetFloorMS = latest.FloorMS
 	pool.EarlyResetCount = len(events)
 	pool.EarlyResetAt = latest.FloorMS
+	pool.EarlyResets = floors
 }
 
 // resolveCycleQuotaLimitUntil resolves the expiration Reset timestamp for a

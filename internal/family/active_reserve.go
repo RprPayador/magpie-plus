@@ -100,10 +100,11 @@ type usdTimelinePoint struct {
 }
 
 type poolUSDLookup struct {
-	points       []usdTimelinePoint
-	fromBuckets  bool
-	cycleStartMS int64
-	obs          []QuotaObservation
+	points                 []usdTimelinePoint
+	fromBuckets            bool
+	allSpendingHaveBuckets bool
+	cycleStartMS           int64
+	obs                    []QuotaObservation
 }
 
 func obsUSDLookup(obs []QuotaObservation) func(int64) (float64, bool) {
@@ -136,6 +137,13 @@ func obsUSDLookup(obs []QuotaObservation) func(int64) (float64, bool) {
 // member buckets (Priority 1) or pool.UsageTimeline (Priority 2), falling back
 // to pool.Observations (Priority 3) only when no bucket timeline is available.
 func newPoolUSDLookup(pool *Pool) poolUSDLookup {
+	return newPoolUSDLookupFiltered(pool, nil, "")
+}
+
+// newPoolUSDLookupFiltered is like newPoolUSDLookup but skips buckets strictly
+// predating a late-joining non-owner member's join timestamp so backfilled
+// pre-join buckets never corrupt historical baseline observations.
+func newPoolUSDLookupFiltered(pool *Pool, memberJoinAt map[string]int64, ownerEmail string) poolUSDLookup {
 	if pool == nil {
 		return poolUSDLookup{}
 	}
@@ -148,6 +156,7 @@ func newPoolUSDLookup(pool *Pool) poolUSDLookup {
 		minAt = cycleStart/1000 - BucketSeconds
 	}
 	bucketDurMS := int64(BucketSeconds) * 1000
+	ownerNorm := strings.ToLower(strings.TrimSpace(ownerEmail))
 
 	merged := map[int64]float64{}
 	var tailAt int64
@@ -156,6 +165,16 @@ func newPoolUSDLookup(pool *Pool) poolUSDLookup {
 	for _, m := range pool.Members {
 		if m.Coverage == "exempt" {
 			continue
+		}
+		var memberBucketFloorMS int64
+		if len(memberJoinAt) > 0 && cycleStart > 0 {
+			nameNorm := strings.ToLower(strings.TrimSpace(m.Name))
+			isOwner := ownerNorm != "" && nameNorm == ownerNorm
+			if !isOwner {
+				if joinAt := memberJoinAt[nameNorm]; joinAt > cycleStart+prejoinMinJoinDelayMS {
+					memberBucketFloorMS = joinAt - prejoinBucketGraceMS
+				}
+			}
 		}
 		if len(m.buckets) > 0 {
 			hasAnyBuckets = true
@@ -167,6 +186,9 @@ func newPoolUSDLookup(pool *Pool) poolUSDLookup {
 					continue
 				}
 				if pool.earlyResetFloorMS > 0 && b.At*1000+bucketDurMS <= pool.earlyResetFloorMS {
+					continue
+				}
+				if memberBucketFloorMS > 0 && b.At*1000 < memberBucketFloorMS {
 					continue
 				}
 				if u := b.USD(); u > 0 {
@@ -227,10 +249,11 @@ func newPoolUSDLookup(pool *Pool) poolUSDLookup {
 		}
 		if len(pts) > 0 && pts[len(pts)-1].usd > 0 {
 			return poolUSDLookup{
-				points:       pts,
-				fromBuckets:  true,
-				cycleStartMS: cycleStart,
-				obs:          pool.Observations,
+				points:                 pts,
+				fromBuckets:            true,
+				allSpendingHaveBuckets: allSpendingHaveBuckets,
+				cycleStartMS:           cycleStart,
+				obs:                    pool.Observations,
 			}
 		}
 	}
@@ -248,10 +271,11 @@ func newPoolUSDLookup(pool *Pool) poolUSDLookup {
 		})
 		if len(pts) > 0 && pts[len(pts)-1].usd > 0 {
 			return poolUSDLookup{
-				points:       pts,
-				fromBuckets:  true,
-				cycleStartMS: cycleStart,
-				obs:          pool.Observations,
+				points:                 pts,
+				fromBuckets:            true,
+				allSpendingHaveBuckets: allSpendingHaveBuckets,
+				cycleStartMS:           cycleStart,
+				obs:                    pool.Observations,
 			}
 		}
 	}
@@ -259,6 +283,81 @@ func newPoolUSDLookup(pool *Pool) poolUSDLookup {
 	return poolUSDLookup{
 		cycleStartMS: cycleStart,
 		obs:          pool.Observations,
+	}
+}
+
+// newPoolCycleUSDLookup builds a full-natural-cycle cumulative USD lookup
+// spanning [pool.Reset - weekMS, pool.Reset) using member fullBuckets (pre-reset
+// + post-reset) for full-cycle chart display without affecting post-reset math.
+func newPoolCycleUSDLookup(pool *Pool) poolUSDLookup {
+	if pool == nil || pool.Reset <= 0 {
+		return poolUSDLookup{}
+	}
+	cycleStart := pool.CycleStart
+	if cycleStart <= 0 {
+		cycleStart = pool.Reset - weekMS
+	}
+	minAt := cycleStart/1000 - BucketSeconds
+	merged := map[int64]float64{}
+	var tailAt int64
+	for _, m := range pool.Members {
+		if m.Coverage == "exempt" {
+			continue
+		}
+		bkts := m.fullBuckets
+		if len(bkts) == 0 {
+			bkts = m.buckets
+		}
+		if len(bkts) == 0 {
+			continue
+		}
+		if m.At > tailAt {
+			tailAt = m.At
+		}
+		for _, b := range bkts {
+			if b.At <= 0 || b.At < minAt || b.At*1000 >= pool.Reset {
+				continue
+			}
+			if u := b.USD(); u > 0 {
+				merged[b.At] += u
+			}
+		}
+	}
+	if len(merged) == 0 {
+		return poolUSDLookup{cycleStartMS: cycleStart}
+	}
+	ats := slices.Sorted(maps.Keys(merged))
+	pts := make([]usdTimelinePoint, 0, len(ats)*2+2)
+	pts = append(pts, usdTimelinePoint{at: cycleStart, usd: 0})
+	var cum float64
+	for _, sec := range ats {
+		amt := merged[sec]
+		if amt <= 0 {
+			continue
+		}
+		bStart := max(cycleStart, sec*1000)
+		bEnd := min(pool.Reset, (sec+BucketSeconds)*1000)
+		if tailAt > 0 && bEnd > tailAt && bStart <= tailAt {
+			bEnd = max(bStart, tailAt)
+		}
+		if bEnd <= bStart {
+			bEnd = bStart + 1000
+		}
+		if bStart > pts[len(pts)-1].at {
+			pts = append(pts, usdTimelinePoint{at: bStart, usd: cum})
+		}
+		cum += amt
+		if bEnd == pts[len(pts)-1].at {
+			pts[len(pts)-1].usd = cum
+		} else {
+			pts = append(pts, usdTimelinePoint{at: bEnd, usd: cum})
+		}
+	}
+	return poolUSDLookup{
+		points:                 pts,
+		fromBuckets:            true,
+		allSpendingHaveBuckets: true,
+		cycleStartMS:           cycleStart,
 	}
 }
 
@@ -956,10 +1055,15 @@ func analyzeReserve(samples []officialQuotaSample, pool *Pool) reserveEstimate {
 	res.fRest = fRest
 	res.restCount = restCount
 
-	// Pass 2: rebuild timeline with fRest for ΔtotalUSD absorption & cross-window detection.
+	// Pass 2: rebuild timeline with fRest (or same-cycle pre-reset baseline when
+	// post-reset rest anchors haven't arrived yet) for ΔtotalUSD absorption & cross-window detection.
 	states := rawStates
-	if fRest > 0 {
-		states = buildReserveTimelineWithUSD(samples, usdLookup.at, fRest)
+	refEstForCarry := fRest
+	if refEstForCarry <= 0 {
+		refEstForCarry = sameCycleEarlyResetBaseline(pool.History, pool.Reset)
+	}
+	if refEstForCarry > 0 {
+		states = buildReserveTimelineWithUSD(samples, usdLookup.at, refEstForCarry)
 	}
 	last := states[len(states)-1]
 	res.officialUsed = last.used

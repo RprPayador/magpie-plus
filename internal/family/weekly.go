@@ -305,6 +305,9 @@ func (window *Window) retain(before Window) {
 		if len(window.Buckets) == 0 && len(before.Buckets) > 0 {
 			window.Buckets = slices.Clone(before.Buckets)
 		}
+		if len(window.Models) == 0 && len(before.Models) > 0 {
+			window.Models = slices.Clone(before.Models)
+		}
 		if before.Retained && !bucketPreserved {
 			complete := !window.Incomplete && !window.Overlap && !window.Conflict && window.Unpriced == 0
 			if hasBothBuckets {
@@ -518,28 +521,31 @@ func (cycle *period) putDeviceWithSince(member, deviceID string, at int64, windo
 	if at <= before.At || window.Read < before.Read {
 		return false
 	}
-	if usageSince > 0 || cycle.CycleFloorMS > 0 {
-		window, _ = clipWindowUsageSinceWithFloor(window, usageSince, cycle.CycleFloorMS)
-		before, _ = clipSampleUsageSinceWithFloor(before, usageSince, cycle.CycleFloorMS)
+	// Persist the full natural cycle inside book.Current without erasing pre-reset
+	// buckets or models[]; only clip by the member's own join/order usageSince.
+	// Early-reset boundaries (CycleFloorMS) are applied logically at read time.
+	if usageSince > 0 {
+		window, _ = clipWindowUsageSince(window, usageSince)
+		before, _ = clipSampleUsageSince(before, usageSince)
 		for devID, other := range devs {
 			if devID == deviceID {
 				continue
 			}
-			if cleaned, changed := clipSampleUsageSinceWithFloor(other, usageSince, cycle.CycleFloorMS); changed {
+			if cleaned, changed := clipSampleUsageSince(other, usageSince); changed {
 				devs[devID] = cleaned
 			}
 		}
 	}
 	window.retain(before.Window)
 	devs[deviceID] = sample{at, window}
-	cycle.Entries[member] = mergeDeviceSamplesWithSince(devs, max(usageSince, cycle.CycleFloorMS))
+	cycle.Entries[member] = mergeDeviceSamplesWithSince(devs, usageSince)
 	cycle.Recovered = cycle.Recovered || window.Recovered
 	if cycle.FirstRead == 0 {
 		cycle.FirstRead = window.Read
 	}
 	switch {
 	case window.Read < cycle.Read:
-		if *window.Used > cycle.Used && !window.Conflict {
+		if *window.Used > cycle.Used && !window.Conflict && (cycle.CycleFloorMS == 0 || window.Read >= cycle.CycleFloorMS) {
 			cycle.Recovered = true
 		}
 	case window.Read == cycle.Read:
@@ -563,7 +569,20 @@ func cycleClosingEstimate(cycle period) float64 {
 		return 0
 	}
 	var atReadSum, totalUSD float64
-	for _, entry := range cycle.Entries {
+	for memberKey, entry := range cycle.Entries {
+		if cycle.CycleFloorMS > 0 {
+			devs := cycle.memberDevices(memberKey)
+			if len(devs) > 0 {
+				clipped := make(map[string]sample, len(devs))
+				for devID, s := range devs {
+					cs, _ := clipSampleUsageSinceWithFloor(s, 0, cycle.CycleFloorMS)
+					clipped[devID] = cs
+				}
+				entry = mergeDeviceSamples(clipped)
+			} else {
+				entry, _ = clipSampleUsageSinceWithFloor(entry, 0, cycle.CycleFloorMS)
+			}
+		}
 		totalUSD += entry.USD()
 		switch {
 		case cycle.Read > 0 && entry.Read == cycle.Read:
@@ -591,6 +610,9 @@ func (book *ledger) advance(next period) {
 	past := archive{Start: start, End: end, Reset: cycle.Reset, Entries: map[string]sample{}, Estimate: cycleClosingEstimate(cycle)}
 	for member := range cycle.Entries {
 		for devID, entry := range cycle.memberDevices(member) {
+			if cycle.CycleFloorMS > 0 {
+				entry, _ = clipSampleUsageSinceWithFloor(entry, 0, cycle.CycleFloorMS)
+			}
 			past.recordDevice(member, devID, entry)
 		}
 	}
@@ -856,7 +878,8 @@ func (book *ledger) report(name string, group *group, now int64) Pool {
 
 func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh int64) Pool {
 	cycle := book.Current
-	cycleStart := cycle.Reset - weekMS
+	naturalStart := cycle.Reset - weekMS
+	cycleStart := naturalStart
 	if cycle.CycleFloorMS > cycleStart {
 		cycleStart = cycle.CycleFloorMS
 	}
@@ -868,6 +891,10 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		History:           []Closed{},
 		Members:           []Member{},
 		earlyResetFloorMS: cycle.CycleFloorMS,
+	}
+	if cycle.CycleFloorMS > 0 {
+		pool.CycleStart = naturalStart
+		pool.EarlyResets = book.earlyResetFloorsForReset(cycle.Reset)
 	}
 	if now >= cycle.Reset {
 		past := archive{Start: pool.Start, End: cycle.Reset, Entries: cycle.Entries, Uncertain: book.Pending != nil, Estimate: cycleClosingEstimate(cycle)}
@@ -893,6 +920,8 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 	}
 	var entries []sample
 	var maxLastMS int64
+	var cycleTotal Amount
+	hasCycleTotal := false
 	for _, person := range group.Members {
 		memberKey := digest(person.Name)
 		entry, found := cycle.Entries[memberKey]
@@ -905,22 +934,117 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		var devs map[string]sample
 		effSince := memberEffectiveUsageSince(group, person)
 		poolFloor := cycle.CycleFloorMS
+		var fullEntry sample
 		if found {
 			rawDevs := cycle.memberDevices(memberKey)
-			if (effSince > 0 || poolFloor > 0) && len(rawDevs) > 0 {
-				devs = make(map[string]sample, len(rawDevs))
+			fullDevs := rawDevs
+			if effSince > 0 && len(rawDevs) > 0 {
+				fullDevs = make(map[string]sample, len(rawDevs))
 				for devID, devSample := range rawDevs {
+					cs, _ := clipSampleUsageSince(devSample, effSince)
+					fullDevs[devID] = cs
+				}
+				fullEntry = mergeDeviceSamples(fullDevs)
+			} else if effSince > 0 {
+				fullEntry, _ = clipSampleUsageSince(entry, effSince)
+			} else {
+				fullEntry = entry
+			}
+			if len(fullEntry.Buckets) > 0 {
+				member.fullBuckets = slices.Clone(fullEntry.Buckets)
+			}
+
+			if poolFloor > 0 && len(fullDevs) > 0 {
+				devs = make(map[string]sample, len(fullDevs))
+				for devID, devSample := range fullDevs {
 					cs, _ := clipSampleUsageSinceWithFloor(devSample, effSince, poolFloor)
 					devs[devID] = cs
 				}
 				entry = mergeDeviceSamples(devs)
-			} else if effSince > 0 || poolFloor > 0 {
-				entry, _ = clipSampleUsageSinceWithFloor(entry, effSince, poolFloor)
-				devs = rawDevs
+			} else if poolFloor > 0 {
+				entry, _ = clipSampleUsageSinceWithFloor(fullEntry, effSince, poolFloor)
+				devs = fullDevs
 			} else {
-				devs = rawDevs
+				entry = fullEntry
+				devs = fullDevs
 			}
 		}
+
+		// When an early reset occurred inside this natural cycle, preserve pre-reset
+		// archived totals + full-cycle models alongside post-reset isolated math.
+		if poolFloor > 0 {
+			preAmt, hasPre := book.archivedPreResetForMember(cycle.Reset, memberKey)
+			if !hasPre && found && len(fullEntry.Buckets) > 0 {
+				var preBuckets []UsageBucket
+				for _, b := range fullEntry.Buckets {
+					if b.At*1000+earlyResetBucketMS <= poolFloor {
+						preBuckets = append(preBuckets, b)
+					}
+				}
+				if len(preBuckets) > 0 {
+					preAmt = sumBucketsAmount(preBuckets)
+					hasPre = preAmt.USD() > 0 || preAmt.TotalTokens() > 0
+				}
+			}
+			// Derive post-reset per-model breakdown from full-cycle minus pre-reset models
+			// so post-reset models[] is preserved instead of wiped to [].
+			if found && len(entry.Models) == 0 && entry.USD() > 0 && len(fullEntry.Models) > 0 {
+				entry.Models = derivePostResetModels(fullEntry.Models, preAmt.Models, preAmt.USD(), entry.USD())
+			}
+			if hasPre && (preAmt.USD() > 0 || preAmt.TotalTokens() > 0 || preAmt.Unpriced > 0) {
+				preCopy := preAmt
+				preCopy.Models = slices.Clone(preAmt.Models)
+				inTok, outTok, cacheTok, totalTok, estTok := resolveAmountTokens(preCopy, name)
+				if totalTok > 0 {
+					member.PreResetTokens = totalTok
+					member.PreResetEstimatedTokens = estTok
+					if estTok && preCopy.TotalTokens() == 0 {
+						preCopy.InputTokens = inTok
+						preCopy.OutputTokens = outTok
+						preCopy.CacheTokens = cacheTok
+					}
+				}
+				member.PreReset = &preCopy
+			}
+			// Build full-cycle merged models (pre + post) for uninterrupted model breakdown.
+			if found && len(fullEntry.Models) > 0 {
+				member.CycleModels = slices.Clone(fullEntry.Models)
+			} else if hasPre || len(entry.Models) > 0 {
+				var combined Amount
+				if hasPre {
+					combined.add(preAmt)
+				}
+				combined.add(entry.Amount)
+				if len(combined.Models) > 0 {
+					member.CycleModels = combined.Models
+				}
+			}
+			// Accumulate full natural-cycle pool total (pre + post).
+			if hasPre {
+				cycleTotal.add(preAmt)
+				hasCycleTotal = true
+			}
+			if found && (entry.USD() > 0 || entry.TotalTokens() > 0 || entry.Unpriced > 0) {
+				cycleTotal.add(entry.Amount)
+				hasCycleTotal = true
+			}
+			// Also ensure fullBuckets includes pre-reset buckets from archive if Current missed any.
+			if len(member.fullBuckets) == 0 && hasPre {
+				var archBuckets []UsageBucket
+				for _, h := range book.History {
+					if h.Reason == earlyResetReason && h.Reset == cycle.Reset {
+						if ae, ok := h.Entries[memberKey]; ok && len(ae.Buckets) > 0 {
+							archBuckets = append(archBuckets, ae.Buckets...)
+						}
+					}
+				}
+				if len(archBuckets) > 0 {
+					slices.SortFunc(archBuckets, func(a, b UsageBucket) int { return cmp.Compare(a.At, b.At) })
+					member.fullBuckets = archBuckets
+				}
+			}
+		}
+
 		member.At, member.Codes, member.Amount = entry.At, entry.Codes, entry.Amount
 		if len(entry.Buckets) > 0 {
 			member.buckets = slices.Clone(entry.Buckets)
@@ -958,6 +1082,10 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		if entry.Last > maxLastMS {
 			maxLastMS = entry.Last
 		}
+	}
+	if hasCycleTotal {
+		ct := cycleTotal
+		pool.CycleTotal = &ct
 	}
 	if maxLastMS > 0 {
 		pool.LastUsageAt = maxLastMS / 1000

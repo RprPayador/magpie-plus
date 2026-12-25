@@ -134,19 +134,32 @@ func removeOfficialQuotaFiles(dir, group string) {
 }
 
 func mergeOfficialQuotaObservations(dir, group string, pool *Pool, memberObs []QuotaObservation) []QuotaObservation {
-	if dir == "" || group == "" || pool == nil {
+	return mergeOfficialQuotaObservationsWithJoin(dir, group, pool, memberObs, nil, "")
+}
+
+func mergeOfficialQuotaObservationsWithJoin(dir, group string, pool *Pool, memberObs []QuotaObservation, memberJoinAt map[string]int64, ownerEmail string) []QuotaObservation {
+	if pool == nil {
 		return memberObs
 	}
-	annotateActiveReserve(dir, group, pool)
-	raw, err := readOfficialQuotaHistory(officialQuotaPath(dir, group, pool.Name))
-	if err != nil || len(raw) == 0 {
-		return memberObs
+	if dir != "" && group != "" {
+		annotateActiveReserve(dir, group, pool)
+	}
+	var raw []byte
+	if dir != "" && group != "" {
+		raw, _ = readOfficialQuotaHistory(officialQuotaPath(dir, group, pool.Name))
 	}
 	cycleStart := pool.Start
 	if cycleStart == 0 && pool.Reset > 0 {
 		cycleStart = pool.Reset - weekMS
 	}
+	naturalStart := cycleStart
+	if pool.Reset > 0 {
+		naturalStart = pool.Reset - weekMS
+	}
+	hasEarlyReset := pool.earlyResetFloorMS > 0 || pool.EarlyResetCount > 0 || (pool.Reset > 0 && cycleStart > naturalStart)
+
 	var official []QuotaObservation
+	var fullOfficial []QuotaObservation
 	for line := range bytes.Lines(raw) {
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) == 0 {
@@ -163,7 +176,16 @@ func mergeOfficialQuotaObservations(dir, group string, pool *Pool, memberObs []Q
 			if entry.Reset > 0 && entry.Reset != pool.Reset {
 				continue
 			}
-			if entry.Read < cycleStart || entry.Read >= pool.Reset {
+			if entry.Read >= pool.Reset {
+				continue
+			}
+			if hasEarlyReset && entry.Read >= naturalStart {
+				fullOfficial = append(fullOfficial, QuotaObservation{
+					At:   entry.Read,
+					Used: entry.Used,
+				})
+			}
+			if entry.Read < cycleStart {
 				continue
 			}
 		} else if entry.Reset != 0 {
@@ -174,9 +196,7 @@ func mergeOfficialQuotaObservations(dir, group string, pool *Pool, memberObs []Q
 			Used: entry.Used,
 		})
 	}
-	if len(official) == 0 {
-		return memberObs
-	}
+
 	byAt := make(map[int64]QuotaObservation, len(memberObs)+len(official))
 	for _, obs := range memberObs {
 		byAt[obs.At] = obs
@@ -191,10 +211,63 @@ func mergeOfficialQuotaObservations(dir, group string, pool *Pool, memberObs []Q
 	for _, at := range times {
 		merged = append(merged, byAt[at])
 	}
-	if len(merged) <= 504 {
+
+	// Anchor observations[].usd strictly to full-group cumulative USD across all
+	// non-exempt members' 30-min buckets (at >= pool.Start, excluding late
+	// joiners' pre-join backfilled buckets) so single-device or Overlap-flagged
+	// members (e.g. owner 095) are never omitted from obs.USD while pre-join
+	// pollution never corrupts historical baseline observations.
+	usdLookup := newPoolUSDLookupFiltered(pool, memberJoinAt, ownerEmail)
+	if usdLookup.fromBuckets && len(merged) > 0 {
+		for i := range merged {
+			if bUSD, ok := usdLookup.at(merged[i].At); ok {
+				bVal := roundFloat4(math.Max(0, bUSD))
+				if usdLookup.allSpendingHaveBuckets || merged[i].USD == nil || bVal > *merged[i].USD {
+					merged[i].USD = &bVal
+				}
+			}
+		}
+	}
+
+	// Populate full natural-cycle observations (Reset - weekMS -> now) when an
+	// early reset occurred so the frontend full-cycle chart preserves the complete
+	// pre-reset + drop + post-reset trajectory.
+	if hasEarlyReset && pool.Reset > 0 {
+		fullByAt := make(map[int64]QuotaObservation, len(fullOfficial)+len(merged))
+		for _, obs := range fullOfficial {
+			fullByAt[obs.At] = obs
+		}
+		for _, obs := range merged {
+			if _, exists := fullByAt[obs.At]; !exists {
+				fullByAt[obs.At] = obs
+			}
+		}
+		if len(fullByAt) > 0 {
+			fullTimes := slices.Sorted(maps.Keys(fullByAt))
+			fullMerged := make([]QuotaObservation, 0, len(fullTimes))
+			cycleLookup := newPoolCycleUSDLookup(pool)
+			for _, at := range fullTimes {
+				obs := fullByAt[at]
+				if cycleLookup.fromBuckets {
+					if bUSD, ok := cycleLookup.at(at); ok {
+						v := roundFloat4(math.Max(0, bUSD))
+						obs.USD = &v
+					}
+				}
+				fullMerged = append(fullMerged, obs)
+			}
+			pool.CycleObservations = downsampleObservations(fullMerged, 504)
+		}
+	}
+
+	return downsampleObservations(merged, 504)
+}
+
+func downsampleObservations(merged []QuotaObservation, limit int) []QuotaObservation {
+	if len(merged) <= limit || limit < 3 {
 		return merged
 	}
-	step := (len(merged) + 501) / 502
+	step := (len(merged) + (limit - 3)) / (limit - 2)
 	out := []QuotaObservation{merged[0]}
 	for index := step; index < len(merged)-1; index += step {
 		out = append(out, merged[index])
@@ -239,7 +312,10 @@ func quotaObservations(input QuotaInput) []QuotaObservation {
 			if current.Conflict || current.Used == nil || window.Used == nil || *current.Used != *window.Used {
 				conflict = true
 			}
-			if !current.Retained && !current.Overlap && current.AtRead >= amounts[point.Name] {
+			// Include every member's AtRead (even when Overlap/Retained is set) so
+			// observations[].usd reflects full-group spend instead of omitting
+			// major spenders and creating artificially tiny baselines.
+			if current.AtRead >= amounts[point.Name] {
 				total += current.AtRead - amounts[point.Name]
 				amounts[point.Name] = current.AtRead
 			}

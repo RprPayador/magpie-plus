@@ -1649,6 +1649,46 @@ section.card.pad {
   opacity: .55;
   vector-effect: non-scaling-stroke;
 }
+.early-reset-line {
+  stroke: var(--warn);
+  stroke-width: 1.4;
+  stroke-dasharray: 4 3;
+  opacity: .9;
+  vector-effect: non-scaling-stroke;
+}
+.early-reset-badge {
+  position: absolute;
+  top: 2px;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 12%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
+  padding: 0 5px;
+  border-radius: 4px;
+  line-height: 1.4;
+  pointer-events: none;
+  white-space: nowrap;
+  z-index: 2;
+}
+.mem-prereset-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--fg-2);
+  background: color-mix(in srgb, var(--warn) 9%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--warn) 34%, var(--line));
+  border-radius: 5px;
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+.mem-models-subhead {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-top: 3px;
+}
 .mem-tl-xwrap { padding-left: 50px; }
 
 /* Exempt / Waiting Flat Single-Line Rows */
@@ -2392,12 +2432,33 @@ function resolveMemberSoftLimit(m, pool, winInfo) {
   const shortTag = limitX > 0 ? `${prefix}${times(limitX)}` : `${prefix}${percent(limitPct)}`;
   return { limitX, limitPct, usedPct, over, overDeltaPct, badgeText, shortTag, isCycleOverride };
 }
-function resolveMemberTimeline(m, pool, winInfo, tokInfo) {
+function poolEarlyResetMarkers(pool) {
+  const out = [];
+  if (Array.isArray(pool?.earlyResets)) {
+    for (const ts of pool.earlyResets) {
+      if (numeric(ts) && ts > 86400000) out.push(ts);
+    }
+  }
+  if (!out.length && numeric(pool?.earlyResetAt) && pool.earlyResetAt > 86400000) {
+    out.push(pool.earlyResetAt);
+  }
+  return [...new Set(out)].sort((a, b) => a - b);
+}
+function memberCycleTotalUsd(m) {
+  return (usd(m) || 0) + (usd(m?.preReset) || 0);
+}
+function resolveMemberTimeline(m, pool, winInfo, tokInfo, scope = "full") {
   const weekMs = 7 * 86400000;
   const cycleReset = pool.reset > 86400000 ? pool.reset : 0;
-  const cycleStart = pool.start > 86400000 ? pool.start : (cycleReset ? cycleReset - weekMs : 0);
-  if (Array.isArray(m.timeline) && m.timeline.length > 0) {
-    const pts = m.timeline
+  const hasEarly = numeric(pool?.earlyResetCount) && pool.earlyResetCount > 0;
+  const useFull = hasEarly && scope !== "post" && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0;
+  const naturalStart = pool.cycleStart > 86400000 ? pool.cycleStart : (cycleReset ? cycleReset - weekMs : 0);
+  const cycleStart = useFull
+    ? naturalStart
+    : (pool.start > 86400000 ? pool.start : naturalStart);
+  const rawPts = useFull ? m.cycleTimeline : m.timeline;
+  if (Array.isArray(rawPts) && rawPts.length > 0) {
+    const pts = rawPts
       .filter(p => numeric(p.at) && p.at > 0)
       .sort((a, b) => a.at - b.at)
       .map(p => ({
@@ -2415,9 +2476,10 @@ function resolveMemberTimeline(m, pool, winInfo, tokInfo) {
     if (pts.length) {
       return {
         points: pts,
-        source: m.timelineSource || "samples",
+        source: useFull ? "buckets" : (m.timelineSource || "samples"),
         cycleStart: cycleStart || pts[0].at,
-        cycleReset: cycleReset || (pts[0].at + weekMs)
+        cycleReset: cycleReset || (pts[0].at + weekMs),
+        fullCycle: useFull
       };
     }
   }
@@ -2681,17 +2743,29 @@ function poolHasIncomplete(pool) {
   return false;
 }
 function cycleBaselineEstimate(pool) {
-  const obs = Array.isArray(pool?.observations) ? pool.observations : [];
   const curUsed = numeric(pool?.used) && pool.used > 0 && pool.used <= 100 ? pool.used : 0;
+  let earlyBaseline = 0;
+  let earlyEnd = 0;
+  for (const h of pool?.history || []) {
+    if (h?.reason === "early_reset" && numeric(pool?.reset) && h.reset === pool.reset && numeric(h.estimate) && h.estimate > 0) {
+      if ((h.end || 0) > earlyEnd || earlyBaseline === 0) {
+        earlyEnd = h.end || 0;
+        earlyBaseline = h.estimate;
+      }
+    }
+  }
+  if (earlyBaseline > 0 && curUsed < 10) return earlyBaseline;
+  const obs = Array.isArray(pool?.observations) ? pool.observations : [];
   let maxMemberUsd = 0;
   for (const m of pool?.members || []) {
     if (m.coverage === "exempt") continue;
     const mu = usd(m) || 0;
     if (mu > maxMemberUsd) maxMemberUsd = mu;
   }
+  const minObsUsed = earlyBaseline > 0 ? 5 : 2;
   const ests = [];
   for (const o of obs) {
-    if (numeric(o?.used) && o.used >= 2 && o.used <= 100 && numeric(o?.usd) && o.usd > 0) {
+    if (numeric(o?.used) && o.used >= minObsUsed && o.used <= 100 && numeric(o?.usd) && o.usd > 0) {
       if (maxMemberUsd > 20 && curUsed >= 5 && o.used >= curUsed * 0.5 && o.usd < maxMemberUsd * 0.15) continue;
       const v = o.usd / (o.used / 100);
       if (numeric(v) && v > 0) ests.push(v);
@@ -2702,6 +2776,7 @@ function cycleBaselineEstimate(pool) {
     const mid = Math.floor(ests.length / 2);
     return ests.length % 2 ? ests[mid] : (ests[mid - 1] + ests[mid]) / 2;
   }
+  if (earlyBaseline > 0) return earlyBaseline;
   for (const h of pool?.history || []) {
     if (numeric(h?.estimate) && h.estimate > 0) return h.estimate;
   }
@@ -2895,16 +2970,23 @@ const selectedPoolByGroup = new Map();
 const openDrawerByGroup = new Map();
 const memberFilterByGroup = new Map();
 const trendModeByGroup = new Map();
+const cycleScopeByGroup = new Map();
 
 const shownPools = report => (report.pools || []).filter(p => !poolKey || p.name === poolKey);
 const reported = member => member.at > 0 && member.coverage !== "waiting" && member.coverage !== "exempt";
 const priced = amount => numeric(usd(amount)) && (usd(amount) > 0 || (!amount.unpriced && !amount.incomplete));
-const isActiveMember = m => !!m && m.coverage !== "exempt" && ((reported(m) && priced(m)) || (usd(m) || 0) > 0 || (Array.isArray(m.timeline) && m.timeline.length > 0));
+const isActiveMember = m => !!m && m.coverage !== "exempt" && (
+  (reported(m) && priced(m)) ||
+  (usd(m) || 0) > 0 ||
+  (usd(m.preReset) || 0) > 0 ||
+  (Array.isArray(m.timeline) && m.timeline.length > 0) ||
+  (Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0)
+);
 function buildMemberColorMap(pool) {
   const map = new Map();
   const active = [...(pool?.members || [])]
     .filter(isActiveMember)
-    .sort((a, b) => (usd(b) ?? -1) - (usd(a) ?? -1));
+    .sort((a, b) => memberCycleTotalUsd(b) - memberCycleTotalUsd(a));
   active.forEach((m, idx) => {
     map.set(m.name, memberPalette[idx % memberPalette.length]);
   });
@@ -2986,13 +3068,23 @@ function seatBreakdown(report, pool) {
   for (let i = 0; i < open; i++) dots.push({ kind: "open", label: "空余可售席位" });
   return { limit, occupied, open, dots };
 }
-function collectPoolModelsDetailed(pool) {
+function collectPoolModelsDetailed(pool, scope = "full") {
   const byModel = new Map();
   let other = newAmount();
+  const hasEarly = numeric(pool?.earlyResetCount) && pool.earlyResetCount > 0;
+  const useFull = hasEarly && scope !== "post";
   for (const member of pool.members || []) {
-    if (!reported(member) || !priced(member)) continue;
+    if (member.coverage === "exempt") continue;
+    const targetUsd = useFull ? memberCycleTotalUsd(member) : (usd(member) || 0);
+    if (!(targetUsd > 0) && !reported(member)) continue;
+    let sourceModels = useFull && Array.isArray(member.cycleModels) && member.cycleModels.length > 0
+      ? member.cycleModels
+      : (member.models || []);
+    if (useFull && !sourceModels.length && Array.isArray(member.preReset?.models) && member.preReset.models.length > 0) {
+      sourceModels = member.preReset.models;
+    }
     let classified = 0;
-    for (const model of member.models || []) {
+    for (const model of sourceModels) {
       const cost = usd(model);
       if (!(cost > 0)) continue;
       const cur = byModel.get(model.model) || newAmount();
@@ -3000,7 +3092,7 @@ function collectPoolModelsDetailed(pool) {
       byModel.set(model.model, cur);
       classified += cost;
     }
-    const rem = (usd(member) || 0) - classified;
+    const rem = targetUsd - classified;
     if (rem > 1e-7) other.output += rem;
   }
   const rows = [...byModel.entries()]
@@ -3692,29 +3784,38 @@ function renderHeroAndAux(parent, report, pool, allPools, capBtn) {
 
   // Hero 3: Weekly Priced Cost & Tokens (Single place for I/O/C breakdown!) OR Dual-Pool Glance for quota-only
   const h3 = add(hero, "div", "", "hero-cell");
-  if (totalCost > 0 || !quotaOnly) {
+  const cycleTotalUsd = hasEarlyReset && pool.cycleTotal ? (usd(pool.cycleTotal) || 0) : 0;
+  const displayCost = totalCost > 0 ? totalCost : cycleTotalUsd;
+  if (displayCost > 0 || !quotaOnly) {
     const h3L = add(h3, "div", "", "hero-label");
-    add(h3L, "span", "本期已计价 / Token");
+    add(h3L, "span", hasEarlyReset ? "本期已计价 / Token（重置后）" : "本期已计价 / Token");
     if (poolTok.total > 0) {
       const tTag = add(h3L, "span", poolTok.estimated ? "估算 Token" : "精确 Token");
       if (poolTok.estimated) tTag.title = "历史样本按单模型公开单价反推，升级客户端后显示精确 Token";
     }
     const h3B = add(h3, "div", "", "hero-big");
-    add(h3B, "strong", totalCost > 0 ? money(totalCost) : "—");
+    add(h3B, "strong", totalCost > 0 ? money(totalCost) : (hasEarlyReset ? "$0.00" : "—"));
     if (poolTok.total > 0) {
       add(h3B, "span", `${formatTokens(poolTok.total, poolTok.estimated)} tokens`, "hero-unit");
     }
-    if (totalCost > 0) {
-      addIocTrack(h3, pool.total, totalCost);
+    if (hasEarlyReset && (cycleTotalUsd > 0 || (pool.archivedPreResetUsd || 0) > 0)) {
+      const fullCycleSum = cycleTotalUsd > 0 ? cycleTotalUsd : ((pool.archivedPreResetUsd || 0) + totalCost);
+      const erSub = add(h3, "div", `全周期累计 ${money(fullCycleSum)}（重置前归档 ${money(pool.archivedPreResetUsd || 0)} + 重置后 ${money(totalCost)}）`, "hero-sub");
+      erSub.title = "同一自然周期内，重置前归档消费与重置后新周期消费均完整保留";
+    }
+    const iocAmt = totalCost > 0 ? pool.total : (hasEarlyReset && pool.cycleTotal ? pool.cycleTotal : null);
+    const iocMax = iocAmt ? (usd(iocAmt) || 0) : 0;
+    if (iocAmt && iocMax > 0) {
+      addIocTrack(h3, iocAmt, iocMax);
       const ioc = add(h3, "div", "", "hero-ioc-inline");
       for (const [k, label] of fields) {
-        const val = numeric(pool.total?.[k]) ? pool.total[k] : 0;
+        const val = numeric(iocAmt?.[k]) ? iocAmt[k] : 0;
         const sp = add(ioc, "span");
         add(sp, "i").style.background = `var(--${k})`;
-        const extra = k === "cache" && totalCost > 0 ? ` (${percent((val / totalCost) * 100)})` : "";
+        const extra = k === "cache" && iocMax > 0 ? ` (${percent((val / iocMax) * 100)})` : "";
         sp.append(`${label} ${money(val)}${extra}`);
       }
-    } else {
+    } else if (!hasEarlyReset) {
       add(h3, "div", "等待成员上报本周期计价数据", "hero-sub");
     }
   } else {
@@ -3830,18 +3931,25 @@ function evalMemberTimelineAt(pts, at, isBuckets) {
   return a.usd + (b.usd - a.usd) * frac;
 }
 
-function buildStackedMemberData(pool, rows, bucketSeries, memberColors) {
+function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = "full") {
+  const hasEarly = numeric(pool?.earlyResetCount) && pool.earlyResetCount > 0;
+  const useFull = hasEarly && scope !== "post";
   const active = [...(pool?.members || [])]
-    .filter(isActiveMember)
-    .sort((a, b) => (usd(b) ?? -1) - (usd(a) ?? -1));
+    .filter(m => {
+      if (m.coverage === "exempt") return false;
+      if (useFull) return isActiveMember(m);
+      return (usd(m) || 0) > 0 || (Array.isArray(m.timeline) && m.timeline.length > 0);
+    })
+    .sort((a, b) => (useFull ? memberCycleTotalUsd(b) - memberCycleTotalUsd(a) : (usd(b) ?? -1) - (usd(a) ?? -1)));
   if (!active.length) return null;
 
   const memberSpecs = active.map((m, idx) => {
     const color = memberColors?.get(m.name) || memberPalette[idx % memberPalette.length];
-    const hasNativeTl = Array.isArray(m.timeline) && m.timeline.length > 0;
-    const isBuckets = m.timelineSource === "buckets";
+    const srcTl = useFull && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0 ? m.cycleTimeline : m.timeline;
+    const hasNativeTl = Array.isArray(srcTl) && srcTl.length > 0;
+    const isBuckets = (useFull && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0) || m.timelineSource === "buckets";
     const pts = hasNativeTl
-      ? m.timeline
+      ? srcTl
           .filter(p => numeric(p.at) && p.at > 0)
           .sort((a, b) => a.at - b.at)
           .map(p => ({ at: p.at, usd: Math.max(0, numeric(p.usd) ? p.usd : 0), deltaUsd: numeric(p.deltaUsd) ? p.deltaUsd : 0 }))
@@ -3856,7 +3964,7 @@ function buildStackedMemberData(pool, rows, bucketSeries, memberColors) {
       name: m.name,
       display: memberDisplayName(m),
       color,
-      totalUsd: Math.max(0, usd(m) || 0),
+      totalUsd: Math.max(0, useFull ? memberCycleTotalUsd(m) : (usd(m) || 0)),
       isBuckets,
       hasNativeTl: pts.length >= 2,
       pts
@@ -3979,11 +4087,15 @@ function buildContinuousLineAndArea(pts, xOf, yOf, baseY, gapMS = SLEEP_GAP_MS) 
   return { area, solid, gap };
 }
 
-function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, memberColors) {
+function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, memberColors, scope = "full") {
+  const hasEarly = numeric(pool?.earlyResetCount) && pool.earlyResetCount > 0;
+  const useFull = hasEarly && scope !== "post";
   const active = [...(pool?.members || [])]
     .filter(isActiveMember)
-    .sort((a, b) => (usd(b) ?? -1) - (usd(a) ?? -1));
-  const cycleStart = pool.start > 86400000 ? pool.start : (pool.reset > 86400000 ? pool.reset - 7 * 86400000 : 0);
+    .sort((a, b) => memberCycleTotalUsd(b) - memberCycleTotalUsd(a));
+  const cycleStart = useFull && pool.cycleStart > 86400000
+    ? pool.cycleStart
+    : (pool.start > 86400000 ? pool.start : (pool.reset > 86400000 ? pool.reset - 7 * 86400000 : 0));
 
   // Collect real member sampling/activity timestamps (faithfully leaving sleep gaps empty)
   const memberEvents = [];
@@ -3991,19 +4103,20 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
     const m = active[idx];
     const color = memberColors?.get(m.name) || memberPalette[idx % memberPalette.length];
     const label = memberDisplayName(m);
-    const isBuckets = m.timelineSource === "buckets";
-    if (Array.isArray(m.timeline) && m.timeline.length > 0) {
-      for (let i = 0; i < m.timeline.length; i++) {
-        const p = m.timeline[i];
+    const tl = useFull && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0 ? m.cycleTimeline : m.timeline;
+    const isBuckets = (useFull && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0) || m.timelineSource === "buckets";
+    if (Array.isArray(tl) && tl.length > 0) {
+      for (let i = 0; i < tl.length; i++) {
+        const p = tl[i];
         if (!numeric(p.at) || p.at <= 0) continue;
-        const delta = numeric(p.deltaUsd) ? p.deltaUsd : (i > 0 ? Math.max(0, (p.usd || 0) - (m.timeline[i - 1].usd || 0)) : 0);
+        const delta = numeric(p.deltaUsd) ? p.deltaUsd : (i > 0 ? Math.max(0, (p.usd || 0) - (tl[i - 1].usd || 0)) : 0);
         if (isBuckets) {
           // For 30m buckets, only mark actual active consumption buckets (delta > 0);
           // skip synthetic cycle-start 0 anchor and flat sleep hold corners.
           if (!(delta > 1e-4)) continue;
         } else {
           // For sample history, skip synthetic cycle-start 0 anchor if later samples exist.
-          if (i === 0 && m.timeline.length > 1 && p.usd === 0 && cycleStart > 0 && Math.abs(p.at - cycleStart) < 60000) continue;
+          if (i === 0 && tl.length > 1 && p.usd === 0 && cycleStart > 0 && Math.abs(p.at - cycleStart) < 60000) continue;
         }
         memberEvents.push({ at: p.at, color, label, strong: delta > 0.5 });
       }
@@ -4095,80 +4208,67 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
 }
 
 function renderAnalyticsRow(parent, report, pool, memberColors) {
-  const readings = (pool.observations || []).filter(r => r.at > 0).sort((a, b) => a.at - b.at);
-  const bucketSeries = Array.isArray(pool.usageTimeline)
-    ? pool.usageTimeline.filter(p => numeric(p.at) && p.at > 0).sort((a, b) => a.at - b.at)
-    : [];
-  const activeMembers = (pool.members || []).filter(isActiveMember);
-  const hasMemberTimeline = activeMembers.some(m => Array.isArray(m.timeline) && m.timeline.length > 0);
+  const hasEarly = numeric(pool?.earlyResetCount) && pool.earlyResetCount > 0;
+  const scopeKey = report.group + "\u0000" + pool.name;
+  let cycleScope = hasEarly ? (cycleScopeByGroup.get(scopeKey) || "full") : "post";
+
+  const getScopeData = sc => {
+    const useFull = hasEarly && sc !== "post";
+    const srcObs = useFull && Array.isArray(pool.cycleObservations) && pool.cycleObservations.length > 0
+      ? pool.cycleObservations
+      : (pool.observations || []);
+    const readings = srcObs.filter(r => r.at > 0).sort((a, b) => a.at - b.at);
+    const srcBuckets = useFull && Array.isArray(pool.cycleUsageTimeline) && pool.cycleUsageTimeline.length > 0
+      ? pool.cycleUsageTimeline
+      : (pool.usageTimeline || []);
+    const bucketSeries = Array.isArray(srcBuckets)
+      ? srcBuckets.filter(p => numeric(p.at) && p.at > 0).sort((a, b) => a.at - b.at)
+      : [];
+    const activeMembers = (pool.members || []).filter(m => {
+      if (m.coverage === "exempt") return false;
+      if (useFull) return isActiveMember(m);
+      return (usd(m) || 0) > 0 || (Array.isArray(m.timeline) && m.timeline.length > 0);
+    });
+    const hasMemberTimeline = activeMembers.some(m =>
+      useFull
+        ? (Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0) || (Array.isArray(m.timeline) && m.timeline.length > 0)
+        : (Array.isArray(m.timeline) && m.timeline.length > 0)
+    );
+    const modelRows = collectPoolModelsDetailed(pool, sc);
+    return { readings, bucketSeries, activeMembers, hasMemberTimeline, modelRows };
+  };
+
   const past = (pool.history || []).map(p => ({ ...p, usd: priced(p) ? usd(p) : null })).sort((a, b) => a.end - b.end);
-  const modelRows = collectPoolModelsDetailed(pool);
-  const hasTrend = readings.length > 0 || bucketSeries.length > 0 || hasMemberTimeline || past.some(r => numeric(r.usd));
-  const hasModels = modelRows.length > 0;
+  const initFull = getScopeData("full");
+  const initPost = getScopeData("post");
+  const hasTrend = initFull.readings.length > 0 || initFull.bucketSeries.length > 0 || initFull.hasMemberTimeline ||
+    initPost.readings.length > 0 || initPost.bucketSeries.length > 0 || past.some(r => numeric(r.usd));
+  const hasModels = initFull.modelRows.length > 0 || initPost.modelRows.length > 0;
 
   if (!hasTrend && !hasModels) return;
 
   const grid = add(parent, "div", "", "fam-analytics" + (hasTrend && hasModels ? "" : " single-col"));
+  const trendCol = hasTrend ? add(grid, "div", "", "fam-col") : null;
+  const modelCol = hasModels ? add(grid, "div", "", "fam-col") : null;
 
-  if (hasTrend) {
-    const col = add(grid, "div", "", "fam-col");
-    const hasUsed = readings.some(r => numeric(r.used));
-    const hasUsd = bucketSeries.length > 0 || hasMemberTimeline || readings.some(r => numeric(r.usd));
-    const choices = [];
-    if (hasUsed && hasUsd) choices.push(["双轴", "dual"]);
-    if (hasUsed) choices.push(["额度走势", "used"]);
-    if (hasUsd) choices.push(["累计金额", "usd"]);
-    if (past.some(r => numeric(r.usd))) choices.push(["历史周账", "history"]);
-
-    const head = add(col, "div", "", "col-head");
-    const titleWrap = add(head, "span", "", "col-title");
-    add(titleWrap, "span", "周期消耗趋势");
-    if (activeMembers.length > 1 && hasUsd) {
-      add(titleWrap, "span", `${activeMembers.length} 人堆叠`, "usage-source accent");
-    } else if (bucketSeries.length > 0) {
-      add(titleWrap, "span", "30m 分桶", "usage-source accent");
-    } else if (readings.length > 0) {
-      add(titleWrap, "small", `${readings.length} 点`);
-    }
-    const seg = add(head, "div", "", "segs mini");
-    const trendBox = add(col, "div", "", "trend");
-    const hbSlot = add(col, "div");
-
-    const drawMode = mode => {
-      trendBox.replaceChildren();
-      hbSlot.replaceChildren();
-      queueMicrotask(sweepChartObservers);
-      if (mode === "history") {
-        addDotLegend(trendBox, [["var(--tone-3)", "已结束周期 ($)"]]);
-        drawColumnPlot(trendBox, past, [["usd", "已计价", "tone-3"]], money, true);
-        return;
-      }
-      const domain = renderInteractiveAreaChart(trendBox, pool, readings, bucketSeries, mode, memberColors);
-      renderColoredHeartbeat(hbSlot, pool, readings, bucketSeries, domain, memberColors);
-    };
-
-    for (const [label, key] of choices) {
-      const btn = add(seg, "button", label, "opt");
-      btn.type = "button";
-      btn.onclick = () => {
-        trendModeByGroup.set(report.group + "\u0000" + pool.name, key);
-        for (const b of seg.children) b.setAttribute("aria-pressed", String(b === btn));
-        drawMode(key);
-      };
-    }
-    const savedMode = trendModeByGroup.get(report.group + "\u0000" + pool.name);
-    const savedIdx = savedMode ? choices.findIndex(([, k]) => k === savedMode) : -1;
-    (savedIdx >= 0 ? seg.children[savedIdx] : seg.firstChild)?.click();
-  }
-
-  if (hasModels) {
-    const col = add(grid, "div", "", "fam-col");
+  const renderModelsCol = sc => {
+    if (!modelCol) return;
+    modelCol.replaceChildren();
+    const modelRows = collectPoolModelsDetailed(pool, sc);
     const mTotal = modelRows.reduce((s, r) => s + r.usd, 0);
-    const head = add(col, "div", "", "col-head");
-    add(head, "span", "模型分布", "col-title");
-    add(head, "span", `${modelRows.length} 个模型 · ${money(mTotal)}`, "col-sub");
+    const head = add(modelCol, "div", "", "col-head");
+    const mTitle = add(head, "span", "", "col-title");
+    add(mTitle, "span", "模型分布");
+    if (hasEarly) {
+      add(mTitle, "span", sc === "post" ? "仅重置后" : "全周期", "usage-source");
+    }
+    add(head, "span", modelRows.length ? `${modelRows.length} 个模型 · ${money(mTotal)}` : "暂无模型记录", "col-sub");
+    if (!modelRows.length) {
+      add(modelCol, "p", sc === "post" ? "重置后暂无新模型明细，可切换「全周期」查看重置前归档模型。" : "暂无模型分类明细。", "empty-inline");
+      return;
+    }
 
-    const mSec = add(col, "div", "", "model-section");
+    const mSec = add(modelCol, "div", "", "model-section");
     const display = modelRows.length > 6
       ? [...modelRows.slice(0, 5), {
           model: `其他 ${modelRows.length - 5} 个模型`,
@@ -4211,16 +4311,88 @@ function renderAnalyticsRow(parent, report, pool, memberColors) {
       addSimpleTrack(item, share, color, true);
       rows.push(item);
     });
-  }
+  };
+
+  const renderTrendCol = sc => {
+    if (!trendCol) return;
+    trendCol.replaceChildren();
+    const { readings, bucketSeries, activeMembers, hasMemberTimeline } = getScopeData(sc);
+    const hasUsed = readings.some(r => numeric(r.used));
+    const hasUsd = bucketSeries.length > 0 || hasMemberTimeline || readings.some(r => numeric(r.usd));
+    const choices = [];
+    if (hasUsed && hasUsd) choices.push(["双轴", "dual"]);
+    if (hasUsed) choices.push(["额度走势", "used"]);
+    if (hasUsd) choices.push(["累计金额", "usd"]);
+    if (past.some(r => numeric(r.usd))) choices.push(["历史周账", "history"]);
+
+    const head = add(trendCol, "div", "", "col-head");
+    const titleWrap = add(head, "span", "", "col-title");
+    add(titleWrap, "span", "周期消耗趋势");
+    if (activeMembers.length > 1 && hasUsd) {
+      add(titleWrap, "span", `${activeMembers.length} 人堆叠`, "usage-source accent");
+    } else if (bucketSeries.length > 0) {
+      add(titleWrap, "span", "30m 分桶", "usage-source accent");
+    } else if (readings.length > 0) {
+      add(titleWrap, "small", `${readings.length} 点`);
+    }
+
+    const ctrlWrap = add(head, "div", "", "fam-controls");
+    if (hasEarly) {
+      const scopeSeg = add(ctrlWrap, "div", "", "segs mini");
+      for (const [sKey, sLbl] of [["full", "全周期"], ["post", "仅重置后"]]) {
+        const sb = add(scopeSeg, "button", sLbl, "opt");
+        sb.type = "button";
+        sb.setAttribute("aria-pressed", String(sKey === sc));
+        sb.onclick = () => {
+          cycleScope = sKey;
+          cycleScopeByGroup.set(scopeKey, sKey);
+          renderTrendCol(sKey);
+          renderModelsCol(sKey);
+        };
+      }
+    }
+    const seg = add(ctrlWrap, "div", "", "segs mini");
+    const trendBox = add(trendCol, "div", "", "trend");
+    const hbSlot = add(trendCol, "div");
+
+    const drawMode = mode => {
+      trendBox.replaceChildren();
+      hbSlot.replaceChildren();
+      queueMicrotask(sweepChartObservers);
+      if (mode === "history") {
+        addDotLegend(trendBox, [["var(--tone-3)", "已结束周期 ($)"]]);
+        drawColumnPlot(trendBox, past, [["usd", "已计价", "tone-3"]], money, true);
+        return;
+      }
+      const domain = renderInteractiveAreaChart(trendBox, pool, readings, bucketSeries, mode, memberColors, sc);
+      renderColoredHeartbeat(hbSlot, pool, readings, bucketSeries, domain, memberColors, sc);
+    };
+
+    for (const [label, key] of choices) {
+      const btn = add(seg, "button", label, "opt");
+      btn.type = "button";
+      btn.onclick = () => {
+        trendModeByGroup.set(scopeKey, key);
+        for (const b of seg.children) b.setAttribute("aria-pressed", String(b === btn));
+        drawMode(key);
+      };
+    }
+    const savedMode = trendModeByGroup.get(scopeKey);
+    const savedIdx = savedMode ? choices.findIndex(([, k]) => k === savedMode) : -1;
+    (savedIdx >= 0 ? seg.children[savedIdx] : seg.firstChild)?.click();
+  };
+
+  renderTrendCol(cycleScope);
+  renderModelsCol(cycleScope);
 }
 
-function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memberColors) {
+function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memberColors, scope = "full") {
   const isDual = mode === "dual";
   const isUsed = mode === "used" || isDual;
   const isUsd = mode === "usd" || isDual;
 
   const usedPts = rows.filter(r => numeric(r.used)).map(r => ({ at: r.at, val: r.used }));
-  const stacked = isUsd ? buildStackedMemberData(pool, rows, bucketSeries, memberColors) : null;
+  const stacked = isUsd ? buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope) : null;
   const useStacked = !!(stacked && stacked.grid.length > 0 && stacked.members.length > 0);
   const useBucketsForUsd = !useStacked && isUsd && Array.isArray(bucketSeries) && bucketSeries.length > 0;
   const fallbackUsdPts = useBucketsForUsd
@@ -4299,6 +4471,12 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
   const usedStrokeColor = isDual && useStacked ? "var(--fg)" : "var(--tone-3)";
 
   const stage = add(target, "div", "", "chart-stage");
+  const earlyMarkers = scope !== "post" ? poolEarlyResetMarkers(pool).filter(ts => ts > first && ts < last) : [];
+  const earlyBadgeEls = earlyMarkers.map(ts => {
+    const b = add(stage, "span", `官方提前重置 ${date(ts).slice(0, 11)}`, "early-reset-badge");
+    b.title = `官方于 ${date(ts)} 提前重置额度（自然重置时间未变）`;
+    return { ts, el: b };
+  });
   const tip = add(stage, "div", "", "chart-tip");
   tip.hidden = true;
 
@@ -4530,6 +4708,20 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
       });
     }
 
+    // 3. Official Early Reset Vertical Divider(s) in Full-Cycle Mode
+    for (const item of earlyBadgeEls) {
+      const ex = xOf(item.ts);
+      svgEl(svg, "line", { x1: ex.toFixed(1), y1: padT, x2: ex.toFixed(1), y2: baseY, class: "early-reset-line" });
+      const pctX = (ex / W) * 100;
+      if (pctX > 72) {
+        item.el.style.left = "auto";
+        item.el.style.right = `${Math.max(2, 100 - pctX + 0.8).toFixed(2)}%`;
+      } else {
+        item.el.style.right = "auto";
+        item.el.style.left = `${Math.min(72, pctX + 0.8).toFixed(2)}%`;
+      }
+    }
+
     const cross = svgEl(svg, "line", { x1: padL, y1: padT, x2: padL, y2: baseY, class: "chart-crosshair", opacity: "0" });
     const dotUsed = svgEl(svg, "circle", { cx: -10, cy: -10, r: 3.6, fill: usedStrokeColor, stroke: "var(--card)", "stroke-width": 1.8 });
     const dotUsd = svgEl(svg, "circle", { cx: -10, cy: -10, r: 3.3, fill: useStacked ? stacked.members[stacked.members.length - 1].color : "var(--member-0)", stroke: "var(--card)", "stroke-width": 1.8 });
@@ -4571,8 +4763,8 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
 }
 
 /* ---- Tier D: Per-Member Cycle Visualization Panels & Exempt List ---- */
-function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, memberColor) {
-  const { points, source, cycleStart, cycleReset } = tl;
+function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, memberColor, pool) {
+  const { points, source, cycleStart, cycleReset, fullCycle } = tl;
   if (!points.length) return;
 
   const hasTokens = points.some(p => p.totalTokens > 0) || tokInfo.total > 0;
@@ -4584,7 +4776,7 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
   const tlWrap = add(target, "div", "", "mem-tl");
   const head = add(tlWrap, "div", "", "mem-tl-head");
   const left = add(head, "div", "", "mem-tl-left");
-  add(left, "strong", "重置周期内消耗时序");
+  add(left, "strong", fullCycle ? "本自然周期全量消耗时序" : "重置周期内消耗时序");
   if (source === "buckets") {
     const bTag = add(left, "span", "30m 真实分桶", "usage-source accent");
     bTag.title = "由本地调用精确时间戳按 30 分钟聚合回传，休眠时段自然持平";
@@ -4632,6 +4824,15 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
     const fracY = v => Math.max(0, Math.min(1, v / yMax));
 
     const lb = limitPct > 0 ? add(stage, "span", softLimit.badgeText, "mem-limit-badge-svg" + (softLimit.over ? " over" : "")) : null;
+    const memEarlyMarkers = fullCycle ? poolEarlyResetMarkers(pool).filter(ts => ts > cycleStart && ts < cycleReset) : [];
+    const memEarlyBadges = memEarlyMarkers.map(ts => {
+      const f = fracX(ts);
+      const eb = add(stage, "span", "官方提前重置", "early-reset-badge");
+      eb.title = `官方于 ${date(ts)} 提前重置额度（自然重置时间未变）`;
+      if (f > 0.72) eb.style.right = `${((1 - f) * 100 + 0.8).toFixed(2)}%`;
+      else eb.style.left = `${(f * 100 + 0.8).toFixed(2)}%`;
+      return { ts, f };
+    });
     const nowMs = numeric(report.now) ? report.now : Date.now();
     const showNow = nowMs > cycleStart && nowMs < cycleReset;
     if (showNow) {
@@ -4730,6 +4931,12 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
           stroke: lineColor, "stroke-width": 1.35, "stroke-dasharray": "4 3", "stroke-opacity": ".85"
         });
         if (lb) lb.style.top = Math.max(12, ly - 2).toFixed(1) + "px";
+      }
+
+      // Official Early Reset vertical dashed divider
+      for (const em of memEarlyBadges) {
+        const ex = em.f * W;
+        svgEl(svg, "line", { x1: ex.toFixed(1), y1: padT, x2: ex.toFixed(1), y2: padT + plotH, class: "early-reset-line" });
       }
 
       // Current time ("现在") vertical dashed marker
@@ -4841,10 +5048,18 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
   const panel = add(parent, "div", "", "mem-panel");
   const displayName = memberDisplayName(m);
   const mUsd = usd(m) || 0;
+  const preResetUsd = usd(m.preReset) || 0;
+  const hasEarly = numeric(pool?.earlyResetCount) && pool.earlyResetCount > 0;
+  const cycleSumUsd = mUsd + preResetUsd;
   const totalUsd = usd(pool.total) || 0;
   const sharePct = numeric(m.sharePct) ? m.sharePct : (totalUsd > 0 ? (mUsd / totalUsd) * 100 : null);
   const winInfo = resolveMemberWindowPct(m, pool);
   const tokInfo = resolveMemberTokens(m, pool.name);
+  const preTokInfo = m.preReset ? resolveMemberTokens({
+    ...m.preReset,
+    totalTokens: m.preResetTokens || m.preReset.totalTokens,
+    estimatedTokens: m.preResetEstimatedTokens || m.preReset.estimatedTokens
+  }, pool.name) : { input: 0, output: 0, cache: 0, total: 0, estimated: false };
   const softLimit = resolveMemberSoftLimit(m, pool, winInfo);
   const estX = estimates.get(m.name);
 
@@ -4872,6 +5087,10 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
   if (softLimit) {
     const lp = add(ntop, "span", softLimit.over ? `超标记上限 · ${softLimit.shortTag}` : softLimit.shortTag, "usage-source " + (softLimit.over ? "danger" : "warn"));
     lp.title = `${softLimit.badgeText}（仅标记提示，不拦截使用）`;
+  }
+  if (hasEarly && preResetUsd > 0) {
+    const prPill = add(ntop, "span", `重置前归档 ${money(preResetUsd)}`, "mem-prereset-pill");
+    prPill.title = `本自然周期在官方提前重置（${date(pool.earlyResetAt)}）前的已计价归档消费；本周期合计 ${money(cycleSumUsd)}`;
   }
   if (m.name && m.name !== displayName) {
     const em = add(ncol, "span", maskEmail(m.name), "mem-email");
@@ -4964,45 +5183,59 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
     add(k1, "div", numeric(sharePct) ? `占已上报 ${percent(sharePct)}` : "待对齐整窗基准", "mem-kpi-sub");
   }
 
-  // KPI 2: Cumulative USD
+  // KPI 2: Cumulative USD (post-reset new cycle + pre-reset archived in same natural cycle)
   const k2 = add(kpi, "div", "", "mem-kpi");
   const k2l = add(k2, "div", "", "mem-kpi-label");
-  add(k2l, "span", "累计金额");
-  add(k2l, "span", "API 等值");
+  add(k2l, "span", hasEarly ? "重置后已用" : "累计金额");
+  add(k2l, "span", hasEarly ? `全周期 ${money(cycleSumUsd)}` : "API 等值");
   add(k2, "div", money(mUsd), "mem-kpi-val");
-  const iocSub = `输 ${money(m.input)} · 出 ${money(m.output)} · 缓 ${money(m.cache)}`;
-  add(k2, "div", iocSub, "mem-kpi-sub").title = iocSub;
+  if (hasEarly && preResetUsd > 0) {
+    const preSub = `重置前归档 ${money(preResetUsd)} · 本周期合计 ${money(cycleSumUsd)}`;
+    add(k2, "div", preSub, "mem-kpi-sub").title = preSub;
+  } else {
+    const iocSub = `输 ${money(m.input)} · 出 ${money(m.output)} · 缓 ${money(m.cache)}`;
+    add(k2, "div", iocSub, "mem-kpi-sub").title = iocSub;
+  }
 
   // KPI 3: Cumulative Tokens
   const k3 = add(kpi, "div", "", "mem-kpi");
   const k3l = add(k3, "div", "", "mem-kpi-label");
-  add(k3l, "span", "累计 Token");
+  add(k3l, "span", hasEarly ? "重置后 Token" : "累计 Token");
   if (tokInfo.total > 0 && tokInfo.estimated) {
     const et = add(k3l, "span", "估算", "est-tag");
     et.title = "历史样本未携带精确 Token，已按各模型公开单价反推估算";
   } else if (tokInfo.total > 0) {
     add(k3l, "span", "精确采集");
+  } else if (hasEarly && preTokInfo.total > 0) {
+    add(k3l, "span", "含重置前");
   }
-  const k3v = add(k3, "div", formatTokens(tokInfo.total, tokInfo.estimated), "mem-kpi-val");
+  const k3v = add(k3, "div", tokInfo.total > 0 ? formatTokens(tokInfo.total, tokInfo.estimated) : (hasEarly ? "0" : "—"), "mem-kpi-val");
   if (tokInfo.estimated) k3v.title = "基于单模型公开单价估算";
-  const tokSub = tokInfo.total > 0
-    ? `输 ${formatTokensRaw(tokInfo.input)} · 出 ${formatTokensRaw(tokInfo.output)} · 缓 ${formatTokensRaw(tokInfo.cache)}`
-    : "等待 Token 读数";
+  const tokSub = hasEarly && preTokInfo.total > 0
+    ? `重置前 ${formatTokens(preTokInfo.total, preTokInfo.estimated)} · 合计 ${formatTokens(tokInfo.total + preTokInfo.total, tokInfo.estimated || preTokInfo.estimated)}`
+    : (tokInfo.total > 0
+      ? `输 ${formatTokensRaw(tokInfo.input)} · 出 ${formatTokensRaw(tokInfo.output)} · 缓 ${formatTokensRaw(tokInfo.cache)}`
+      : "等待 Token 读数");
   add(k3, "div", tokSub, "mem-kpi-sub").title = tokSub;
 
-  // KPI 4: Top Models
+  // KPI 4: Top Models (preserve both post-reset & pre-reset archived models!)
   const k4 = add(kpi, "div", "", "mem-kpi");
-  const mModels = [...(m.models || [])]
+  const parseModelsList = list => [...(list || [])]
     .map(item => ({ model: item.model, cost: usd(item) || 0, unpriced: item.unpriced || 0 }))
     .filter(item => item.cost > 0 || item.unpriced > 0)
     .sort((a, b) => (b.cost - a.cost) || (b.unpriced - a.unpriced));
+  const postModels = parseModelsList(m.models);
+  const preModels = hasEarly ? parseModelsList(m.preReset?.models) : [];
+  const cycleModels = hasEarly ? parseModelsList(m.cycleModels) : [];
+  const mModels = postModels.length > 0 ? [...postModels] : (cycleModels.length > 0 ? [...cycleModels] : [...preModels]);
+  const showingPreFallback = postModels.length === 0 && mModels.length > 0;
   const namedUnpriced = mModels.reduce((s, r) => s + r.unpriced, 0);
   const unnamedUnpriced = Math.max(0, (m.unpriced || 0) - namedUnpriced);
   if (unnamedUnpriced > 0) {
     mModels.push({ model: "未上报模型名", cost: 0, unpriced: unnamedUnpriced, unnamed: true });
   }
   const k4l = add(k4, "div", "", "mem-kpi-label");
-  add(k4l, "span", "模型构成");
+  add(k4l, "span", showingPreFallback ? "模型构成（重置前）" : (hasEarly && postModels.length > 0 ? "模型构成（重置后）" : "模型构成"));
   const unpricedBadge = (m.unpriced || 0) > 0 ? ` · ${m.unpriced} 笔未定价` : "";
   add(k4l, "span", (mModels.length ? `${mModels.length} 个模型` : "未细分") + unpricedBadge);
   if (mModels.length) {
@@ -5042,6 +5275,11 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
         toggleBtn.textContent = nextExpanded ? "收起其余模型" : `展开其余 ${extraCount} 个模型`;
         toggleBtn.setAttribute("aria-expanded", nextExpanded ? "true" : "false");
       });
+    }
+    if (hasEarly && !showingPreFallback && preModels.length > 0) {
+      const preStr = preModels.slice(0, 3).map(x => `${x.model} ${money(x.cost)}`).join(" · ");
+      const preNote = add(k4, "div", `重置前：${preStr}${preModels.length > 3 ? ` 等${preModels.length}个` : ""}`, "mem-kpi-sub");
+      preNote.title = preModels.map(x => `${x.model} ${money(x.cost)}`).join(" / ");
     }
   } else {
     add(k4, "div", "未携带模型细分", "mem-kpi-sub");
@@ -5111,9 +5349,9 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
     if (numeric(sharePct)) add(foot, "span", `该成员占已上报 ${percent(sharePct)}`);
   }
 
-  // 4. Per-Member Reset-Cycle SVG Timeline
-  const tl = resolveMemberTimeline(m, pool, winInfo, tokInfo);
-  if (tl) renderMemberTimelineChart(panel, tl, report, tokInfo, softLimit, memberColor);
+  // 4. Per-Member Reset-Cycle SVG Timeline (defaults to full natural cycle when early reset occurred)
+  const tl = resolveMemberTimeline(m, pool, winInfo, tokInfo, "full");
+  if (tl) renderMemberTimelineChart(panel, tl, report, tokInfo, softLimit, memberColor, pool);
 }
 
 function renderExemptMemberRow(parent, report, pool, m) {
@@ -5173,7 +5411,7 @@ function renderMemberList(parent, report, pool, memberColors) {
   const head = add(sec, "div", "", "member-head");
   const left = add(head, "div", "", "member-head-left");
 
-  const people = [...(pool.members || [])].sort((a, b) => (usd(b) ?? -1) - (usd(a) ?? -1));
+  const people = [...(pool.members || [])].sort((a, b) => memberCycleTotalUsd(b) - memberCycleTotalUsd(a));
   const activeMembers = people.filter(isActiveMember);
   const passiveMembers = people.filter(m => !isActiveMember(m));
   const exemptN = people.filter(m => m.coverage === "exempt").length;

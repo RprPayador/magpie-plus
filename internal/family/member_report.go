@@ -157,7 +157,7 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 			}
 			srv.populatePoolAlignment(full.Group, pool)
 			qIn := srv.quotaInput(full.Group, pool, srv.capacities[full.Group][pool.Name], interval)
-			obs := mergeOfficialQuotaObservations(srv.dir, full.Group, pool, quotaObservations(qIn))
+			obs := mergeOfficialQuotaObservationsWithJoin(srv.dir, full.Group, pool, quotaObservations(qIn), joinAt, access.group.Owner)
 			pool.Observations = obs
 			annotateActiveReserve(srv.dir, full.Group, pool)
 			qIn.Observations = obs
@@ -187,7 +187,7 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 			}
 			if !untriggered {
 				qIn := srv.quotaInput(full.Group, pool, srv.capacities[full.Group][pool.Name], interval)
-				if obs := mergeOfficialQuotaObservations(srv.dir, full.Group, pool, quotaObservations(qIn)); len(obs) > 0 {
+				if obs := mergeOfficialQuotaObservationsWithJoin(srv.dir, full.Group, pool, quotaObservations(qIn), joinAt, access.group.Owner); len(obs) > 0 {
 					observations[pool.Name] = obs
 					pool.Observations = obs
 				}

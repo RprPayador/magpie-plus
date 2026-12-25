@@ -606,7 +606,7 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 				if service != nil && service.groups[report.Group] != nil {
 					service.populatePoolAlignment(report.Group, pool)
 					qIn := service.quotaInput(report.Group, pool, book.Capacities[report.Group][pool.Name], interval)
-					obs := mergeOfficialQuotaObservations(manager.dir, report.Group, pool, quotaObservations(qIn))
+					obs := mergeOfficialQuotaObservationsWithJoin(manager.dir, report.Group, pool, quotaObservations(qIn), joinAt, book.Owners[report.Group])
 					pool.Observations = obs
 					annotateActiveReserve(manager.dir, report.Group, pool)
 					qIn.Observations = obs
