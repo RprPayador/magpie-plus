@@ -251,8 +251,12 @@ button.text:hover:not(:disabled) { background: var(--pill); color: var(--fg); }
   flex-wrap: wrap;
 }
 .segs .opt {
-  height: 22px;
-  padding: 0 9px;
+  min-height: 24px;
+  height: auto;
+  padding: 2px 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: 0;
   border-radius: 5px;
   background: transparent;
@@ -272,8 +276,9 @@ button.text:hover:not(:disabled) { background: var(--pill); color: var(--fg); }
   box-shadow: var(--seg-edge);
 }
 .segs.mini .opt {
-  height: 20px;
-  padding: 0 7px;
+  min-height: 24px;
+  height: auto;
+  padding: 2px 7px;
   font-size: 11px;
 }
 
@@ -834,7 +839,11 @@ section.card.pad {
 }
 .vps-auth-cmd button.text {
   font-size: 11px;
-  padding: 1px 6px;
+  min-height: 24px;
+  padding: 3px 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
 }
 

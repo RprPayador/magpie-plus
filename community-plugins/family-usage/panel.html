@@ -6,42 +6,109 @@
 <style>
 :root {
   color-scheme: light dark;
-  --paper: light-dark(#f4f4f6, #1a1a1e);
-  --card: light-dark(#ffffff, #232327);
-  --card-2: light-dark(#f9f9fb, #1f1f23);
-  --fg: light-dark(#1c1c21, #ededf1);
-  --fg-2: light-dark(#4b4b53, #b9b9c1);
-  --muted: light-dark(#68686f, #9c9ca6);
-  --faint: light-dark(#76767e, #84848f);
-  --line: light-dark(#e3e3e8, rgba(255, 255, 255, .09));
-  --line-2: light-dark(#ececf0, rgba(255, 255, 255, .055));
-  --pill: light-dark(#f1f1f4, #2d2d33);
-  --seg-track: light-dark(#e6e6eb, rgba(255, 255, 255, .05));
-  --seg-thumb: light-dark(#ffffff, rgba(255, 255, 255, .14));
-  --seg-edge: light-dark(0 1px 2px rgba(0, 0, 0, .12), inset 0 .5px 0 rgba(255, 255, 255, .08));
-  --pop-bg: light-dark(rgba(255, 255, 255, .97), rgba(36, 36, 41, .97));
-  --shadow-pop: light-dark(0 10px 28px rgba(20, 22, 30, .14), 0 14px 34px rgba(0, 0, 0, .52));
+  --paper: var(--magpie-bg, #f4f4f6);
+  --card: var(--magpie-pane, var(--magpie-card, #ffffff));
+  --card-2: #f9f9fb;
+  --fg: var(--magpie-fg, #1c1c21);
+  --fg-2: var(--magpie-fg-2, #4b4b53);
+  --muted: var(--magpie-muted, #68686f);
+  --faint: var(--magpie-faint, #76767e);
+  --line: var(--magpie-line, #e3e3e8);
+  --line-2: #ececf0;
+  --pill: #f1f1f4;
+  --seg-track: #e6e6eb;
+  --seg-thumb: #ffffff;
+  --seg-edge: 0 1px 2px rgba(0, 0, 0, .12);
+  --pop-bg: var(--magpie-card, rgba(255, 255, 255, .97));
+  --shadow-pop: 0 10px 28px rgba(20, 22, 30, .14);
 
-  --member-0: light-dark(#577bb7, #809ee0);
-  --member-1: light-dark(#338c80, #58b7a8);
-  --member-2: light-dark(#bd862b, #e4ac4a);
-  --member-3: light-dark(#9261b9, #bd91e2);
-  --member-4: light-dark(#ca6658, #ee897b);
-  --member-5: light-dark(#5e9968, #7dc288);
-  --tone-5: light-dark(#868693, #92929f);
+  --member-0: #577bb7;
+  --member-1: #338c80;
+  --member-2: #bd862b;
+  --member-3: #9261b9;
+  --member-4: #ca6658;
+  --member-5: #5e9968;
+  --tone-5: #868693;
 
-  --accent: var(--member-0);
-  --good: var(--member-1);
-  --warn: var(--member-2);
-  --danger: var(--member-4);
+  --accent: var(--magpie-accent, var(--member-0));
+  --good: var(--magpie-green, var(--member-1));
+  --warn: var(--magpie-amber, var(--member-2));
+  --danger: var(--magpie-red, var(--member-4));
   --input: var(--member-0);
   --output: var(--member-1);
   --cache: var(--member-2);
-  --soft: light-dark(rgba(87, 123, 183, .11), rgba(128, 158, 224, .16));
-  --warm: light-dark(rgba(189, 134, 43, .12), rgba(228, 172, 74, .16));
-  --danger-soft: light-dark(rgba(202, 102, 88, .12), rgba(238, 137, 123, .16));
-  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --soft: var(--magpie-accent-soft, rgba(87, 123, 183, .11));
+  --warm: rgba(189, 134, 43, .12);
+  --danger-soft: rgba(202, 102, 88, .12);
+  --font: var(--magpie-font, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif);
 }
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --paper: var(--magpie-bg, #1a1a1e);
+    --card: var(--magpie-pane, var(--magpie-card, #232327));
+    --card-2: #1f1f23;
+    --fg: var(--magpie-fg, #ededf1);
+    --fg-2: var(--magpie-fg-2, #b9b9c1);
+    --muted: var(--magpie-muted, #9c9ca6);
+    --faint: var(--magpie-faint, #84848f);
+    --line: var(--magpie-line, rgba(255, 255, 255, .09));
+    --line-2: rgba(255, 255, 255, .055);
+    --pill: #2d2d33;
+    --seg-track: rgba(255, 255, 255, .05);
+    --seg-thumb: rgba(255, 255, 255, .14);
+    --seg-edge: inset 0 .5px 0 rgba(255, 255, 255, .08);
+    --pop-bg: var(--magpie-card, rgba(36, 36, 41, .97));
+    --shadow-pop: 0 14px 34px rgba(0, 0, 0, .52);
+    --member-0: #809ee0;
+    --member-1: #58b7a8;
+    --member-2: #e4ac4a;
+    --member-3: #bd91e2;
+    --member-4: #ee897b;
+    --member-5: #7dc288;
+    --tone-5: #92929f;
+    --soft: var(--magpie-accent-soft, rgba(128, 158, 224, .16));
+    --warm: rgba(228, 172, 74, .16);
+    --danger-soft: rgba(238, 137, 123, .16);
+  }
+}
+
+:root[data-theme="light"] {
+  color-scheme: light only;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: var(--magpie-bg, #1a1a1e);
+  --card: var(--magpie-pane, var(--magpie-card, #232327));
+  --card-2: #1f1f23;
+  --fg: var(--magpie-fg, #ededf1);
+  --fg-2: var(--magpie-fg-2, #b9b9c1);
+  --muted: var(--magpie-muted, #9c9ca6);
+  --faint: var(--magpie-faint, #84848f);
+  --line: var(--magpie-line, rgba(255, 255, 255, .09));
+  --line-2: rgba(255, 255, 255, .055);
+  --pill: #2d2d33;
+  --seg-track: rgba(255, 255, 255, .05);
+  --seg-thumb: rgba(255, 255, 255, .14);
+  --seg-edge: inset 0 .5px 0 rgba(255, 255, 255, .08);
+  --pop-bg: var(--magpie-card, rgba(36, 36, 41, .97));
+  --shadow-pop: 0 14px 34px rgba(0, 0, 0, .52);
+  --member-0: #809ee0;
+  --member-1: #58b7a8;
+  --member-2: #e4ac4a;
+  --member-3: #bd91e2;
+  --member-4: #ee897b;
+  --member-5: #7dc288;
+  --tone-5: #92929f;
+  --soft: var(--magpie-accent-soft, rgba(128, 158, 224, .16));
+  --warm: rgba(228, 172, 74, .16);
+  --danger-soft: rgba(238, 137, 123, .16);
+}
+
+html[data-magpie-wall], html[data-magpie-wall] > body { background: transparent }
+html[data-magpie-wall] section, html[data-magpie-wall] .bar { background: var(--magpie-pane, var(--card)) }
+html[data-magpie-wall] .pool-card, html[data-magpie-wall] .trend-card, html[data-magpie-wall] .mem-card { background: var(--magpie-pane, var(--card-2)) }
 
 * { box-sizing: border-box }
 [hidden] { display: none !important }
@@ -90,6 +157,7 @@ input[type=password] {
 }
 label { display: block; font-weight: 500 }
 button {
+  min-height: 26px;
   padding: 5px 11px;
   cursor: pointer;
   border: 1px solid var(--line);
@@ -104,7 +172,7 @@ button.primary:hover:not(:disabled) { opacity: .88; background: var(--fg) }
 button.danger, .spent { color: var(--danger) }
 button:disabled { opacity: .52; cursor: default }
 .seg { display: inline-flex; flex-wrap: wrap; padding: 2px; gap: 1px; border-radius: 7px; background: var(--seg-track) }
-.seg button { border: 0; padding: 2px 7px; font-size: 11px; color: var(--muted); background: transparent; border-radius: 5px; font-weight: 400 }
+.seg button { min-height: 24px; border: 0; padding: 3px 8px; display: inline-flex; align-items: center; justify-content: center; font-size: 11px; color: var(--muted); background: transparent; border-radius: 5px; font-weight: 400 }
 .seg button[aria-pressed=true] { background: var(--seg-thumb); color: var(--fg); font-weight: 500; box-shadow: var(--seg-edge) }
 .tag {
   display: inline-flex; align-items: center; gap: 3px; font-size: 10.5px; line-height: 1.35;
@@ -192,7 +260,11 @@ button:disabled { opacity: .52; cursor: default }
 .local-pools { display: grid; gap: 8px }
 .local-pool-item { border-top: 1px solid var(--line-2); padding-top: 8px; display: grid; gap: 3px }
 @media (max-width: 460px) {
-  .pool-hero { grid-template-columns: minmax(0, 1fr) }
+  .pool-hero { grid-template-columns: minmax(0, 1fr); gap: 8px }
+  .pool-stat + .pool-stat { border-left: 0; padding-left: 0; border-top: 1px solid var(--line-2); padding-top: 8px }
+  .mem-tl-plot { grid-template-columns: 28px minmax(0, 1fr); gap: 4px }
+  .mem-tl-yaxis { font-size: 9px }
+  .mem-tl-xwrap { padding-left: 32px }
 }
 </style>
 <main>
@@ -952,6 +1024,60 @@ async function act(op, extra = {}) {
   } finally { sending = false; }
 }
 
+let hostVisible = true;
+const isPanelVisible = () => !document.hidden && hostVisible;
+const ALLOWED_HOST_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|wails\.localhost)(?::\d+)?$/;
+
+function applyHostTheme(theme) {
+  if (!theme || typeof theme !== "object") return;
+  const root = document.documentElement;
+  if (typeof theme.dark === "boolean") {
+    root.dataset.theme = theme.dark ? "dark" : "light";
+    root.style.colorScheme = theme.dark ? "dark" : "light only";
+  }
+  root.toggleAttribute("data-magpie-wall", !!theme.wall);
+  if (theme.tokens && typeof theme.tokens === "object") {
+    for (const [k, v] of Object.entries(theme.tokens)) {
+      if (!/^[a-z0-9-]+$/i.test(k)) continue;
+      if (typeof v === "string" && v.trim()) root.style.setProperty("--magpie-" + k, v.trim());
+      else root.style.removeProperty("--magpie-" + k);
+    }
+  }
+}
+
+function postToHost(payload) {
+  if (!window.parent || window.parent === window) return;
+  window.parent.postMessage({ familyBridge: 1, ...payload }, "*");
+}
+
+window.addEventListener("message", event => {
+  if (!window.parent || window.parent === window || event.source !== window.parent) return;
+  if (event.origin !== "null" && event.origin !== location.origin && !ALLOWED_HOST_ORIGIN_RE.test(event.origin)) return;
+  const msg = event.data;
+  if (!msg || typeof msg !== "object" || msg.familyBridge !== 1) return;
+  if (msg.type === "theme") {
+    applyHostTheme(msg.theme);
+    return;
+  }
+  if (msg.type === "visibility") {
+    const nextVisible = msg.visible !== false;
+    const becameVisible = !hostVisible && nextVisible;
+    hostVisible = nextVisible;
+    if (becameVisible && !document.hidden) act("status");
+  }
+});
+
+window.addEventListener("error", event => {
+  const message = event?.error?.message || event?.message || "The page hit an error";
+  postToHost({ type: "error", message: String(message) });
+});
+
+window.addEventListener("unhandledrejection", event => {
+  const reason = event?.reason;
+  const message = reason?.message || String(reason || "The page hit an error");
+  postToHost({ type: "error", message: String(message) });
+});
+
 get("setup").oninput = preview;
 get("join").onclick = () => {
   const server = preview();
@@ -965,7 +1091,8 @@ get("syncBtn").onclick = () => act("sync");
 get("stop").onclick = () => { get("stop").hidden = true; get("confirm").hidden = false; };
 get("cancel").onclick = () => { get("stop").hidden = false; get("confirm").hidden = true; };
 get("remove").onclick = () => { get("cancel").click(); act("stop", { consent: true }); };
+postToHost({ type: "ready" });
 act("status");
-setInterval(() => { if (!document.hidden) act("status"); }, 1700);
+setInterval(() => { if (isPanelVisible()) act("status"); }, 1700);
 </script>
 </html>
