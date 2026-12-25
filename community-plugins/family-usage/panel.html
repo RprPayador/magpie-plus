@@ -529,6 +529,80 @@ const validTime = t => Number.isSafeInteger(t) && t > 0 && t <= 8.64e15;
 const list = v => Array.isArray(v) ? v : [];
 const minute = 60_000, hour = 60 * minute, week = 168 * hour, SLEEP_GAP_MS = 90 * minute;
 const memberPalette = ["var(--member-0)", "var(--member-1)", "var(--member-2)", "var(--member-3)", "var(--member-4)", "var(--member-5)"];
+function memberColorKey(m, fallbackIdx = 0) {
+  if (typeof m === "string") {
+    const s = m.trim().toLowerCase();
+    return s || `member-${fallbackIdx}`;
+  }
+  const raw = m?.id || m?.name || m?.alias || m?.salutation || "";
+  const normalized = String(raw).trim().toLowerCase();
+  return normalized || `member-${fallbackIdx}`;
+}
+function hashMemberKey(key) {
+  let h = 0x811c9dc5;
+  const s = String(key || "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+function resolveMemberColor(colorMap, m, fallbackIdx = 0) {
+  if (colorMap instanceof Map) {
+    if (m && colorMap.has(m)) return colorMap.get(m);
+    if (m?.name && colorMap.has(m.name)) return colorMap.get(m.name);
+    const key = memberColorKey(m, fallbackIdx);
+    if (colorMap.has(key)) return colorMap.get(key);
+  }
+  const key = memberColorKey(m, fallbackIdx);
+  return memberPalette[hashMemberKey(key) % memberPalette.length];
+}
+function buildMemberColorMap(members) {
+  const map = new Map();
+  const byKey = new Map();
+  list(members).forEach((m, idx) => {
+    if (!m) return;
+    const key = memberColorKey(m, idx);
+    let entry = byKey.get(key);
+    if (!entry) {
+      entry = { key, active: false, members: [] };
+      byKey.set(key, entry);
+    }
+    if (!m.viewOnly) entry.active = true;
+    entry.members.push(m);
+  });
+  const cmpKey = (a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  const allEntries = [...byKey.values()].sort(cmpKey);
+  const paletteLen = memberPalette.length;
+  const ordered = allEntries.length > paletteLen
+    ? [...allEntries.filter(e => e.active), ...allEntries.filter(e => !e.active)]
+    : allEntries;
+  const usedSlots = new Set();
+  ordered.forEach((entry, idx) => {
+    let slot;
+    if (usedSlots.size < paletteLen) {
+      const pref = hashMemberKey(entry.key) % paletteLen;
+      slot = pref;
+      for (let step = 0; step < paletteLen; step++) {
+        const cand = (pref + step) % paletteLen;
+        if (!usedSlots.has(cand)) {
+          slot = cand;
+          break;
+        }
+      }
+      usedSlots.add(slot);
+    } else {
+      slot = idx % paletteLen;
+    }
+    const color = memberPalette[slot];
+    map.set(entry.key, color);
+    for (const m of entry.members) {
+      map.set(m, color);
+      if (m?.name) map.set(m.name, color);
+    }
+  });
+  return map;
+}
 const parts = ["input", "output", "cache"];
 
 const isMac = /mac/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "");
@@ -911,7 +985,7 @@ function renderFamilyTrend(host, report, pool, colorMap) {
     for (const p of rawPts) { if (p.usd < run) p.usd = run; else run = p.usd; }
     const totalUsd = useUsd(use);
     if (totalUsd <= 0 && !rawPts.length) continue;
-    members.push({ name: m.name + (m.you ? " (我)" : ""), color: colorMap.get(m) || memberPalette[members.length % memberPalette.length], totalUsd, isBuckets: use.timelineSource === "buckets", hasNative: rawPts.length >= 1, pts: rawPts, at: use.at || 0 });
+    members.push({ name: m.name + (m.you ? " (我)" : ""), color: resolveMemberColor(colorMap, m, members.length), totalUsd, isBuckets: use.timelineSource === "buckets", hasNative: rawPts.length >= 1, pts: rawPts, at: use.at || 0 });
   }
   members.sort((a, b) => b.totalUsd - a.totalUsd);
   const obs = list(pool.observations).filter(r => validTime(r.at) && (!poolStart || r.at >= poolStart)).sort((a, b) => a.at - b.at);
@@ -1321,25 +1395,17 @@ function renderSelectedPoolView(report, pools, members, now) {
   }
 
   const focusPool = pools.find(p => p.name === selectedPoolName) || pools[0] || null;
-  const ranked = [...members].sort((a, b) => {
-    const aSum = focusPool
-      ? list(a.usage).filter(u => u.pool === focusPool.name).reduce((s, u) => s + useUsd(u), 0)
-      : list(a.usage).reduce((s, u) => s + useUsd(u), 0);
-    const bSum = focusPool
-      ? list(b.usage).filter(u => u.pool === focusPool.name).reduce((s, u) => s + useUsd(u), 0)
-      : list(b.usage).reduce((s, u) => s + useUsd(u), 0);
-    return bSum - aSum;
-  });
-  const colorMap = new Map();
-  ranked.forEach((m, i) => colorMap.set(m, memberPalette[i % memberPalette.length]));
+  // Assign stable family-level member colors independent of live spend ranking or selected pool
+  const colorMap = buildMemberColorMap(members);
 
   renderFamilyTrend(get("familyTrend"), report, focusPool, colorMap);
 
   const mHost = get("familyMembers");
   mHost.replaceChildren();
-  for (const member of members) {
+  for (let mIdx = 0; mIdx < members.length; mIdx++) {
+    const member = members[mIdx];
     const card = mk("div", "", "mem-card" + (member.you ? " is-you" : ""));
-    const col = colorMap.get(member) || "var(--member-0)";
+    const col = resolveMemberColor(colorMap, member, mIdx);
     const usage = list(member.usage);
     const totalUsd = usage.reduce((s, u) => s + useUsd(u), 0);
     const focusUse = focusPool ? usage.find(u => u.pool === focusPool.name) : usage[0];
