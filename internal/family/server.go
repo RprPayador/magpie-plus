@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -149,7 +150,11 @@ func readUpload(rw http.ResponseWriter, req *http.Request) []byte {
 
 func readPolicyRequest(rw http.ResponseWriter, req *http.Request) []byte {
 	if req.URL.Path != "/v1/policy" || req.Method != http.MethodPost || req.ContentLength > 4096 ||
-		req.Header.Get("Content-Type") != "application/json" || len(req.Header.Get("Authorization")) != len("Bearer ")+64 {
+		len(req.Header.Get("Authorization")) != len("Bearer ")+64 {
+		return nil
+	}
+	mediaType, _, err := mime.ParseMediaType(req.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
 		return nil
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(rw, req.Body, 4096))
