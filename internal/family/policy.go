@@ -474,15 +474,11 @@ func (srv *Server) recordHelloDevice(rw http.ResponseWriter, req *http.Request, 
 	}
 	policy, err := srv.readPolicy()
 	if err != nil {
+		rw.Header().Set("Retry-After", "5")
 		rw.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	plus := hello.Client == "magpie-plus"
-	if plus {
-		slots[targetIdx].PlusVersion, slots[targetIdx].PlusState, slots[targetIdx].PlusSeen = hello.Version, hello.State, now.UnixMilli()
-	} else {
-		slots[targetIdx].Client, slots[targetIdx].Version, slots[targetIdx].State, slots[targetIdx].LastSeen = hello.Client, hello.Version, hello.State, now.UnixMilli()
-	}
 	var verdict integrityVerdict
 	if req != nil {
 		verdict = srv.evaluateClientIntegrity(req, &hello, slots[targetIdx], policy)
@@ -490,12 +486,19 @@ func (srv *Server) recordHelloDevice(rw http.ResponseWriter, req *http.Request, 
 	} else {
 		verdict.Allowed = true
 	}
-	if verdict.Allowed && !plus && req != nil {
-		if reqPlat, ok := requestUpdatePlatform(req); ok {
-			if reqPlat == defaultUpdatePlatform {
-				slots[targetIdx].Platform = ""
-			} else {
-				slots[targetIdx].Platform = reqPlat
+	if verdict.Allowed {
+		if plus {
+			slots[targetIdx].PlusVersion, slots[targetIdx].PlusState, slots[targetIdx].PlusSeen = hello.Version, hello.State, now.UnixMilli()
+		} else {
+			slots[targetIdx].Client, slots[targetIdx].Version, slots[targetIdx].State, slots[targetIdx].LastSeen = hello.Client, hello.Version, hello.State, now.UnixMilli()
+			if req != nil {
+				if reqPlat, ok := requestUpdatePlatform(req); ok {
+					if reqPlat == defaultUpdatePlatform {
+						slots[targetIdx].Platform = ""
+					} else {
+						slots[targetIdx].Platform = reqPlat
+					}
+				}
 			}
 		}
 	}
