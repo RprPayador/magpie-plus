@@ -123,29 +123,30 @@ type directory struct {
 }
 
 type AdminDeviceStatus struct {
-	DeviceID                 string `json:"deviceId"`
-	Label                    string `json:"label,omitempty"`
-	State                    string `json:"state"`
-	IssuedAt                 int64  `json:"issuedAt,omitempty"`
-	RedeemedAt               int64  `json:"redeemedAt,omitempty"`
-	ExpiresAt                int64  `json:"expiresAt,omitempty"`
-	Until                    int64  `json:"until,omitempty"`
-	Client                   string `json:"client,omitempty"`
-	Version                  string `json:"version,omitempty"`
-	ClientState              string `json:"clientState,omitempty"`
-	Online                   bool   `json:"online"`
-	LastSeen                 int64  `json:"lastSeen,omitempty"`
-	Available                string `json:"available,omitempty"`
-	TargetVersion            string `json:"targetVersion,omitempty"`
-	ManualTarget             bool   `json:"manualTarget,omitempty"`
-	UpgradePending           bool   `json:"upgradePending,omitempty"`
-	IntegrityStatus          string `json:"integrityStatus,omitempty"`
-	IntegrityReason          string `json:"integrityReason,omitempty"`
-	IntegrityHash            string `json:"integrityHash,omitempty"`
-	IntegrityObservedVersion string `json:"integrityObservedVersion,omitempty"`
-	IntegrityCheckedAt       int64  `json:"integrityCheckedAt,omitempty"`
-	IntegrityRejectedAt      int64  `json:"integrityRejectedAt,omitempty"`
-	IntegrityRejectCount     int    `json:"integrityRejectCount,omitempty"`
+	DeviceID                 string   `json:"deviceId"`
+	Label                    string   `json:"label,omitempty"`
+	State                    string   `json:"state"`
+	IssuedAt                 int64    `json:"issuedAt,omitempty"`
+	RedeemedAt               int64    `json:"redeemedAt,omitempty"`
+	ExpiresAt                int64    `json:"expiresAt,omitempty"`
+	Until                    int64    `json:"until,omitempty"`
+	Client                   string   `json:"client,omitempty"`
+	Version                  string   `json:"version,omitempty"`
+	ClientState              string   `json:"clientState,omitempty"`
+	Online                   bool     `json:"online"`
+	LastSeen                 int64    `json:"lastSeen,omitempty"`
+	Available                string   `json:"available,omitempty"`
+	TargetVersion            string   `json:"targetVersion,omitempty"`
+	ManualTarget             bool     `json:"manualTarget,omitempty"`
+	UpgradePending           bool     `json:"upgradePending,omitempty"`
+	IntegrityStatus          string   `json:"integrityStatus,omitempty"`
+	IntegrityReason          string   `json:"integrityReason,omitempty"`
+	IntegrityHash            string   `json:"integrityHash,omitempty"`
+	IntegrityObservedVersion string   `json:"integrityObservedVersion,omitempty"`
+	IntegrityCheckedAt       int64    `json:"integrityCheckedAt,omitempty"`
+	IntegrityRejectedAt      int64    `json:"integrityRejectedAt,omitempty"`
+	IntegrityRejectCount     int      `json:"integrityRejectCount,omitempty"`
+	Audit                    []string `json:"audit,omitempty"`
 }
 
 type AdminResult struct {
@@ -183,6 +184,7 @@ type Managed struct {
 	service          *Server
 	refresher        *VPSRefresher
 	limiter          *rateLimiter
+	challenges       *challengeStore
 	releasePublicKey string
 	idempotency      map[string]agentIdempotencyRecord
 	idempLoaded      bool
@@ -210,7 +212,7 @@ func NewManaged(dir string) (*Managed, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	manager := &Managed{dir: dir, key: strings.TrimSpace(string(key)), book: directory{Families: []string{}}, limiter: newRateLimiter()}
+	manager := &Managed{dir: dir, key: strings.TrimSpace(string(key)), book: directory{Families: []string{}}, limiter: newRateLimiter(), challenges: newChallengeStore()}
 	manager.refresher = NewVPSRefresherFromEnv(manager.onVPSRefreshDone)
 	if !validHex(manager.key, 64) {
 		return nil, ErrDenied
@@ -291,6 +293,9 @@ func (manager *Managed) build(book directory) (*Server, error) {
 	service.agentHandler = manager.serveAgent
 	if manager.limiter != nil {
 		service.limiter = manager.limiter
+	}
+	if manager.challenges != nil {
+		service.challenges = manager.challenges
 	}
 	if manager.service != nil && manager.service.Now != nil {
 		service.Now = manager.service.Now
@@ -605,7 +610,9 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 				}
 				if service != nil && service.groups[report.Group] != nil {
 					pool.memberJoinAt = joinAt
-					pool.ownerEmail = book.Owners[report.Group]
+					if pool.ownerEmail == "" {
+						pool.ownerEmail = book.Owners[report.Group]
+					}
 					service.populatePoolAlignment(report.Group, pool)
 					qIn := service.quotaInput(report.Group, pool, book.Capacities[report.Group][pool.Name], interval)
 					obs := mergeOfficialQuotaObservationsWithJoin(manager.dir, report.Group, pool, quotaObservations(qIn), joinAt, book.Owners[report.Group])
@@ -1510,6 +1517,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			}
 		}
 		worstStatus, worstReason, worstHash, worstVer, worstRejAt, worstRejCnt := worstIntegrityStatus(record.slots())
+		aggAudit := aggregateDeviceAudit(record.slots(), now)
 		if primary := record.primaryClientSlot(now, interval); primary != nil {
 			clientName, version, st, lastSeen, _ := primary.clientInfo(now, interval)
 			if clientName != "" {
@@ -1525,6 +1533,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 					IntegrityCheckedAt:       primary.IntegrityCheckedAt,
 					IntegrityRejectedAt:      worstRejAt,
 					IntegrityRejectCount:     worstRejCnt,
+					Audit:                    aggAudit,
 				}
 				if primary.Client != "" {
 					if target := policy.selected(primary.Client); policy.release(primary.Client, target) != nil &&
@@ -1537,7 +1546,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				}
 				result.Clients[customer.Email] = client
 			}
-		} else if worstStatus != "" {
+		} else if worstStatus != "" || len(aggAudit) > 0 {
 			result.Clients[customer.Email] = ClientStatus{
 				IntegrityStatus:          worstStatus,
 				IntegrityReason:          worstReason,
@@ -1545,6 +1554,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				IntegrityObservedVersion: worstVer,
 				IntegrityRejectedAt:      worstRejAt,
 				IntegrityRejectCount:     worstRejCnt,
+				Audit:                    aggAudit,
 			}
 		}
 		var devStatuses []AdminDeviceStatus
@@ -1576,6 +1586,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				IntegrityCheckedAt:       slot.IntegrityCheckedAt,
 				IntegrityRejectedAt:      slot.IntegrityRejectedAt,
 				IntegrityRejectCount:     slot.IntegrityRejectCount,
+				Audit:                    slices.Clone(slot.Audit),
 			}
 			if slot.isActive(now) {
 				ds.Until = slot.Permit.Until

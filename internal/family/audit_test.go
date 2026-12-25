@@ -263,13 +263,11 @@ func TestFamilyQuotaSharedChangeOrLocalDifference(test *testing.T) {
 
 func TestFamilyQuotaUncertainCoverage(test *testing.T) {
 	for name, edit := range map[string]func(*QuotaInput){
-		"limited": func(input *QuotaInput) { input.Limited = true },
-		"exempt": func(input *QuotaInput) {
-			input.Members = append(input.Members, Member{Name: "first", Coverage: "exempt"}, Member{Name: "second", Coverage: "exempt"})
-		},
+		"limited":     func(input *QuotaInput) { input.Limited = true },
+		"exempt":      func(input *QuotaInput) { input.Members[0].Coverage = "exempt" },
 		"partial":     func(input *QuotaInput) { input.Members[0].Coverage = "partial" },
 		"stale":       func(input *QuotaInput) { input.Members[0].Coverage = "stale" },
-		"waiting":     func(input *QuotaInput) { input.Members = append(input.Members, Member{Name: "waiting"}) },
+		"waiting":     func(input *QuotaInput) { input.Members[0].Coverage = "waiting"; input.Members[0].At = 0 },
 		"same name":   func(input *QuotaInput) { input.Members = append(input.Members, input.Members[0]) },
 		"unpriced":    func(input *QuotaInput) { input.Members[0].Unpriced++ },
 		"overlap":     func(input *QuotaInput) { input.Members[0].Overlap = true },
