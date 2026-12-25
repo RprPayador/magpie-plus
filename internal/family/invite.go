@@ -782,6 +782,7 @@ func (srv *Server) redeem(rw http.ResponseWriter, records map[string]authorizati
 				rw.WriteHeader(http.StatusInternalServerError)
 				return
 			}
+			writeChallengeHeaders(rw, srv.issueChallenge(id, slot.DeviceID, now, true), true)
 			rw.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(rw).Encode(redemption{key, slot.Permit})
 			return
