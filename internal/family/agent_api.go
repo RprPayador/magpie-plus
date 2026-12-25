@@ -557,22 +557,23 @@ type agentCustomerAccess struct {
 }
 
 type agentCustomerClient struct {
-	Client                   string `json:"client,omitempty"`
-	Version                  string `json:"version,omitempty"`
-	State                    string `json:"state,omitempty"`
-	Online                   bool   `json:"online"`
-	LastSeen                 int64  `json:"lastSeen,omitempty"`
-	Available                string `json:"available,omitempty"`
-	TargetVersion            string `json:"targetVersion,omitempty"`
-	ManualTarget             bool   `json:"manualTarget,omitempty"`
-	UpgradePending           bool   `json:"upgradePending,omitempty"`
-	IntegrityStatus          string `json:"integrityStatus,omitempty"`
-	IntegrityReason          string `json:"integrityReason,omitempty"`
-	IntegrityHash            string `json:"integrityHash,omitempty"`
-	IntegrityObservedVersion string `json:"integrityObservedVersion,omitempty"`
-	IntegrityCheckedAt       int64  `json:"integrityCheckedAt,omitempty"`
-	IntegrityRejectedAt      int64  `json:"integrityRejectedAt,omitempty"`
-	IntegrityRejectCount     int    `json:"integrityRejectCount,omitempty"`
+	Client                   string   `json:"client,omitempty"`
+	Version                  string   `json:"version,omitempty"`
+	State                    string   `json:"state,omitempty"`
+	Online                   bool     `json:"online"`
+	LastSeen                 int64    `json:"lastSeen,omitempty"`
+	Available                string   `json:"available,omitempty"`
+	TargetVersion            string   `json:"targetVersion,omitempty"`
+	ManualTarget             bool     `json:"manualTarget,omitempty"`
+	UpgradePending           bool     `json:"upgradePending,omitempty"`
+	IntegrityStatus          string   `json:"integrityStatus,omitempty"`
+	IntegrityReason          string   `json:"integrityReason,omitempty"`
+	IntegrityHash            string   `json:"integrityHash,omitempty"`
+	IntegrityObservedVersion string   `json:"integrityObservedVersion,omitempty"`
+	IntegrityCheckedAt       int64    `json:"integrityCheckedAt,omitempty"`
+	IntegrityRejectedAt      int64    `json:"integrityRejectedAt,omitempty"`
+	IntegrityRejectCount     int      `json:"integrityRejectCount,omitempty"`
+	Audit                    []string `json:"audit,omitempty"`
 }
 
 type agentCustomerDevice struct {
@@ -601,6 +602,7 @@ type agentCustomerDevice struct {
 	IntegrityCheckedAt       int64                `json:"integrityCheckedAt,omitempty"`
 	IntegrityRejectedAt      int64                `json:"integrityRejectedAt,omitempty"`
 	IntegrityRejectCount     int                  `json:"integrityRejectCount,omitempty"`
+	Audit                    []string             `json:"audit,omitempty"`
 }
 
 type agentCustomerPoolUsage struct {
@@ -939,6 +941,7 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 			}
 		}
 		worstSt, worstReason, worstHash, worstVer, worstRejAt, worstRejCnt := worstIntegrityStatus(rec.slots())
+		aggAudit := aggregateDeviceAudit(rec.slots(), snap.now)
 		if primary := rec.primaryClientSlot(snap.now, interval); primary != nil {
 			clientName, version, st, lastSeen, online := primary.clientInfo(snap.now, interval)
 			if clientName != "" {
@@ -955,6 +958,7 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 					IntegrityCheckedAt:       primary.IntegrityCheckedAt,
 					IntegrityRejectedAt:      worstRejAt,
 					IntegrityRejectCount:     worstRejCnt,
+					Audit:                    aggAudit,
 				}
 				if snap.hasPolicy && primary.Client != "" {
 					if target := snap.policy.selected(primary.Client); snap.policy.release(primary.Client, target) != nil &&
@@ -967,7 +971,7 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 				}
 				clientView = cv
 			}
-		} else if worstSt != "" {
+		} else if worstSt != "" || len(aggAudit) > 0 {
 			clientView = &agentCustomerClient{
 				IntegrityStatus:          worstSt,
 				IntegrityReason:          worstReason,
@@ -975,6 +979,7 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 				IntegrityObservedVersion: worstVer,
 				IntegrityRejectedAt:      worstRejAt,
 				IntegrityRejectCount:     worstRejCnt,
+				Audit:                    aggAudit,
 			}
 		}
 		for _, slot := range rec.slots() {
@@ -1008,6 +1013,7 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 				IntegrityCheckedAt:       slot.IntegrityCheckedAt,
 				IntegrityRejectedAt:      slot.IntegrityRejectedAt,
 				IntegrityRejectCount:     slot.IntegrityRejectCount,
+				Audit:                    slices.Clone(slot.Audit),
 			}
 			if slot.isActive(snap.now) {
 				dev.Until = slot.Permit.Until
@@ -1748,6 +1754,44 @@ func (snap agentSnapshot) buildAlerts(expiringDays int, mask bool) []agentAlert 
 						"reason":          reason,
 						"rejectedAt":      slot.IntegrityRejectedAt,
 						"rejectCount":     slot.IntegrityRejectCount,
+					},
+				})
+			}
+
+			// 3c. Proxy / transport environment block alert
+			for _, slot := range snap.records[pid].slots() {
+				if !slot.isActive(snap.now) {
+					continue
+				}
+				var blocking []string
+				for _, tag := range slot.Audit {
+					if isBlockingAuditTag(tag) {
+						blocking = append(blocking, tag)
+					}
+				}
+				if slot.State != "proxy-env-blocked" && len(blocking) == 0 {
+					continue
+				}
+				devLabel := displayDeviceLabel(slot.DeviceID, slot.Label)
+				reasonSummary := strings.Join(slot.Audit, ", ")
+				if reasonSummary == "" {
+					reasonSummary = "客户端上报 proxy-env-blocked"
+				}
+				alerts = append(alerts, agentAlert{
+					Severity:        "high",
+					Code:            "client_proxy_env_blocked",
+					Family:          c.Family,
+					CustomerID:      cv.ID,
+					CustomerName:    name,
+					Summary:         fmt.Sprintf("成员 %s（%s · 设备 %s）触发本地反代或 hosts 劫持阻断：%s", name, c.Family, devLabel, reasonSummary),
+					SuggestedAction: "通知成员清理本地端点覆盖环境变量（如 CODE_ASSIST_ENDPOINT / GEMINI_API_BASE）或 hosts 劫持条目后重启插件恢复上报",
+					Details: map[string]any{
+						"deviceId":      slot.DeviceID,
+						"deviceLabel":   devLabel,
+						"clientState":   slot.State,
+						"audit":         slices.Clone(slot.Audit),
+						"blockingAudit": blocking,
+						"lastSeen":      slot.LastSeen,
 					},
 				})
 			}

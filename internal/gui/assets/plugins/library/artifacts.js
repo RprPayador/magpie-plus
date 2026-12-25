@@ -279,6 +279,29 @@ function artifactsPage() {
     }
   }
 
+  function hostContrast() {
+    const attr = document.documentElement.dataset.contrast;
+    if (attr === "more" || attr === "normal") return attr;
+    const pref = typeof state !== "undefined" ? state?.settings?.contrast : "";
+    if (pref === "more" || pref === "normal") return pref;
+    const style = document.getElementById("lookCSS");
+    if (!style) return "";
+    const css = style.textContent || "";
+    if (css.includes("outline-width: 3px")) {
+      return css.includes("@media (prefers-contrast: more)") ? "" : "more";
+    }
+    return "normal";
+  }
+
+  function familyAppearance() {
+    const root = document.documentElement;
+    return {
+      theme: root.dataset.theme || "",
+      contrast: hostContrast(),
+      colorblind: root.dataset.colorblind === "1" ? "1" : "",
+    };
+  }
+
   // mountFrame replaces the <iframe> node so navigating or refreshing never
   // pushes entries onto the window's history and always reloads cross-origin.
   function mountFrame(a, force) {
@@ -320,9 +343,14 @@ function artifactsPage() {
         const target = existing || f;
         target.dataset.hasError = hasValid ? "" : "1";
         target.dataset.loaded = "1";
-        const theme = document.documentElement.dataset.theme;
-        target.srcdoc = (theme === "dark" || theme === "light")
-          ? page.html.replace('<html lang="zh-CN">', `<html lang="zh-CN" data-theme="${theme}">`)
+        const { theme, contrast, colorblind } = familyAppearance();
+        const rootAttrs = [
+          theme === "dark" || theme === "light" ? `data-theme="${theme}"` : "",
+          contrast === "more" || contrast === "normal" ? `data-contrast="${contrast}"` : "",
+          colorblind === "1" ? 'data-colorblind="1"' : "",
+        ].filter(Boolean).join(" ");
+        target.srcdoc = rootAttrs
+          ? page.html.replace('<html lang="zh-CN">', `<html lang="zh-CN" ${rootAttrs}>`)
           : page.html;
         if (!existing) stage.replaceChildren(bar, target);
       }).catch(() => {
@@ -753,6 +781,8 @@ function artifactsPage() {
         "view-only": ["仅查看", "fd-muted"],
         offline: ["离线", "fd-muted"],
         "update-failed": ["升级失败，稍后重试", "fd-warn"],
+        "proxy-env-blocked": ["反代环境阻断", "fd-danger-badge"],
+        rejected: ["上报被拒收", "fd-warn"],
       };
       if (states[plugin.state]) return states[plugin.state];
       if (typeof plugin.state === "string" && plugin.state.startsWith("quota:")) return states.quota;
@@ -1101,6 +1131,23 @@ function artifactsPage() {
           }
           return null;
         };
+        const isBlockingAudit = (tag) => typeof tag === "string" && (tag.startsWith("endpoint-override:") || tag.startsWith("hosts-hijack:"));
+        const auditBadge = (item) => {
+          const tags = Array.isArray(item?.audit) ? item.audit.filter(Boolean) : [];
+          if (!tags.length) return null;
+          const blocking = tags.filter(isBlockingAudit);
+          const b = blocking.length > 0
+            ? badge(`传输阻断 (${tags.length})`, "fd-danger-badge")
+            : badge(`传输风险 (${tags.length})`, "fd-warn");
+          b.title = `传输风险摘要：\n${tags.join("\n")}`;
+          return b;
+        };
+        const auditDetailText = (item) => {
+          const tags = Array.isArray(item?.audit) ? item.audit.filter(Boolean) : [];
+          if (!tags.length) return "";
+          const preview = tags.slice(0, 3).join(", ");
+          return tags.length > 3 ? `传输风险: ${preview} 等 ${tags.length} 项` : `传输风险: ${preview}`;
+        };
         if (devices.length > 0) {
           const devList = el("div", "fd-device-list");
           for (const dev of devices) {
@@ -1121,9 +1168,13 @@ function artifactsPage() {
             }
             const ib = integrityBadge(dev);
             if (ib) devTop.append(ib);
+            const ab = auditBadge(dev);
+            if (ab) devTop.append(ab);
             devMain.append(devTop);
             const sub = [];
             if (dev.integrityStatus === "tampered" && dev.integrityReason) sub.push(`校验拦截: ${dev.integrityReason}`);
+            const devAuditText = auditDetailText(dev);
+            if (devAuditText) sub.push(devAuditText);
             if (dev.state === "pending" && dev.expiresAt) sub.push("有效至 " + stamp(dev.expiresAt));
             else if (dev.lastSeen) sub.push("最近 " + stamp(dev.lastSeen));
             if (dev.manualTarget && dev.targetVersion) sub.push(`手动升级到 v${dev.targetVersion}`);
@@ -1144,9 +1195,13 @@ function artifactsPage() {
           line.append(badge(label, cls));
           const ib = integrityBadge(plugin);
           if (ib) line.append(ib);
+          const ab = auditBadge(plugin);
+          if (ab) line.append(ab);
           access.append(line);
           const details = [];
           if (plugin.integrityStatus === "tampered" && plugin.integrityReason) details.push(`校验拦截: ${plugin.integrityReason}`);
+          const pluginAuditText = auditDetailText(plugin);
+          if (pluginAuditText) details.push(pluginAuditText);
           if (plugin.lastSeen) details.push("最近 " + stamp(plugin.lastSeen));
           if (plugin.manualTarget && plugin.targetVersion) details.push(`手动升级到 v${plugin.targetVersion}`);
           else if (plugin.upgradePending && plugin.targetVersion) details.push(`待升级到 v${plugin.targetVersion}`);
@@ -1597,11 +1652,27 @@ function artifactsPage() {
       main = m;
       window.addEventListener("message", saveCapacity);
       if (typeof MutationObserver === "function") {
-        new MutationObserver(() => {
+        let lastAppearance = "";
+        const syncAppearance = () => {
           if (!main?.isConnected || main.hidden || activeItem() !== family) return;
+          const next = familyAppearance();
+          const key = `${next.theme}|${next.contrast}|${next.colorblind}`;
+          if (key === lastAppearance) return;
+          lastAppearance = key;
           const frame = main.querySelector("#artStage > #artFrame[sandbox][srcdoc]");
-          frame?.contentWindow?.postMessage({ type: "family:theme", theme: document.documentElement.dataset.theme || "" }, "*");
-        }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+          frame?.contentWindow?.postMessage({ type: "family:theme", ...next }, "*");
+        };
+        new MutationObserver(syncAppearance).observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ["data-theme", "data-contrast", "data-colorblind"],
+        });
+        if (document.head) {
+          new MutationObserver(syncAppearance).observe(document.head, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+          });
+        }
       }
       familyOffice();
       const join = main.querySelector("#artFamily");
