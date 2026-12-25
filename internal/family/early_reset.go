@@ -941,7 +941,7 @@ func applyEarlyResetCycleSummary(pool *Pool, singleEst float64) {
 			// the pre-reset steady baseline can never be labeled "high" / "明显偏高".
 			// Compare effSingle (NOT cycleEst) against latestArchEst and preserve any
 			// active reserve deduction note when reserve > 0.
-			bias, note := classifyEstimateBiasWithBaseline(pool, pool.EstimateBasis, effSingle, latestArchEst, poolHasPrejoinSuspect(pool, latestArchEst))
+			bias, note := classifyEstimateBiasWithBaseline(pool, pool.EstimateBasis, effSingle, latestArchEst, poolHasPrejoinSuspect(pool, latestArchEst, pool.ownerEmail))
 			if bias == EstimateBiasHigh && effSingle <= latestArchEst*1.30 {
 				bias = EstimateBiasUncertain
 				note = ""

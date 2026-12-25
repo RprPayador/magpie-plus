@@ -6,42 +6,183 @@
 <style>
 :root {
   color-scheme: light dark;
-  --paper: light-dark(#f4f4f6, #1a1a1e);
-  --card: light-dark(#ffffff, #232327);
-  --card-2: light-dark(#f9f9fb, #1f1f23);
-  --fg: light-dark(#1c1c21, #ededf1);
-  --fg-2: light-dark(#4b4b53, #b9b9c1);
-  --muted: light-dark(#68686f, #9c9ca6);
-  --faint: light-dark(#76767e, #84848f);
-  --line: light-dark(#e3e3e8, rgba(255, 255, 255, .09));
-  --line-2: light-dark(#ececf0, rgba(255, 255, 255, .055));
-  --pill: light-dark(#f1f1f4, #2d2d33);
-  --seg-track: light-dark(#e6e6eb, rgba(255, 255, 255, .05));
-  --seg-thumb: light-dark(#ffffff, rgba(255, 255, 255, .14));
-  --seg-edge: light-dark(0 1px 2px rgba(0, 0, 0, .12), inset 0 .5px 0 rgba(255, 255, 255, .08));
-  --pop-bg: light-dark(rgba(255, 255, 255, .97), rgba(36, 36, 41, .97));
-  --shadow-pop: light-dark(0 10px 28px rgba(20, 22, 30, .14), 0 14px 34px rgba(0, 0, 0, .52));
+  --ring-w: 2px;
+  --ring-off: 1px;
+  --paper: var(--magpie-bg, #f4f4f6);
+  --card: var(--magpie-pane, var(--magpie-card, #ffffff));
+  --card-2: #f9f9fb;
+  --fg: var(--magpie-fg, #1c1c21);
+  --fg-2: var(--magpie-fg-2, #4b4b53);
+  --muted: var(--magpie-muted, #68686f);
+  --faint: var(--magpie-faint, #6e6e76);
+  --line: var(--magpie-line, #e3e3e8);
+  --line-2: #ececf0;
+  --pill: #f1f1f4;
+  --seg-track: #e6e6eb;
+  --seg-thumb: #ffffff;
+  --seg-edge: 0 1px 2px rgba(0, 0, 0, .12);
+  --pop-bg: var(--magpie-card, rgba(255, 255, 255, .97));
+  --shadow-pop: 0 10px 28px rgba(20, 22, 30, .14);
 
-  --member-0: light-dark(#577bb7, #809ee0);
-  --member-1: light-dark(#338c80, #58b7a8);
-  --member-2: light-dark(#bd862b, #e4ac4a);
-  --member-3: light-dark(#9261b9, #bd91e2);
-  --member-4: light-dark(#ca6658, #ee897b);
-  --member-5: light-dark(#5e9968, #7dc288);
-  --tone-5: light-dark(#868693, #92929f);
+  /* Restrained chart series palette */
+  --member-0: #577bb7;
+  --member-1: #338c80;
+  --member-2: #bd862b;
+  --member-3: #9261b9;
+  --member-4: #ca6658;
+  --member-5: #5e9968;
+  --tone-5: #868693;
 
-  --accent: var(--member-0);
-  --good: var(--member-1);
-  --warn: var(--member-2);
-  --danger: var(--member-4);
+  /* Chart bar/series fills */
   --input: var(--member-0);
   --output: var(--member-1);
   --cache: var(--member-2);
-  --soft: light-dark(rgba(87, 123, 183, .11), rgba(128, 158, 224, .16));
-  --warm: light-dark(rgba(189, 134, 43, .12), rgba(228, 172, 74, .16));
-  --danger-soft: light-dark(rgba(202, 102, 88, .12), rgba(238, 137, 123, .16));
-  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+
+  /* Semantic text & UI accent tokens (WCAG AA >= 4.5:1 on --paper, --card, --card-2) */
+  --accent: var(--magpie-accent, #4f46e5);
+  --good: var(--magpie-green, #1d7367);
+  --warn: var(--magpie-amber, #9f4807);
+  --danger: var(--magpie-red, #b83b32);
+  --soft: var(--magpie-accent-soft, rgba(79, 70, 229, .10));
+  --warm: rgba(159, 72, 7, .11);
+  --danger-soft: rgba(184, 59, 50, .11);
+  --font: var(--magpie-font, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif);
 }
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --paper: var(--magpie-bg, #1a1a1e);
+    --card: var(--magpie-pane, var(--magpie-card, #232327));
+    --card-2: #1f1f23;
+    --fg: var(--magpie-fg, #ededf1);
+    --fg-2: var(--magpie-fg-2, #b9b9c1);
+    --muted: var(--magpie-muted, #9c9ca6);
+    --faint: var(--magpie-faint, #90909a);
+    --line: var(--magpie-line, rgba(255, 255, 255, .09));
+    --line-2: rgba(255, 255, 255, .055);
+    --pill: #2d2d33;
+    --seg-track: rgba(255, 255, 255, .05);
+    --seg-thumb: rgba(255, 255, 255, .14);
+    --seg-edge: inset 0 .5px 0 rgba(255, 255, 255, .08);
+    --pop-bg: var(--magpie-card, rgba(36, 36, 41, .97));
+    --shadow-pop: 0 14px 34px rgba(0, 0, 0, .52);
+    --member-0: #809ee0;
+    --member-1: #58b7a8;
+    --member-2: #e4ac4a;
+    --member-3: #bd91e2;
+    --member-4: #ee897b;
+    --member-5: #7dc288;
+    --tone-5: #92929f;
+    --accent: var(--magpie-accent, #a5b4fc);
+    --good: var(--magpie-green, #58b7a8);
+    --warn: var(--magpie-amber, #f2b544);
+    --danger: var(--magpie-red, #f28b82);
+    --soft: var(--magpie-accent-soft, rgba(165, 180, 252, .16));
+    --warm: rgba(242, 181, 68, .16);
+    --danger-soft: rgba(242, 139, 130, .16);
+  }
+}
+
+:root[data-theme="light"] {
+  color-scheme: light only;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: var(--magpie-bg, #1a1a1e);
+  --card: var(--magpie-pane, var(--magpie-card, #232327));
+  --card-2: #1f1f23;
+  --fg: var(--magpie-fg, #ededf1);
+  --fg-2: var(--magpie-fg-2, #b9b9c1);
+  --muted: var(--magpie-muted, #9c9ca6);
+  --faint: var(--magpie-faint, #90909a);
+  --line: var(--magpie-line, rgba(255, 255, 255, .09));
+  --line-2: rgba(255, 255, 255, .055);
+  --pill: #2d2d33;
+  --seg-track: rgba(255, 255, 255, .05);
+  --seg-thumb: rgba(255, 255, 255, .14);
+  --seg-edge: inset 0 .5px 0 rgba(255, 255, 255, .08);
+  --pop-bg: var(--magpie-card, rgba(36, 36, 41, .97));
+  --shadow-pop: 0 14px 34px rgba(0, 0, 0, .52);
+  --member-0: #809ee0;
+  --member-1: #58b7a8;
+  --member-2: #e4ac4a;
+  --member-3: #bd91e2;
+  --member-4: #ee897b;
+  --member-5: #7dc288;
+  --tone-5: #92929f;
+  --accent: var(--magpie-accent, #a5b4fc);
+  --good: var(--magpie-green, #58b7a8);
+  --warn: var(--magpie-amber, #f2b544);
+  --danger: var(--magpie-red, #f28b82);
+  --soft: var(--magpie-accent-soft, rgba(165, 180, 252, .16));
+  --warm: rgba(242, 181, 68, .16);
+  --danger-soft: rgba(242, 139, 130, .16);
+}
+
+/* Okabe-Ito colorblind-safe chart palette (aligned with internal/gui/assets/app.css) */
+:root[data-colorblind="1"] {
+  --member-0: #0072b2; --member-1: #009e73; --member-2: #e69f00; --member-3: #cc79a7; --member-4: #d55e00; --member-5: #56b4e9; --tone-5: #64748b;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-colorblind="1"]:not([data-theme="light"]) {
+    --member-0: #56b4e9; --member-1: #2dd4bf; --member-2: #fbbf24; --member-3: #e879f9; --member-4: #fb7185; --member-5: #f0e442; --tone-5: #94a3b8;
+  }
+}
+:root[data-theme="light"][data-colorblind="1"] {
+  --member-0: #0072b2; --member-1: #009e73; --member-2: #e69f00; --member-3: #cc79a7; --member-4: #d55e00; --member-5: #56b4e9; --tone-5: #64748b;
+}
+:root[data-theme="dark"][data-colorblind="1"] {
+  --member-0: #56b4e9; --member-1: #2dd4bf; --member-2: #fbbf24; --member-3: #e879f9; --member-4: #fb7185; --member-5: #f0e442; --tone-5: #94a3b8;
+}
+
+/* Increase contrast baseline (aligned with internal/gui/contrast.css) */
+@media (prefers-contrast: more) {
+  :root:not([data-theme="dark"]):not([data-contrast="normal"]) {
+    --fg: #111114; --fg-2: #3a3a41; --muted: #55555d; --faint: #5e5e66;
+    --line: #84848e; --line-2: #bdbdc6; --seg-track: #e2e2e8;
+    --seg-edge: 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .14);
+    --ring-w: 3px;
+  }
+  :root[data-theme="dark"]:not([data-contrast="normal"]) {
+    --fg: #f4f4f7; --fg-2: #d2d2d8; --muted: #bdbdc5; --faint: #b4b4bc;
+    --line: #77777f; --line-2: #4e4e56; --seg-track: rgba(255, 255, 255, .08);
+    --seg-edge: inset 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .3);
+    --ring-w: 3px;
+  }
+}
+@media (prefers-contrast: more) and (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not([data-contrast="normal"]) {
+    --fg: #f4f4f7; --fg-2: #d2d2d8; --muted: #bdbdc5; --faint: #b4b4bc;
+    --line: #77777f; --line-2: #4e4e56; --seg-track: rgba(255, 255, 255, .08);
+    --seg-edge: inset 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .3);
+    --ring-w: 3px;
+  }
+}
+:root[data-contrast="more"]:not([data-theme="dark"]) {
+  --fg: #111114; --fg-2: #3a3a41; --muted: #55555d; --faint: #5e5e66;
+  --line: #84848e; --line-2: #bdbdc6; --seg-track: #e2e2e8;
+  --seg-edge: 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .14);
+  --ring-w: 3px;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-contrast="more"]:not([data-theme="light"]) {
+    --fg: #f4f4f7; --fg-2: #d2d2d8; --muted: #bdbdc5; --faint: #b4b4bc;
+    --line: #77777f; --line-2: #4e4e56; --seg-track: rgba(255, 255, 255, .08);
+    --seg-edge: inset 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .3);
+    --ring-w: 3px;
+  }
+}
+:root[data-contrast="more"][data-theme="dark"] {
+  --fg: #f4f4f7; --fg-2: #d2d2d8; --muted: #bdbdc5; --faint: #b4b4bc;
+  --line: #77777f; --line-2: #4e4e56; --seg-track: rgba(255, 255, 255, .08);
+  --seg-edge: inset 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .3);
+  --ring-w: 3px;
+}
+
+html[data-magpie-wall], html[data-magpie-wall] > body { background: transparent }
+html[data-magpie-wall] section, html[data-magpie-wall] .bar { background: var(--magpie-pane, var(--card)) }
+html[data-magpie-wall] .pool-card, html[data-magpie-wall] .trend-card, html[data-magpie-wall] .mem-card { background: var(--magpie-pane, var(--card-2)) }
 
 * { box-sizing: border-box }
 [hidden] { display: none !important }
@@ -90,6 +231,7 @@ input[type=password] {
 }
 label { display: block; font-weight: 500 }
 button {
+  min-height: 26px;
   padding: 5px 11px;
   cursor: pointer;
   border: 1px solid var(--line);
@@ -103,11 +245,12 @@ button.primary { background: var(--fg); color: var(--card); border-color: var(--
 button.primary:hover:not(:disabled) { opacity: .88; background: var(--fg) }
 button.danger, .spent { color: var(--danger) }
 button:disabled { opacity: .52; cursor: default }
+:is(button, input, select, textarea, a, [tabindex]):focus-visible { outline: var(--ring-w) solid var(--accent); outline-offset: var(--ring-off) }
 .seg { display: inline-flex; flex-wrap: wrap; padding: 2px; gap: 1px; border-radius: 7px; background: var(--seg-track) }
-.seg button { border: 0; padding: 2px 7px; font-size: 11px; color: var(--muted); background: transparent; border-radius: 5px; font-weight: 400 }
+.seg button { min-height: 24px; border: 0; padding: 3px 8px; display: inline-flex; align-items: center; justify-content: center; font-size: 11px; color: var(--muted); background: transparent; border-radius: 5px; font-weight: 400 }
 .seg button[aria-pressed=true] { background: var(--seg-thumb); color: var(--fg); font-weight: 500; box-shadow: var(--seg-edge) }
 .tag {
-  display: inline-flex; align-items: center; gap: 3px; font-size: 10.5px; line-height: 1.35;
+  display: inline-flex; align-items: center; gap: 3px; font-size: 11px; line-height: 1.35;
   padding: 1px 6px; border-radius: 5px; color: var(--accent); background: var(--soft);
   border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent); white-space: nowrap;
 }
@@ -125,13 +268,13 @@ button:disabled { opacity: .52; cursor: default }
 .pool-hero { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px }
 .pool-stat { display: flex; flex-direction: column; gap: 2px; min-width: 0 }
 .pool-stat + .pool-stat { border-left: 1px solid var(--line-2); padding-left: 12px }
-.pool-stat-label { display: flex; align-items: center; justify-content: space-between; gap: 4px; font-size: 10.5px; color: var(--muted) }
+.pool-stat-label { display: flex; align-items: center; justify-content: space-between; gap: 4px; font-size: 11px; color: var(--muted) }
 .pool-big { font-size: 20px; font-weight: 600; letter-spacing: -.02em; line-height: 1.15 }
 .pool-big.left { color: var(--color) }
 .pool-big.muted-val { font-size: 14px; font-weight: 500; color: var(--muted) }
 .pool-val-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 7px; min-width: 0 }
 .est-bias {
-  display: inline-flex; align-items: center; font-size: 10.5px; font-weight: 500; line-height: 1.35;
+  display: inline-flex; align-items: center; font-size: 11px; font-weight: 500; line-height: 1.35;
   padding: 1px 6px; border-radius: 5px; max-width: 100%; white-space: normal;
 }
 .est-bias[data-bias="low"], .est-bias[data-bias="high"] {
@@ -169,9 +312,9 @@ button:disabled { opacity: .52; cursor: default }
 .svg-stage { position: relative; height: 146px; width: 100%; cursor: crosshair; user-select: none }
 .svg-stage svg { position: absolute; inset: 0; display: block; width: 100%; height: 100%; overflow: visible }
 .chart-grid { stroke: var(--line); stroke-width: 1; stroke-dasharray: 2 3 }
-.chart-axis-txt { fill: var(--faint); font-size: 9.5px; font-family: var(--font) }
+.chart-axis-txt { fill: var(--faint); font-size: 11px; font-family: var(--font) }
 .chart-crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 2 2; opacity: .6 }
-.chart-x-axis { display: flex; justify-content: space-between; gap: 6px; font-size: 10px; color: var(--faint) }
+.chart-x-axis { display: flex; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--faint) }
 .chart-tip {
   position: absolute; top: 4px; z-index: 5; min-width: 152px; max-width: min(230px, calc(100% - 8px));
   padding: 6px 9px; border-radius: 8px; background: var(--pop-bg); border: 1px solid var(--line);
@@ -184,7 +327,7 @@ button:disabled { opacity: .52; cursor: default }
 .chart-tip-row em { font-style: normal; font-weight: 600; color: var(--fg); white-space: nowrap }
 .chart-tip-sep { height: 1px; background: var(--line-2); margin: 3px 0 }
 .heartbeat-strip { padding-top: 6px; border-top: 1px solid var(--line-2); display: grid; gap: 4px }
-.heartbeat-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; font-size: 10px; color: var(--muted) }
+.heartbeat-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; font-size: 11px; color: var(--muted) }
 .heartbeat-stage { position: relative; width: 100%; height: 14px; cursor: crosshair; user-select: none }
 .heartbeat-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block }
 .heartbeat-tip { top: auto; bottom: calc(100% + 6px); min-width: 148px; max-width: min(250px, calc(100% - 8px)) }
@@ -200,7 +343,7 @@ button:disabled { opacity: .52; cursor: default }
 .mem-win-bar { display: grid; gap: 4px; min-width: 0 }
 .mem-win-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; font-size: 11px; color: var(--muted) }
 .mem-win-track-wrap { position: relative; padding-top: 0 }
-.mem-win-track-wrap.has-limit { padding-top: 19px }
+.mem-win-track-wrap.has-limit { padding-top: 21px }
 .mem-win-track { position: relative; height: 9px; border-radius: 5px; background: var(--pill) }
 .mem-win-clip { position: absolute; inset: 0; border-radius: 5px; overflow: hidden }
 .mem-win-pool-bg { position: absolute; left: 0; top: 0; bottom: 0; background: color-mix(in srgb, var(--fg) 10%, transparent) }
@@ -211,11 +354,11 @@ button:disabled { opacity: .52; cursor: default }
 .mem-win-limit-mark { position: absolute; top: -4px; bottom: -3px; width: 2px; border-radius: 1px; background: var(--warn); transform: translateX(-1px); z-index: 3 }
 .mem-win-limit-mark.over { background: var(--danger) }
 .mem-win-limit-tag {
-  position: absolute; top: 0; font-size: 9.5px; font-weight: 600; padding: 1px 5px; border-radius: 4px;
+  position: absolute; top: 0; font-size: 11px; font-weight: 600; padding: 1px 5px; border-radius: 4px;
   background: var(--warm); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 36%, var(--line)); white-space: nowrap; z-index: 3;
 }
 .mem-win-limit-tag.over { background: var(--danger-soft); color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--line)) }
-.mem-win-ticks { position: relative; height: 13px; width: 100%; font-size: 9.5px; color: var(--faint) }
+.mem-win-ticks { position: relative; height: 14px; width: 100%; font-size: 11px; color: var(--faint) }
 .mem-win-ticks span { position: absolute; top: 0; white-space: nowrap }
 .mem-win-ticks .t0 { left: 0 }
 .mem-win-ticks .t25 { left: 25%; transform: translateX(-50%) }
@@ -223,25 +366,44 @@ button:disabled { opacity: .52; cursor: default }
 .mem-win-ticks .t75 { left: 75%; transform: translateX(-50%) }
 .mem-win-ticks .t100 { right: 0 }
 .mem-tl { display: grid; gap: 5px; padding-top: 6px; border-top: 1px solid var(--line-2) }
-.mem-tl-plot { display: grid; grid-template-columns: 38px minmax(0, 1fr); gap: 5px }
-.mem-tl-yaxis { position: relative; height: 96px; font-size: 9.5px; color: var(--faint); text-align: right; user-select: none }
+.mem-tl-plot { display: grid; grid-template-columns: 42px minmax(0, 1fr); gap: 5px }
+.mem-tl-yaxis { position: relative; height: 96px; font-size: 11px; color: var(--faint); text-align: right; user-select: none }
 .mem-tl-yaxis span { position: absolute; right: 0; line-height: 1; white-space: nowrap }
 .mem-tl-stage { position: relative; height: 96px; width: 100%; cursor: crosshair; user-select: none }
 .mem-tl-stage svg { position: absolute; inset: 0; display: block; width: 100%; height: 100%; overflow: visible }
 .mem-tl-dot { position: absolute; width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid var(--card); transform: translate(-50%, -50%); pointer-events: none; z-index: 2 }
 .mem-limit-badge-svg {
-  position: absolute; right: 3px; font-size: 9px; font-weight: 600; color: var(--warn);
+  position: absolute; right: 3px; font-size: 11px; font-weight: 600; color: var(--warn);
   background: color-mix(in srgb, var(--card-2) 92%, transparent); padding: 0 3px; border-radius: 3px;
   line-height: 1.3; pointer-events: none; white-space: nowrap; transform: translateY(-100%); z-index: 2;
 }
 .mem-limit-badge-svg.over { color: var(--danger) }
-.mem-tl-xwrap { padding-left: 43px }
+.mem-tl-xwrap { padding-left: 47px }
 
 .local-pools { display: grid; gap: 8px }
 .local-pool-item { border-top: 1px solid var(--line-2); padding-top: 8px; display: grid; gap: 3px }
+.local-diag {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--card-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.local-diag-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
 @media (max-width: 460px) {
   .pool-hero { grid-template-columns: minmax(0, 1fr); gap: 8px }
-  .pool-stat + .pool-stat { border-left: 0; padding-left: 0; border-top: 1px solid var(--line-2); padding-top: 6px }
+  .pool-stat + .pool-stat { border-left: 0; padding-left: 0; border-top: 1px solid var(--line-2); padding-top: 8px }
+  .mem-tl-plot { grid-template-columns: 28px minmax(0, 1fr); gap: 4px }
+  .mem-tl-yaxis { font-size: 9px }
+  .mem-tl-xwrap { padding-left: 32px }
 }
 </style>
 <main>
@@ -281,6 +443,7 @@ button:disabled { opacity: .52; cursor: default }
     <div class="row"><h2 id="remote"></h2><small id="until"></small></div>
     <small id="scope"></small>
     <small id="sent"></small>
+    <div id="localDiag" class="local-diag" hidden></div>
     <div id="pools" class="local-pools"></div>
     <small>关闭本页后，插件宿主运行时继续同步。金额为按本机目录价折算的 API 等值。</small>
   </section>
@@ -383,18 +546,172 @@ const validTime = t => Number.isSafeInteger(t) && t > 0 && t <= 8.64e15;
 const list = v => Array.isArray(v) ? v : [];
 const minute = 60_000, hour = 60 * minute, week = 168 * hour, SLEEP_GAP_MS = 90 * minute;
 const memberPalette = ["var(--member-0)", "var(--member-1)", "var(--member-2)", "var(--member-3)", "var(--member-4)", "var(--member-5)"];
+function memberColorKey(m, fallbackIdx = 0) {
+  if (typeof m === "string") {
+    const s = m.trim().toLowerCase();
+    return s || `member-${fallbackIdx}`;
+  }
+  const raw = m?.id || m?.name || m?.alias || m?.salutation || "";
+  const normalized = String(raw).trim().toLowerCase();
+  return normalized || `member-${fallbackIdx}`;
+}
+function hashMemberKey(key) {
+  let h = 0x811c9dc5;
+  const s = String(key || "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+function resolveMemberColor(colorMap, m, fallbackIdx = 0) {
+  if (colorMap instanceof Map) {
+    if (m && colorMap.has(m)) return colorMap.get(m);
+    if (m?.name && colorMap.has(m.name)) return colorMap.get(m.name);
+    const key = memberColorKey(m, fallbackIdx);
+    if (colorMap.has(key)) return colorMap.get(key);
+  }
+  const key = memberColorKey(m, fallbackIdx);
+  return memberPalette[hashMemberKey(key) % memberPalette.length];
+}
+function buildMemberColorMap(members) {
+  const map = new Map();
+  const byKey = new Map();
+  list(members).forEach((m, idx) => {
+    if (!m) return;
+    const key = memberColorKey(m, idx);
+    let entry = byKey.get(key);
+    if (!entry) {
+      entry = { key, active: false, members: [] };
+      byKey.set(key, entry);
+    }
+    if (!m.viewOnly) entry.active = true;
+    entry.members.push(m);
+  });
+  const cmpKey = (a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  const allEntries = [...byKey.values()].sort(cmpKey);
+  const paletteLen = memberPalette.length;
+  const ordered = allEntries.length > paletteLen
+    ? [...allEntries.filter(e => e.active), ...allEntries.filter(e => !e.active)]
+    : allEntries;
+  const usedSlots = new Set();
+  ordered.forEach((entry, idx) => {
+    let slot;
+    if (usedSlots.size < paletteLen) {
+      const pref = hashMemberKey(entry.key) % paletteLen;
+      slot = pref;
+      for (let step = 0; step < paletteLen; step++) {
+        const cand = (pref + step) % paletteLen;
+        if (!usedSlots.has(cand)) {
+          slot = cand;
+          break;
+        }
+      }
+      usedSlots.add(slot);
+    } else {
+      slot = idx % paletteLen;
+    }
+    const color = memberPalette[slot];
+    map.set(entry.key, color);
+    for (const m of entry.members) {
+      map.set(m, color);
+      if (m?.name) map.set(m.name, color);
+    }
+  });
+  return map;
+}
 const parts = ["input", "output", "cache"];
 
+const isMac = /mac/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "");
 const messages = {
   off: "尚未开启上报", waiting: "正在等待首次同步", syncing: "正在核验授权并同步…",
   sent: "同步成功 · 仅含已核验记录", identity: "已暂停。请确认 AGY 登录的是邀请登记账号，已允许账号发现，且没有环境变量覆盖。",
   invite: "请检查完整邀请和服务地址。", denied: "邀请失效、授权已撤销或绑定发生变化。请向管理员索取新邀请。",
   expired: "授权已到期，请重新申请邀请。", storage: "本机加密记录无法读写，请检查目录权限。需要重新加入时可先清除授权。",
   "view-only": "已加入家庭，可以查看组内用量。", "report-unavailable": "服务暂未开启成员报表。",
-  quota: "正在等待有效的 AGY 周额度读数，插件会自动重试。", evidence: "正在等待本周期可核验的用量。",
+  quota: "正在等待有效的 AGY 周额度读数，插件会自动重试。",
+  "quota:no_exe": isMac
+    ? "未找到 agy，无法读取本机周额度。请确认已安装 Antigravity CLI（~/.local/bin/agy、/opt/homebrew/bin/agy 或 /usr/local/bin/agy）后刷新重试。"
+    : "未找到 agy.exe，无法读取本机周额度。请确认已安装 Antigravity CLI（%LOCALAPPDATA%\\agy\\bin\\agy.exe 或 %USERPROFILE%\\.local\\bin\\agy.exe）后刷新重试。",
+  "quota:timeout": "读取本机周额度超时（agy usage 无响应）。请检查网络代理 / TUN 模式或 HTTP_PROXY / HTTPS_PROXY 环境变量后点击同步重试。",
+  "quota:exec_err": "执行 agy usage 失败。请检查网络代理 / TUN 是否连通并确认已执行 agy login 登录，然后点击同步重试。",
+  "quota:parse_err": "本机 agy usage 返回结果无法解析或状态异常。请确认 Antigravity CLI 状态正常并重新登录后重试。",
+  "quota:email_mismatch": "本机 agy usage 登录的 Google 账号与家庭授权账号不一致。请切换到已授权的 Google 账号后重试。",
+  "quota:no_reset": "本机与服务端目前均未检测到已激活的共享周额度周期（尚未触发 7 天重置）。开始正常使用模型后将自动恢复同步。",
+  evidence: "正在等待本周期可核验的用量。",
   refresh: "暂时无法读取 AGY 周额度，插件会自动重试。",
-  offline: "未收到服务确认。请检查网络和证书，已有授权会自动重试。"
+  offline: "未收到服务确认。请检查网络和证书，已有授权会自动重试。",
+  rejected: "本机上报快照被服务端校验拒绝（常见原因为系统时间偏差或快照数据异常），已跳过无效缓存，将在下次同步重新采集。",
+  "proxy-env-blocked": "检测到异常的 API 端点覆盖或 hosts 劫持配置，已暂停采集与上报。请清理异常环境变量或 hosts 条目后重试。",
+  integrity: "客户端完整性校验未通过（疑似修改或非官方构建）。请前往 https://github.com/RprPayador/agy-family-usage 重新安装官方签名版本，如需功能改进欢迎提交 Issue 或 PR。",
+  busy: "插件正在同步，请稍后刷新。"
 };
+const expiredSessionMessage = "当前面板会话令牌已失效（本机插件可能已重启）。请从 Magpie 重新打开家庭组面板以获取新的会话令牌。";
+const skipReasonLabels = {
+  "unverified-conversation": "未核验会话",
+  "db-timeout": "数据库超时",
+  "db-read-error": "数据库读取失败",
+  "gen-metadata-missing": "缺少生成元数据",
+  "steps-row-limit": "步骤行数截断",
+  "gen-metadata-budget": "元数据预算截断",
+  "conflicting-duplicate": "冲突重复记录",
+  "proxy-env-blocked": "代理环境拦截"
+};
+function resolveStateMessage(state, fallback = "状态未知，已暂停。") {
+  if (typeof state === "string" && Object.hasOwn(messages, state)) return messages[state];
+  if (typeof state === "string" && state.startsWith("quota:")) return messages.quota;
+  return fallback;
+}
+function formatAuditEntry(entry) {
+  const raw = String(entry).trim();
+  const idx = raw.indexOf(":");
+  const prefix = idx > 0 ? raw.slice(0, idx) : raw;
+  const detail = idx > 0 ? raw.slice(idx + 1).trim() : "";
+  if (prefix === "endpoint-override") return { text: detail ? `端点覆盖 ${detail}` : "端点覆盖", tone: "danger" };
+  if (prefix === "hosts-hijack") return { text: detail ? `Hosts 劫持 ${detail}` : "Hosts 劫持", tone: "danger" };
+  if (prefix === "custom-ca") return { text: detail ? `自定义 CA ${detail}` : "自定义 CA", tone: "warning" };
+  if (prefix === "proxy-env") return { text: detail ? `代理环境变量 ${detail}` : "代理环境变量", tone: "warning" };
+  if (prefix === "wininet-proxy") return { text: detail ? `系统代理 ${detail}` : "系统代理", tone: "warning" };
+  if (prefix === "env-signin") return { text: detail ? `环境变量登录 ${detail}` : "环境变量登录", tone: "warning" };
+  return { text: raw, tone: "" };
+}
+function renderLocalDiagnostics(data) {
+  const host = get("localDiag");
+  if (!host) return;
+  host.replaceChildren();
+  const localObj = data && typeof data.local === "object" && data.local !== null ? data.local : null;
+  const rawAudit = Array.isArray(data?.audit) ? data.audit : (Array.isArray(localObj?.audit) ? localObj.audit : []);
+  const auditItems = rawAudit.filter(item => typeof item === "string" && item.trim() !== "");
+  const rawSkipped = (data?.skipped && typeof data.skipped === "object" && !Array.isArray(data.skipped))
+    ? data.skipped
+    : ((localObj?.skipped && typeof localObj.skipped === "object" && !Array.isArray(localObj.skipped)) ? localObj.skipped : null);
+  const skippedItems = rawSkipped
+    ? Object.entries(rawSkipped).filter(([key, count]) => typeof key === "string" && key.trim() !== "" && numeric(count) && count > 0)
+    : [];
+  if (!auditItems.length && !skippedItems.length) {
+    host.hidden = true;
+    return;
+  }
+  if (auditItems.length) {
+    const row = mk("div", "", "local-diag-row");
+    row.append(mk("span", "传输与环境审计："));
+    for (const entry of auditItems) {
+      const info = formatAuditEntry(entry);
+      row.append(mk("span", info.text, info.tone ? `tag ${info.tone}` : "tag"));
+    }
+    host.append(row);
+  }
+  if (skippedItems.length) {
+    const row = mk("div", "", "local-diag-row");
+    row.append(mk("span", "本地证据跳过："));
+    for (const [key, count] of skippedItems) {
+      const label = Object.hasOwn(skipReasonLabels, key) ? skipReasonLabels[key] : key;
+      row.append(mk("span", `${label} ×${Math.round(count)}`, "tag warning"));
+    }
+    host.append(row);
+  }
+  host.hidden = false;
+}
 const sourceLabels = { "vps-gcp-agy": "官方直刷", "agy-live": "官方直刷", orca: "Orca 读数", "orca-cache": "Orca 缓存", "agy-cli": "AGY 读数", member: "成员同步" };
 const token = location.hash.slice(1);
 const two = v => String(v).padStart(2, "0");
@@ -430,8 +747,23 @@ const formatCountdown = (reset, now) => {
 };
 const useUsd = u => u && parts.every(k => numeric(u[k])) ? u.input + u.output + u.cache : 0;
 
-let busy = false, sending = false, reportLoaded = false, hasRenderedReport = false, reportAllowed = true;
+let busy = false, sending = false, reportLoaded = false, hasRenderedReport = false, reportAllowed = true, pollTimer = null, sessionExpired = false;
 let selectedPoolName = "", selectedTrendMode = "", selectedMemberTimelineMode = "";
+
+function markSessionExpired() {
+  sessionExpired = true;
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  get("state").dataset.ok = "false";
+  get("state").textContent = expiredSessionMessage;
+  if (get("familyState")) {
+    get("familyState").textContent = hasRenderedReport
+      ? "会话令牌已失效（暂保留上次数据），请从 Magpie 重新打开面板。"
+      : "会话令牌已失效，请从 Magpie 重新打开面板。";
+  }
+}
 
 function knownAmount(part) {
   if (parts.every(key => Number.isFinite(part?.[key]) && part[key] >= 0)) return part.input + part.output + part.cache;
@@ -634,14 +966,14 @@ function evalAt(pts, at, isBuckets) {
   return a.usd + (b.usd - a.usd) * ((at - a.at) / dt);
 }
 
-function continuousLine(pts, xOf, yOf, baseY) {
+function continuousLine(pts, xOf, yOf, baseY, gapMS = SLEEP_GAP_MS) {
   if (!pts.length) return { area: "", solid: "", gap: "" };
   const fx = xOf(pts[0].at).toFixed(1), fy = yOf(pts[0].val).toFixed(1);
   let area = `M${fx},${fy}`, solid = "", gap = "", run = `M${fx},${fy}`, has = false;
   for (let i = 1; i < pts.length; i++) {
     const p = pts[i - 1], c = pts[i];
     const px = xOf(p.at).toFixed(1), py = yOf(p.val).toFixed(1), cx = xOf(c.at).toFixed(1), cy = yOf(c.val).toFixed(1);
-    if (c.at - p.at > SLEEP_GAP_MS) {
+    if (c.at - p.at > gapMS) {
       if (has) { solid += run; has = false; }
       area += `L${cx},${py}L${cx},${cy}`;
       gap += `M${px},${py}L${cx},${py}`;
@@ -670,7 +1002,7 @@ function renderFamilyTrend(host, report, pool, colorMap) {
     for (const p of rawPts) { if (p.usd < run) p.usd = run; else run = p.usd; }
     const totalUsd = useUsd(use);
     if (totalUsd <= 0 && !rawPts.length) continue;
-    members.push({ key: m.name || `member-${members.length}`, name: m.name + (m.you ? " (我)" : ""), color: colorMap.get(m) || memberPalette[members.length % memberPalette.length], totalUsd, isBuckets: use.timelineSource === "buckets", hasNative: rawPts.length >= 2, pts: rawPts, at: use.at || 0 });
+    members.push({ key: memberColorKey(m, members.length), name: m.name + (m.you ? " (我)" : ""), color: resolveMemberColor(colorMap, m, members.length), totalUsd, isBuckets: use.timelineSource === "buckets", hasNative: rawPts.length >= 1, pts: rawPts, at: use.at || 0 });
   }
   members.sort((a, b) => b.totalUsd - a.totalUsd);
   const obs = list(pool.observations).filter(r => validTime(r.at) && (!poolStart || r.at >= poolStart)).sort((a, b) => a.at - b.at);
@@ -695,7 +1027,7 @@ function renderFamilyTrend(host, report, pool, colorMap) {
   });
   for (let j = 0; j < members.length; j++) { let best = 0; for (const g of grid) { if (g.vals[j] < best) g.vals[j] = best; else best = g.vals[j]; } }
   for (const g of grid) g.total = g.vals.reduce((a, b) => a + b, 0);
-  const isSleep = grid.map((g, i) => i > 0 && g.at - grid[i - 1].at > SLEEP_GAP_MS && (Math.abs(g.total - grid[i - 1].total) <= 1e-4 || !anyNative));
+  const isSleep = grid.map((g, i) => i > 0 && g.at - grid[i - 1].at > SLEEP_GAP_MS);
   const usedPts = obs.filter(r => numeric(r.used)).map(r => ({ at: r.at, val: r.used }));
   const hasUsed = usedPts.length >= 2, hasUsd = members.length > 0 && grid.some(g => g.total > 0);
   if (!hasUsed && !hasUsd) return;
@@ -727,7 +1059,7 @@ function renderFamilyTrend(host, report, pool, colorMap) {
       body.append(leg);
     }
     const first = grid[0].at, last = grid.at(-1).at, span = Math.max(1, last - first);
-    const maxUsed = Math.max(10, Math.ceil(Math.max(0, ...usedPts.map(p => p.val)) / 10) * 10);
+    const maxUsed = Math.min(100, Math.max(10, Math.ceil(Math.max(0, ...usedPts.map(p => p.val)) / 10) * 10));
     const maxUsd = Math.max(0, ...grid.map(g => g.total)) * 1.12 || 1;
     const leftLabels = [0, 0.5, 1].map(f => isUsed ? pct(maxUsed * f) : moneyAxis(maxUsd * f));
     const rightLabels = isDual ? [0, 0.5, 1].map(f => moneyAxis(maxUsd * f)) : [];
@@ -1004,7 +1336,10 @@ function renderMemberTimeline(host, use, pool, color, softLimit, now) {
   const poolStart = validTime(pool?.start) ? pool.start : 0;
   const pts = list(use?.timeline)
     .filter(p => validTime(p.at) && (!poolStart || p.at >= poolStart))
-    .sort((a, b) => a.at - b.at);
+    .sort((a, b) => a.at - b.at)
+    .map(p => ({ ...p, usd: Math.max(0, numeric(p.usd) ? p.usd : 0) }));
+  let run = 0;
+  for (const p of pts) { if (p.usd < run) p.usd = run; else run = p.usd; }
   if (pts.length < 2) return;
   const reset = validTime(pool?.reset) ? pool.reset : pts.at(-1).at + hour;
   const start = validTime(pool?.start) ? pool.start : Math.min(pts[0].at, reset - week);
@@ -1110,10 +1445,11 @@ function renderMemberTimeline(host, use, pool, color, softLimit, now) {
         const nx = xOf(now);
         svgEl(svg, "line", { x1: nx.toFixed(1), y1: padT, x2: nx.toFixed(1), y2: padT + plotH, stroke: "var(--muted)", "stroke-width": 1, "stroke-dasharray": "2 2", opacity: ".5" });
       }
-      let d = "";
-      pts.forEach((p, i) => { d += (i === 0 ? "M" : "L") + `${xOf(p.at).toFixed(1)},${yOf(valOf(p)).toFixed(1)}`; });
-      svgEl(svg, "path", { d: `${d}L${xOf(pts.at(-1).at).toFixed(1)},${(padT + plotH).toFixed(1)}L${xOf(pts[0].at).toFixed(1)},${(padT + plotH).toFixed(1)}Z`, fill: col, "fill-opacity": ".12", stroke: "none" });
-      svgEl(svg, "path", { d, fill: "none", stroke: col, "stroke-width": 1.7, "stroke-linecap": "round", "stroke-linejoin": "round" });
+      const seriesPts = pts.map(p => ({ at: p.at, val: valOf(p) }));
+      const p = continuousLine(seriesPts, xOf, yOf, padT + plotH, use.timelineSource === "buckets" ? Infinity : SLEEP_GAP_MS);
+      if (p.area) svgEl(svg, "path", { d: p.area, fill: col, "fill-opacity": ".12", stroke: "none" });
+      if (p.gap) svgEl(svg, "path", { d: p.gap, fill: "none", stroke: col, "stroke-width": 1.25, "stroke-dasharray": "3 3", "stroke-opacity": ".48" });
+      if (p.solid) svgEl(svg, "path", { d: p.solid, fill: "none", stroke: col, "stroke-width": 1.7, "stroke-linecap": "round", "stroke-linejoin": "round" });
       const cross = svgEl(svg, "line", { x1: 0, y1: padT, x2: 0, y2: padT + plotH, class: "chart-crosshair", opacity: "0" });
       cur = { W, H, yOf, cross };
       show(activeIdx, tipVisible);
@@ -1171,25 +1507,17 @@ function renderSelectedPoolView(report, pools, members, now) {
   }
 
   const focusPool = pools.find(p => p.name === selectedPoolName) || pools[0] || null;
-  const ranked = [...members].sort((a, b) => {
-    const aSum = focusPool
-      ? list(a.usage).filter(u => u.pool === focusPool.name).reduce((s, u) => s + useUsd(u), 0)
-      : list(a.usage).reduce((s, u) => s + useUsd(u), 0);
-    const bSum = focusPool
-      ? list(b.usage).filter(u => u.pool === focusPool.name).reduce((s, u) => s + useUsd(u), 0)
-      : list(b.usage).reduce((s, u) => s + useUsd(u), 0);
-    return bSum - aSum;
-  });
-  const colorMap = new Map();
-  ranked.forEach((m, i) => colorMap.set(m, memberPalette[i % memberPalette.length]));
+  // Assign stable family-level member colors independent of live spend ranking or selected pool
+  const colorMap = buildMemberColorMap(members);
 
   renderFamilyTrend(get("familyTrend"), report, focusPool, colorMap);
 
   const mHost = get("familyMembers");
   mHost.replaceChildren();
-  for (const member of members) {
+  for (let mIdx = 0; mIdx < members.length; mIdx++) {
+    const member = members[mIdx];
     const card = mk("div", "", "mem-card" + (member.you ? " is-you" : ""));
-    const col = colorMap.get(member) || "var(--member-0)";
+    const col = resolveMemberColor(colorMap, member, mIdx);
     const usage = list(member.usage);
     const totalUsd = usage.reduce((s, u) => s + useUsd(u), 0);
     const focusUse = focusPool ? usage.find(u => u.pool === focusPool.name) : usage[0];
@@ -1418,7 +1746,7 @@ function renderFamilyReport(report) {
 
 function render(data) {
   busy = data.busy;
-  get("state").textContent = messages[data.state] || "状态未知，已暂停。";
+  get("state").textContent = resolveStateMessage(data.state);
   get("state").dataset.ok = data.state === "sent";
   get("member").hidden = !data.server;
   get("familyReport").hidden = !data.server;
@@ -1428,6 +1756,7 @@ function render(data) {
   get("stopBox").hidden = !data.server && data.state !== "storage";
   preview();
   if (!data.server) {
+    renderLocalDiagnostics(null);
     if (reportLoaded) {
       get("familyPools").replaceChildren();
       get("familyPoolPick").replaceChildren();
@@ -1445,10 +1774,11 @@ function render(data) {
   if (!reportLoaded) { reportLoaded = true; readFamily(); }
   get("remote").textContent = data.server;
   get("until").textContent = "授权截止 " + date(data.until);
-  get("scope").textContent = [data.scope.cli && "CLI / Orca", data.scope.desktop && (data.observing ? "桌面观察中" : "桌面缺少连续登录证据"), data.scope.gateway && "本机网关"].filter(Boolean).join(" · ");
+  get("scope").textContent = [data.scope?.cli && "CLI / Orca", data.scope?.desktop && (data.observing ? "桌面观察中" : "桌面缺少连续登录证据"), data.scope?.gateway && "本机网关"].filter(Boolean).join(" · ");
   get("sent").textContent = (data.sent ? "最近成功同步 " + date(data.sent) : "尚无成功同步记录") +
     (data.intervalSeconds && data.state !== "view-only" && reportAllowed ? ` · 每 ${Math.max(1, Math.round(data.intervalSeconds / 60))} 分钟自动同步` : "") +
     (data.version ? ` · 插件 ${data.version}${data.update === "failed" ? " · 升级失败，将重试" : data.update ? ` · 已下载 ${data.update}` : ""}` : "");
+  renderLocalDiagnostics(data);
   const poolsEl = get("pools");
   poolsEl.replaceChildren();
   for (const pool of data.windows || []) {
@@ -1470,10 +1800,20 @@ async function readFamily() {
   get("familyState").textContent = "正在读取…";
   try {
     const response = await fetch("/member", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: '{"op":"report"}', credentials: "omit", redirect: "error" });
+    if (response.status === 403) {
+      markSessionExpired();
+      return;
+    }
+    if (response.status === 503) {
+      get("familyState").textContent = hasRenderedReport
+        ? `更新失败（暂保留上次数据）· ${messages.busy}`
+        : messages.busy;
+      return;
+    }
     if (!response.ok) throw Error();
     const report = await response.json();
     if (!report || report.state) {
-      const msg = (report && messages[report.state]) || "暂时无法读取家庭报表。";
+      const msg = resolveStateMessage(report?.state, "暂时无法读取家庭报表。");
       if (hasRenderedReport && report?.state !== "denied") {
         get("familyState").textContent = `更新失败（暂保留上次数据）· ${msg}`;
         return;
@@ -1499,12 +1839,99 @@ async function act(op, extra = {}) {
   sending = true;
   try {
     const response = await fetch("/member", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: JSON.stringify({ op, ...extra }), credentials: "omit", redirect: "error" });
+    if (response.status === 403) {
+      markSessionExpired();
+      return;
+    }
+    if (response.status === 503) {
+      get("state").dataset.ok = "false";
+      get("state").textContent = messages.busy;
+      return;
+    }
     if (!response.ok) throw Error();
+    sessionExpired = false;
     render(await response.json());
   } catch {
+    get("state").dataset.ok = "false";
     get("state").textContent = "无法连接本机插件。请确认插件已启用并重新打开本页。";
   } finally { sending = false; }
 }
+
+let hostVisible = true;
+const isPanelVisible = () => !document.hidden && hostVisible;
+const ALLOWED_HOST_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|wails\.localhost)(?::\d+)?$/;
+
+function applyHostTheme(theme) {
+  if (!theme || typeof theme !== "object") return;
+  const root = document.documentElement;
+  if (typeof theme.dark === "boolean") {
+    root.dataset.theme = theme.dark ? "dark" : "light";
+    root.style.colorScheme = theme.dark ? "dark" : "light only";
+  }
+  root.toggleAttribute("data-magpie-wall", !!theme.wall);
+  if (theme.tokens && typeof theme.tokens === "object") {
+    for (const [k, v] of Object.entries(theme.tokens)) {
+      if (!/^[a-z0-9-]+$/i.test(k)) continue;
+      if (typeof v === "string" && v.trim()) root.style.setProperty("--magpie-" + k, v.trim());
+      else root.style.removeProperty("--magpie-" + k);
+    }
+  }
+}
+
+function postToHost(payload) {
+  if (!window.parent || window.parent === window) return;
+  window.parent.postMessage({ familyBridge: 1, ...payload }, "*");
+}
+
+window.addEventListener("message", event => {
+  if (!window.parent || window.parent === window || event.source !== window.parent) return;
+  if (event.origin !== "null" && event.origin !== location.origin && !ALLOWED_HOST_ORIGIN_RE.test(event.origin)) return;
+  const msg = event.data;
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "family:theme") {
+    const root = document.documentElement;
+    const theme = msg.theme;
+    if (theme === "dark" || theme === "light") {
+      root.dataset.theme = theme;
+      root.style.colorScheme = theme === "dark" ? "dark" : "light only";
+    } else {
+      delete root.dataset.theme;
+      root.style.removeProperty("color-scheme");
+    }
+    if ("contrast" in msg) {
+      const contrast = msg.contrast;
+      if (contrast === "more" || contrast === "normal") root.dataset.contrast = contrast;
+      else delete root.dataset.contrast;
+    }
+    if ("colorblind" in msg) {
+      if (msg.colorblind === "1" || msg.colorblind === true) root.dataset.colorblind = "1";
+      else delete root.dataset.colorblind;
+    }
+    return;
+  }
+  if (msg.familyBridge !== 1) return;
+  if (msg.type === "theme") {
+    applyHostTheme(msg.theme);
+    return;
+  }
+  if (msg.type === "visibility") {
+    const nextVisible = msg.visible !== false;
+    const becameVisible = !hostVisible && nextVisible;
+    hostVisible = nextVisible;
+    if (becameVisible && !document.hidden && !sessionExpired) act("status");
+  }
+});
+
+window.addEventListener("error", event => {
+  const message = event?.error?.message || event?.message || "The page hit an error";
+  postToHost({ type: "error", message: String(message) });
+});
+
+window.addEventListener("unhandledrejection", event => {
+  const reason = event?.reason;
+  const message = reason?.message || String(reason || "The page hit an error");
+  postToHost({ type: "error", message: String(message) });
+});
 
 get("setup").oninput = preview;
 get("join").onclick = () => {
@@ -1519,7 +1946,8 @@ get("syncBtn").onclick = () => act("sync");
 get("stop").onclick = () => { get("stop").hidden = true; get("confirm").hidden = false; };
 get("cancel").onclick = () => { get("stop").hidden = false; get("confirm").hidden = true; };
 get("remove").onclick = () => { get("cancel").click(); act("stop", { consent: true }); };
+postToHost({ type: "ready" });
 act("status");
-setInterval(() => { if (!document.hidden) act("status"); }, 1700);
+pollTimer = setInterval(() => { if (isPanelVisible() && !sessionExpired) act("status"); }, 1700);
 </script>
 </html>
