@@ -205,7 +205,7 @@ func TestEarlyResetDetectionRolloverAndNoBounceBack(t *testing.T) {
 		t.Fatalf("expected archived owner model breakdown, got %+v", byAlias["主号"].Models)
 	}
 
-	// Verify current post-reset pool totals and fallback valuation (NO $99,243!).
+	// Verify current post-reset pool totals and 1%->3% blend valuation at cleanUsed=2.0479% (NO $99,243!).
 	if math.Abs(gem.Total.USD()-8.2166) > 0.02 {
 		t.Fatalf("post-reset totalUSD=%.4f, want 8.2166", gem.Total.USD())
 	}
@@ -218,15 +218,22 @@ func TestEarlyResetDetectionRolloverAndNoBounceBack(t *testing.T) {
 	if math.Abs(gem.ArchivedPreResetUSD-1063.88) > 0.05 {
 		t.Fatalf("ArchivedPreResetUSD=%.2f, want 1063.88", gem.ArchivedPreResetUSD)
 	}
-	if math.Abs(gem.SinglePoolEstimate-wantSingleEst) > 1.0 {
-		t.Fatalf("SinglePoolEstimate=%.2f, want fallback %.2f", gem.SinglePoolEstimate, wantSingleEst)
+	// At cleanUsed=2.0479% (inside 1%->3% blend, no active reserve): w = (2.0479-1)/2 = 0.52395.
+	wantPostLive := roundMoney2(gem.Total.USD() / 0.020479)
+	wantPostW := (2.0479 - earlyResetAnchorCleanUsedPct) / (earlyResetFullLiveCleanUsedPct - earlyResetAnchorCleanUsedPct)
+	wantPostBlend := roundMoney2((1.0-wantPostW)*wantSingleEst + wantPostW*wantPostLive)
+	if math.Abs(gem.SinglePoolEstimate-wantPostBlend) > 2.0 {
+		t.Fatalf("SinglePoolEstimate=%.2f, want 1%%->3%% blend %.2f (prior=%.2f live=%.2f)", gem.SinglePoolEstimate, wantPostBlend, wantSingleEst, wantPostLive)
+	}
+	if gem.EstimateBasis == EstimateBasisPriorCycle {
+		t.Fatalf("at cleanUsed=2.0479%% EstimateBasis must not be locked to prior_cycle, got %q", gem.EstimateBasis)
 	}
 	wantCycleEst := roundMoney2(gem.ArchivedPreResetUSD + gem.SinglePoolEstimate)
 	if math.Abs(gem.CycleEstimate-wantCycleEst) > 0.05 || math.Abs(gem.Estimate-wantCycleEst) > 0.05 {
 		t.Fatalf("CycleEstimate=%.2f Estimate=%.2f, want %.2f", gem.CycleEstimate, gem.Estimate, wantCycleEst)
 	}
-	if !strings.Contains(gem.EstimateNote, earlyResetNoteLow) || !strings.Contains(gem.EstimateNote, "重置前归档") {
-		t.Fatalf("EstimateNote missing breakdown: %q", gem.EstimateNote)
+	if !strings.Contains(gem.EstimateNote, earlyResetNoteBlend) || !strings.Contains(gem.EstimateNote, "重置前归档") {
+		t.Fatalf("EstimateNote missing blend breakdown: %q", gem.EstimateNote)
 	}
 	// Verify active_reserve never saw pre-reset samples.
 	if gem.reserve.officialRead > 0 && gem.reserve.officialRead < floorExpected {
@@ -313,49 +320,51 @@ func TestEarlyResetDetectionRolloverAndNoBounceBack(t *testing.T) {
 	}
 
 	// Verify smooth convergence across cleanUsed regimes:
-	// 1) At cleanUsed=17.5% (midpoint between 10% and 25%): 50/50 blend between priorSingleEst and live.
-	blendTime := bjtTime(2026, 12, 25, 13, 0, 0)
-	srv.Now = func() time.Time { return blendTime }
-	ownerBlend := UsageBucket{At: bjtTime(2026, 12, 25, 12, 0, 0).Unix(), Input: 200.0, Output: 141.7834, Cache: 0}
-	saveWin(members[0], blendTime.UnixMilli(), Window{
-		Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: blendTime.UnixMilli(), Reset: resetMS, Used: testFloatPtr(17.5),
-		Last: blendTime.UnixMilli() - 1000, AtRead: 976.9845, Buckets: []UsageBucket{ownerPre, ownerPost, ownerBlend},
+	// 1) At cleanUsed=4.0% (>= 3.0%): ALREADY 100% pure live single-pool estimate (no blend, no prior_cycle!).
+	convTime := bjtTime(2026, 12, 25, 13, 0, 0)
+	srv.Now = func() time.Time { return convTime }
+	ownerConv := UsageBucket{At: bjtTime(2026, 12, 25, 12, 0, 0).Unix(), Input: 40.0, Output: 31.7834, Cache: 0}
+	saveWin(members[0], convTime.UnixMilli(), Window{
+		Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: convTime.UnixMilli(), Reset: resetMS, Used: testFloatPtr(4.0),
+		Last: convTime.UnixMilli() - 1000, AtRead: 706.9845, Buckets: []UsageBucket{ownerPre, ownerPost, ownerConv},
 		Amount: Amount{
-			Input: 602.5, Output: 343.0385, Cache: 31.446,
-			Models: []ModelAmount{{Model: "gemini-4-neon", Amount: Amount{Input: 602.5, Output: 343.0385, Cache: 31.446}}},
+			Input: 442.5, Output: 233.0385, Cache: 31.446,
+			Models: []ModelAmount{{Model: "gemini-4-neon", Amount: Amount{Input: 442.5, Output: 233.0385, Cache: 31.446}}},
 		},
 	})
-	saveWin(members[1], blendTime.UnixMilli(), Window{
-		Pool: "Gemini", Codes: []string{"2222222222222222"}, Read: blendTime.UnixMilli(), Reset: resetMS, Used: testFloatPtr(17.5),
+	saveWin(members[1], convTime.UnixMilli(), Window{
+		Pool: "Gemini", Codes: []string{"2222222222222222"}, Read: convTime.UnixMilli(), Reset: resetMS, Used: testFloatPtr(4.0),
 		Last: bjtTime(2026, 12, 25, 1, 54, 12).UnixMilli(), AtRead: 164.2019, Buckets: []UsageBucket{m1Pre},
 		Amount: Amount{Input: 100.0, Output: 50.0, Cache: 14.2019},
 	})
-	saveWin(members[2], blendTime.UnixMilli(), Window{
-		Pool: "Gemini", Codes: []string{"3333333333333333"}, Read: blendTime.UnixMilli(), Reset: resetMS, Used: testFloatPtr(17.5),
+	saveWin(members[2], convTime.UnixMilli(), Window{
+		Pool: "Gemini", Codes: []string{"3333333333333333"}, Read: convTime.UnixMilli(), Reset: resetMS, Used: testFloatPtr(4.0),
 		Last: postTime - 1000, AtRead: 134.3439, Buckets: []UsageBucket{m2Pre, m2Post},
 		Amount: Amount{Input: 82.0, Output: 41.5, Cache: 10.8439},
 	})
-	saveWin(members[3], blendTime.UnixMilli(), Window{
-		Pool: "Gemini", Codes: []string{"4444444444444444"}, Read: blendTime.UnixMilli(), Reset: resetMS, Used: testFloatPtr(17.5),
+	saveWin(members[3], convTime.UnixMilli(), Window{
+		Pool: "Gemini", Codes: []string{"4444444444444444"}, Read: convTime.UnixMilli(), Reset: resetMS, Used: testFloatPtr(4.0),
 		Last: bjtTime(2026, 12, 25, 5, 42, 59).UnixMilli(), AtRead: 138.3507, Buckets: []UsageBucket{m3Pre},
 		Amount: Amount{Input: 90.0, Output: 40.0, Cache: 8.3507},
 	})
-	repBlend, err := srv.report(srv.groups["Ultra-095"], blendTime)
+	repConv, err := srv.report(srv.groups["Ultra-095"], convTime)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range repBlend.Pools {
-		if repBlend.Pools[i].Name == "Gemini" {
-			p := &repBlend.Pools[i]
+	for i := range repConv.Pools {
+		if repConv.Pools[i].Name == "Gemini" {
+			p := &repConv.Pools[i]
 			srv.enrichMemberMetrics("Ultra-095", p)
-			// Post-reset total = 4.2551 + 341.7834 + 3.9615 = 350.0 at 17.5% -> live = 2000.0; 50/50 blend with 2218.54 = 2109.27.
-			wantLive := roundMoney2(p.Total.USD() / 0.175)
-			wantBlend := roundMoney2(0.5*wantSingleEst + 0.5*wantLive)
-			if math.Abs(p.SinglePoolEstimate-wantBlend) > 2.0 {
-				t.Fatalf("at 17.5%% cleanUsed expected blended singlePoolEstimate=%.2f, got %.2f", wantBlend, p.SinglePoolEstimate)
+			// Post-reset total = 4.2551 + 71.7834 + 3.9615 = 80.0 at 4.0% -> 100% live = $2,000.00.
+			wantLive := roundMoney2(p.Total.USD() / 0.04)
+			if math.Abs(p.SinglePoolEstimate-wantLive) > 2.0 {
+				t.Fatalf("at 4.0%% cleanUsed expected 100%% live singlePoolEstimate=%.2f, got %.2f", wantLive, p.SinglePoolEstimate)
 			}
-			if !strings.Contains(p.EstimateNote, earlyResetNoteBlend) {
-				t.Fatalf("at 17.5%% expected blend note, got %q", p.EstimateNote)
+			if p.EstimateBasis == EstimateBasisPriorCycle {
+				t.Fatalf("at 4.0%% cleanUsed EstimateBasis must be live, got %q", p.EstimateBasis)
+			}
+			if strings.Contains(p.EstimateNote, earlyResetNoteLow) || strings.Contains(p.EstimateNote, earlyResetNoteBlend) || strings.Contains(p.EstimateNote, "样本积累中") {
+				t.Fatalf("at 4.0%% cleanUsed should have converged cleanly: %q", p.EstimateNote)
 			}
 			// Verify post-reset owner models were derived (NOT empty!).
 			for _, m := range p.Members {
@@ -366,14 +375,14 @@ func TestEarlyResetDetectionRolloverAndNoBounceBack(t *testing.T) {
 		}
 	}
 
-	// 2) At cleanUsed=25%: full convergence to live single-pool estimate.
+	// 2) At cleanUsed=25%: stays 100% live single-pool estimate.
 	muchLater := bjtTime(2026, 12, 25, 16, 0, 0)
 	srv.Now = func() time.Time { return muchLater }
-	ownerMore := UsageBucket{At: bjtTime(2026, 12, 25, 15, 0, 0).Unix(), Input: 100.0, Output: 50.0, Cache: 0}
+	ownerMore := UsageBucket{At: bjtTime(2026, 12, 25, 15, 0, 0).Unix(), Input: 270.0, Output: 150.0, Cache: 0}
 	saveWin(members[0], muchLater.UnixMilli(), Window{
 		Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: muchLater.UnixMilli(), Reset: resetMS, Used: testFloatPtr(25.0),
-		Last: muchLater.UnixMilli() - 1000, AtRead: 1126.9845, Buckets: []UsageBucket{ownerPre, ownerPost, ownerBlend, ownerMore},
-		Amount: Amount{Input: 702.5, Output: 393.0385, Cache: 31.446},
+		Last: muchLater.UnixMilli() - 1000, AtRead: 1126.9845, Buckets: []UsageBucket{ownerPre, ownerPost, ownerConv, ownerMore},
+		Amount: Amount{Input: 712.5, Output: 383.0385, Cache: 31.446},
 	})
 	saveWin(members[1], muchLater.UnixMilli(), Window{
 		Pool: "Gemini", Codes: []string{"2222222222222222"}, Read: muchLater.UnixMilli(), Reset: resetMS, Used: testFloatPtr(25.0),
@@ -564,11 +573,19 @@ func TestEarlyResetOverlapObservationsNoFakeHighBiasAndActiveReserveAnchor(t *te
 	famData := famResp["data"].(map[string]any)["family"].(map[string]any)
 	gemMap := famData["pools"].([]any)[0].(map[string]any)
 
-	// 1) singlePoolEstimate MUST stay anchored ~$2,218.54 (NEVER drop to $875 / $993!), cycleEstimate ~$3,282.42.
+	// 1) At rawUsed=5.3052% with ~3% open reservations (cleanUsed=~2.3052%),
+	// singlePoolEstimate MUST be in the 1%->3% smooth blend (strictly between live ~$993 and prior $2,218.54),
+	// NOT 100% locked to $2,218.54 and NOT prior_cycle; cycleEstimate == archived + singlePoolEstimate.
 	singleEst := gemMap["singlePoolEstimate"].(float64)
 	cycleEst := gemMap["cycleEstimate"].(float64)
-	if math.Abs(singleEst-2218.54) > 5.0 {
-		t.Fatalf("singlePoolEstimate=%.2f, want anchored ~2218.54 (must not collapse at rawUsed=5.31%%/cleanUsed=2.31%%)", singleEst)
+	if singleEst >= 2100.0 || singleEst <= 1100.0 {
+		t.Fatalf("singlePoolEstimate=%.2f, want 1%%->3%% blend strictly between live (~$993) and prior ($2218.54) at cleanUsed=2.31%%", singleEst)
+	}
+	if basis, _ := gemMap["estimateBasis"].(string); basis == EstimateBasisPriorCycle {
+		t.Fatalf("at cleanUsed=2.31%% estimateBasis must not be prior_cycle, got %q", basis)
+	}
+	if note, _ := gemMap["estimateNote"].(string); !strings.Contains(note, earlyResetNoteBlend) || strings.Contains(note, "样本积累中") {
+		t.Fatalf("at cleanUsed=2.31%% expected blend note without 样本积累中, got %q", note)
 	}
 	if math.Abs(cycleEst-(1063.88+singleEst)) > 1.0 {
 		t.Fatalf("cycleEstimate=%.2f, want archived+single ~%.2f", cycleEst, 1063.88+singleEst)
@@ -869,9 +886,10 @@ func TestCycleOnlyQuotaLimitOverrideAndStrictMemberDecode(t *testing.T) {
 	if decoded.Members[0].QuotaLimitX != 1.5 {
 		t.Fatalf("memberReport effective quotaLimitX=%v, want 1.5", decoded.Members[0].QuotaLimitX)
 	}
-	// Member-facing estimate MUST stay single-pool ($2,000), while EstimateNote carries combined total ($2,400).
-	if math.Abs(decoded.Pools[0].Estimate-2000.0) > 1.0 {
-		t.Fatalf("memberPool.Estimate=%.2f, want single-pool 2000.00", decoded.Pools[0].Estimate)
+	// Member-facing estimate MUST stay single-pool (at cleanUsed=2.0%, 50/50 blend of $2,000 prior and $1,000 live = $1,500),
+	// while EstimateNote carries archived pre-reset $400.00 + combined total ($1,900).
+	if math.Abs(decoded.Pools[0].Estimate-1500.0) > 1.0 {
+		t.Fatalf("memberPool.Estimate=%.2f, want single-pool blended 1500.00", decoded.Pools[0].Estimate)
 	}
 	if !strings.Contains(decoded.Pools[0].EstimateNote, "重置前归档 $400.00") {
 		t.Fatalf("memberPool.EstimateNote missing breakdown: %q", decoded.Pools[0].EstimateNote)
@@ -1793,4 +1811,242 @@ func TestMemberTimelineStripsPreResetFromSamples(t *testing.T) {
 	runCase("mixed-unclipped-then-clipped", 100.0, 15.0, []float64{100.0, 105.0, 10.0, 15.0}, 15.0, false)
 	runCase("all-unclipped-samples", 100.0, 15.0, []float64{100.0, 108.0, 115.0}, 15.0, false)
 	runCase("all-clipped-samples", 100.0, 15.0, []float64{0.0, 6.0, 15.0}, 15.0, false)
+}
+
+func TestResolveEarlyResetSinglePoolEstimateRegimes(t *testing.T) {
+	const prior = 2218.54
+	const live = 1886.64
+
+	cases := []struct {
+		name         string
+		rawUsed      float64
+		reserve      float64
+		restCount    int
+		wantAnchor   bool
+		wantBlended  bool
+		wantWeight   float64
+		wantEffMoney float64
+	}{
+		{
+			name:         "cold-start-under-1pct-anchored",
+			rawUsed:      0.60,
+			reserve:      0.0,
+			restCount:    0,
+			wantAnchor:   true,
+			wantBlended:  false,
+			wantWeight:   0.0,
+			wantEffMoney: prior,
+		},
+		{
+			name:         "high-reserve-noise-ge60pct-under-2pct-anchored",
+			rawUsed:      4.00,
+			reserve:      2.50, // reserve/raw = 0.625 >= 0.60, cleanUsed = 1.50 < 2.0
+			restCount:    0,
+			wantAnchor:   true,
+			wantBlended:  false,
+			wantWeight:   0.0,
+			wantEffMoney: prior,
+		},
+		{
+			name:         "blend-1.5pct-moderate-reserve-no-restcount-cap",
+			rawUsed:      2.50,
+			reserve:      1.00, // reserve/raw = 0.40 < 0.60, cleanUsed = 1.50 -> w = 0.25
+			restCount:    0,
+			wantAnchor:   false,
+			wantBlended:  true,
+			wantWeight:   0.25,
+			wantEffMoney: roundMoney2(0.75*prior + 0.25*live),
+		},
+		{
+			name:         "blend-2.31pct-with-3pct-reserve-no-restcount-cap",
+			rawUsed:      5.31,
+			reserve:      3.00, // cleanUsed = 2.31 >= 2.0 -> w = 0.655 (NOT anchored!)
+			restCount:    0,
+			wantAnchor:   false,
+			wantBlended:  true,
+			wantWeight:   0.655,
+			wantEffMoney: roundMoney2(0.345*prior + 0.655*live),
+		},
+		{
+			name:         "exact-3pct-full-live-convergence",
+			rawUsed:      4.00,
+			reserve:      1.00, // cleanUsed = 3.00 -> 100% live even with restCount == 0
+			restCount:    0,
+			wantAnchor:   false,
+			wantBlended:  false,
+			wantWeight:   1.0,
+			wantEffMoney: live,
+		},
+		{
+			name:         "live-ultra-095-9.2895pct-raw-0.75pct-reserve-8.5395pct-clean",
+			rawUsed:      9.2895,
+			reserve:      0.75, // cleanUsed = 8.5395 >= 3.0 -> 100% live even with restCount == 0
+			restCount:    0,
+			wantAnchor:   false,
+			wantBlended:  false,
+			wantWeight:   1.0,
+			wantEffMoney: live,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Pool{
+				Used: testFloatPtr(tc.rawUsed),
+				reserve: reserveEstimate{
+					total:     tc.reserve,
+					same:      tc.reserve,
+					restCount: tc.restCount,
+				},
+			}
+			eff, anchored, blended, w := resolveEarlyResetSinglePoolEstimate(p, live, prior)
+			if anchored != tc.wantAnchor || blended != tc.wantBlended {
+				t.Fatalf("got anchored=%v blended=%v (w=%.4f eff=%.2f), want anchored=%v blended=%v",
+					anchored, blended, w, eff, tc.wantAnchor, tc.wantBlended)
+			}
+			if math.Abs(w-tc.wantWeight) > 1e-4 {
+				t.Fatalf("liveWeight=%.6f, want %.6f", w, tc.wantWeight)
+			}
+			if math.Abs(eff-tc.wantEffMoney) > 0.02 {
+				t.Fatalf("effSingle=%.2f, want %.2f", eff, tc.wantEffMoney)
+			}
+		})
+	}
+}
+
+func TestEarlyResetLiveConvergenceAt9PctWithActiveReserveAndNoPriorCycleLock(t *testing.T) {
+	resetMS := bjtTime(2026, 12, 27, 17, 37, 26).UnixMilli()
+	floorMS := bjtTime(2026, 12, 25, 7, 30, 0).UnixMilli()
+	readMS := bjtTime(2026, 12, 25, 17, 40, 0).UnixMilli()
+
+	// Reproduce exact live Ultra-095 Gemini case:
+	//   rawUsed = 9.2895%, active open reserve = 0.75% => cleanUsed = 8.5395%
+	//   post-reset spend at read = $161.11 (total = $162.69), restCount = 0
+	//   archived pre-reset USD = $1,063.88, pre-reset steady singlePool baseline = $2,218.54
+	//   early post-reset observations had depressed rawUsed implied estimates (~$1,100-$1,400)
+	//   to ensure applyEarlyResetCycleSummary compares effSingle ($1,886.64) against
+	//   latestArchEst ($2,218.54) — NOT cycleEst ($2,950.52) — and preserves the 0.75% reserve note!
+	obsUSD := func(v float64) *float64 { return &v }
+	pool := &Pool{
+		Name:              "Gemini",
+		Start:             floorMS,
+		CycleStart:        resetMS - weekMS,
+		Read:              readMS,
+		Reset:             resetMS,
+		Used:              testFloatPtr(9.2895),
+		AtRead:            161.11,
+		QuotaBehindUsage:  true,
+		QuotaLagSeconds:   180,
+		Reason:            "recovered",
+		Coverage:          "partial",
+		Total:             Amount{Input: 70.0, Output: 40.0, Cache: 52.69, Incomplete: true, Overlap: true},
+		earlyResetFloorMS: floorMS,
+		reserve: reserveEstimate{
+			same:      0.75,
+			total:     0.75,
+			restCount: 0,
+		},
+		activeReserve: 0.75,
+		History: []Closed{{
+			Start:    resetMS - weekMS,
+			End:      floorMS,
+			Reset:    resetMS,
+			Reason:   earlyResetReason,
+			PrevUsed: 47.954,
+			Estimate: 2218.54,
+			Amount:   Amount{Input: 670.0, Output: 330.0, Cache: 63.88},
+		}},
+		Observations: []QuotaObservation{
+			{At: bjtTime(2026, 12, 25, 11, 0, 0).UnixMilli(), Used: 5.5, USD: obsUSD(60.50)},
+			{At: bjtTime(2026, 12, 25, 12, 30, 0).UnixMilli(), Used: 6.5, USD: obsUSD(81.25)},
+			{At: bjtTime(2026, 12, 25, 14, 0, 0).UnixMilli(), Used: 7.5, USD: obsUSD(105.00)},
+			{At: readMS, Used: 9.2895, USD: obsUSD(161.11)},
+		},
+		Members: []Member{
+			{Name: "owner@example.invalid", Alias: "主号", At: readMS + 180000, Amount: Amount{Input: 50.0, Output: 30.0, Cache: 42.69}},
+			{Name: "m2@example.invalid", Alias: "LDD", At: readMS, Amount: Amount{Input: 20.0, Output: 10.0, Cache: 10.0}},
+		},
+	}
+
+	// Run structured anomaly audit first (matching agent_api.go / customers.go pipeline).
+	qIn := QuotaInput{
+		Group:        "Ultra-095",
+		Pool:         "Gemini",
+		Start:        pool.Start,
+		Reset:        pool.Reset,
+		CapacityX:    20,
+		Used:         pool.Used,
+		AtRead:       pool.AtRead,
+		Total:        pool.Total,
+		Reason:       pool.Reason,
+		Owner:        "owner@example.invalid",
+		Members:      pool.Members,
+		Observations: pool.Observations,
+		History:      pool.History,
+		reserve:      pool.reserve,
+	}
+	audit := QuotaAudit{Status: "limited"}
+	audit.applyStructuredAnomalies(qIn)
+	pool.Audit = &audit
+	for _, sig := range audit.Signals {
+		if sig.Kind == "estimate_anomaly" {
+			t.Fatalf("unexpected false estimate_anomaly at live 8.54%% cleanUsed ($1886 vs pre-reset $2218): %+v", sig)
+		}
+	}
+
+	// Run local estimate resolution + early-reset summary (without overwriting pool.reserve via disk read).
+	estRes := (*Server)(nil).resolvePoolEstimateLocal("Ultra-095", pool)
+	applyEstimateToPool(pool, estRes)
+	applyEarlyResetCycleSummary(pool, estRes.Value)
+
+	wantLiveSingle := roundMoney2(161.11 / ((9.2895 - 0.75) / 100.0)) // 1886.64
+	wantCycleEst := roundMoney2(1063.88 + wantLiveSingle)             // 2950.52
+
+	if math.Abs(pool.SinglePoolEstimate-wantLiveSingle) > 0.05 {
+		t.Fatalf("SinglePoolEstimate=%.2f, want 100%% live %.2f", pool.SinglePoolEstimate, wantLiveSingle)
+	}
+	if math.Abs(pool.CycleEstimate-wantCycleEst) > 0.05 || math.Abs(pool.Estimate-wantCycleEst) > 0.05 {
+		t.Fatalf("CycleEstimate=%.2f Estimate=%.2f, want archived+single %.2f", pool.CycleEstimate, pool.Estimate, wantCycleEst)
+	}
+	if pool.EstimateBasis != EstimateBasisLiveAtRead && pool.EstimateBasis != EstimateBasisAligned && pool.EstimateBasis != EstimateBasisLiveTotal {
+		t.Fatalf("EstimateBasis=%q, want live basis (NOT prior_cycle)", pool.EstimateBasis)
+	}
+	if pool.EstimateBias == EstimateBiasHigh {
+		t.Fatalf("EstimateBias=%q (note=%q), must NOT be high when effSingle ($%.2f) < latestArchEst ($2218.54)", pool.EstimateBias, pool.EstimateNote, pool.SinglePoolEstimate)
+	}
+	if strings.Contains(pool.EstimateNote, "样本积累中") || strings.Contains(pool.EstimateNote, "重置刚起步") || strings.Contains(pool.EstimateNote, earlyResetNoteBlend) {
+		t.Fatalf("EstimateNote must have ZERO cold-start/accumulation clamping text at cleanUsed=8.54%%: %q", pool.EstimateNote)
+	}
+	if !strings.Contains(pool.EstimateNote, "已剔除约 0.75% 活跃预扣") {
+		t.Fatalf("EstimateNote lost 0.75%% active reserve deduction note: %q", pool.EstimateNote)
+	}
+	if !strings.Contains(pool.EstimateNote, "本周期含提前重置 · 重置前归档 $1063.88 + 重置后整窗 $1887 = 合计 $2951") {
+		t.Fatalf("EstimateNote missing exact early-reset breakdown suffix: %q", pool.EstimateNote)
+	}
+
+	// Verify genuine cold-start (< 1% cleanUsed) still anchors to priorSingleEst with updated text.
+	coldPool := &Pool{
+		Name:              "Gemini",
+		Start:             floorMS,
+		CycleStart:        resetMS - weekMS,
+		Read:              readMS,
+		Reset:             resetMS,
+		Used:              testFloatPtr(0.50),
+		AtRead:            5.00,
+		Total:             Amount{Input: 3.0, Output: 2.0},
+		earlyResetFloorMS: floorMS,
+		History:           pool.History,
+	}
+	coldRes := (*Server)(nil).resolvePoolEstimateLocal("Ultra-095", coldPool)
+	applyEstimateToPool(coldPool, coldRes)
+	applyEarlyResetCycleSummary(coldPool, coldRes.Value)
+	if math.Abs(coldPool.SinglePoolEstimate-2218.54) > 0.02 {
+		t.Fatalf("cold-start (<1%%) SinglePoolEstimate=%.2f, want anchored 2218.54", coldPool.SinglePoolEstimate)
+	}
+	if coldPool.EstimateBasis != EstimateBasisPriorCycle {
+		t.Fatalf("cold-start (<1%%) EstimateBasis=%q, want prior_cycle", coldPool.EstimateBasis)
+	}
+	if !strings.Contains(coldPool.EstimateNote, "重置刚起步 (<1%)，暂参考重置前单池基准") {
+		t.Fatalf("cold-start (<1%%) EstimateNote=%q, want updated <1%% text", coldPool.EstimateNote)
+	}
 }

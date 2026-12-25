@@ -13,16 +13,17 @@ import (
 )
 
 const (
-	earlyResetMinPrevUsed          = 10.0
-	earlyResetMaxCurUsed           = 5.0
-	earlyResetMinDrop              = 10.0
-	earlyResetReason               = "early_reset"
-	earlyResetBucketMS             = int64(BucketSeconds) * 1000
-	earlyResetNoteLow              = "重置后样本积累中，暂沿用重置前单池基准"
-	earlyResetNoteBlend            = "重置后平滑收敛中"
-	earlyResetAnchorCleanUsedPct   = 10.0
-	earlyResetFullLiveCleanUsedPct = 25.0
-	earlyResetHighReserveRatio     = 0.40
+	earlyResetMinPrevUsed            = 10.0
+	earlyResetMaxCurUsed             = 5.0
+	earlyResetMinDrop                = 10.0
+	earlyResetReason                 = "early_reset"
+	earlyResetBucketMS               = int64(BucketSeconds) * 1000
+	earlyResetNoteLow                = "重置刚起步 (<1%)，暂参考重置前单池基准"
+	earlyResetNoteBlend              = "重置后平滑收敛中"
+	earlyResetAnchorCleanUsedPct     = 1.0
+	earlyResetFullLiveCleanUsedPct   = 3.0
+	earlyResetHighReserveRatio       = 0.60
+	earlyResetHighReserveMaxCleanPct = 2.0
 )
 
 type earlyResetEvent struct {
@@ -840,10 +841,11 @@ func poolCleanUsedForEarlyReset(pool *Pool) (rawUsed, reserve, cleanUsed float64
 // resolveEarlyResetSinglePoolEstimate computes a noise-resistant post-reset
 // single-pool estimate by evaluating NET reserve-free consumption cleanUsed
 // rather than rawUsed:
-//   - cleanUsed < 10% (or open reservations dominate >= 40% of rawUsed / no rest
-//     anchor yet below 15%): firmly anchored to priorSingleEst (e.g. $2,218.54).
-//   - 10% <= cleanUsed < 25%: smoothly blends priorSingleEst -> liveSingleEst.
-//   - cleanUsed >= 25%: fully converges to liveSingleEst.
+//   - cleanUsed < 1% (or open reservations dominate >= 60% of rawUsed while
+//     cleanUsed < 2%): anchored to priorSingleEst during genuine cold-start micro-spend.
+//   - 1% <= cleanUsed < 3%: smoothly blends priorSingleEst -> liveSingleEst
+//     with w = (cleanUsed - 1.0) / 2.0 (no restCount == 0 cap).
+//   - cleanUsed >= 3%: 100% pure reserve-cleaned liveSingleEst.
 func resolveEarlyResetSinglePoolEstimate(pool *Pool, liveSingleEst, priorSingleEst float64) (effSingle float64, usedAnchor, blended bool, liveWeight float64) {
 	if priorSingleEst <= 0 {
 		return roundMoney2(liveSingleEst), false, false, 1.0
@@ -852,17 +854,13 @@ func resolveEarlyResetSinglePoolEstimate(pool *Pool, liveSingleEst, priorSingleE
 		return roundMoney2(priorSingleEst), true, false, 0.0
 	}
 	rawUsed, reserve, cleanUsed := poolCleanUsedForEarlyReset(pool)
-	highReserveNoise := reserve > 0 && rawUsed > 0 && (reserve/rawUsed >= earlyResetHighReserveRatio) && cleanUsed < 15.0
-	unsettledReserve := reserve > 0 && pool != nil && pool.reserve.restCount == 0 && cleanUsed < 15.0
-	if cleanUsed < earlyResetAnchorCleanUsedPct || highReserveNoise || unsettledReserve {
+	highReserveNoise := reserve > 0 && rawUsed > 0 && (reserve/rawUsed >= earlyResetHighReserveRatio) && cleanUsed < earlyResetHighReserveMaxCleanPct
+	if cleanUsed < earlyResetAnchorCleanUsedPct || highReserveNoise {
 		return roundMoney2(priorSingleEst), true, false, 0.0
 	}
 	if cleanUsed < earlyResetFullLiveCleanUsedPct {
 		w := (cleanUsed - earlyResetAnchorCleanUsedPct) / (earlyResetFullLiveCleanUsedPct - earlyResetAnchorCleanUsedPct)
 		w = max(0.0, min(1.0, w))
-		if reserve > 0 && pool != nil && pool.reserve.restCount == 0 && w > 0.5 {
-			w = 0.5
-		}
 		if w <= 1e-6 {
 			return roundMoney2(priorSingleEst), true, false, 0.0
 		}
@@ -939,12 +937,26 @@ func applyEarlyResetCycleSummary(pool *Pool, singleEst float64) {
 		} else if blended {
 			pool.EstimateBias = EstimateBiasUncertain
 		} else if latestArchEst > 0 && effSingle <= latestArchEst*1.30 && pool.EstimateBias == EstimateBiasHigh {
-			// Guard: a clean post-reset single-pool estimate at or below the
-			// pre-reset steady baseline can never be labeled "high" / "明显偏高".
+			// Guard: a clean post-reset single-pool estimate at or below 1.30x of
+			// the pre-reset steady baseline can never be labeled "high" / "明显偏高".
+			// Compare effSingle (NOT cycleEst) against latestArchEst and preserve any
+			// active reserve deduction note when reserve > 0.
 			bias, note := classifyEstimateBiasWithBaseline(pool, pool.EstimateBasis, effSingle, latestArchEst, poolHasPrejoinSuspect(pool, latestArchEst))
 			if bias == EstimateBiasHigh && effSingle <= latestArchEst*1.30 {
 				bias = EstimateBiasUncertain
 				note = ""
+			}
+			rawUsed, reserve, _ := poolCleanUsedForEarlyReset(pool)
+			if !pool.reserve.leakSuspect && reserve > 0 && rawUsed > 0 {
+				spend := pool.AtRead
+				if spend <= 0 {
+					spend = pool.Total.USD()
+				}
+				if spend > 0 {
+					meta := pool.reserve
+					meta.total = reserve
+					note = reservedNote(note, meta, roundMoney2(spend/(rawUsed/100.0)))
+				}
 			}
 			pool.EstimateBias = bias
 			pool.EstimateNote = note

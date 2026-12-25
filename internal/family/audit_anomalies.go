@@ -118,8 +118,8 @@ func sameCycleEarlyResetBaseline(history []Closed, poolReset int64) float64 {
 // before that member's first quota point, or obs.USD tiny relative to a major
 // non-late member's spend while pool used% is already high). When a same-cycle
 // early_reset archive exists with a robust pre-reset single-pool estimate and
-// post-reset used% is still low (< 10%), it anchors to that pre-reset baseline
-// instead of noisy low-percentage points.
+// post-reset used% is still micro-spend (< 1%), it anchors to that pre-reset
+// baseline instead of noisy sub-1% points.
 func poolCycleBaselineEstimateFromData(
 	observations []QuotaObservation,
 	history []Closed,
@@ -135,9 +135,9 @@ func poolCycleBaselineEstimateFromData(
 	if poolUsed != nil && *poolUsed > 0 && *poolUsed <= 100 {
 		curUsed = *poolUsed
 	}
-	// Right after an official early reset, low-percentage post-reset points are
-	// dominated by active-window reservations; trust the large-sample pre-reset
-	// single-pool steady baseline instead of noisy 2%~9% points.
+	// Right after an official early reset, micro-spend (< 1%) post-reset points
+	// are dominated by active-window reservations; trust the large-sample
+	// pre-reset single-pool steady baseline instead of noisy < 1% points.
 	if earlyBaseline > 0 && curUsed < earlyResetAnchorCleanUsedPct {
 		return earlyBaseline, 0
 	}
@@ -362,7 +362,7 @@ func (audit *QuotaAudit) applyStructuredAnomalies(input QuotaInput) {
 
 	earlyBaseline := sameCycleEarlyResetBaseline(input.History, input.Reset)
 	if earlyBaseline > 0 {
-		if cleanUsed < earlyResetAnchorCleanUsedPct || baselineEst == 0 || (cleanUsed < 15.0 && input.reserve.restCount == 0) {
+		if cleanUsed < earlyResetAnchorCleanUsedPct || baselineEst == 0 {
 			baselineEst = earlyBaseline
 		}
 	}
@@ -400,22 +400,24 @@ func (audit *QuotaAudit) applyStructuredAnomalies(input QuotaInput) {
 	}
 
 	// 1. estimate_anomaly: current clean single-pool estimate deviates >+30% or <-25%
-	// from steady baseline. Suppress during the low-sample early-reset anchor window
-	// (cleanUsed < 10% or high reserve noise below 15%) where singlePoolEstimate is
-	// intentionally anchored to the same-cycle pre-reset steady baseline.
+	// from steady baseline. Suppress during the cold-start early-reset anchor/blend
+	// window (cleanUsed < 3%) where singlePoolEstimate has not yet converged 100% to live.
 	if input.reserve.fRest > 0 && input.reserve.restCount >= 1 && baselineEst == 0 {
 		baselineEst = input.reserve.fRest
 	}
-	earlyAnchorPhase := earlyBaseline > 0 && (cleanUsed < earlyResetAnchorCleanUsedPct ||
-		(reserveDeduct > 0 && rawUsed > 0 && reserveDeduct/rawUsed >= earlyResetHighReserveRatio && cleanUsed < 15.0) ||
-		(reserveDeduct > 0 && input.reserve.restCount == 0 && cleanUsed < 15.0))
+	earlyAnchorPhase := earlyBaseline > 0 && cleanUsed < earlyResetFullLiveCleanUsedPct
 	if !earlyAnchorPhase && baselineEst > 0 && currentEst > 0 {
 		ratio := (currentEst - baselineEst) / baselineEst
 		if ratio > 0.30 {
-			highSignals = append(highSignals, QuotaSignal{
-				Kind:   "estimate_anomaly",
-				Detail: fmt.Sprintf("整窗估值 $%.0f 较本周期稳态中位数 $%.0f 异常偏高 +%d%%，疑似含组外或入组前历史消费。", currentEst, baselineEst, int(math.Round(ratio*100))),
-			})
+			// Guard: early post-reset rawUsed observations carry open reservations
+			// that depress the post-reset median; never flag a clean single-pool
+			// estimate as "异常偏高" when it is <= 1.30x of the same-cycle pre-reset baseline.
+			if earlyBaseline <= 0 || currentEst > earlyBaseline*1.30 {
+				highSignals = append(highSignals, QuotaSignal{
+					Kind:   "estimate_anomaly",
+					Detail: fmt.Sprintf("整窗估值 $%.0f 较本周期稳态中位数 $%.0f 异常偏高 +%d%%，疑似含组外或入组前历史消费。", currentEst, baselineEst, int(math.Round(ratio*100))),
+				})
+			}
 		} else if ratio < -0.25 {
 			highSignals = append(highSignals, QuotaSignal{
 				Kind:   "estimate_anomaly",

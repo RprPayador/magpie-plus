@@ -699,7 +699,7 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 		baselineEst = resMeta.fRest
 	}
 	if earlyBaseline := sameCycleEarlyResetBaseline(pool.History, pool.Reset); earlyBaseline > 0 {
-		if used < earlyResetAnchorCleanUsedPct || baselineEst == 0 || (used < 15.0 && resMeta.restCount == 0) {
+		if used < earlyResetAnchorCleanUsedPct || baselineEst == 0 {
 			baselineEst = earlyBaseline
 		}
 	}

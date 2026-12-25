@@ -1225,7 +1225,10 @@ func fmtReservePct(v float64) string {
 	if math.Abs(v-math.Round(v)) < 0.05 {
 		return fmt.Sprintf("%.0f%%", math.Round(v))
 	}
-	return fmt.Sprintf("%.1f%%", v)
+	if math.Abs(v*10-math.Round(v*10)) < 0.05 {
+		return fmt.Sprintf("%.1f%%", v)
+	}
+	return fmt.Sprintf("%.2f%%", v)
 }
 
 // reservedNote formats the estimate note describing active reservations taken off,
