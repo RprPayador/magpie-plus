@@ -2050,3 +2050,608 @@ func TestEarlyResetLiveConvergenceAt9PctWithActiveReserveAndNoPriorCycleLock(t *
 		t.Fatalf("cold-start (<1%%) EstimateNote=%q, want updated <1%% text", coldPool.EstimateNote)
 	}
 }
+
+func TestEarlyResetExpiredArchiveClipsByCycleFloorAndMatchesAdvance(t *testing.T) {
+	t.Run("single_early_reset_and_pre_reset_only_member", func(t *testing.T) {
+		dir := t.TempDir()
+		resetMS := bjtTime(2026, 12, 27, 17, 37, 26).UnixMilli()
+		nextResetMS := bjtTime(2027, 1, 3, 17, 37, 26).UnixMilli()
+		floorExpected := bjtTime(2026, 12, 25, 7, 30, 0).UnixMilli()
+
+		cfg := []group{{
+			Name:    "Expired-Single",
+			Owner:   "owner@example.invalid",
+			Viewers: []string{digest(strings.Repeat("v", 64))},
+			Members: []memberSpec{
+				{Name: "owner@example.invalid", Alias: "主号"},
+				{Name: "preonly@example.invalid", Alias: "仅重置前"},
+			},
+		}}
+		cfgBytes, _ := json.Marshal(cfg)
+		srv, err := NewServer(cfgBytes, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		preAt := bjtTime(2026, 12, 25, 7, 24, 0).UnixMilli()
+		postAt := bjtTime(2026, 12, 26, 18, 0, 0).UnixMilli()
+		ownerPre := UsageBucket{At: bjtTime(2026, 12, 25, 6, 0, 0).Unix(), Input: 200, Output: 100, Cache: 20}
+		ownerPost := UsageBucket{At: bjtTime(2026, 12, 26, 17, 0, 0).Unix(), Input: 40, Output: 20, Cache: 5}
+		preOnlyBkt := UsageBucket{At: bjtTime(2026, 12, 25, 5, 0, 0).Unix(), Input: 120, Output: 60, Cache: 10}
+
+		saveWin := func(member string, at int64, w Window) {
+			t.Helper()
+			if err := srv.save(grant{group: &cfg[0], writer: member}, Snapshot{Basis: Basis, At: at, Windows: []Window{w}}, resetMS-weekMS); err != nil {
+				t.Fatalf("save %s failed: %v", member, err)
+			}
+		}
+
+		// Pre-reset uploads ($320 + $190 = $510 at 50%).
+		saveWin("owner@example.invalid", preAt, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: preAt, Reset: resetMS, Used: testFloatPtr(50.0),
+			Last: preAt - 1000, AtRead: 320, Buckets: []UsageBucket{ownerPre},
+			Amount: Amount{Input: 200, Output: 100, Cache: 20},
+		})
+		saveWin("preonly@example.invalid", preAt, Window{
+			Pool: "Gemini", Codes: []string{"2222222222222222"}, Read: preAt, Reset: resetMS, Used: testFloatPtr(50.0),
+			Last: preAt - 1000, AtRead: 190, Buckets: []UsageBucket{preOnlyBkt},
+			Amount: Amount{Input: 120, Output: 60, Cache: 10},
+		})
+
+		// Official early reset drop 50% -> 0% -> 10%.
+		writeOfficialSamples(t, dir, "Expired-Single", "Gemini", []officialQuotaSample{
+			{Pool: "Gemini", Reset: resetMS, Read: preAt, Used: 50.0},
+			{Pool: "Gemini", Reset: resetMS, Read: bjtTime(2026, 12, 25, 7, 45, 0).UnixMilli(), Used: 0.0},
+			{Pool: "Gemini", Reset: resetMS, Read: postAt, Used: 10.0},
+		})
+
+		// Post-reset upload: only owner spends $65; preonly has 0 post-reset spend.
+		saveWin("owner@example.invalid", postAt, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: postAt, Reset: resetMS, Used: testFloatPtr(10.0),
+			Last: postAt - 1000, AtRead: 385, Buckets: []UsageBucket{ownerPre, ownerPost},
+			Amount: Amount{Input: 240, Output: 120, Cache: 25},
+		})
+
+		// Reconcile before expiry so early_reset archive is created and CycleFloorMS is set.
+		if _, err := srv.report(srv.groups["Expired-Single"], bjtTime(2026, 12, 26, 18, 5, 0)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Now advance clock past cycle.Reset without any new-cycle upload.
+		expiredNow := bjtTime(2026, 12, 27, 18, 0, 0)
+		rep, err := srv.report(srv.groups["Expired-Single"], expiredNow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rep.Pools) != 1 {
+			t.Fatalf("got %d pools, want 1", len(rep.Pools))
+		}
+		pool := rep.Pools[0]
+		if pool.Reason != "expired" {
+			t.Fatalf("pool.Reason=%q, want %q", pool.Reason, "expired")
+		}
+		if len(pool.History) != 2 {
+			t.Fatalf("len(pool.History)=%d, want 2 (post-reset expired + early_reset)", len(pool.History))
+		}
+
+		postHist := pool.History[0]
+		preHist := pool.History[1]
+		if postHist.Start != floorExpected || postHist.End != resetMS || postHist.Reset != resetMS {
+			t.Fatalf("unexpected postHist bounds: start=%d end=%d reset=%d (want floor=%d reset=%d)", postHist.Start, postHist.End, postHist.Reset, floorExpected, resetMS)
+		}
+		if postHist.Incomplete {
+			t.Fatalf("postHist.Incomplete=true, want false (pre-reset-only member key must be preserved)")
+		}
+		if math.Abs(postHist.USD()-65.0) > 0.01 {
+			t.Fatalf("postHist.USD()=%.4f, want 65.00 (must not double-count pre-reset $510)", postHist.USD())
+		}
+		wantPostEst := roundMoney2(65.0 / 0.10)
+		if math.Abs(postHist.Estimate-wantPostEst) > 0.01 {
+			t.Fatalf("postHist.Estimate=%.2f, want %.2f (consistent with post-reset USD)", postHist.Estimate, wantPostEst)
+		}
+		if preHist.Reason != earlyResetReason || math.Abs(preHist.USD()-510.0) > 0.01 {
+			t.Fatalf("unexpected preHist: reason=%q usd=%.4f, want early_reset / 510.00", preHist.Reason, preHist.USD())
+		}
+		if sumUSD := postHist.USD() + preHist.USD(); math.Abs(sumUSD-575.0) > 0.01 {
+			t.Fatalf("history sum=%.4f, want true full-week total 575.00", sumUSD)
+		}
+
+		// Verify subsequent ledger.advance produces the same archived segment amounts and estimate.
+		natAt := bjtTime(2026, 12, 27, 18, 10, 0).UnixMilli()
+		if err := srv.save(grant{group: &cfg[0], writer: "owner@example.invalid"}, Snapshot{
+			Basis: Basis, At: natAt, Windows: []Window{{
+				Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: natAt, Reset: nextResetMS, Used: testFloatPtr(1.0),
+				Last: natAt - 1000, AtRead: 10, Amount: Amount{Input: 10},
+			}},
+		}, nextResetMS-weekMS); err != nil {
+			t.Fatal(err)
+		}
+		repAdv, err := srv.report(srv.groups["Expired-Single"], time.UnixMilli(natAt))
+		if err != nil {
+			t.Fatal(err)
+		}
+		advHist := repAdv.Pools[0].History[0]
+		if advHist.Start != postHist.Start || advHist.End != postHist.End || advHist.Reset != postHist.Reset ||
+			math.Abs(advHist.USD()-postHist.USD()) > 0.01 || math.Abs(advHist.Estimate-postHist.Estimate) > 0.01 {
+			t.Fatalf("expired synthetic archive diverged from ledger.advance: expired=%+v advance=%+v", postHist, advHist)
+		}
+	})
+
+	t.Run("multiple_early_resets_same_cycle", func(t *testing.T) {
+		dir := t.TempDir()
+		resetMS := bjtTime(2026, 12, 27, 17, 37, 26).UnixMilli()
+
+		cfg := []group{{
+			Name:    "Expired-Multi",
+			Owner:   "owner@example.invalid",
+			Viewers: []string{digest(strings.Repeat("v", 64))},
+			Members: []memberSpec{
+				{Name: "owner@example.invalid", Alias: "主号"},
+				{Name: "early@example.invalid", Alias: "早期成员"},
+			},
+		}}
+		cfgBytes, _ := json.Marshal(cfg)
+		srv, err := NewServer(cfgBytes, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		b1 := UsageBucket{At: bjtTime(2026, 12, 24, 10, 0, 0).Unix(), Input: 100, Output: 50}    // $150
+		b2 := UsageBucket{At: bjtTime(2026, 12, 25, 10, 0, 0).Unix(), Input: 200, Output: 50}    // $250
+		b3 := UsageBucket{At: bjtTime(2026, 12, 26, 10, 0, 0).Unix(), Input: 30, Output: 10}     // $40
+		earlyB1 := UsageBucket{At: bjtTime(2026, 12, 24, 9, 0, 0).Unix(), Input: 50, Output: 10} // $60 (only before 1st reset)
+
+		t1 := bjtTime(2026, 12, 24, 12, 0, 0).UnixMilli()
+		t2 := bjtTime(2026, 12, 25, 12, 0, 0).UnixMilli()
+		t3 := bjtTime(2026, 12, 26, 12, 0, 0).UnixMilli()
+		floor2Expected := bjtTime(2026, 12, 25, 12, 30, 0).UnixMilli()
+
+		if err := srv.save(grant{group: &cfg[0], writer: "early@example.invalid"}, Snapshot{
+			Basis: Basis, At: t1, Windows: []Window{{
+				Pool: "Gemini", Codes: []string{"2222222222222222"}, Read: t1, Reset: resetMS, Used: testFloatPtr(20.0),
+				Last: t1 - 1000, AtRead: 60, Buckets: []UsageBucket{earlyB1}, Amount: Amount{Input: 50, Output: 10},
+			}},
+		}, resetMS-weekMS); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.save(grant{group: &cfg[0], writer: "owner@example.invalid"}, Snapshot{
+			Basis: Basis, At: t3, Windows: []Window{{
+				Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: t3, Reset: resetMS, Used: testFloatPtr(4.0),
+				Last: t3 - 1000, AtRead: 440, Buckets: []UsageBucket{b1, b2, b3}, Amount: Amount{Input: 330, Output: 110},
+			}},
+		}, resetMS-weekMS); err != nil {
+			t.Fatal(err)
+		}
+
+		writeOfficialSamples(t, dir, "Expired-Multi", "Gemini", []officialQuotaSample{
+			{Pool: "Gemini", Reset: resetMS, Read: t1, Used: 20.0},
+			{Pool: "Gemini", Reset: resetMS, Read: bjtTime(2026, 12, 24, 12, 40, 0).UnixMilli(), Used: 0.0},
+			{Pool: "Gemini", Reset: resetMS, Read: t2, Used: 25.0},
+			{Pool: "Gemini", Reset: resetMS, Read: bjtTime(2026, 12, 25, 12, 40, 0).UnixMilli(), Used: 0.0},
+			{Pool: "Gemini", Reset: resetMS, Read: t3, Used: 4.0},
+		})
+
+		// Query directly at expired time (reconciles both early resets and emits expired archive).
+		rep, err := srv.report(srv.groups["Expired-Multi"], bjtTime(2026, 12, 27, 18, 0, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := rep.Pools[0]
+		if pool.Reason != "expired" {
+			t.Fatalf("pool.Reason=%q, want expired", pool.Reason)
+		}
+		if len(pool.History) != 3 {
+			t.Fatalf("len(pool.History)=%d, want 3 (final segment + 2 early_reset archives)", len(pool.History))
+		}
+		finalSeg := pool.History[0]
+		if finalSeg.Start != floor2Expected || finalSeg.End != resetMS || finalSeg.Reset != resetMS {
+			t.Fatalf("finalSeg bounds mismatch: start=%d end=%d reset=%d (want floor2=%d reset=%d)", finalSeg.Start, finalSeg.End, finalSeg.Reset, floor2Expected, resetMS)
+		}
+		if finalSeg.Incomplete {
+			t.Fatalf("finalSeg.Incomplete=true, want false")
+		}
+		if math.Abs(finalSeg.USD()-40.0) > 0.01 {
+			t.Fatalf("finalSeg.USD()=%.4f, want 40.00", finalSeg.USD())
+		}
+		wantEst := roundMoney2(40.0 / 0.04)
+		if math.Abs(finalSeg.Estimate-wantEst) > 0.01 {
+			t.Fatalf("finalSeg.Estimate=%.2f, want %.2f", finalSeg.Estimate, wantEst)
+		}
+		totalHistoryUSD := pool.History[0].USD() + pool.History[1].USD() + pool.History[2].USD()
+		if math.Abs(totalHistoryUSD-500.0) > 0.01 {
+			t.Fatalf("totalHistoryUSD=%.4f, want true full-week total 500.00 (210 + 250 + 40)", totalHistoryUSD)
+		}
+	})
+
+	t.Run("multi_device_member_split_pre_and_post_reset", func(t *testing.T) {
+		dir := t.TempDir()
+		resetMS := bjtTime(2026, 12, 27, 17, 37, 26).UnixMilli()
+		floorExpected := bjtTime(2026, 12, 25, 7, 30, 0).UnixMilli()
+
+		cfg := []group{{
+			Name:    "Expired-MultiDev",
+			Owner:   "multi@example.invalid",
+			Viewers: []string{digest(strings.Repeat("v", 64))},
+			Members: []memberSpec{
+				{Name: "multi@example.invalid", Alias: "双设备成员"},
+				{Name: "preonly@example.invalid", Alias: "仅重置前"},
+			},
+		}}
+		cfgBytes, _ := json.Marshal(cfg)
+		srv, err := NewServer(cfgBytes, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		preAt := bjtTime(2026, 12, 25, 7, 20, 0).UnixMilli()
+		postAt := bjtTime(2026, 12, 26, 15, 0, 0).UnixMilli()
+
+		dev1Pre := UsageBucket{At: bjtTime(2026, 12, 25, 5, 0, 0).Unix(), Input: 150, Output: 50}   // $200 on dev-1 (pre-reset only)
+		dev2Pre := UsageBucket{At: bjtTime(2026, 12, 25, 6, 0, 0).Unix(), Input: 80, Output: 20}    // $100 on dev-2 (pre-reset)
+		dev2Post := UsageBucket{At: bjtTime(2026, 12, 26, 14, 0, 0).Unix(), Input: 50, Output: 25}  // $75 on dev-2 (post-reset)
+		preOnlyBkt := UsageBucket{At: bjtTime(2026, 12, 25, 4, 0, 0).Unix(), Input: 60, Output: 40} // $100
+
+		saveDev := func(member, devID string, at int64, w Window) {
+			t.Helper()
+			if err := srv.saveDevice(grant{group: &cfg[0], writer: member}, devID, Snapshot{Basis: Basis, At: at, Windows: []Window{w}}, resetMS-weekMS); err != nil {
+				t.Fatalf("saveDevice %s/%s failed: %v", member, devID, err)
+			}
+		}
+
+		saveDev("multi@example.invalid", "dev-1", preAt, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: preAt, Reset: resetMS, Used: testFloatPtr(40.0),
+			Last: preAt - 1000, AtRead: 200, Buckets: []UsageBucket{dev1Pre}, Amount: Amount{Input: 150, Output: 50},
+		})
+		saveDev("multi@example.invalid", "dev-2", preAt, Window{
+			Pool: "Gemini", Codes: []string{"2222222222222222"}, Read: preAt, Reset: resetMS, Used: testFloatPtr(40.0),
+			Last: preAt - 1000, AtRead: 100, Buckets: []UsageBucket{dev2Pre}, Amount: Amount{Input: 80, Output: 20},
+		})
+		saveDev("preonly@example.invalid", "dev-a", preAt, Window{
+			Pool: "Gemini", Codes: []string{"3333333333333333"}, Read: preAt, Reset: resetMS, Used: testFloatPtr(40.0),
+			Last: preAt - 1000, AtRead: 100, Buckets: []UsageBucket{preOnlyBkt}, Amount: Amount{Input: 60, Output: 40},
+		})
+
+		writeOfficialSamples(t, dir, "Expired-MultiDev", "Gemini", []officialQuotaSample{
+			{Pool: "Gemini", Reset: resetMS, Read: preAt, Used: 40.0},
+			{Pool: "Gemini", Reset: resetMS, Read: bjtTime(2026, 12, 25, 7, 45, 0).UnixMilli(), Used: 0.0},
+			{Pool: "Gemini", Reset: resetMS, Read: postAt, Used: 5.0},
+		})
+
+		// Post-reset: dev-2 reports cumulative pre+post; dev-1 never reports post-reset.
+		saveDev("multi@example.invalid", "dev-2", postAt, Window{
+			Pool: "Gemini", Codes: []string{"2222222222222222"}, Read: postAt, Reset: resetMS, Used: testFloatPtr(5.0),
+			Last: postAt - 1000, AtRead: 175, Buckets: []UsageBucket{dev2Pre, dev2Post}, Amount: Amount{Input: 130, Output: 45},
+		})
+
+		rep, err := srv.report(srv.groups["Expired-MultiDev"], bjtTime(2026, 12, 27, 18, 0, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := rep.Pools[0]
+		if pool.Reason != "expired" {
+			t.Fatalf("pool.Reason=%q, want expired", pool.Reason)
+		}
+		if len(pool.History) != 2 {
+			t.Fatalf("len(pool.History)=%d, want 2", len(pool.History))
+		}
+		postHist := pool.History[0]
+		preHist := pool.History[1]
+		if postHist.Start != floorExpected || postHist.End != resetMS || postHist.Reset != resetMS {
+			t.Fatalf("postHist bounds mismatch: start=%d end=%d reset=%d", postHist.Start, postHist.End, postHist.Reset)
+		}
+		if postHist.Incomplete {
+			t.Fatalf("postHist.Incomplete=true, want false")
+		}
+		if math.Abs(postHist.USD()-75.0) > 0.01 {
+			t.Fatalf("postHist.USD()=%.4f, want 75.00 (only dev-2 post-reset)", postHist.USD())
+		}
+		wantPostEst := roundMoney2(75.0 / 0.05)
+		if math.Abs(postHist.Estimate-wantPostEst) > 0.01 {
+			t.Fatalf("postHist.Estimate=%.2f, want %.2f", postHist.Estimate, wantPostEst)
+		}
+		if math.Abs(preHist.USD()-400.0) > 0.01 {
+			t.Fatalf("preHist.USD()=%.4f, want 400.00 (dev-1 $200 + dev-2 $100 + preonly $100)", preHist.USD())
+		}
+		if math.Abs(postHist.USD()+preHist.USD()-475.0) > 0.01 {
+			t.Fatalf("history sum=%.4f, want 475.00", postHist.USD()+preHist.USD())
+		}
+	})
+}
+
+func TestMemberSideEarlyResetHighWatermarkAndEdgeCases(t *testing.T) {
+	resetMS := bjtTime(2026, 12, 27, 17, 37, 26).UnixMilli()
+	floorExpected := bjtTime(2026, 12, 25, 7, 30, 0).UnixMilli()
+	tHigh := bjtTime(2026, 12, 25, 7, 24, 47).UnixMilli()
+	tLow1 := bjtTime(2026, 12, 25, 7, 43, 46).UnixMilli()
+	tLow2 := bjtTime(2026, 12, 25, 9, 14, 0).UnixMilli()
+
+	t.Run("two_consecutive_low_reads_without_official_snapshots", func(t *testing.T) {
+		dir := t.TempDir()
+		owner := "owner@example.invalid"
+		member := "m1@example.invalid"
+		cfg := []group{{
+			Name:    "Fallback-01",
+			Owner:   owner,
+			Viewers: []string{digest(strings.Repeat("v", 64))},
+			Members: []memberSpec{
+				{Name: owner, Alias: "主号"},
+				{Name: member, Alias: "成员A", QuotaLimitX: 3},
+			},
+		}}
+		cfgBytes, _ := json.Marshal(cfg)
+		srv, err := NewServer(cfgBytes, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.capacities = map[string]map[string]float64{
+			"Fallback-01": {"Gemini": 20},
+		}
+		srv.Now = func() time.Time { return time.UnixMilli(tLow2) }
+
+		saveWin := func(email string, at int64, w Window) {
+			t.Helper()
+			if err := srv.save(grant{group: &cfg[0], writer: email}, Snapshot{
+				Basis: Basis, At: at, Windows: []Window{w},
+			}, resetMS-weekMS); err != nil {
+				t.Fatalf("save %s failed: %v", email, err)
+			}
+		}
+
+		ownerPre := UsageBucket{At: bjtTime(2026, 12, 25, 7, 0, 0).Unix(), Input: 400.0, Output: 200.0, Cache: 30.946}
+		ownerPost := UsageBucket{At: bjtTime(2026, 12, 25, 9, 0, 0).Unix(), Input: 3.0, Output: 1.5, Cache: 0.5}
+		m1Pre := UsageBucket{At: bjtTime(2026, 12, 25, 6, 0, 0).Unix(), Input: 100.0, Output: 50.0, Cache: 14.2019}
+
+		// High-watermark pre-reset readings (no official quota JSONL files exist).
+		saveWin(owner, tHigh, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tHigh, Reset: resetMS, Used: testFloatPtr(47.954),
+			Last: tHigh - 1000, AtRead: 630.946, Buckets: []UsageBucket{ownerPre},
+			Amount: Amount{Input: 400.0, Output: 200.0, Cache: 30.946},
+		})
+		saveWin(member, tHigh, Window{
+			Pool: "Gemini", Codes: []string{"2222222222222222"}, Read: tHigh, Reset: resetMS, Used: testFloatPtr(47.954),
+			Last: tHigh - 2000, AtRead: 164.2019, Buckets: []UsageBucket{m1Pre},
+			Amount: Amount{Input: 100.0, Output: 50.0, Cache: 14.2019},
+		})
+
+		// First low reading: opens pending confirmation window and preserves high-watermark baseline.
+		saveWin(owner, tLow1, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tLow1, Reset: resetMS, Used: testFloatPtr(0.0),
+			Last: tHigh - 1000, AtRead: 630.946, Buckets: []UsageBucket{ownerPre},
+			Amount: Amount{Input: 400.0, Output: 200.0, Cache: 30.946},
+		})
+
+		persisted, err := srv.read(srv.path("Fallback-01"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		book := persisted["Gemini"]
+		if len(book.History) != 0 || book.Current.CycleFloorMS != 0 {
+			t.Fatalf("first low read must not split yet: history=%d floor=%d", len(book.History), book.Current.CycleFloorMS)
+		}
+		if book.Current.PendingLowAt != tLow1 || book.Current.PendingLowMin != 0.0 ||
+			book.Current.PendingHighRead != tHigh || math.Abs(book.Current.PendingHighUsed-47.954) > 1e-6 {
+			t.Fatalf("unexpected pending state after first low read: %+v", book.Current)
+		}
+
+		// Second consecutive low reading: confirms early reset and archives pre-reset usage.
+		saveWin(owner, tLow2, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tLow2, Reset: resetMS, Used: testFloatPtr(1.95),
+			Last: tLow2 - 1000, AtRead: 635.946, Buckets: []UsageBucket{ownerPre, ownerPost},
+			Amount: Amount{Input: 403.0, Output: 201.5, Cache: 31.446},
+		})
+
+		persisted, err = srv.read(srv.path("Fallback-01"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		book = persisted["Gemini"]
+		if book.Current.CycleFloorMS != floorExpected {
+			t.Fatalf("CycleFloorMS=%d, want %d", book.Current.CycleFloorMS, floorExpected)
+		}
+		if book.Current.PendingLowAt != 0 || book.Current.PendingLowMin != 0 ||
+			book.Current.PendingHighRead != 0 || book.Current.PendingHighUsed != 0 {
+			t.Fatalf("pending fields not cleared after confirmation: %+v", book.Current)
+		}
+		if len(book.History) != 1 {
+			t.Fatalf("got %d history archives, want 1", len(book.History))
+		}
+		h := book.History[0]
+		if h.Reason != earlyResetReason || h.Reset != resetMS || h.End != floorExpected {
+			t.Fatalf("unexpected archive header: reason=%q reset=%d end=%d (want %d)", h.Reason, h.Reset, h.End, floorExpected)
+		}
+		if math.Abs(h.PrevUsed-47.954) > 1e-6 {
+			t.Fatalf("archive PrevUsed=%.4f, want 47.954", h.PrevUsed)
+		}
+		wantPreUSD := 630.946 + 164.2019
+		wantEst := roundMoney2(wantPreUSD / (47.954 / 100.0))
+		if math.Abs(h.Estimate-wantEst) > 0.05 {
+			t.Fatalf("archive Estimate=%.2f, want %.2f", h.Estimate, wantEst)
+		}
+		if len(h.Members) != 2 {
+			t.Fatalf("archive Members count=%d, want 2: %+v", len(h.Members), h.Members)
+		}
+		byAlias := map[string]ArchivedMember{}
+		for _, m := range h.Members {
+			byAlias[m.Alias] = m
+		}
+		if math.Abs(byAlias["主号"].USD()-630.946) > 0.01 || math.Abs(byAlias["成员A"].USD()-164.2019) > 0.01 {
+			t.Fatalf("unexpected archived member breakdown: %+v", byAlias)
+		}
+	})
+
+	t.Run("rebound_reading_clears_pending_state", func(t *testing.T) {
+		book := &ledger{Current: newPeriod(resetMS)}
+		bPre := UsageBucket{At: bjtTime(2026, 12, 25, 7, 0, 0).Unix(), Input: 100}
+		book.acceptDeviceWithSince("m1", "dev1", tHigh, Window{
+			Pool: "Gemini", Read: tHigh, Reset: resetMS, Used: testFloatPtr(40.0),
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+		book.acceptDeviceWithSince("m1", "dev1", tLow1, Window{
+			Pool: "Gemini", Read: tLow1, Reset: resetMS, Used: testFloatPtr(1.0),
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+		if book.Current.PendingLowAt != tLow1 || book.Current.PendingHighRead != tHigh || book.Current.PendingHighUsed != 40.0 {
+			t.Fatalf("expected pending state set, got %+v", book.Current)
+		}
+		// Rebound reading > 5% cancels false alarm.
+		book.acceptDeviceWithSince("m1", "dev1", tLow2, Window{
+			Pool: "Gemini", Read: tLow2, Reset: resetMS, Used: testFloatPtr(42.0),
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+		if len(book.History) != 0 || book.Current.CycleFloorMS != 0 {
+			t.Fatalf("rebound reading falsely triggered reset: history=%d floor=%d", len(book.History), book.Current.CycleFloorMS)
+		}
+		if book.Current.PendingLowAt != 0 || book.Current.PendingLowMin != 0 ||
+			book.Current.PendingHighRead != 0 || book.Current.PendingHighUsed != 0 {
+			t.Fatalf("rebound reading did not clear pending fields: %+v", book.Current)
+		}
+	})
+
+	t.Run("duplicate_out_of_order_and_conflict_reads_do_not_trigger_or_clear", func(t *testing.T) {
+		book := &ledger{Current: newPeriod(resetMS)}
+		bPre := UsageBucket{At: bjtTime(2026, 12, 25, 7, 0, 0).Unix(), Input: 100}
+		book.acceptDeviceWithSince("m1", "dev1", tHigh, Window{
+			Pool: "Gemini", Read: tHigh, Reset: resetMS, Used: testFloatPtr(40.0),
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+		book.acceptDeviceWithSince("m1", "dev1", tLow1, Window{
+			Pool: "Gemini", Read: tLow1, Reset: resetMS, Used: testFloatPtr(1.0),
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+
+		// Duplicate Read == PendingLowAt from another member must not trigger.
+		book.acceptDeviceWithSince("m2", "dev1", tLow1+1000, Window{
+			Pool: "Gemini", Read: tLow1, Reset: resetMS, Used: testFloatPtr(1.0),
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+		// Out-of-order Read < PendingLowAt must not trigger or clear.
+		book.acceptDeviceWithSince("m2", "dev2", tLow1+2000, Window{
+			Pool: "Gemini", Read: tLow1 - 5000, Reset: resetMS, Used: testFloatPtr(35.0),
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+		// Conflicting low reading must not trigger.
+		book.acceptDeviceWithSince("m1", "dev1", tLow1+3000, Window{
+			Pool: "Gemini", Read: tLow1 + 3000, Reset: resetMS, Used: testFloatPtr(0.5), Conflict: true,
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+		// Conflicting high reading must not clear pending window.
+		book.acceptDeviceWithSince("m1", "dev1", tLow1+4000, Window{
+			Pool: "Gemini", Read: tLow1 + 4000, Reset: resetMS, Used: testFloatPtr(45.0), Conflict: true,
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+
+		if len(book.History) != 0 || book.Current.CycleFloorMS != 0 {
+			t.Fatalf("duplicate/out-of-order/conflict reads falsely triggered reset")
+		}
+		if book.Current.PendingLowAt != tLow1 || book.Current.PendingHighRead != tHigh || book.Current.PendingHighUsed != 40.0 {
+			t.Fatalf("pending window unexpectedly mutated: %+v", book.Current)
+		}
+
+		// Subsequent valid low reading confirms early reset.
+		book.acceptDeviceWithSince("m1", "dev1", tLow2, Window{
+			Pool: "Gemini", Read: tLow2, Reset: resetMS, Used: testFloatPtr(2.0),
+			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+		}, 0)
+		if len(book.History) != 1 || book.Current.CycleFloorMS != floorExpected {
+			t.Fatalf("valid second low read failed to trigger reset: history=%d floor=%d", len(book.History), book.Current.CycleFloorMS)
+		}
+		if book.Current.PendingLowAt != 0 || book.Current.PendingHighRead != 0 || book.Current.PendingHighUsed != 0 {
+			t.Fatalf("pending fields not cleared after confirmation: %+v", book.Current)
+		}
+	})
+
+	t.Run("legacy_persisted_pending_without_high_watermark", func(t *testing.T) {
+		book := &ledger{Current: newPeriod(resetMS)}
+		book.Current.Read = tLow1
+		book.Current.Used = 1.0
+		book.Current.PendingLowAt = tLow1
+		book.Current.PendingLowMin = 1.0
+		// PendingHighRead and PendingHighUsed are 0 (legacy persisted ledger).
+
+		// A low reading must NOT trigger early reset because PendingHighUsed == 0.
+		book.acceptDeviceWithSince("m1", "dev1", tLow2, Window{
+			Pool: "Gemini", Read: tLow2, Reset: resetMS, Used: testFloatPtr(1.5),
+		}, 0)
+		if len(book.History) != 0 || book.Current.CycleFloorMS != 0 {
+			t.Fatalf("legacy pending state falsely triggered reset")
+		}
+
+		// A subsequent high reading clears the stale pending fields.
+		tRebound := tLow2 + 60_000
+		book.acceptDeviceWithSince("m1", "dev1", tRebound, Window{
+			Pool: "Gemini", Read: tRebound, Reset: resetMS, Used: testFloatPtr(20.0),
+		}, 0)
+		if book.Current.PendingLowAt != 0 || book.Current.PendingLowMin != 0 ||
+			book.Current.PendingHighRead != 0 || book.Current.PendingHighUsed != 0 {
+			t.Fatalf("stale legacy pending fields not cleared on high read: %+v", book.Current)
+		}
+	})
+
+	t.Run("official_snapshot_reconcile_clears_member_pending_state", func(t *testing.T) {
+		dir := t.TempDir()
+		owner := "owner@example.invalid"
+		cfg := []group{{
+			Name:    "Official-First",
+			Owner:   owner,
+			Viewers: []string{digest(strings.Repeat("v", 64))},
+			Members: []memberSpec{{Name: owner, Alias: "主号"}},
+		}}
+		cfgBytes, _ := json.Marshal(cfg)
+		srv, err := NewServer(cfgBytes, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.Now = func() time.Time { return time.UnixMilli(tLow2) }
+
+		saveWin := func(at int64, w Window) {
+			t.Helper()
+			if err := srv.save(grant{group: &cfg[0], writer: owner}, Snapshot{
+				Basis: Basis, At: at, Windows: []Window{w},
+			}, resetMS-weekMS); err != nil {
+				t.Fatalf("save failed: %v", err)
+			}
+		}
+
+		bPre := UsageBucket{At: bjtTime(2026, 12, 25, 7, 0, 0).Unix(), Input: 200}
+		bPost := UsageBucket{At: bjtTime(2026, 12, 25, 9, 0, 0).Unix(), Input: 5}
+
+		// Member uploads high reading, then first low reading (opens pending window).
+		saveWin(tHigh, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tHigh, Reset: resetMS, Used: testFloatPtr(45.0),
+			Last: tHigh - 1000, AtRead: 200, Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 200},
+		})
+		saveWin(tLow1, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tLow1, Reset: resetMS, Used: testFloatPtr(0.0),
+			Last: tHigh - 1000, AtRead: 200, Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 200},
+		})
+
+		// Official snapshots arrive before the member's second low reading.
+		writeOfficialSamples(t, dir, "Official-First", "Gemini", []officialQuotaSample{
+			{Pool: "Gemini", Reset: resetMS, Read: tHigh, Used: 45.0},
+			{Pool: "Gemini", Reset: resetMS, Read: tLow1, Used: 0.0},
+		})
+
+		// Member's second low reading runs reconcileLedgerEarlyResets first, which must
+		// split once and clear all 4 Pending* fields so acceptDeviceWithSince does not double-split.
+		saveWin(tLow2, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tLow2, Reset: resetMS, Used: testFloatPtr(1.5),
+			Last: tLow2 - 1000, AtRead: 205, Buckets: []UsageBucket{bPre, bPost}, Amount: Amount{Input: 205},
+		})
+
+		persisted, err := srv.read(srv.path("Official-First"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		book := persisted["Gemini"]
+		if len(book.History) != 1 {
+			t.Fatalf("got %d archives, want 1 (no duplicate split)", len(book.History))
+		}
+		if book.Current.CycleFloorMS != floorExpected {
+			t.Fatalf("CycleFloorMS=%d, want %d", book.Current.CycleFloorMS, floorExpected)
+		}
+		if book.Current.PendingLowAt != 0 || book.Current.PendingLowMin != 0 ||
+			book.Current.PendingHighRead != 0 || book.Current.PendingHighUsed != 0 {
+			t.Fatalf("pending fields not cleared after official reconcile: %+v", book.Current)
+		}
+	})
+}

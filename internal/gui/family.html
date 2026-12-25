@@ -7,6 +7,8 @@
 <style>
 :root {
   color-scheme: light dark;
+  --ring-w: 2px;
+  --ring-off: 1px;
   /* Magpie native surface tokens (aligned with internal/gui/assets/app.css) */
   --bg: #f4f4f6;
   --card: #ffffff;
@@ -21,12 +23,12 @@
   --fg: #1c1c21;
   --fg-2: #4b4b53;
   --muted: #68686f;
-  --faint: #76767e;
+  --faint: #6e6e76;
   --ctl-fg: #63636b;
   --pop-bg: rgba(255, 255, 255, .96);
   --shadow-pop: 0 12px 32px rgba(20, 22, 30, .14), 0 2px 6px rgba(20, 22, 30, .06), 0 0 0 .5px rgba(20, 22, 30, .10);
 
-  /* Magpie native restrained palette (.allowance-tone-0..5) */
+  /* Magpie native restrained chart palette (.allowance-tone-0..5) */
   --tone-0: #ca6658;
   --tone-1: #bd862b;
   --tone-2: #338c80;
@@ -42,13 +44,16 @@
   --member-4: #ca6658;
   --member-5: #5e9968;
 
+  /* Chart bar/series fills */
   --input: var(--tone-3);
   --output: var(--tone-2);
   --cache: var(--tone-1);
-  --good: var(--tone-2);
-  --warn: var(--tone-1);
-  --danger: var(--tone-0);
-  --accent: var(--tone-3);
+
+  /* Semantic text & UI accent tokens (WCAG AA >= 4.5:1 on --bg, --card, --card-2) */
+  --good: #1d7367;
+  --warn: #9f4807;
+  --danger: #b83b32;
+  --accent: #4f46e5;
 
   --radius: 10px;
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
@@ -70,7 +75,7 @@
     --fg: #ededf1;
     --fg-2: #b9b9c1;
     --muted: #9c9ca6;
-    --faint: #84848f;
+    --faint: #90909a;
     --ctl-fg: #a1a1aa;
     --pop-bg: rgba(36, 36, 41, .96);
     --shadow-pop: 0 16px 40px rgba(0, 0, 0, .52), 0 2px 8px rgba(0, 0, 0, .28), 0 0 0 .5px rgba(255, 255, 255, .10);
@@ -88,6 +93,11 @@
     --member-3: #bd91e2;
     --member-4: #ee897b;
     --member-5: #7dc288;
+
+    --good: #58b7a8;
+    --warn: #f2b544;
+    --danger: #f28b82;
+    --accent: #a5b4fc;
   }
 }
 
@@ -106,7 +116,7 @@
   --fg: #ededf1;
   --fg-2: #b9b9c1;
   --muted: #9c9ca6;
-  --faint: #84848f;
+  --faint: #90909a;
   --ctl-fg: #a1a1aa;
   --pop-bg: rgba(36, 36, 41, .96);
   --shadow-pop: 0 16px 40px rgba(0, 0, 0, .52), 0 2px 8px rgba(0, 0, 0, .28), 0 0 0 .5px rgba(255, 255, 255, .10);
@@ -124,10 +134,149 @@
   --member-3: #bd91e2;
   --member-4: #ee897b;
   --member-5: #7dc288;
+
+  --good: #58b7a8;
+  --warn: #f2b544;
+  --danger: #f28b82;
+  --accent: #a5b4fc;
 }
 
 :root[data-theme="light"] {
   color-scheme: light only;
+}
+
+/* Okabe-Ito colorblind-safe chart palette (aligned with internal/gui/assets/app.css) */
+:root[data-colorblind="1"] {
+  --tone-0: #d55e00;
+  --tone-1: #e69f00;
+  --tone-2: #009e73;
+  --tone-3: #0072b2;
+  --tone-4: #cc79a7;
+  --tone-5: #64748b;
+  --member-0: #0072b2;
+  --member-1: #009e73;
+  --member-2: #e69f00;
+  --member-3: #cc79a7;
+  --member-4: #d55e00;
+  --member-5: #56b4e9;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"])[data-colorblind="1"] {
+    --tone-0: #fb7185;
+    --tone-1: #fbbf24;
+    --tone-2: #2dd4bf;
+    --tone-3: #56b4e9;
+    --tone-4: #e879f9;
+    --tone-5: #94a3b8;
+    --member-0: #56b4e9;
+    --member-1: #2dd4bf;
+    --member-2: #fbbf24;
+    --member-3: #e879f9;
+    --member-4: #fb7185;
+    --member-5: #f0e442;
+  }
+}
+:root[data-theme="dark"][data-colorblind="1"] {
+  --tone-0: #fb7185;
+  --tone-1: #fbbf24;
+  --tone-2: #2dd4bf;
+  --tone-3: #56b4e9;
+  --tone-4: #e879f9;
+  --tone-5: #94a3b8;
+  --member-0: #56b4e9;
+  --member-1: #2dd4bf;
+  --member-2: #fbbf24;
+  --member-3: #e879f9;
+  --member-4: #fb7185;
+  --member-5: #f0e442;
+}
+
+/* Increase contrast baseline (aligned with internal/gui/contrast.css) */
+@media (prefers-contrast: more) {
+  :root:not([data-theme="dark"]):not([data-contrast="normal"]) {
+    --fg: #111114;
+    --fg-2: #3a3a41;
+    --muted: #55555d;
+    --faint: #5e5e66;
+    --ctl-fg: #4a4a52;
+    --line: #84848e;
+    --line-2: #bdbdc6;
+    --pill-hover: #dcdce3;
+    --seg-track: #e2e2e8;
+    --seg-edge: 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .14);
+    --ring-w: 3px;
+  }
+}
+@media (prefers-contrast: more) and (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not([data-contrast="normal"]) {
+    --fg: #f4f4f7;
+    --fg-2: #d2d2d8;
+    --muted: #bdbdc5;
+    --faint: #b4b4bc;
+    --ctl-fg: #c0c0c8;
+    --line: #77777f;
+    --line-2: #4e4e56;
+    --pill-hover: #404048;
+    --seg-track: rgba(255, 255, 255, .08);
+    --seg-edge: inset 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .3);
+    --ring-w: 3px;
+  }
+}
+@media (prefers-contrast: more) {
+  :root[data-theme="dark"]:not([data-contrast="normal"]) {
+    --fg: #f4f4f7;
+    --fg-2: #d2d2d8;
+    --muted: #bdbdc5;
+    --faint: #b4b4bc;
+    --ctl-fg: #c0c0c8;
+    --line: #77777f;
+    --line-2: #4e4e56;
+    --pill-hover: #404048;
+    --seg-track: rgba(255, 255, 255, .08);
+    --seg-edge: inset 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .3);
+    --ring-w: 3px;
+  }
+}
+:root[data-contrast="more"]:not([data-theme="dark"]) {
+  --fg: #111114;
+  --fg-2: #3a3a41;
+  --muted: #55555d;
+  --faint: #5e5e66;
+  --ctl-fg: #4a4a52;
+  --line: #84848e;
+  --line-2: #bdbdc6;
+  --pill-hover: #dcdce3;
+  --seg-track: #e2e2e8;
+  --seg-edge: 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .14);
+  --ring-w: 3px;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-contrast="more"]:not([data-theme="light"]) {
+    --fg: #f4f4f7;
+    --fg-2: #d2d2d8;
+    --muted: #bdbdc5;
+    --faint: #b4b4bc;
+    --ctl-fg: #c0c0c8;
+    --line: #77777f;
+    --line-2: #4e4e56;
+    --pill-hover: #404048;
+    --seg-track: rgba(255, 255, 255, .08);
+    --seg-edge: inset 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .3);
+    --ring-w: 3px;
+  }
+}
+:root[data-contrast="more"][data-theme="dark"] {
+  --fg: #f4f4f7;
+  --fg-2: #d2d2d8;
+  --muted: #bdbdc5;
+  --faint: #b4b4bc;
+  --ctl-fg: #c0c0c8;
+  --line: #77777f;
+  --line-2: #4e4e56;
+  --pill-hover: #404048;
+  --seg-track: rgba(255, 255, 255, .08);
+  --seg-edge: inset 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, .3);
+  --ring-w: 3px;
 }
 
 * { box-sizing: border-box; }
@@ -146,7 +295,7 @@ main {
   overflow-wrap: anywhere;
 }
 main :is(button, input, select, label) { min-width: 0; max-width: 100%; }
-main :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+main :focus-visible { outline: var(--ring-w) solid var(--accent); outline-offset: var(--ring-off); }
 [hidden] { display: none !important; }
 h1, h2, h3, h4, p { margin: 0; }
 small, .note, footer { font-size: 11px; color: var(--muted); }
@@ -251,8 +400,12 @@ button.text:hover:not(:disabled) { background: var(--pill); color: var(--fg); }
   flex-wrap: wrap;
 }
 .segs .opt {
-  height: 22px;
-  padding: 0 9px;
+  min-height: 24px;
+  height: auto;
+  padding: 2px 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: 0;
   border-radius: 5px;
   background: transparent;
@@ -272,8 +425,9 @@ button.text:hover:not(:disabled) { background: var(--pill); color: var(--fg); }
   box-shadow: var(--seg-edge);
 }
 .segs.mini .opt {
-  height: 20px;
-  padding: 0 7px;
+  min-height: 24px;
+  height: auto;
+  padding: 2px 7px;
   font-size: 11px;
 }
 
@@ -464,7 +618,7 @@ button.text:hover:not(:disabled) { background: var(--pill); color: var(--fg); }
 .usage-source.good { color: var(--good); border-color: color-mix(in srgb, var(--good) 32%, var(--line)); }
 .usage-source.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 34%, var(--line)); }
 .usage-source.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 36%, var(--line)); background: color-mix(in srgb, var(--danger) 7%, transparent); }
-.usage-source.accent { color: var(--tone-3); border-color: color-mix(in srgb, var(--tone-3) 36%, var(--line)); }
+.usage-source.accent { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 36%, var(--line)); }
 .usage-source.cap-pill {
   font-weight: 600;
   color: var(--fg);
@@ -496,9 +650,9 @@ button.text:hover:not(:disabled) { background: var(--pill); color: var(--fg); }
   font-weight: 500;
 }
 .est-bias-pill.uncertain {
-  color: var(--tone-3);
-  border-color: color-mix(in srgb, var(--tone-3) 34%, var(--line));
-  background: color-mix(in srgb, var(--tone-3) 8%, transparent);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--line));
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 .hero-sub-aux {
   display: inline-flex;
@@ -793,8 +947,8 @@ section.card.pad {
   color: var(--warn);
 }
 .lag-pill.aligning {
-  color: var(--tone-3);
-  border-color: color-mix(in srgb, var(--tone-3) 30%, var(--line));
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
 }
 
 .vps-auth-bar {
@@ -835,7 +989,11 @@ section.card.pad {
 }
 .vps-auth-cmd button.text {
   font-size: 11px;
-  padding: 1px 6px;
+  min-height: 24px;
+  padding: 3px 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
 }
 
@@ -901,8 +1059,8 @@ section.card.pad {
   gap: 8px;
 }
 .trend-readout b { font-weight: 600; color: var(--fg); }
-.trend-readout .tr-used { color: var(--tone-3); }
-.trend-readout .tr-usd { color: var(--tone-2); }
+.trend-readout .tr-used { color: var(--accent); }
+.trend-readout .tr-usd { color: var(--good); }
 
 .chart-stage {
   position: relative;
@@ -912,18 +1070,34 @@ section.card.pad {
   outline: none;
   cursor: crosshair;
   user-select: none;
+  touch-action: pan-y;
+}
+.chart-stage:focus-visible,
+.mem-tl-stage:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
+  border-radius: 6px;
 }
 .chart-stage svg { position: absolute; inset: 0; display: block; width: 100%; height: 100%; overflow: visible; }
 .chart-grid { stroke: var(--line); stroke-width: 1; stroke-dasharray: 2 3; }
-.chart-axis-txt { fill: var(--faint); font-size: 9.5px; font-family: var(--font); }
+.chart-axis-txt { fill: var(--faint); font-size: 11px; font-family: var(--font); }
 .chart-crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 2 2; opacity: .6; }
 
+#chartTipLayer {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  pointer-events: none;
+  overflow: hidden;
+}
 .chart-tip {
-  position: absolute;
-  top: 4px;
-  z-index: 4;
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 60;
   min-width: 152px;
-  max-width: min(248px, calc(100% - 8px));
+  max-width: min(260px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   padding: 7px 10px;
   border-radius: 8px;
   background: var(--pop-bg);
@@ -974,7 +1148,7 @@ section.card.pad {
   display: flex;
   justify-content: space-between;
   gap: 8px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--faint);
 }
 
@@ -991,7 +1165,7 @@ section.card.pad {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 4px 8px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--muted);
 }
 .heartbeat-stage { position: relative; width: 100%; height: 14px; }
@@ -1196,7 +1370,7 @@ section.card.pad {
 .mem-avatar.sm {
   width: 24px;
   height: 24px;
-  font-size: 10.5px;
+  font-size: 11px;
 }
 .mem-name-col {
   display: grid;
@@ -1440,7 +1614,7 @@ section.card.pad {
   color: var(--fg);
   white-space: nowrap;
 }
-.mem-kpi-val.accent { color: var(--tone-3); }
+.mem-kpi-val.accent { color: var(--accent); }
 .mem-kpi-val.warn { color: var(--warn); }
 .mem-kpi-val.danger { color: var(--danger); }
 .mem-kpi-sub {
@@ -1456,12 +1630,12 @@ section.card.pad {
   font-weight: 500;
 }
 .est-tag {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--muted);
   border: 1px solid var(--line);
   border-radius: 4px;
   padding: 0 4px;
-  line-height: 1.45;
+  line-height: 1.4;
   cursor: help;
 }
 .mem-models-mini {
@@ -1476,7 +1650,7 @@ section.card.pad {
   padding: 2px 0 0;
   font-size: 11px;
   line-height: 1.35;
-  color: var(--tone-3);
+  color: var(--accent);
   cursor: pointer;
 }
 .mem-models-toggle:hover {
@@ -1547,7 +1721,7 @@ section.card.pad {
   padding-top: 0;
 }
 .mem-win-track-wrap.has-limit {
-  padding-top: 20px;
+  padding-top: 22px;
 }
 .mem-win-track {
   position: relative;
@@ -1611,7 +1785,7 @@ section.card.pad {
 .mem-win-limit-tag {
   position: absolute;
   top: 0;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 1.3;
   padding: 1px 5px;
@@ -1633,14 +1807,14 @@ section.card.pad {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 4px 10px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--faint);
 }
 .mem-win-ticks {
   position: relative;
-  height: 15px;
+  height: 16px;
   width: 100%;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--faint);
 }
 .mem-win-ticks span {
@@ -1700,7 +1874,7 @@ section.card.pad {
 .mem-tl-yaxis {
   position: relative;
   height: 124px;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--faint);
   text-align: right;
   user-select: none;
@@ -1718,6 +1892,7 @@ section.card.pad {
   outline: none;
   cursor: crosshair;
   user-select: none;
+  touch-action: pan-y;
 }
 .mem-tl-stage svg {
   position: absolute;
@@ -1740,7 +1915,7 @@ section.card.pad {
 .mem-now-badge {
   position: absolute;
   top: 0;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--muted);
   background: var(--card);
@@ -1752,7 +1927,7 @@ section.card.pad {
 .mem-limit-badge-svg {
   position: absolute;
   right: 4px;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--warn);
   background: color-mix(in srgb, var(--card) 92%, transparent);
@@ -1781,14 +1956,14 @@ section.card.pad {
 .early-reset-badge {
   position: absolute;
   top: 2px;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--warn);
   background: color-mix(in srgb, var(--warn) 12%, var(--card));
   border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
   padding: 0 5px;
   border-radius: 4px;
-  line-height: 1.4;
+  line-height: 1.35;
   pointer-events: none;
   white-space: nowrap;
   z-index: 2;
@@ -1806,7 +1981,7 @@ section.card.pad {
   white-space: nowrap;
 }
 .mem-models-subhead {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--muted);
   margin-top: 3px;
@@ -1904,7 +2079,7 @@ section.card.pad {
   font-weight: 500;
 }
 .drawer-tab .chev {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--muted);
   display: inline-block;
   transition: transform .15s ease;
@@ -1983,7 +2158,7 @@ section.card.pad {
   align-items: center;
   padding: 1px 6px;
   border-radius: 5px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
   border: 1px solid var(--line);
@@ -2055,7 +2230,7 @@ section.card.pad {
   top: -7px;
   width: 30px;
   text-align: right;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--faint);
 }
 .bar-cols {
@@ -2664,18 +2839,33 @@ function measureChartBox(el, fallbackW, fallbackH, minW = 160, minH = 14) {
     measured: rawW > 0 && rawH > 0
   };
 }
+const pendingChartDraws = [];
+function flushPendingChartDraws() {
+  while (pendingChartDraws.length) {
+    const fn = pendingChartDraws.shift();
+    try { fn(); } catch {}
+  }
+}
 function watchChartBox(el, draw, fallbackW, fallbackH, minW = 160, minH = 14) {
   sweepChartObservers();
-  let lastW = 0, lastH = 0;
+  let lastW = 0, lastH = 0, drawn = false;
   const run = force => {
     const box = measureChartBox(el, fallbackW, fallbackH, minW, minH);
-    if (!force && box.w === lastW && box.h === lastH) return;
+    if (drawn && !force && box.w === lastW && box.h === lastH) return;
+    drawn = true;
     lastW = box.w;
     lastH = box.h;
     draw(box.w, box.h);
   };
-  run(true);
-  if (typeof ResizeObserver !== "function") return;
+  if (el.isConnected) {
+    run(true);
+  } else {
+    pendingChartDraws.push(() => { if (el.isConnected && !drawn) run(true); });
+  }
+  if (typeof ResizeObserver !== "function") {
+    if (!el.isConnected) run(true);
+    return;
+  }
   const item = { el, ro: null, raf: 0, seenConnected: el.isConnected, createdAt: performance.now() };
   const ro = new ResizeObserver(() => {
     if (!el.isConnected) {
@@ -2688,7 +2878,7 @@ function watchChartBox(el, draw, fallbackW, fallbackH, minW = 160, minH = 14) {
     }
     item.seenConnected = true;
     const box = measureChartBox(el, fallbackW, fallbackH, minW, minH);
-    if (!box.measured || (box.w === lastW && box.h === lastH)) return;
+    if (!box.measured || (drawn && box.w === lastW && box.h === lastH)) return;
     if (!item.raf) {
       run(false);
       item.raf = requestAnimationFrame(() => {
@@ -2701,6 +2891,130 @@ function watchChartBox(el, draw, fallbackW, fallbackH, minW = 160, minH = 14) {
   ro.observe(el);
   activeChartObservers.add(item);
 }
+
+let chartTipLayerEl = null;
+let activeTipCtrl = null;
+function getChartTipLayer() {
+  if (!chartTipLayerEl || !chartTipLayerEl.isConnected) {
+    chartTipLayerEl = document.getElementById("chartTipLayer");
+    if (!chartTipLayerEl) {
+      chartTipLayerEl = document.createElement("div");
+      chartTipLayerEl.id = "chartTipLayer";
+      document.body.append(chartTipLayerEl);
+    }
+  }
+  return chartTipLayerEl;
+}
+function positionChartTip(stage, tip, anchorXInStage, anchorYInStage) {
+  if (!stage.isConnected) { tip.hidden = true; return; }
+  const layer = getChartTipLayer();
+  if (tip.parentNode !== layer) layer.append(tip);
+  tip.hidden = false;
+  tip.style.right = "auto";
+  tip.style.bottom = "auto";
+  const rect = stage.getBoundingClientRect();
+  const vw = document.documentElement.clientWidth || window.innerWidth || 800;
+  const vh = document.documentElement.clientHeight || window.innerHeight || 600;
+  const margin = 8, gap = 10;
+  const tipW = tip.offsetWidth || 168;
+  const tipH = tip.offsetHeight || 64;
+  const anchorX = rect.left + anchorXInStage;
+  const anchorY = rect.top + (numeric(anchorYInStage) ? anchorYInStage : rect.height * 0.35);
+
+  let left, top;
+  const fitsRight = anchorX + gap + tipW <= vw - margin;
+  const fitsLeft = anchorX - gap - tipW >= margin;
+  if (fitsRight || fitsLeft) {
+    left = fitsRight ? anchorX + gap : anchorX - gap - tipW;
+    const idealTop = anchorY - Math.min(tipH * 0.35, 36);
+    top = Math.max(margin, Math.min(Math.max(margin, vh - tipH - margin), idealTop));
+  } else {
+    // Narrow viewport: avoid covering the chart by flipping above or below the stage
+    left = Math.max(margin, Math.min(Math.max(margin, vw - tipW - margin), anchorX - tipW / 2));
+    if (rect.top - tipH - 8 >= margin && rect.top - 8 <= vh - margin) top = rect.top - tipH - 8;
+    else if (rect.bottom + 8 + tipH <= vh - margin && rect.bottom + 8 >= margin) top = rect.bottom + 8;
+    else top = Math.max(margin, Math.min(Math.max(margin, vh - tipH - margin), rect.top + 4));
+  }
+  tip.style.left = left.toFixed(1) + "px";
+  tip.style.top = top.toFixed(1) + "px";
+}
+function hideChartTip(tip) {
+  if (!tip) return;
+  tip.hidden = true;
+  if (tip.parentNode === chartTipLayerEl) tip.remove();
+  if (activeTipCtrl && activeTipCtrl.tip === tip) activeTipCtrl = null;
+}
+function setActiveTipCtrl(ctrl) {
+  if (activeTipCtrl && activeTipCtrl.tip !== ctrl.tip) {
+    const prev = activeTipCtrl;
+    activeTipCtrl = null;
+    prev.dismiss();
+  }
+  activeTipCtrl = ctrl;
+}
+function cleanupStaleChartTip() {
+  if (activeTipCtrl && !activeTipCtrl.stage.isConnected) {
+    hideChartTip(activeTipCtrl.tip);
+    activeTipCtrl = null;
+  }
+}
+document.addEventListener("pointerdown", ev => {
+  if (!activeTipCtrl) return;
+  if (!activeTipCtrl.stage.isConnected || !activeTipCtrl.stage.contains(ev.target)) {
+    const ctrl = activeTipCtrl;
+    activeTipCtrl = null;
+    ctrl.dismiss();
+  }
+}, true);
+window.addEventListener("scroll", () => {
+  if (!activeTipCtrl) return;
+  if (!activeTipCtrl.stage.isConnected) {
+    hideChartTip(activeTipCtrl.tip);
+    activeTipCtrl = null;
+    return;
+  }
+  const r = activeTipCtrl.stage.getBoundingClientRect();
+  const vh = document.documentElement.clientHeight || window.innerHeight || 600;
+  if (r.bottom < 0 || r.top > vh) {
+    hideChartTip(activeTipCtrl.tip);
+    activeTipCtrl = null;
+  } else {
+    activeTipCtrl.reposition();
+  }
+}, { passive: true });
+window.addEventListener("resize", () => {
+  if (activeTipCtrl && activeTipCtrl.stage.isConnected) activeTipCtrl.reposition();
+}, { passive: true });
+
+function layoutEarlyResetBadges(stageW, items) {
+  if (!items.length || !(stageW > 0)) return;
+  const sorted = [...items].sort((a, b) => a.x - b.x);
+  const pad = 4;
+  const rowEnds = [];
+  for (const item of sorted) {
+    const el = item.el;
+    el.style.right = "auto";
+    const bw = Math.min(stageW - pad * 2, el.offsetWidth || 96);
+    const bh = el.offsetHeight || 16;
+    let left = item.x + 4;
+    if (left + bw > stageW - pad) left = item.x - bw - 4;
+    left = Math.max(pad, Math.min(Math.max(pad, stageW - bw - pad), left));
+
+    let row = 0;
+    while (row < rowEnds.length && left < rowEnds[row] + 4) {
+      const shifted = rowEnds[row] + 4;
+      if (shifted + bw <= stageW - pad) {
+        left = shifted;
+        break;
+      }
+      row++;
+    }
+    rowEnds[row] = left + bw;
+    el.style.left = left.toFixed(1) + "px";
+    el.style.top = (2 + row * (bh + 3)).toFixed(1) + "px";
+  }
+}
+
 const axisPad = (labels, minPad = 34, maxPad = 60) => {
   const maxChars = Math.max(0, ...labels.map(s => String(s).length));
   return Math.max(minPad, Math.min(maxPad, Math.ceil(maxChars * 6.2) + 12));
@@ -2712,10 +3026,29 @@ const money = v => numeric(v) ? "$" + v.toFixed(2) : "—";
 const moneyHero = v => numeric(v)
   ? "$" + v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
   : "—";
-const moneyAxis = v => {
+const moneyAxis = (v, maxRef = null) => {
   if (!numeric(v)) return "—";
-  if (Math.abs(v) < 1e-6) return "$0";
-  return v >= 10 ? "$" + Math.round(v) : "$" + (+v.toFixed(1));
+  if (Math.abs(v) < 1e-9) return "$0";
+  const scale = numeric(maxRef) && maxRef > 0 ? maxRef : Math.abs(v);
+  if (scale >= 10) return "$" + Math.round(v);
+  const dec = scale >= 1 ? 1 : scale >= 0.02 ? 2 : scale >= 0.002 ? 3 : 4;
+  return "$" + (+v.toFixed(dec));
+};
+const formatMoneyAxisTicks = (maxVal, fracs = [0, 0.5, 1]) => {
+  const vals = fracs.map(f => maxVal * f);
+  let dec = maxVal >= 10 ? 0 : maxVal >= 1 ? 1 : maxVal >= 0.02 ? 2 : maxVal >= 0.002 ? 3 : 4;
+  const fmt = (v, d) => (!numeric(v) ? "—" : Math.abs(v) < 1e-9 ? "$0" : "$" + (d === 0 ? Math.round(v) : (+v.toFixed(d))));
+  let labels = vals.map(v => fmt(v, dec));
+  while (dec < 4) {
+    let dup = false;
+    for (let i = 1; i < labels.length; i++) {
+      if (Math.abs(vals[i] - vals[i - 1]) > 1e-9 && labels[i] === labels[i - 1]) { dup = true; break; }
+    }
+    if (!dup) break;
+    dec++;
+    labels = vals.map(v => fmt(v, dec));
+  }
+  return labels;
 };
 const decimal = v => numeric(v) ? (+v.toFixed(3)).toString() : "—";
 const percent = v => numeric(v) ? (+v.toFixed(1)) + "%" : "—";
@@ -2882,7 +3215,7 @@ function resolveMemberSoftLimit(m, pool, winInfo) {
     const baseTxt = numeric(m.baseQuotaLimitX) && m.baseQuotaLimitX > 0
       ? times(m.baseQuotaLimitX)
       : (numeric(m.baseQuotaLimitPct) && m.baseQuotaLimitPct > 0 ? percent(m.baseQuotaLimitPct) : "无");
-    const untilTxt = numeric(m.cycleQuotaLimitUntil) && m.cycleQuotaLimitUntil > 0 ? date(m.cycleQuotaLimitUntil).slice(0, 11) : "";
+    const untilTxt = numeric(m.cycleQuotaLimitUntil) && m.cycleQuotaLimitUntil > 0 ? date(m.cycleQuotaLimitUntil) : "";
     badgeText += `（常规 ${baseTxt}${untilTxt ? ` · 至 ${untilTxt}` : ""}）`;
   }
   const shortTag = limitX > 0 ? `${prefix}${times(limitX)}` : `${prefix}${percent(limitPct)}`;
@@ -2912,17 +3245,18 @@ function resolveMemberTimeline(m, pool, winInfo, tokInfo, scope = "full") {
   const cycleStart = useFull
     ? naturalStart
     : (pool.start > 86400000 ? pool.start : naturalStart);
+  const postMinAt = hasEarly && !useFull && numeric(pool?.start) && pool.start > 86400000 ? pool.start : 0;
   const rawPts = useFull ? m.cycleTimeline : m.timeline;
   const zeroPostOnly = hasEarly && !useFull && (usd(m) || 0) <= 1e-6;
   if (!zeroPostOnly && Array.isArray(rawPts) && rawPts.length > 0) {
     const postCap = hasEarly && !useFull ? Math.max(0, usd(m) || 0) : Infinity;
     const pts = rawPts
-      .filter(p => numeric(p.at) && p.at > 0)
+      .filter(p => numeric(p.at) && p.at > 0 && (!postMinAt || p.at >= postMinAt))
       .sort((a, b) => a.at - b.at)
       .map(p => ({
         at: p.at,
-        usd: Math.min(postCap, numeric(p.usd) ? p.usd : 0),
-        deltaUsd: numeric(p.deltaUsd) ? p.deltaUsd : 0,
+        usd: Math.min(postCap, Math.max(0, numeric(p.usd) ? p.usd : 0)),
+        deltaUsd: numeric(p.deltaUsd) ? Math.max(0, p.deltaUsd) : 0,
         inputTokens: p.inputTokens || 0,
         outputTokens: p.outputTokens || 0,
         cacheTokens: p.cacheTokens || 0,
@@ -2931,6 +3265,12 @@ function resolveMemberTimeline(m, pool, winInfo, tokInfo, scope = "full") {
         windowPct: numeric(p.windowPct) ? p.windowPct : null,
         poolUsed: numeric(p.poolUsed) ? p.poolUsed : null
       }));
+    // Ensure monotonic non-decreasing cumulative USD
+    let run = 0;
+    for (const p of pts) {
+      if (p.usd < run) p.usd = run;
+      else run = p.usd;
+    }
     if (pts.length) {
       return {
         points: pts,
@@ -2941,7 +3281,7 @@ function resolveMemberTimeline(m, pool, winInfo, tokInfo, scope = "full") {
       };
     }
   }
-  const mUsd = usd(m) || 0;
+  const mUsd = Math.max(0, usd(m) || 0);
   const at = m.at > 86400000 ? m.at : (pool.read > 86400000 ? pool.read : 0);
   if (at > 0 && (reported(m) || mUsd > 0)) {
     const startAt = cycleStart && cycleStart < at ? cycleStart : Math.max(0, at - 3600000);
@@ -2960,17 +3300,35 @@ const remainOf = used => numeric(used) ? Math.max(0, Math.min(100, 100 - used)) 
 const healthTone = rem => !numeric(rem) ? "neutral" : rem > 40 ? "good" : rem >= 15 ? "warn" : "danger";
 const toneColor = tone => tone === "good" ? "var(--tone-2)" : tone === "warn" ? "var(--tone-1)" : tone === "danger" ? "var(--tone-0)" : "var(--tone-3)";
 
+const shanghaiDateFmt = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", hour12: false
+});
+function shanghaiParts(ms) {
+  if (!numeric(ms) || ms <= 86400000) return null;
+  const out = {};
+  for (const part of shanghaiDateFmt.formatToParts(new Date(ms))) {
+    if (part.type !== "literal") out[part.type] = part.value;
+  }
+  if (out.hour === "24") out.hour = "00";
+  return out;
+}
 const date = ms => {
-  if (!numeric(ms) || ms <= 86400000) return "—";
-  return new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false
-  }).format(new Date(ms));
+  const p = shanghaiParts(ms);
+  return p ? `${p.month}/${p.day} ${p.hour}:${p.minute}` : "—";
+};
+const shortDate = ms => {
+  const p = shanghaiParts(ms);
+  return p ? `${p.month}/${p.day}` : "—";
 };
 const shortTime = ms => {
-  if (!numeric(ms) || ms <= 86400000) return "—";
-  return new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hour12: false
-  }).format(new Date(ms));
+  const p = shanghaiParts(ms);
+  return p ? `${p.hour}:${p.minute}` : "—";
+};
+const isSameShanghaiDay = (a, b) => {
+  const pa = shanghaiParts(a), pb = shanghaiParts(b);
+  return !!(pa && pb && pa.year === pb.year && pa.month === pb.month && pa.day === pb.day);
 };
 const relAgo = (ms, now) => {
   if (!numeric(ms) || ms <= 0 || !numeric(now)) return "";
@@ -3433,6 +3791,9 @@ const openDrawerByGroup = new Map();
 const memberFilterByGroup = new Map();
 const trendModeByGroup = new Map();
 const cycleScopeByGroup = new Map();
+const memberMetricByKey = new Map();
+const chartHoverByKey = new Map();
+let pendingPollPayload = null;
 
 const shownPools = report => (report.pools || []).filter(p => !poolKey || p.name === poolKey);
 const reported = member => member.at > 0 && member.coverage !== "waiting" && member.coverage !== "exempt";
@@ -3444,14 +3805,94 @@ const isActiveMember = m => !!m && m.coverage !== "exempt" && (
   (Array.isArray(m.timeline) && m.timeline.length > 0) ||
   (Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0)
 );
-function buildMemberColorMap(pool) {
+function memberColorKey(m, fallbackIdx = 0) {
+  if (typeof m === "string") {
+    const s = m.trim().toLowerCase();
+    return s || `member-${fallbackIdx}`;
+  }
+  const raw = m?.id || m?.name || m?.alias || m?.salutation || "";
+  const normalized = String(raw).trim().toLowerCase();
+  return normalized || `member-${fallbackIdx}`;
+}
+function hashMemberKey(key) {
+  let h = 0x811c9dc5;
+  const s = String(key || "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+function resolveMemberColor(memberColors, m, fallbackIdx = 0) {
+  if (memberColors instanceof Map) {
+    if (m && memberColors.has(m)) return memberColors.get(m);
+    if (m?.name && memberColors.has(m.name)) return memberColors.get(m.name);
+    const key = memberColorKey(m, fallbackIdx);
+    if (memberColors.has(key)) return memberColors.get(key);
+  }
+  const key = memberColorKey(m, fallbackIdx);
+  return memberPalette[hashMemberKey(key) % memberPalette.length];
+}
+function buildMemberColorMap(reportOrPool, fallbackPool = null) {
   const map = new Map();
-  const active = [...(pool?.members || [])]
+  const isReport = !!reportOrPool && Array.isArray(reportOrPool.pools);
+  const pools = isReport
+    ? [...reportOrPool.pools, ...(fallbackPool && !reportOrPool.pools.includes(fallbackPool) ? [fallbackPool] : [])]
+    : (reportOrPool ? [reportOrPool] : []);
+  const targetPool = fallbackPool || (!isReport ? reportOrPool : pools[0]);
+
+  const byKey = new Map();
+  for (const p of pools) {
+    const members = Array.isArray(p?.members) ? p.members : [];
+    members.forEach((m, idx) => {
+      if (!m) return;
+      const key = memberColorKey(m, idx);
+      let entry = byKey.get(key);
+      if (!entry) {
+        entry = { key, active: false, members: [] };
+        byKey.set(key, entry);
+      }
+      if (isActiveMember(m)) entry.active = true;
+      entry.members.push(m);
+    });
+  }
+
+  const cmpKey = (a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  const allEntries = [...byKey.values()].sort(cmpKey);
+  const paletteLen = memberPalette.length;
+  // When family size exceeds the 6-color palette, assign active members first so up to 6 active members stay distinct.
+  const ordered = allEntries.length > paletteLen
+    ? [...allEntries.filter(e => e.active), ...allEntries.filter(e => !e.active)]
+    : allEntries;
+
+  const usedSlots = new Set();
+  ordered.forEach((entry, idx) => {
+    let slot;
+    if (usedSlots.size < paletteLen) {
+      const pref = hashMemberKey(entry.key) % paletteLen;
+      slot = pref;
+      for (let step = 0; step < paletteLen; step++) {
+        const cand = (pref + step) % paletteLen;
+        if (!usedSlots.has(cand)) {
+          slot = cand;
+          break;
+        }
+      }
+      usedSlots.add(slot);
+    } else {
+      slot = idx % paletteLen;
+    }
+    const color = memberPalette[slot];
+    map.set(entry.key, color);
+    for (const m of entry.members) {
+      map.set(m, color);
+      if (m?.name) map.set(m.name, color);
+    }
+  });
+
+  const active = [...(targetPool?.members || [])]
     .filter(isActiveMember)
     .sort((a, b) => memberCycleTotalUsd(b) - memberCycleTotalUsd(a));
-  active.forEach((m, idx) => {
-    map.set(m.name, memberPalette[idx % memberPalette.length]);
-  });
   return { map, active };
 }
 const poolPriced = pool => pool.start && priced(pool.total) && (usd(pool.total) > 0 || (pool.members || []).some(reported));
@@ -3680,6 +4121,7 @@ function capacityEditor(target, trigger, report, pool) {
       editor.remove();
       trigger.disabled = false;
       trigger.focus({ preventScroll: true });
+      flushPendingPollUpdate();
     };
     input.onkeydown = event => {
       if (event.key === "Enter") save.click();
@@ -3698,6 +4140,10 @@ function capacityEditor(target, trigger, report, pool) {
         if (!ok) {
           for (const control of controls) control.disabled = false;
           feedback.textContent = "保存失败，请刷新报表后重试";
+        } else {
+          editor.remove();
+          trigger.disabled = false;
+          flushPendingPollUpdate();
         }
       };
       saving = clearSaving;
@@ -3717,6 +4163,7 @@ function attachMemberLimitEditor(slot, trigger, member, pool) {
   trigger.onclick = () => {
     if (slot.childElementCount > 0) {
       slot.replaceChildren();
+      flushPendingPollUpdate();
       return;
     }
     slot.replaceChildren();
@@ -3799,6 +4246,7 @@ function attachMemberLimitEditor(slot, trigger, member, pool) {
         savingLimit = null;
         if (ok) {
           slot.replaceChildren();
+          flushPendingPollUpdate();
         } else {
           for (const c of controls) c.disabled = false;
           validate();
@@ -3829,7 +4277,7 @@ function attachMemberLimitEditor(slot, trigger, member, pool) {
       else submit(0, Math.min(100, val), scope === "cycle");
     };
     clearBtn.onclick = () => submit(0, 0, scope === "cycle");
-    cancel.onclick = () => slot.replaceChildren();
+    cancel.onclick = () => { slot.replaceChildren(); flushPendingPollUpdate(); };
     input.onkeydown = ev => {
       if (ev.key === "Enter") save.click();
       if (ev.key === "Escape") cancel.click();
@@ -3837,6 +4285,42 @@ function attachMemberLimitEditor(slot, trigger, member, pool) {
     input.focus({ preventScroll: true });
   };
 }
+
+function hasActiveInlineEdit() {
+  if (saving || savingLimit) return true;
+  if (mainEl.querySelector(".editor, .limit-editor-bar")) return true;
+  const ae = document.activeElement;
+  if (ae && mainEl.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return true;
+  return false;
+}
+function applyReportPayload(next) {
+  payload = next;
+  hasValidData = true;
+  admin = Array.isArray(payload.reports);
+  reports = admin ? payload.reports : [payload];
+  if (!anyFamilyRefreshing()) {
+    stopRefreshPoll();
+    pollAttempts = 0;
+    if (refreshBanner?.state === "running") {
+      refreshBanner = { state: "good", text: "VPS 美区官方 AGY 额度已同步更新" };
+    } else if (refreshBanner?.staleNotice || refreshBanner?.retry) {
+      refreshBanner = null;
+    }
+  } else if (refreshBanner?.staleNotice || refreshBanner?.retry) {
+    refreshBanner = { state: "running", text: "VPS 美区出口正在后台串行刷新，页面将自动更新" };
+  }
+}
+function flushPendingPollUpdate() {
+  if (!pendingPollPayload || hasActiveInlineEdit()) return;
+  const next = pendingPollPayload;
+  pendingPollPayload = null;
+  applyReportPayload(next);
+  draw({ preserveScroll: true });
+  scheduleRefreshPoll(false);
+}
+mainEl.addEventListener("focusout", () => {
+  queueMicrotask(flushPendingPollUpdate);
+});
 
 function anyFamilyRefreshing() {
   return reports.some(r => r?.refreshStatus?.refreshing || r?.refreshStatus?.mode === "refreshing");
@@ -3875,9 +4359,19 @@ window.addEventListener("message", event => {
     return;
   }
   if (event.data.type === "family:theme") {
+    const root = document.documentElement;
     const theme = event.data.theme;
-    if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
-    else delete document.documentElement.dataset.theme;
+    if (theme === "dark" || theme === "light") root.dataset.theme = theme;
+    else delete root.dataset.theme;
+    if ("contrast" in event.data) {
+      const contrast = event.data.contrast;
+      if (contrast === "more" || contrast === "normal") root.dataset.contrast = contrast;
+      else delete root.dataset.contrast;
+    }
+    if ("colorblind" in event.data) {
+      if (event.data.colorblind === "1" || event.data.colorblind === true) root.dataset.colorblind = "1";
+      else delete root.dataset.colorblind;
+    }
     return;
   }
   if (event.data.type === "family:report-update-error") {
@@ -3936,26 +4430,14 @@ window.addEventListener("message", event => {
       updateRefreshControls();
       return;
     }
-    payload = next;
-    hasValidData = true;
-    admin = Array.isArray(payload.reports);
-    reports = admin ? payload.reports : [payload];
-    if (!anyFamilyRefreshing()) {
-      stopRefreshPoll();
-      pollAttempts = 0;
-      if (refreshBanner?.state === "running") {
-        refreshBanner = { state: "good", text: "VPS 美区官方 AGY 额度已同步更新" };
-      } else if (refreshBanner?.staleNotice || refreshBanner?.retry) {
-        refreshBanner = null;
-      }
-    } else if (refreshBanner?.staleNotice || refreshBanner?.retry) {
-      refreshBanner = { state: "running", text: "VPS 美区出口正在后台串行刷新，页面将自动更新" };
-    }
-    if ((saving || savingLimit) && event.data.fromPoll) {
+    if (event.data.fromPoll && hasActiveInlineEdit()) {
+      pendingPollPayload = next;
       updateRefreshControls();
       scheduleRefreshPoll(false);
       return;
     }
+    pendingPollPayload = null;
+    applyReportPayload(next);
     draw({ preserveScroll: true });
     scheduleRefreshPoll(false);
     return;
@@ -4464,6 +4946,11 @@ function evalMemberTimelineAt(pts, at, isBuckets) {
 function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = "full") {
   const hasEarly = numeric(pool?.earlyResetCount) && pool.earlyResetCount > 0;
   const useFull = hasEarly && scope !== "post";
+  const postMinAt = hasEarly && !useFull && numeric(pool?.start) && pool.start > 86400000 ? pool.start : 0;
+  const scopedRows = postMinAt ? (rows || []).filter(r => numeric(r.at) && r.at >= postMinAt) : (rows || []);
+  const scopedBuckets = postMinAt && Array.isArray(bucketSeries)
+    ? bucketSeries.filter(b => numeric(b.at) && b.at >= postMinAt)
+    : bucketSeries;
   const active = [...(pool?.members || [])]
     .filter(m => {
       if (m.coverage === "exempt") return false;
@@ -4475,14 +4962,14 @@ function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = 
   if (!active.length) return null;
 
   const memberSpecs = active.map((m, idx) => {
-    const color = memberColors?.get(m.name) || memberPalette[idx % memberPalette.length];
+    const color = resolveMemberColor(memberColors, m, idx);
     const srcTl = useFull && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0 ? m.cycleTimeline : m.timeline;
     const hasNativeTl = Array.isArray(srcTl) && srcTl.length > 0;
     const isBuckets = (useFull && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0) || m.timelineSource === "buckets";
     const postCap = hasEarly && !useFull ? Math.max(0, usd(m) || 0) : Infinity;
     const pts = hasNativeTl
       ? srcTl
-          .filter(p => numeric(p.at) && p.at > 0)
+          .filter(p => numeric(p.at) && p.at > 0 && (!postMinAt || p.at >= postMinAt))
           .sort((a, b) => a.at - b.at)
           .map(p => ({ at: p.at, usd: Math.min(postCap, Math.max(0, numeric(p.usd) ? p.usd : 0)), deltaUsd: numeric(p.deltaUsd) ? p.deltaUsd : 0 }))
       : [];
@@ -4498,25 +4985,25 @@ function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = 
       color,
       totalUsd: Math.max(0, useFull ? memberCycleTotalUsd(m) : (usd(m) || 0)),
       isBuckets,
-      hasNativeTl: pts.length >= 2,
+      hasNativeTl: pts.length >= 1,
       pts
     };
   });
 
   const anyNative = memberSpecs.some(s => s.hasNativeTl);
-  const obsUsdPts = rows.filter(r => numeric(r.usd));
+  const obsUsdPts = scopedRows.filter(r => numeric(r.usd));
 
   // Build unified sorted timestamp grid
   const timeSet = new Set();
-  for (const r of rows) {
+  for (const r of scopedRows) {
     if (numeric(r.used) || numeric(r.usd)) timeSet.add(r.at);
   }
   if (anyNative) {
     for (const s of memberSpecs) {
       for (const p of s.pts) timeSet.add(p.at);
     }
-  } else if (Array.isArray(bucketSeries) && bucketSeries.length > 0) {
-    for (const b of bucketSeries) timeSet.add(b.at);
+  } else if (Array.isArray(scopedBuckets) && scopedBuckets.length > 0) {
+    for (const b of scopedBuckets) timeSet.add(b.at);
   }
   if (!timeSet.size) {
     const fallbackAt = pool.read || Math.max(0, ...active.map(m => m.at || 0));
@@ -4532,7 +5019,7 @@ function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = 
   // Carry-forward official observations along grid
   const usedByAt = new Map();
   const obsUsdByAt = new Map();
-  for (const r of rows) {
+  for (const r of scopedRows) {
     if (numeric(r.used)) usedByAt.set(r.at, r.used);
     if (numeric(r.usd)) obsUsdByAt.set(r.at, r.usd);
   }
@@ -4568,12 +5055,10 @@ function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = 
     pt.total = pt.vals.reduce((a, b) => a + b, 0);
   }
 
-  // Track which intervals [i-1 -> i] are sleep/silent flat gaps (>90m with ~0 new consumption)
+  // Track which intervals [i-1 -> i] are sleep/silent flat gaps (>90m), matching buildContinuousLineAndArea
   const isSleepGap = new Array(grid.length).fill(false);
   for (let i = 1; i < grid.length; i++) {
-    const dt = grid[i].at - grid[i - 1].at;
-    const dTotal = Math.abs(grid[i].total - grid[i - 1].total);
-    if (dt > SLEEP_GAP_MS && (dTotal <= 1e-4 || !anyNative)) {
+    if (grid[i].at - grid[i - 1].at > SLEEP_GAP_MS) {
       isSleepGap[i] = true;
     }
   }
@@ -4622,6 +5107,7 @@ function buildContinuousLineAndArea(pts, xOf, yOf, baseY, gapMS = SLEEP_GAP_MS) 
 function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, memberColors, scope = "full") {
   const hasEarly = numeric(pool?.earlyResetCount) && pool.earlyResetCount > 0;
   const useFull = hasEarly && scope !== "post";
+  const postMinAt = hasEarly && !useFull && numeric(pool?.start) && pool.start > 86400000 ? pool.start : 0;
   const active = [...(pool?.members || [])]
     .filter(isActiveMember)
     .sort((a, b) => memberCycleTotalUsd(b) - memberCycleTotalUsd(a));
@@ -4633,14 +5119,14 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
   const memberEvents = [];
   for (let idx = 0; idx < active.length; idx++) {
     const m = active[idx];
-    const color = memberColors?.get(m.name) || memberPalette[idx % memberPalette.length];
+    const color = resolveMemberColor(memberColors, m, idx);
     const label = memberDisplayName(m);
     const tl = useFull && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0 ? m.cycleTimeline : m.timeline;
     const isBuckets = (useFull && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0) || m.timelineSource === "buckets";
     if (Array.isArray(tl) && tl.length > 0) {
       for (let i = 0; i < tl.length; i++) {
         const p = tl[i];
-        if (!numeric(p.at) || p.at <= 0) continue;
+        if (!numeric(p.at) || p.at <= 0 || (postMinAt && p.at < postMinAt)) continue;
         const delta = numeric(p.deltaUsd) ? p.deltaUsd : (i > 0 ? Math.max(0, (p.usd || 0) - (tl[i - 1].usd || 0)) : 0);
         if (isBuckets) {
           // For 30m buckets, only mark actual active consumption buckets (delta > 0);
@@ -4652,7 +5138,7 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
         }
         memberEvents.push({ at: p.at, color, label, strong: delta > 0.5 });
       }
-    } else if (m.at > 0) {
+    } else if (m.at > 0 && (!postMinAt || m.at >= postMinAt)) {
       memberEvents.push({ at: m.at, color, label, strong: (usd(m) || 0) > 0.5 });
     }
   }
@@ -4739,22 +5225,23 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
   }, 300, 14, 160, 14);
 }
 
-function renderAnalyticsRow(parent, report, pool, memberColors) {
+function renderAnalyticsRow(parent, report, pool, memberColors, onScopeChange) {
   const hasEarly = numeric(pool?.earlyResetCount) && pool.earlyResetCount > 0;
   const scopeKey = report.group + "\u0000" + pool.name;
   let cycleScope = hasEarly ? (cycleScopeByGroup.get(scopeKey) || "full") : "post";
 
   const getScopeData = sc => {
     const useFull = hasEarly && sc !== "post";
+    const postMinAt = hasEarly && !useFull && numeric(pool?.start) && pool.start > 86400000 ? pool.start : 0;
     const srcObs = useFull && Array.isArray(pool.cycleObservations) && pool.cycleObservations.length > 0
       ? pool.cycleObservations
       : (pool.observations || []);
-    const readings = srcObs.filter(r => r.at > 0).sort((a, b) => a.at - b.at);
+    const readings = srcObs.filter(r => r.at > 0 && (!postMinAt || r.at >= postMinAt)).sort((a, b) => a.at - b.at);
     const srcBuckets = useFull && Array.isArray(pool.cycleUsageTimeline) && pool.cycleUsageTimeline.length > 0
       ? pool.cycleUsageTimeline
       : (pool.usageTimeline || []);
     const bucketSeries = Array.isArray(srcBuckets)
-      ? srcBuckets.filter(p => numeric(p.at) && p.at > 0).sort((a, b) => a.at - b.at)
+      ? srcBuckets.filter(p => numeric(p.at) && p.at > 0 && (!postMinAt || p.at >= postMinAt)).sort((a, b) => a.at - b.at)
       : [];
     const activeMembers = (pool.members || []).filter(m => {
       if (m.coverage === "exempt") return false;
@@ -4765,7 +5252,7 @@ function renderAnalyticsRow(parent, report, pool, memberColors) {
     const hasMemberTimeline = activeMembers.some(m =>
       useFull
         ? (Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0) || (Array.isArray(m.timeline) && m.timeline.length > 0)
-        : (Array.isArray(m.timeline) && m.timeline.length > 0)
+        : (Array.isArray(m.timeline) && m.timeline.some(p => numeric(p.at) && p.at > 0 && (!postMinAt || p.at >= postMinAt)))
     );
     const modelRows = collectPoolModelsDetailed(pool, sc);
     return { readings, bucketSeries, activeMembers, hasMemberTimeline, modelRows };
@@ -4881,6 +5368,7 @@ function renderAnalyticsRow(parent, report, pool, memberColors) {
           cycleScopeByGroup.set(scopeKey, sKey);
           renderTrendCol(sKey);
           renderModelsCol(sKey);
+          if (typeof onScopeChange === "function") onScopeChange(sKey);
         };
       }
     }
@@ -4897,7 +5385,7 @@ function renderAnalyticsRow(parent, report, pool, memberColors) {
         drawColumnPlot(trendBox, past, [["usd", "已计价", "tone-3"]], money, true);
         return;
       }
-      const domain = renderInteractiveAreaChart(trendBox, pool, readings, bucketSeries, mode, memberColors, sc);
+      const domain = renderInteractiveAreaChart(trendBox, pool, readings, bucketSeries, mode, memberColors, sc, scopeKey);
       renderColoredHeartbeat(hbSlot, pool, readings, bucketSeries, domain, memberColors, sc);
     };
 
@@ -4919,7 +5407,7 @@ function renderAnalyticsRow(parent, report, pool, memberColors) {
   renderModelsCol(cycleScope);
 }
 
-function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memberColors, scope = "full") {
+function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memberColors, scope = "full", chartGroupKey = "") {
   const isDual = mode === "dual";
   const isUsed = mode === "used" || isDual;
   const isUsd = mode === "usd" || isDual;
@@ -4970,7 +5458,7 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
   }
 
   const first = scrubValues[0].at, last = scrubValues.at(-1).at;
-  const maxUsed = Math.max(10, Math.ceil(Math.max(0, ...usedPts.map(r => r.val)) / 10) * 10);
+  const maxUsed = Math.min(100, Math.max(10, Math.ceil(Math.max(0, ...usedPts.map(r => r.val)) / 10) * 10));
   const maxUsdRaw = useStacked
     ? Math.max(0, ...stacked.grid.map(p => p.total))
     : Math.max(0, ...fallbackUsdPts.map(r => r.val));
@@ -4999,28 +5487,49 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
   const rSecondary = add(rVals, "b", "", "tr-usd");
   const rDelta = add(readout, "span");
 
-  const leftLabels = [0, 0.5, 1].map(frac => isUsed ? percent(maxUsed * frac) : moneyAxis(maxUsd * frac));
-  const rightLabels = isDual ? [0, 0.5, 1].map(frac => "$" + (maxUsd * frac).toFixed(maxUsd >= 50 ? 0 : 1)) : [];
+  const usdAxisLabels = formatMoneyAxisTicks(maxUsd, [0, 0.5, 1]);
+  const leftLabels = [0, 0.5, 1].map((frac, fi) => isUsed ? percent(maxUsed * frac) : usdAxisLabels[fi]);
+  const rightLabels = isDual ? usdAxisLabels : [];
   const usedStrokeColor = isDual && useStacked ? "var(--fg)" : "var(--tone-3)";
 
   const stage = add(target, "div", "", "chart-stage");
   const earlyMarkers = scope !== "post" ? poolEarlyResetMarkers(pool).filter(ts => ts > first && ts < last) : [];
   const earlyBadgeEls = earlyMarkers.map(ts => {
-    const b = add(stage, "span", `官方提前重置 ${date(ts).slice(0, 11)}`, "early-reset-badge");
+    const b = add(stage, "span", `官方提前重置 ${date(ts)}`, "early-reset-badge");
     b.title = `官方于 ${date(ts)} 提前重置额度（自然重置时间未变）`;
     return { ts, el: b };
   });
-  const tip = add(stage, "div", "", "chart-tip");
+  const tip = document.createElement("div");
+  tip.className = "chart-tip";
   tip.hidden = true;
 
+  const hoverKey = `overview::${chartGroupKey || pool.name || ""}::${mode}::${scope}`;
+  const savedHover = chartHoverByKey.get(hoverKey);
   let active = scrubValues.length - 1;
   let tipVisible = false;
+  if (savedHover && savedHover.tipVisible && scrubValues.length > 0) {
+    let best = Math.max(0, Math.min(scrubValues.length - 1, savedHover.idx || 0));
+    if (numeric(savedHover.at)) {
+      let bestDist = Infinity;
+      for (let i = 0; i < scrubValues.length; i++) {
+        const dist = Math.abs(scrubValues[i].at - savedHover.at);
+        if (dist < bestDist) { bestDist = dist; best = i; }
+      }
+    }
+    active = best;
+    tipVisible = true;
+  }
   let cur = null;
+  let lastAnchor = { x: 0, y: 0 };
 
-  const show = (idx, showTip) => {
+  const show = (idx, showTip, persist = true) => {
     active = idx;
     tipVisible = showTip;
     const r = scrubValues[idx];
+    if (persist) {
+      if (showTip) chartHoverByKey.set(hoverKey, { idx, at: r.at, tipVisible: true });
+      else chartHoverByKey.delete(hoverKey);
+    }
     const prev = idx > 0 ? scrubValues[idx - 1] : null;
 
     rTime.textContent = (isUsed && !isDual ? "官方已用比例" : !isUsed ? "成员累计已计价" : date(r.at)) + (isDual ? "" : " · " + date(r.at));
@@ -5097,15 +5606,22 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
         add(row3, "span", "较上点");
         add(row3, "em", dParts.join(" · "));
       }
-      tip.hidden = false;
-      tip.style.right = "auto";
       const stageW = stage.clientWidth || W;
-      const tipW = tip.offsetWidth || 168;
-      const anchorPx = (x / W) * stageW;
-      const preferLeft = anchorPx + 10 + tipW <= stageW - 4 ? anchorPx + 10 : anchorPx - tipW - 10;
-      tip.style.left = Math.max(4, Math.min(Math.max(4, stageW - tipW - 4), preferLeft)).toFixed(1) + "px";
+      const stageH = stage.clientHeight || cur.H || 152;
+      const anchorX = (x / W) * stageW;
+      const anchorY = isUsed && numeric(r.used)
+        ? (yUsed(r.used) / cur.H) * stageH
+        : (isUsd && numeric(r.usd) ? (yUsd(r.usd) / cur.H) * stageH : stageH * 0.3);
+      lastAnchor = { x: anchorX, y: anchorY };
+      setActiveTipCtrl({
+        stage,
+        tip,
+        reposition: () => positionChartTip(stage, tip, lastAnchor.x, lastAnchor.y),
+        dismiss: () => show(scrubValues.length - 1, false)
+      });
+      positionChartTip(stage, tip, anchorX, anchorY);
     } else {
-      tip.hidden = true;
+      hideChartTip(tip);
     }
   };
 
@@ -5219,47 +5735,66 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
     }
 
     // 2. Official Quota Used % Curve (continuous area in `used` mode; crisp high-contrast overlay line in `dual` mode)
+    // Split by earlyMarkers in full-cycle mode so the curve breaks cleanly at each early-reset-line.
     if (isUsed && usedPts.length) {
-      const p = buildContinuousLineAndArea(usedPts, xOf, yUsed, baseY);
-      if (!isDual && p.area) {
-        svgEl(svg, "path", { d: p.area, fill: "var(--tone-3)", "fill-opacity": ".12", stroke: "none" });
+      const usedSegs = [];
+      if (earlyMarkers.length) {
+        let seg = [];
+        let mIdx = 0;
+        for (const pt of usedPts) {
+          while (mIdx < earlyMarkers.length && pt.at >= earlyMarkers[mIdx]) {
+            if (seg.length) { usedSegs.push(seg); seg = []; }
+            mIdx++;
+          }
+          seg.push(pt);
+        }
+        if (seg.length) usedSegs.push(seg);
+      } else {
+        usedSegs.push(usedPts);
       }
-      if (isDual && useStacked) {
-        // Subtle card-colored casing makes the official % curve pop cleanly over colored stacked layers
+      for (const segPts of usedSegs) {
+        const p = buildContinuousLineAndArea(segPts, xOf, yUsed, baseY);
+        if (!isDual && p.area) {
+          svgEl(svg, "path", { d: p.area, fill: "var(--tone-3)", "fill-opacity": ".12", stroke: "none" });
+        }
+        if (isDual && useStacked) {
+          // Subtle card-colored casing makes the official % curve pop cleanly over colored stacked layers
+          if (p.solid) svgEl(svg, "path", {
+            d: p.solid, fill: "none", stroke: "var(--card)", "stroke-width": 3.4, "stroke-opacity": ".82",
+            "stroke-linecap": "round", "stroke-linejoin": "round"
+          });
+        }
+        if (p.gap) svgEl(svg, "path", {
+          d: p.gap, fill: "none", stroke: usedStrokeColor, "stroke-width": 1.3,
+          "stroke-dasharray": "3 3", "stroke-opacity": ".45"
+        });
         if (p.solid) svgEl(svg, "path", {
-          d: p.solid, fill: "none", stroke: "var(--card)", "stroke-width": 3.4, "stroke-opacity": ".82",
+          d: p.solid, fill: "none", stroke: usedStrokeColor, "stroke-width": isDual && useStacked ? 1.9 : 1.75,
           "stroke-linecap": "round", "stroke-linejoin": "round"
         });
+        if (segPts.length === 1) {
+          svgEl(svg, "circle", {
+            cx: xOf(segPts[0].at).toFixed(1), cy: yUsed(segPts[0].val).toFixed(1), r: 2.4,
+            fill: usedStrokeColor, stroke: "var(--card)", "stroke-width": 1.2
+          });
+        }
       }
-      if (p.gap) svgEl(svg, "path", {
-        d: p.gap, fill: "none", stroke: usedStrokeColor, "stroke-width": 1.3,
-        "stroke-dasharray": "3 3", "stroke-opacity": ".45"
-      });
-      if (p.solid) svgEl(svg, "path", {
-        d: p.solid, fill: "none", stroke: usedStrokeColor, "stroke-width": isDual && useStacked ? 1.9 : 1.75,
-        "stroke-linecap": "round", "stroke-linejoin": "round"
-      });
     }
 
     // 3. Official Early Reset Vertical Divider(s) in Full-Cycle Mode
+    const badgeLayoutItems = [];
     for (const item of earlyBadgeEls) {
       const ex = xOf(item.ts);
       svgEl(svg, "line", { x1: ex.toFixed(1), y1: padT, x2: ex.toFixed(1), y2: baseY, class: "early-reset-line" });
-      const pctX = (ex / W) * 100;
-      if (pctX > 72) {
-        item.el.style.left = "auto";
-        item.el.style.right = `${Math.max(2, 100 - pctX + 0.8).toFixed(2)}%`;
-      } else {
-        item.el.style.right = "auto";
-        item.el.style.left = `${Math.min(72, pctX + 0.8).toFixed(2)}%`;
-      }
+      badgeLayoutItems.push({ el: item.el, x: ex });
     }
+    layoutEarlyResetBadges(stage.clientWidth || W, badgeLayoutItems);
 
     const cross = svgEl(svg, "line", { x1: padL, y1: padT, x2: padL, y2: baseY, class: "chart-crosshair", opacity: "0" });
     const dotUsed = svgEl(svg, "circle", { cx: -10, cy: -10, r: 3.6, fill: usedStrokeColor, stroke: "var(--card)", "stroke-width": 1.8 });
     const dotUsd = svgEl(svg, "circle", { cx: -10, cy: -10, r: 3.3, fill: useStacked ? stacked.members[stacked.members.length - 1].color : "var(--member-0)", stroke: "var(--card)", "stroke-width": 1.8 });
     cur = { W, H, padL, padR, plotW, xOf, yUsed, yUsd, cross, dotUsed, dotUsd };
-    show(active, tipVisible);
+    show(active, tipVisible, false);
   }, 640, 158, 180, 100);
 
   if (scrubValues.length > 1) {
@@ -5268,27 +5803,78 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
     stage.setAttribute("aria-label", "查看采样读数");
     stage.setAttribute("aria-valuemin", 1);
     stage.setAttribute("aria-valuemax", scrubValues.length);
-    stage.onpointermove = stage.onpointerdown = ev => {
-      if (!cur) return;
+    const idxFromClientX = clientX => {
       const rect = stage.getBoundingClientRect();
-      const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left - (cur.padL / cur.W) * rect.width) / Math.max(1, (cur.plotW / cur.W) * rect.width)));
+      const frac = Math.max(0, Math.min(1, (clientX - rect.left - (cur.padL / cur.W) * rect.width) / Math.max(1, (cur.plotW / cur.W) * rect.width)));
       const at = first + (last - first) * frac;
       let idx = scrubValues.findIndex(r => r.at >= at);
       if (idx < 0) idx = scrubValues.length - 1;
       else if (idx > 0 && at - scrubValues[idx - 1].at < scrubValues[idx].at - at) idx--;
-      show(idx, true);
+      return idx;
     };
-    stage.onpointerleave = () => show(scrubValues.length - 1, false);
+    let touchPendingToggle = false, touchDownX = 0, touchDownY = 0, touchDragged = false;
+    stage.onpointerdown = ev => {
+      if (!cur) return;
+      const idx = idxFromClientX(ev.clientX);
+      if (ev.pointerType === "touch") {
+        touchDownX = ev.clientX;
+        touchDownY = ev.clientY;
+        touchDragged = false;
+        if (tipVisible && idx === active) {
+          touchPendingToggle = true;
+        } else {
+          touchPendingToggle = false;
+          show(idx, true);
+        }
+      } else {
+        show(idx, true);
+      }
+    };
+    stage.onpointermove = ev => {
+      if (!cur) return;
+      if (ev.pointerType === "touch") {
+        const dx = Math.abs(ev.clientX - touchDownX), dy = Math.abs(ev.clientY - touchDownY);
+        if (dx > 6 || dy > 6) {
+          touchDragged = true;
+          touchPendingToggle = false;
+        }
+        if (dx >= dy) show(idxFromClientX(ev.clientX), true);
+        return;
+      }
+      show(idxFromClientX(ev.clientX), true);
+    };
+    stage.onpointerup = ev => {
+      if (ev.pointerType === "touch" && touchPendingToggle && !touchDragged) {
+        show(scrubValues.length - 1, false);
+      }
+      touchPendingToggle = false;
+      touchDragged = false;
+    };
+    stage.onpointercancel = () => {
+      touchPendingToggle = false;
+      touchDragged = false;
+    };
+    stage.onpointerleave = ev => {
+      if (ev.pointerType !== "touch") show(scrubValues.length - 1, false);
+    };
     stage.onkeydown = ev => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        show(scrubValues.length - 1, false);
+        return;
+      }
       const next = { ArrowRight: active + 1, ArrowLeft: active - 1, Home: 0, End: scrubValues.length - 1 }[ev.key];
       if (!numeric(next)) return;
       ev.preventDefault();
-      show(Math.max(0, Math.min(scrubValues.length - 1, next)), false);
+      show(Math.max(0, Math.min(scrubValues.length - 1, next)), true);
+    };
+    stage.onblur = () => {
+      if (tipVisible) show(scrubValues.length - 1, false);
     };
   }
 
   const xAxis = add(target, "div", "", "chart-x-axis");
-  const sameDay = date(first).slice(0, 5) === date(last).slice(0, 5);
+  const sameDay = isSameShanghaiDay(first, last);
   for (const at of scrubValues.length === 1 ? [first] : [first, (first + last) / 2, last]) {
     add(xAxis, "span", sameDay ? shortTime(at) : date(at));
   }
@@ -5296,7 +5882,7 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
 }
 
 /* ---- Tier D: Per-Member Cycle Visualization Panels & Exempt List ---- */
-function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, memberColor, pool) {
+function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, memberColor, pool, memberKey = "") {
   const { points, source, cycleStart, cycleReset, fullCycle } = tl;
   if (!points.length) return;
 
@@ -5362,9 +5948,7 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
       const f = fracX(ts);
       const eb = add(stage, "span", "官方提前重置", "early-reset-badge");
       eb.title = `官方于 ${date(ts)} 提前重置额度（自然重置时间未变）`;
-      if (f > 0.72) eb.style.right = `${((1 - f) * 100 + 0.8).toFixed(2)}%`;
-      else eb.style.left = `${(f * 100 + 0.8).toFixed(2)}%`;
-      return { ts, f };
+      return { ts, f, el: eb };
     });
     const nowMs = numeric(report.now) ? report.now : Date.now();
     const showNow = nowMs > cycleStart && nowMs < cycleReset;
@@ -5377,23 +5961,47 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
 
     const dot = add(stage, "i", "", "mem-tl-dot");
     dot.style.background = color;
-    const tip = add(stage, "div", "", "chart-tip");
+    const tip = document.createElement("div");
+    tip.className = "chart-tip";
     tip.hidden = true;
 
+    const hoverKey = `member::${memberKey || pool?.name || ""}::${modeKey}`;
+    const savedHover = chartHoverByKey.get(hoverKey);
     let active = points.length - 1;
     let tipVisible = false;
+    if (savedHover && savedHover.tipVisible && points.length > 0) {
+      let best = Math.max(0, Math.min(points.length - 1, savedHover.idx || 0));
+      if (numeric(savedHover.at)) {
+        let bestDist = Infinity;
+        for (let i = 0; i < points.length; i++) {
+          const dist = Math.abs(points[i].at - savedHover.at);
+          if (dist < bestDist) { bestDist = dist; best = i; }
+        }
+      }
+      active = best;
+      tipVisible = true;
+    }
     let cur = null;
+    let lastAnchor = { x: 0, y: 0 };
 
-    const show = (idx, showTip) => {
+    const show = (idx, showTip, persist = true) => {
       active = idx;
       tipVisible = showTip;
       const p = points[idx];
+      if (persist) {
+        if (showTip) chartHoverByKey.set(hoverKey, { idx, at: p.at, tipVisible: true });
+        else chartHoverByKey.delete(hoverKey);
+      }
       const dStep = deltas[idx];
       readout.replaceChildren();
       readout.append(date(p.at) + " · 累计 ");
       add(readout, "b", fmtVal(valOf(p), p.estimatedTokens || tokInfo.estimated));
       if (dStep > (modeKey === "usd" ? 0.005 : modeKey === "pct" ? 0.05 : 100)) {
         readout.append(` · 本段 +${fmtVal(dStep, false)}`);
+      }
+      if (points.length > 1) {
+        stage.setAttribute("aria-valuenow", idx + 1);
+        stage.setAttribute("aria-valuetext", readout.textContent || date(p.at));
       }
       if (!cur) return;
       const { W, H, yOf, cross } = cur;
@@ -5425,17 +6033,28 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
           const s3 = add(r3, "span"); add(s3, "i").style.background = "var(--tone-4)"; s3.append("占整窗");
           add(r3, "em", percent(p.windowPct));
         }
-        tip.hidden = false;
-        tip.style.right = "auto";
         const stageW = stage.clientWidth || W;
-        const tipW = tip.offsetWidth || 168;
-        const anchorPx = fx * stageW;
-        const preferLeft = anchorPx + 10 + tipW <= stageW - 4 ? anchorPx + 10 : anchorPx - tipW - 10;
-        tip.style.left = Math.max(4, Math.min(Math.max(4, stageW - tipW - 4), preferLeft)).toFixed(1) + "px";
+        const stageH = stage.clientHeight || H;
+        const anchorX = fx * stageW;
+        const anchorY = (y / H) * stageH;
+        lastAnchor = { x: anchorX, y: anchorY };
+        setActiveTipCtrl({
+          stage,
+          tip,
+          reposition: () => positionChartTip(stage, tip, lastAnchor.x, lastAnchor.y),
+          dismiss: () => show(points.length - 1, false)
+        });
+        positionChartTip(stage, tip, anchorX, anchorY);
       } else {
-        tip.hidden = true;
+        hideChartTip(tip);
       }
     };
+
+    const xWrap = add(bodySlot, "div", "", "mem-tl-xwrap");
+    const xAxis = add(xWrap, "div", "", "chart-x-axis");
+    const yTickLabels = modeKey === "usd"
+      ? formatMoneyAxisTicks(yMax, [0, 0.5, 1])
+      : [0, 0.5, 1].map(frac => fmtAxis(yMax * frac));
 
     watchChartBox(stage, (W, H) => {
       stage.querySelector("svg")?.remove();
@@ -5448,12 +6067,12 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
       const svg = svgEl(null, "svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H });
       stage.prepend(svg);
 
-      for (const frac of [0, 0.5, 1]) {
+      [0, 0.5, 1].forEach((frac, fi) => {
         const y = padT + plotH * (1 - frac);
         svgEl(svg, "line", { x1: 0, y1: y.toFixed(1), x2: W, y2: y.toFixed(1), class: "chart-grid" });
-        const lbl = add(yAxis, "span", fmtAxis(yMax * frac));
+        const lbl = add(yAxis, "span", yTickLabels[fi]);
         lbl.style.top = Math.max(0, y - 5).toFixed(1) + "px";
-      }
+      });
 
       // Horizontal soft-limit dashed line in 整窗 % mode
       if (limitPct > 0) {
@@ -5467,10 +6086,13 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
       }
 
       // Official Early Reset vertical dashed divider
+      const memBadgeLayout = [];
       for (const em of memEarlyBadges) {
         const ex = em.f * W;
         svgEl(svg, "line", { x1: ex.toFixed(1), y1: padT, x2: ex.toFixed(1), y2: padT + plotH, class: "early-reset-line" });
+        memBadgeLayout.push({ el: em.el, x: ex });
       }
+      layoutEarlyResetBadges(stage.clientWidth || W, memBadgeLayout);
 
       // Current time ("现在") vertical dashed marker
       if (showNow) {
@@ -5487,10 +6109,12 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
         });
       }
 
-      // Incremental delta bars
+      // Incremental delta bars (converge bar width dynamically for high-density 30m buckets)
       if (maxDelta > 0) {
         const barMaxH = plotH * 0.42;
-        const barW = Math.max(2.5, Math.min(6.5, (W / Math.max(24, points.length)) * 0.55));
+        const slotW = W / Math.max(24, points.length);
+        const barW = Math.max(0.8, Math.min(6.5, slotW * 0.68));
+        const barRx = Math.min(1.2, barW * 0.4).toFixed(2);
         for (let i = 1; i < points.length; i++) {
           const d = deltas[i];
           if (!(d > 0)) continue;
@@ -5498,33 +6122,41 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
           const bx = xOf(points[i].at) - barW / 2;
           svgEl(svg, "rect", {
             x: bx.toFixed(1), y: (padT + plotH - bh).toFixed(1),
-            width: barW.toFixed(1), height: bh.toFixed(1),
-            rx: 1.2, fill: color, "fill-opacity": ".28"
+            width: barW.toFixed(2), height: bh.toFixed(1),
+            rx: barRx, fill: color, "fill-opacity": ".28"
           });
         }
       }
 
-      // Cumulative curve + 8% area fill
-      let lineD = "";
-      for (let i = 0; i < points.length; i++) {
-        const px = xOf(points[i].at).toFixed(1), py = yOf(valOf(points[i])).toFixed(1);
-        lineD += (i === 0 ? "M" : "L") + `${px},${py}`;
-      }
+      // Cumulative curve + 8% area fill (flat-bridged dashed step across >90m sleep gaps in samples mode)
       if (points.length >= 2) {
-        const xFirst = xOf(points[0].at).toFixed(1);
-        const xLast = xOf(points.at(-1).at).toFixed(1);
-        const yBase = (padT + plotH).toFixed(1);
-        const areaD = `${lineD}L${xLast},${yBase}L${xFirst},${yBase}Z`;
-        svgEl(svg, "path", { d: areaD, fill: color, "fill-opacity": ".08", stroke: "none" });
-        svgEl(svg, "path", {
-          d: lineD, fill: "none", stroke: color, "stroke-width": 1.8,
+        const seriesPts = points.map(pt => ({ at: pt.at, val: valOf(pt) }));
+        const p = buildContinuousLineAndArea(seriesPts, xOf, yOf, padT + plotH, source === "buckets" ? Infinity : SLEEP_GAP_MS);
+        if (p.area) svgEl(svg, "path", { d: p.area, fill: color, "fill-opacity": ".08", stroke: "none" });
+        if (p.gap) svgEl(svg, "path", {
+          d: p.gap, fill: "none", stroke: color, "stroke-width": 1.35,
+          "stroke-dasharray": "3 3", "stroke-opacity": ".48"
+        });
+        if (p.solid) svgEl(svg, "path", {
+          d: p.solid, fill: "none", stroke: color, "stroke-width": 1.8,
           "stroke-linecap": "round", "stroke-linejoin": "round"
         });
       }
 
+      // Adaptive X-axis tick density on narrow viewports
+      xAxis.replaceChildren();
+      const tickFracs = W < 360 ? [0, 0.5, 1] : [0, 0.25, 0.5, 0.75, 1];
+      for (const frac of tickFracs) {
+        const t = cycleStart + span * frac;
+        const lbl = W < 280
+          ? (frac === 1 ? shortDate(t) + " 重置" : shortDate(t))
+          : (frac === 0 ? date(t) : frac === 1 ? date(t) + " 重置" : shortDate(t));
+        add(xAxis, "span", lbl);
+      }
+
       const cross = svgEl(svg, "line", { x1: 0, y1: padT, x2: 0, y2: padT + plotH, class: "chart-crosshair", opacity: "0" });
       cur = { W, H, yOf, cross };
-      show(active, tipVisible);
+      show(active, tipVisible, false);
     }, 640, 124, 120, 64);
 
     if (points.length > 1) {
@@ -5533,32 +6165,74 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
       stage.setAttribute("aria-label", "成员周期时序读数");
       stage.setAttribute("aria-valuemin", 1);
       stage.setAttribute("aria-valuemax", points.length);
-      stage.onpointermove = stage.onpointerdown = ev => {
+      const idxFromClientX = clientX => {
         const rect = stage.getBoundingClientRect();
-        const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+        const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
         const targetAt = cycleStart + span * frac;
         let best = 0, bestDist = Infinity;
         for (let i = 0; i < points.length; i++) {
           const dist = Math.abs(points[i].at - targetAt);
           if (dist < bestDist) { bestDist = dist; best = i; }
         }
-        show(best, true);
+        return best;
       };
-      stage.onpointerleave = () => show(points.length - 1, false);
+      let touchPendingToggle = false, touchDownX = 0, touchDownY = 0, touchDragged = false;
+      stage.onpointerdown = ev => {
+        const best = idxFromClientX(ev.clientX);
+        if (ev.pointerType === "touch") {
+          touchDownX = ev.clientX;
+          touchDownY = ev.clientY;
+          touchDragged = false;
+          if (tipVisible && best === active) {
+            touchPendingToggle = true;
+          } else {
+            touchPendingToggle = false;
+            show(best, true);
+          }
+        } else {
+          show(best, true);
+        }
+      };
+      stage.onpointermove = ev => {
+        if (ev.pointerType === "touch") {
+          const dx = Math.abs(ev.clientX - touchDownX), dy = Math.abs(ev.clientY - touchDownY);
+          if (dx > 6 || dy > 6) {
+            touchDragged = true;
+            touchPendingToggle = false;
+          }
+          if (dx >= dy) show(idxFromClientX(ev.clientX), true);
+          return;
+        }
+        show(idxFromClientX(ev.clientX), true);
+      };
+      stage.onpointerup = ev => {
+        if (ev.pointerType === "touch" && touchPendingToggle && !touchDragged) {
+          show(points.length - 1, false);
+        }
+        touchPendingToggle = false;
+        touchDragged = false;
+      };
+      stage.onpointercancel = () => {
+        touchPendingToggle = false;
+        touchDragged = false;
+      };
+      stage.onpointerleave = ev => {
+        if (ev.pointerType !== "touch") show(points.length - 1, false);
+      };
       stage.onkeydown = ev => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          show(points.length - 1, false);
+          return;
+        }
         const next = { ArrowRight: active + 1, ArrowLeft: active - 1, Home: 0, End: points.length - 1 }[ev.key];
         if (!numeric(next)) return;
         ev.preventDefault();
-        show(Math.max(0, Math.min(points.length - 1, next)), false);
+        show(Math.max(0, Math.min(points.length - 1, next)), true);
       };
-    }
-
-    const xWrap = add(bodySlot, "div", "", "mem-tl-xwrap");
-    const xAxis = add(xWrap, "div", "", "chart-x-axis");
-    for (const frac of [0, 0.25, 0.5, 0.75, 1]) {
-      const t = cycleStart + span * frac;
-      const lbl = frac === 0 ? date(t) : frac === 1 ? date(t) + " 重置" : date(t).slice(0, 5);
-      add(xAxis, "span", lbl);
+      stage.onblur = () => {
+        if (tipVisible) show(points.length - 1, false);
+      };
     }
   };
 
@@ -5566,11 +6240,14 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
     const btn = add(seg, "button", spec.label, "opt");
     btn.type = "button";
     btn.onclick = () => {
+      if (memberKey) memberMetricByKey.set(memberKey, spec.key);
       for (const b of seg.children) b.setAttribute("aria-pressed", String(b === btn));
       drawMetric(spec.key);
     };
   }
-  seg.firstChild?.click();
+  const savedMetric = memberKey ? memberMetricByKey.get(memberKey) : null;
+  const savedIdx = savedMetric ? modes.findIndex(m => m.key === savedMetric) : -1;
+  (savedIdx >= 0 ? seg.children[savedIdx] : seg.firstChild)?.click();
 }
 
 const expandedMemberModels = new Set();
@@ -5893,9 +6570,11 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
     if (numeric(sharePct)) add(foot, "span", `该成员占已上报 ${percent(sharePct)}`);
   }
 
-  // 4. Per-Member Reset-Cycle SVG Timeline (defaults to full natural cycle when early reset occurred)
-  const tl = resolveMemberTimeline(m, pool, winInfo, tokInfo, "full");
-  if (tl) renderMemberTimelineChart(panel, tl, report, tokInfo, softLimit, memberColor, pool);
+  // 4. Per-Member Reset-Cycle SVG Timeline (follows current pool cycleScope when early reset occurred)
+  const scopeKey = report.group + "\u0000" + pool.name;
+  const memberScope = hasEarly ? (cycleScopeByGroup.get(scopeKey) || "full") : "post";
+  const tl = resolveMemberTimeline(m, pool, winInfo, tokInfo, memberScope);
+  if (tl) renderMemberTimelineChart(panel, tl, report, tokInfo, softLimit, memberColor, pool, `${report.group || ""}\u0000${pool.name || ""}\u0000${m.name || ""}`);
 }
 
 function renderExemptMemberRow(parent, report, pool, m) {
@@ -5962,7 +6641,7 @@ function renderMemberList(parent, report, pool, memberColors) {
   const passiveMembers = people.filter(m => !isActiveMember(m));
   const exemptN = people.filter(m => m.coverage === "exempt").length;
   const seat = seatBreakdown(report, pool);
-  const colors = memberColors || buildMemberColorMap(pool).map;
+  const colors = memberColors || buildMemberColorMap(report || pool, pool).map;
 
   add(left, "h3", "成员与席位");
   const metaParts = [`${people.length} 位成员`];
@@ -5991,8 +6670,9 @@ function renderMemberList(parent, report, pool, memberColors) {
     }
     if (showActive.length) {
       const panels = add(bodyBox, "div", "", "mem-panels");
-      for (const m of showActive) {
-        renderActiveMemberPanel(panels, report, pool, m, { estimates, memberColor: colors.get(m.name) || "" });
+      for (let i = 0; i < showActive.length; i++) {
+        const m = showActive[i];
+        renderActiveMemberPanel(panels, report, pool, m, { estimates, memberColor: resolveMemberColor(colors, m, i) });
       }
     }
     if (showPassive.length) {
@@ -6069,10 +6749,10 @@ function drawColumnPlot(target, rows, series, format, history) {
     btn.onkeydown = ev => { if (ev.key === "Escape") tip.hidden = true; };
   }
   const axis = add(target, "div", "", "chart-x-axis");
-  const sameDay = date(rows[0].end).slice(0, 5) === date(rows.at(-1).end).slice(0, 5);
+  const sameDay = isSameShanghaiDay(rows[0].end, rows.at(-1).end);
   for (const index of new Set([0, Math.floor(rows.length / 2), rows.length - 1])) {
-    const end = date(rows[index].end);
-    add(axis, "span", history ? end.slice(0, 5) : sameDay ? end.slice(6) : end);
+    const endMs = rows[index].end;
+    add(axis, "span", history ? shortDate(endMs) : sameDay ? shortTime(endMs) : date(endMs));
   }
 }
 
@@ -6329,10 +7009,16 @@ function renderFamilyBoard(report) {
     renderHeroAndAux(body, report, pool, pools, capBtn);
     body.append(capEditorSlot);
 
-    const { map: memberColors } = buildMemberColorMap(pool);
+    const { map: memberColors } = buildMemberColorMap(report, pool);
+
+    const memberSlot = document.createElement("div");
+    const refreshMembers = () => {
+      memberSlot.replaceChildren();
+      renderMemberList(memberSlot, report, pool, memberColors);
+    };
 
     // Tier C: Analytics (Trend + Models ONLY — skipped cleanly for quota-only groups!)
-    renderAnalyticsRow(body, report, pool, memberColors);
+    renderAnalyticsRow(body, report, pool, memberColors, refreshMembers);
 
     const poolEst = wholeEstimate(pool);
     const coveredByEstimateNote = !!(poolEst?.value && poolEst.note && ["recovered", "coverage", "unpriced", "stale", "low", "cutoff"].includes(pool.reason || ""));
@@ -6363,7 +7049,8 @@ function renderFamilyBoard(report) {
     }
 
     // Tier D: Unified Members & Seats Section (Zero Duplication!)
-    renderMemberList(body, report, pool, memberColors);
+    body.append(memberSlot);
+    refreshMembers();
 
     // Tier E: Bottom Deep-Dive Drawer
     const drawer = add(body, "div", "", "sub-drawer");
@@ -6453,11 +7140,12 @@ function renderMembersView(selected) {
   const rows = new Map();
   for (const { report, pool } of currentPools(selected)) {
     const estimates = new Map((pool.audit?.members || []).map(item => [item.name, item.estimatedX]));
-    const { map: memberColors } = buildMemberColorMap(pool);
-    for (const member of pool.members || []) {
+    const { map: memberColors } = buildMemberColorMap(report, pool);
+    for (let mIdx = 0; mIdx < (pool.members || []).length; mIdx++) {
+      const member = pool.members[mIdx];
       const isActive = isActiveMember(member);
       if (isActive) {
-        activeEntries.push({ report, pool, member, estimates, memberColor: memberColors.get(member.name) || "", usd: usd(member) || 0 });
+        activeEntries.push({ report, pool, member, estimates, memberColor: resolveMemberColor(memberColors, member, mIdx), usd: usd(member) || 0 });
       }
       const key = report.group + "\u0000" + member.name;
       const sl = resolveMemberSoftLimit(member, pool, resolveMemberWindowPct(member, pool));
@@ -6814,6 +7502,8 @@ function draw(opts = {}) {
     mainEl.style.minHeight = prevHeight + "px";
   }
   mainEl.replaceChildren(...nextRoot.childNodes);
+  cleanupStaleChartTip();
+  flushPendingChartDraws();
   queueMicrotask(sweepChartObservers);
   if (preserveScroll) {
     restoreScrollInstant(savedX, savedY);

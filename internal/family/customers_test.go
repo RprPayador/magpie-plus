@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -280,5 +281,86 @@ func TestFamilyAdminLedgerExcludesUsage(t *testing.T) {
 				t.Fatalf("ledger response contains %s: %s", field, body)
 			}
 		}
+	}
+}
+
+func TestAdminMultiDeviceAuditAggregation(t *testing.T) {
+	manager, err := NewManaged(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+
+	group := "Home"
+	email := "multi@example.invalid"
+	if _, err := manager.handle(AdminRequest{Action: "create", Name: group}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.handle(AdminRequest{
+		Action: "add", Revision: manager.book.Revision, Email: email,
+		Source: "web", Intent: "active", Family: &group,
+		Term: Term{Start: "2026-12-01", End: "2027-01-01"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manager.service.Now = func() time.Time { return now }
+
+	records, unlock, err := manager.service.lockAccess()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := manager.book.Customers[0].person().id(group)
+	permit := Permit{
+		Salt:  strings.Repeat("a", 64),
+		Code:  strings.Repeat("b", 16),
+		From:  now.Add(-time.Hour).UnixMilli(),
+		Until: now.Add(24 * time.Hour).UnixMilli(),
+	}
+	records[id] = authorization{
+		Devices: []deviceAccess{
+			{
+				DeviceID: "dev-1", Label: "Desk", Upload: "u1", Permit: permit,
+				Client: "agy", Version: "0.4.20", State: "sent", LastSeen: now.UnixMilli(),
+				Audit: []string{"proxy-env:HTTPS_PROXY", "custom-ca:SSL_CERT_FILE"},
+			},
+			{
+				DeviceID: "dev-2", Label: "Laptop", Upload: "u2", Permit: permit,
+				Client: "agy", Version: "0.4.20", State: "proxy-env-blocked", LastSeen: now.UnixMilli(),
+				Audit: []string{"proxy-env:HTTPS_PROXY", "endpoint-override:CODE_ASSIST_ENDPOINT"},
+			},
+			{
+				DeviceID: "dev-revoked", Label: "Old", Upload: "u3", Permit: permit, Revoked: true,
+				Client: "agy", Version: "0.4.20", State: "proxy-env-blocked", LastSeen: now.UnixMilli(),
+				Audit: []string{"hosts-hijack:googleapis.com=loopback"},
+			},
+		},
+	}
+	if err := manager.service.storeAccess(records); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	unlock()
+
+	result, err := manager.handle(AdminRequest{Action: "list"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAgg := []string{
+		"endpoint-override:CODE_ASSIST_ENDPOINT",
+		"custom-ca:SSL_CERT_FILE",
+		"proxy-env:HTTPS_PROXY",
+	}
+	if !slices.Equal(result.Clients[email].Audit, wantAgg) {
+		t.Fatalf("Clients[%s].Audit = %v, want %v", email, result.Clients[email].Audit, wantAgg)
+	}
+	devs := result.Devices[email]
+	if len(devs) != 2 {
+		t.Fatalf("expected 2 non-revoked devices, got %d", len(devs))
+	}
+	if !slices.Equal(devs[0].Audit, []string{"proxy-env:HTTPS_PROXY", "custom-ca:SSL_CERT_FILE"}) {
+		t.Fatalf("dev-1 audit = %v", devs[0].Audit)
+	}
+	if devs[1].ClientState != "proxy-env-blocked" || !slices.Equal(devs[1].Audit, []string{"proxy-env:HTTPS_PROXY", "endpoint-override:CODE_ASSIST_ENDPOINT"}) {
+		t.Fatalf("dev-2 state/audit = %q %v", devs[1].ClientState, devs[1].Audit)
 	}
 }
