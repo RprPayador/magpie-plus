@@ -201,7 +201,7 @@ func TestFamilyDeleteEmptyAndOwnersAndQuotaSnapshots(t *testing.T) {
 			{Family: "Family-A", Pool: "Gemini", Used: floatPtr(58), Reset: reset, Read: now.UnixMilli(), Source: "agy-live"},
 		},
 		RefreshStatuses: map[string]FamilyRefreshStatus{
-			"Family-A":  {Mode: "live-agy", Source: "agy-live", Message: "已通过隔离官方 AGY 实时刷新"},
+			"Family-A": {Mode: "live-agy", Source: "agy-live", Message: "已通过隔离官方 AGY 实时刷新"},
 			"Family-B": {Mode: "orca-cache", Source: "orca", NeedsLogin: true, Message: "暂用 Orca 缓存（待执行一次本机官方隔离登录）"},
 		},
 	}); err != nil {
@@ -226,5 +226,83 @@ func TestFamilyDeleteEmptyAndOwnersAndQuotaSnapshots(t *testing.T) {
 	}
 	if viewerReport.SeatLimit != 0 || viewerReport.PaidCount != 0 || viewerReport.RefreshStatus != nil {
 		t.Fatalf("admin metadata leaked into /v1/report: %+v", viewerReport)
+	}
+}
+
+func TestEnrichReportsPropagatesAudit(t *testing.T) {
+	manager, err := NewManaged(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+
+	group := "Family-A"
+	email := "member@example.invalid"
+	if _, err := manager.handle(AdminRequest{Action: "create", Name: group}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.handle(AdminRequest{
+		Action: "add", Revision: manager.book.Revision, Email: email,
+		Source: "web", Intent: "active", Family: &group,
+		Term: Term{Start: "2026-12-01", End: "2027-01-01"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manager.service.Now = func() time.Time { return now }
+
+	records, unlock, err := manager.service.lockAccess()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := manager.book.Customers[0].person().id(group)
+	permit := Permit{
+		Salt:  strings.Repeat("a", 64),
+		Code:  strings.Repeat("b", 16),
+		From:  now.Add(-time.Hour).UnixMilli(),
+		Until: now.Add(24 * time.Hour).UnixMilli(),
+	}
+	records[id] = authorization{
+		Devices: []deviceAccess{
+			{
+				DeviceID: "d1", Label: "PC", Upload: "u1", Permit: permit,
+				Client: "agy", Version: "0.4.20", State: "proxy-env-blocked", LastSeen: now.UnixMilli(),
+				Audit: []string{"hosts-hijack:googleapis.com=loopback", "proxy-env:HTTPS_PROXY"},
+			},
+		},
+	}
+	if err := manager.service.storeAccess(records); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	unlock()
+
+	report := Report{
+		Basis: Basis,
+		Group: group,
+		Now:   now.UnixMilli(),
+		Pools: []Pool{{
+			Name: "Gemini",
+			Members: []Member{{
+				Name: email,
+				Devices: []MemberDeviceUsage{{
+					DeviceID: "d1",
+				}},
+			}},
+		}},
+	}
+	recordsSnapshot, unlockRead, err := manager.service.lockAccess()
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrichAdminReport(&report, manager.book, recordsSnapshot, storedPolicy{IntervalSeconds: defaultSyncSeconds}, true, quotaRefreshState{}, now)
+	unlockRead()
+
+	m := report.Pools[0].Members[0]
+	wantAudit := []string{"hosts-hijack:googleapis.com=loopback", "proxy-env:HTTPS_PROXY"}
+	if !slices.Equal(m.Audit, wantAudit) {
+		t.Fatalf("Member.Audit = %v, want %v", m.Audit, wantAudit)
+	}
+	if len(m.Devices) != 1 || m.Devices[0].State != "proxy-env-blocked" || !slices.Equal(m.Devices[0].Audit, wantAudit) {
+		t.Fatalf("MemberDeviceUsage state/audit = %q %v", m.Devices[0].State, m.Devices[0].Audit)
 	}
 }
