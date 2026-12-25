@@ -461,6 +461,7 @@ type Pool struct {
 	activeReserve     float64
 	reserve           reserveEstimate
 	earlyResetFloorMS int64
+	memberJoinAt      map[string]int64
 	ownerEmail        string
 }
 

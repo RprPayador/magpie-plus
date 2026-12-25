@@ -142,7 +142,7 @@ func mergeOfficialQuotaObservationsWithJoin(dir, group string, pool *Pool, membe
 		return memberObs
 	}
 	if dir != "" && group != "" {
-		annotateActiveReserve(dir, group, pool)
+		annotateActiveReserveFiltered(dir, group, pool, memberJoinAt, ownerEmail)
 	}
 	var raw []byte
 	if dir != "" && group != "" {

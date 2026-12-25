@@ -155,11 +155,13 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 			if pool.Reset <= full.Now || pool.Start == 0 {
 				continue
 			}
+			pool.memberJoinAt = joinAt
+			pool.ownerEmail = access.group.Owner
 			srv.populatePoolAlignment(full.Group, pool)
 			qIn := srv.quotaInput(full.Group, pool, srv.capacities[full.Group][pool.Name], interval)
 			obs := mergeOfficialQuotaObservationsWithJoin(srv.dir, full.Group, pool, quotaObservations(qIn), joinAt, access.group.Owner)
 			pool.Observations = obs
-			annotateActiveReserve(srv.dir, full.Group, pool)
+			annotateActiveReserveFiltered(srv.dir, full.Group, pool, joinAt, access.group.Owner)
 			qIn.Observations = obs
 			qIn.reserve = pool.reserve
 			qIn.Owner = access.group.Owner
@@ -186,13 +188,15 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 				}
 			}
 			if !untriggered {
+				pool.memberJoinAt = joinAt
+				pool.ownerEmail = access.group.Owner
 				srv.populatePoolAlignment(full.Group, pool)
 				qIn := srv.quotaInput(full.Group, pool, srv.capacities[full.Group][pool.Name], interval)
 				if obs := mergeOfficialQuotaObservationsWithJoin(srv.dir, full.Group, pool, quotaObservations(qIn), joinAt, access.group.Owner); len(obs) > 0 {
 					observations[pool.Name] = obs
 					pool.Observations = obs
 				}
-				annotateActiveReserve(srv.dir, full.Group, pool)
+				annotateActiveReserveFiltered(srv.dir, full.Group, pool, joinAt, access.group.Owner)
 				if len(joinAt) > 0 {
 					qIn.Observations = pool.Observations
 					qIn.reserve = pool.reserve
@@ -215,6 +219,8 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 			if pool.Reset <= full.Now || pool.Start == 0 {
 				continue
 			}
+			pool.memberJoinAt = joinAt
+			pool.ownerEmail = access.group.Owner
 			srv.populatePoolAlignment(full.Group, pool)
 			applyEstimateToPool(pool, srv.resolvePoolEstimateLocal(full.Group, pool))
 			if pool.Estimate <= 0 {
