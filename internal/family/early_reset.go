@@ -641,15 +641,24 @@ func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName str
 	preDevs := map[string]map[string]sample{}
 
 	memberByKey := map[string]string{}
+	memberSinceByKey := map[string]int64{}
 	if groupSpec != nil {
 		for _, m := range groupSpec.Members {
-			memberByKey[digest(m.Name)] = m.Name
+			key := digest(m.Name)
+			memberByKey[key] = m.Name
+			if effSince := memberEffectiveUsageSince(groupSpec, m); effSince > 0 {
+				memberSinceByKey[key] = effSince
+			}
 		}
 	}
 
 	keys := slices.Sorted(maps.Keys(cycle.Entries))
 	var preTotalUSD float64
 	for _, memberKey := range keys {
+		effSince := memberSinceByKey[memberKey]
+		if effSince > 0 && effSince >= ev.FloorMS {
+			continue
+		}
 		devs := cycle.memberDevices(memberKey)
 		if len(devs) == 0 {
 			continue
@@ -664,11 +673,12 @@ func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName str
 		mPreDevs := map[string]sample{}
 		var mixedDevIDs []string
 		for devID, s := range devs {
-			// For a 2nd+ early reset in the same natural cycle, isolate only the
-			// segment [prevStart, ev.FloorMS) so earlier archived segments are not double-counted.
+			// Enforce both the member's authoritative usageSince cutoff and any prior
+			// early-reset floor [prevStart, ev.FloorMS) so pre-join spend and earlier
+			// archived segments never leak into the pre-reset archive.
 			segSample := s
-			if cycle.CycleFloorMS > 0 {
-				segSample, _ = clipSampleUsageSinceWithFloor(s, 0, cycle.CycleFloorMS)
+			if effSince > 0 || cycle.CycleFloorMS > 0 {
+				segSample, _ = clipSampleUsageSinceWithFloor(s, effSince, cycle.CycleFloorMS)
 			}
 			// Check whether this device has both pre- and post-reset buckets.
 			var hasPreB, hasPostB bool

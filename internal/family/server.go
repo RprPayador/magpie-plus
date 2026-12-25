@@ -479,7 +479,7 @@ func (srv *Server) saveDevice(access grant, deviceID string, snap Snapshot, cove
 			// upload so pre-reset buckets (< floorMS) can never bounce back.
 			srv.reconcileLedgerEarlyResets(access.group.Name, window.Pool, book, access.group, srv.capacities[access.group.Name][window.Pool])
 			prevUSD := book.Current.Entries[memberKey].USD()
-			accepted := book.acceptDeviceWithSince(memberKey, deviceID, snap.At, window, usageSince)
+			accepted := book.acceptDeviceWithGroup(memberKey, deviceID, snap.At, window, usageSince, access.group)
 			// Populate member breakdown if acceptDeviceWithSince just triggered a member-side early reset.
 			if len(book.History) > 0 && book.History[0].Reason == earlyResetReason && book.History[0].Reset == book.Current.Reset && len(book.History[0].Members) == 0 {
 				book.History[0].Members = buildArchiveMembers(book.History[0], access.group, srv.capacities[access.group.Name][window.Pool], book.History[0].Estimate)
@@ -548,9 +548,17 @@ func (srv *Server) scrubMemberUsageSince(groupName, memberName string, usageSinc
 		return false, err
 	}
 	memberKey := digest(memberName)
+	var groupSpec *group
+	if srv.groups != nil {
+		groupSpec = srv.groups[groupName]
+	}
+	var poolCaps map[string]float64
+	if srv.capacities != nil {
+		poolCaps = srv.capacities[groupName]
+	}
 	ledgerChanged := false
-	for _, book := range pools {
-		if book != nil && book.scrubMemberUsageSince(memberKey, usageSince) {
+	for poolName, book := range pools {
+		if book != nil && book.scrubMemberUsageSinceWithGroup(memberKey, usageSince, groupSpec, poolCaps[poolName]) {
 			ledgerChanged = true
 		}
 	}
