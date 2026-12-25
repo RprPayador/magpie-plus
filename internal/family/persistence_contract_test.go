@@ -221,7 +221,7 @@ func TestPolicyAndAccessErrorsReturn503(t *testing.T) {
 
 		// /v1/check with no policy.json -> 200
 		checkReq := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
-		checkReq.RemoteAddr = "203.0.113.10:12345"
+		checkReq.RemoteAddr = "127.0.0.1:12345"
 		checkReq.Header.Set("Authorization", "Bearer "+token)
 		checkRW := httptest.NewRecorder()
 		manager.ServeHTTP(checkRW, checkReq)
@@ -232,7 +232,7 @@ func TestPolicyAndAccessErrorsReturn503(t *testing.T) {
 		// /v1/usage with no policy.json -> 204
 		raw, _ := json.Marshal(makeValidSnapshot(env.now(), permit))
 		usageReq := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(raw))
-		usageReq.RemoteAddr = "203.0.113.10:12345"
+		usageReq.RemoteAddr = "127.0.0.1:12345"
 		usageReq.Header.Set("Authorization", "Bearer "+token)
 		usageRW := httptest.NewRecorder()
 		manager.ServeHTTP(usageRW, usageReq)
@@ -248,22 +248,28 @@ func TestPolicyAndAccessErrorsReturn503(t *testing.T) {
 		}
 
 		checkReq := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
-		checkReq.RemoteAddr = "203.0.113.10:12345"
+		checkReq.RemoteAddr = "127.0.0.1:12345"
 		checkReq.Header.Set("Authorization", "Bearer "+token)
 		checkRW := httptest.NewRecorder()
 		manager.ServeHTTP(checkRW, checkReq)
 		if checkRW.Code != http.StatusServiceUnavailable {
 			t.Fatalf("/v1/check with corrupt policy.json: got %d, want 503", checkRW.Code)
 		}
+		if got := checkRW.Header().Get("Retry-After"); got != "5" {
+			t.Fatalf("/v1/check with corrupt policy.json Retry-After = %q, want %q", got, "5")
+		}
 
 		raw, _ := json.Marshal(makeValidSnapshot(env.now(), permit))
 		usageReq := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(raw))
-		usageReq.RemoteAddr = "203.0.113.10:12345"
+		usageReq.RemoteAddr = "127.0.0.1:12345"
 		usageReq.Header.Set("Authorization", "Bearer "+token)
 		usageRW := httptest.NewRecorder()
 		manager.ServeHTTP(usageRW, usageReq)
 		if usageRW.Code != http.StatusServiceUnavailable {
 			t.Fatalf("/v1/usage with corrupt policy.json: got %d, want 503", usageRW.Code)
+		}
+		if got := usageRW.Header().Get("Retry-After"); got != "5" {
+			t.Fatalf("/v1/usage with corrupt policy.json Retry-After = %q, want %q", got, "5")
 		}
 	})
 
@@ -430,7 +436,7 @@ func TestProtocolContracts(t *testing.T) {
 		manager, _, token, _ := setupContractServer(t)
 
 		req := httptest.NewRequest(http.MethodPost, "/v1/check", strings.NewReader("{}"))
-		req.RemoteAddr = "203.0.113.40:12345"
+		req.RemoteAddr = "127.0.0.1:12345"
 		req.Header.Set("Authorization", "Bearer "+token)
 		rw := httptest.NewRecorder()
 		manager.ServeHTTP(rw, req)
@@ -446,7 +452,7 @@ func TestProtocolContracts(t *testing.T) {
 		postUsage := func(name string, payload []byte) {
 			t.Helper()
 			req := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(payload))
-			req.RemoteAddr = "203.0.113.50:12345"
+			req.RemoteAddr = "127.0.0.1:12345"
 			req.Header.Set("Authorization", "Bearer "+token)
 			rw := httptest.NewRecorder()
 			manager.ServeHTTP(rw, req)
@@ -678,7 +684,7 @@ func TestLegacyAndMultiDeviceMixedLedgerRegression(t *testing.T) {
 	}
 	rawNew, _ := json.Marshal(newSnap)
 	req2 := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(rawNew))
-	req2.RemoteAddr = "203.0.113.62:12345"
+	req2.RemoteAddr = "127.0.0.1:12345"
 	req2.Header.Set("Authorization", "Bearer "+newDev.Upload)
 	rw2 := httptest.NewRecorder()
 	env.manager.ServeHTTP(rw2, req2)

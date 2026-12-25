@@ -303,6 +303,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		if accessID != "" && (req.URL.Path == "/v1/check" || req.URL.Path == "/v1/usage") && req.Method == http.MethodPost {
 			policy, pErr := srv.readPolicy()
 			if pErr != nil {
+				rw.Header().Set("Retry-After", "5")
 				rw.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}

@@ -221,6 +221,7 @@ func TestOrderStartThreeLayerProtectionAndZeroDropFastPath(t *testing.T) {
 		t.Helper()
 		raw, _ := json.Marshal(snap)
 		req := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(raw))
+		req.RemoteAddr = "127.0.0.1:50001"
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -409,6 +410,7 @@ func TestOrderStartThreeLayerProtectionAndZeroDropFastPath(t *testing.T) {
 	// Layer 3: Strict DisallowUnknownFields check on memberReport (0.4.12 and legacy).
 	for _, meta := range []bool{false, true} {
 		req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+		req.RemoteAddr = "127.0.0.1:50001"
 		req.Header.Set("Authorization", "Bearer "+ownerCred.Upload)
 		req.Header.Set("Accept", "application/vnd.magpie.family-report+json")
 		req.Header.Set("X-Magpie-Family-Limits", "1")
@@ -543,6 +545,7 @@ func TestOwnerChangeScrubsFormerOwner(t *testing.T) {
 		}},
 	})
 	up := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(raw))
+	up.RemoteAddr = "127.0.0.1:50001"
 	up.Header.Set("Authorization", "Bearer "+cred.Upload)
 	up.Header.Set("Content-Type", "application/json")
 	upRec := httptest.NewRecorder()
