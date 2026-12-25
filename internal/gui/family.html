@@ -2457,13 +2457,15 @@ function resolveMemberTimeline(m, pool, winInfo, tokInfo, scope = "full") {
     ? naturalStart
     : (pool.start > 86400000 ? pool.start : naturalStart);
   const rawPts = useFull ? m.cycleTimeline : m.timeline;
-  if (Array.isArray(rawPts) && rawPts.length > 0) {
+  const zeroPostOnly = hasEarly && !useFull && (usd(m) || 0) <= 1e-6;
+  if (!zeroPostOnly && Array.isArray(rawPts) && rawPts.length > 0) {
+    const postCap = hasEarly && !useFull ? Math.max(0, usd(m) || 0) : Infinity;
     const pts = rawPts
       .filter(p => numeric(p.at) && p.at > 0)
       .sort((a, b) => a.at - b.at)
       .map(p => ({
         at: p.at,
-        usd: numeric(p.usd) ? p.usd : 0,
+        usd: Math.min(postCap, numeric(p.usd) ? p.usd : 0),
         deltaUsd: numeric(p.deltaUsd) ? p.deltaUsd : 0,
         inputTokens: p.inputTokens || 0,
         outputTokens: p.outputTokens || 0,
@@ -3938,6 +3940,7 @@ function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = 
     .filter(m => {
       if (m.coverage === "exempt") return false;
       if (useFull) return isActiveMember(m);
+      if (hasEarly) return (usd(m) || 0) > 1e-6;
       return (usd(m) || 0) > 0 || (Array.isArray(m.timeline) && m.timeline.length > 0);
     })
     .sort((a, b) => (useFull ? memberCycleTotalUsd(b) - memberCycleTotalUsd(a) : (usd(b) ?? -1) - (usd(a) ?? -1)));
@@ -3948,11 +3951,12 @@ function buildStackedMemberData(pool, rows, bucketSeries, memberColors, scope = 
     const srcTl = useFull && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0 ? m.cycleTimeline : m.timeline;
     const hasNativeTl = Array.isArray(srcTl) && srcTl.length > 0;
     const isBuckets = (useFull && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0) || m.timelineSource === "buckets";
+    const postCap = hasEarly && !useFull ? Math.max(0, usd(m) || 0) : Infinity;
     const pts = hasNativeTl
       ? srcTl
           .filter(p => numeric(p.at) && p.at > 0)
           .sort((a, b) => a.at - b.at)
-          .map(p => ({ at: p.at, usd: Math.max(0, numeric(p.usd) ? p.usd : 0), deltaUsd: numeric(p.deltaUsd) ? p.deltaUsd : 0 }))
+          .map(p => ({ at: p.at, usd: Math.min(postCap, Math.max(0, numeric(p.usd) ? p.usd : 0)), deltaUsd: numeric(p.deltaUsd) ? p.deltaUsd : 0 }))
       : [];
     // Ensure monotonic non-decreasing cumulative USD
     let run = 0;
@@ -4227,6 +4231,7 @@ function renderAnalyticsRow(parent, report, pool, memberColors) {
     const activeMembers = (pool.members || []).filter(m => {
       if (m.coverage === "exempt") return false;
       if (useFull) return isActiveMember(m);
+      if (hasEarly) return (usd(m) || 0) > 1e-6;
       return (usd(m) || 0) > 0 || (Array.isArray(m.timeline) && m.timeline.length > 0);
     });
     const hasMemberTimeline = activeMembers.some(m =>

@@ -5,6 +5,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -275,6 +276,73 @@ func (window *Window) retain(before Window) {
 				window.AtRead = window.USD()
 			}
 			window.Retained = true
+			// Preserve per-model breakdown deficits from before.Models when earlier
+			// buckets were retained, capping additions to the USD gap so renamed
+			// models can never be double-counted.
+			if len(before.Models) > 0 {
+				gap := window.USD() - modelsUSD(window.Models)
+				if gap > 0.005 {
+					curByKey := make(map[string]ModelAmount, len(window.Models))
+					for _, wm := range window.Models {
+						key := strings.ToLower(strings.TrimSpace(wm.Model))
+						if key != "" {
+							curByKey[key] = wm
+						}
+					}
+					type modelDeficit struct {
+						model string
+						part  Amount
+					}
+					var deficits []modelDeficit
+					var deficitSum float64
+					for _, bm := range before.Models {
+						key := strings.ToLower(strings.TrimSpace(bm.Model))
+						if key == "" {
+							continue
+						}
+						wm := curByKey[key]
+						inD := max(0.0, bm.Input-wm.Input)
+						outD := max(0.0, bm.Output-wm.Output)
+						cacheD := max(0.0, bm.Cache-wm.Cache)
+						dUSD := inD + outD + cacheD
+						if dUSD <= tolerance {
+							continue
+						}
+						deficits = append(deficits, modelDeficit{
+							model: bm.Model,
+							part: Amount{
+								Input:        inD,
+								Output:       outD,
+								Cache:        cacheD,
+								InputTokens:  max(int64(0), bm.InputTokens-wm.InputTokens),
+								OutputTokens: max(int64(0), bm.OutputTokens-wm.OutputTokens),
+								CacheTokens:  max(int64(0), bm.CacheTokens-wm.CacheTokens),
+								Retained:     true,
+							},
+						})
+						deficitSum += dUSD
+					}
+					if len(deficits) > 0 && deficitSum > tolerance {
+						scale := 1.0
+						if deficitSum > gap {
+							scale = gap / deficitSum
+						}
+						window.Models = slices.Clone(window.Models)
+						for _, d := range deficits {
+							part := d.part
+							if scale < 1.0 {
+								part.Input *= scale
+								part.Output *= scale
+								part.Cache *= scale
+								part.InputTokens = int64(math.Round(float64(part.InputTokens) * scale))
+								part.OutputTokens = int64(math.Round(float64(part.OutputTokens) * scale))
+								part.CacheTokens = int64(math.Round(float64(part.CacheTokens) * scale))
+							}
+							window.Amount.addModel(d.model, part)
+						}
+					}
+				}
+			}
 		}
 		buckets := make([]UsageBucket, 0, len(merged))
 		for _, b := range merged {
@@ -291,7 +359,7 @@ func (window *Window) retain(before Window) {
 
 	if window.USD()+tolerance < before.USD() {
 		overlap := window.Overlap
-		window.Amount = before.Amount
+		window.Amount = cloneAmount(before.Amount)
 		window.Overlap = window.Overlap || overlap
 		window.Last, window.AtRead, window.Codes = before.Last, before.AtRead, before.Codes
 		if !bucketPreserved && len(before.Buckets) > 0 {
@@ -935,6 +1003,8 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		effSince := memberEffectiveUsageSince(group, person)
 		poolFloor := cycle.CycleFloorMS
 		var fullEntry sample
+		var preAmt Amount
+		var hasPre bool
 		if found {
 			rawDevs := cycle.memberDevices(memberKey)
 			fullDevs := rawDevs
@@ -954,46 +1024,21 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 				member.fullBuckets = slices.Clone(fullEntry.Buckets)
 			}
 
-			if poolFloor > 0 && len(fullDevs) > 0 {
-				devs = make(map[string]sample, len(fullDevs))
-				for devID, devSample := range fullDevs {
-					cs, _ := clipSampleUsageSinceWithFloor(devSample, effSince, poolFloor)
-					devs[devID] = cs
-				}
-				entry = mergeDeviceSamples(devs)
-			} else if poolFloor > 0 {
-				entry, _ = clipSampleUsageSinceWithFloor(fullEntry, effSince, poolFloor)
-				devs = fullDevs
+			if poolFloor > 0 {
+				devs, entry, preAmt, hasPre = book.buildMemberPostResetView(memberKey, fullDevs, fullEntry, effSince)
 			} else {
 				entry = fullEntry
 				devs = fullDevs
 			}
+		} else if poolFloor > 0 {
+			preAmt, hasPre = book.archivedPreResetForMember(cycle.Reset, memberKey)
 		}
 
 		// When an early reset occurred inside this natural cycle, preserve pre-reset
 		// archived totals + full-cycle models alongside post-reset isolated math.
 		if poolFloor > 0 {
-			preAmt, hasPre := book.archivedPreResetForMember(cycle.Reset, memberKey)
-			if !hasPre && found && len(fullEntry.Buckets) > 0 {
-				var preBuckets []UsageBucket
-				for _, b := range fullEntry.Buckets {
-					if b.At*1000+earlyResetBucketMS <= poolFloor {
-						preBuckets = append(preBuckets, b)
-					}
-				}
-				if len(preBuckets) > 0 {
-					preAmt = sumBucketsAmount(preBuckets)
-					hasPre = preAmt.USD() > 0 || preAmt.TotalTokens() > 0
-				}
-			}
-			// Derive post-reset per-model breakdown from full-cycle minus pre-reset models
-			// so post-reset models[] is preserved instead of wiped to [].
-			if found && len(entry.Models) == 0 && entry.USD() > 0 && len(fullEntry.Models) > 0 {
-				entry.Models = derivePostResetModels(fullEntry.Models, preAmt.Models, preAmt.USD(), entry.USD())
-			}
 			if hasPre && (preAmt.USD() > 0 || preAmt.TotalTokens() > 0 || preAmt.Unpriced > 0) {
-				preCopy := preAmt
-				preCopy.Models = slices.Clone(preAmt.Models)
+				preCopy := cloneAmount(preAmt)
 				inTok, outTok, cacheTok, totalTok, estTok := resolveAmountTokens(preCopy, name)
 				if totalTok > 0 {
 					member.PreResetTokens = totalTok
@@ -1045,7 +1090,7 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 			}
 		}
 
-		member.At, member.Codes, member.Amount = entry.At, entry.Codes, entry.Amount
+		member.At, member.Codes, member.Amount = entry.At, slices.Clone(entry.Codes), cloneAmount(entry.Amount)
 		if len(entry.Buckets) > 0 {
 			member.buckets = slices.Clone(entry.Buckets)
 		}
@@ -1062,7 +1107,7 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 						Unpriced:       devSample.Unpriced,
 						UnpricedModels: UnpricedModelCounts(devSample.Models),
 						LastReportAt:   devSample.At,
-						amount:         devSample.Amount,
+						amount:         cloneAmount(devSample.Amount),
 					})
 				}
 				slices.SortFunc(devList, func(left, right MemberDeviceUsage) int {
@@ -1084,7 +1129,7 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		}
 	}
 	if hasCycleTotal {
-		ct := cycleTotal
+		ct := cloneAmount(cycleTotal)
 		pool.CycleTotal = &ct
 	}
 	if maxLastMS > 0 {

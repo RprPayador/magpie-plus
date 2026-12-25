@@ -186,13 +186,14 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 				}
 			}
 			if !untriggered {
+				srv.populatePoolAlignment(full.Group, pool)
 				qIn := srv.quotaInput(full.Group, pool, srv.capacities[full.Group][pool.Name], interval)
 				if obs := mergeOfficialQuotaObservationsWithJoin(srv.dir, full.Group, pool, quotaObservations(qIn), joinAt, access.group.Owner); len(obs) > 0 {
 					observations[pool.Name] = obs
 					pool.Observations = obs
 				}
+				annotateActiveReserve(srv.dir, full.Group, pool)
 				if len(joinAt) > 0 {
-					annotateActiveReserve(srv.dir, full.Group, pool)
 					qIn.Observations = pool.Observations
 					qIn.reserve = pool.reserve
 					qIn.Owner = access.group.Owner
@@ -322,7 +323,7 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 						QuotaLimitPct:     person.QuotaLimitPct,
 						QuotaLimitUsedPct: cloneFloat(person.QuotaLimitUsedPct),
 						OverQuotaLimit:    person.OverQuotaLimit,
-						Amount:            person.Amount,
+						Amount:            cloneAmount(person.Amount),
 					}
 					if includeDevicesJSON && person.DeviceCount > 0 {
 						mu.DeviceCount = person.DeviceCount

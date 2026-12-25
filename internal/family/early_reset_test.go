@@ -1031,3 +1031,594 @@ func TestUpgradeTransitionLegacy0415FriendlyNotTampered(t *testing.T) {
 		}
 	}
 }
+
+func TestEarlyResetCrossEndpointInvariantsAndMultiDeviceModels(t *testing.T) {
+	dir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resetTime := bjtTime(2026, 12, 27, 17, 37, 26)
+	resetMS := resetTime.UnixMilli()
+	floorMS := bjtTime(2026, 12, 25, 7, 30, 0).UnixMilli()
+	now := bjtTime(2026, 12, 25, 12, 0, 0)
+	env := &agentTestEnv{t: t, dir: dir, manager: manager}
+	env.clock.Store(now.UnixMilli())
+
+	adminPost := func(body any) AdminResult {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/admin", bytes.NewReader(raw))
+		req.RemoteAddr = "127.0.0.1:50009"
+		req.Header.Set("Authorization", "Bearer "+manager.key)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", adminMediaType)
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("admin %d %s", rec.Code, rec.Body.String())
+		}
+		var out AdminResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	adminPost(map[string]any{"action": "create", "name": "Test-Ultra", "revision": 0})
+	adminPost(map[string]any{"action": "family-owner", "name": "Test-Ultra", "ownerEmail": "owner@example.invalid", "revision": 1})
+	adminPost(map[string]any{"action": "capacity", "name": "Test-Ultra", "pool": "Gemini", "capacityX": 20, "revision": 2})
+	adminPost(map[string]any{
+		"action": "add", "email": "owner@example.invalid", "alias": "Owner", "source": "direct", "intent": "renew", "revision": 3,
+		"term": map[string]any{"start": "2026-12-20", "end": "2027-01-20", "fen": 0, "product": "Ultra"},
+	})
+	adminPost(map[string]any{
+		"action": "add", "email": "memberb@example.invalid", "alias": "MemberB", "source": "direct", "intent": "renew", "revision": 4, "quotaLimitX": 5.0,
+		"term": map[string]any{"start": "2026-12-20", "end": "2027-01-20", "fen": 10000, "product": "Ultra"},
+	})
+	adminPost(map[string]any{
+		"action": "add", "email": "zeropost@example.invalid", "alias": "ZeroPost", "source": "direct", "intent": "renew", "revision": 5, "quotaLimitX": 3.0,
+		"term": map[string]any{"start": "2026-12-20", "end": "2027-01-20", "fen": 10000, "product": "Ultra"},
+	})
+	adminPost(map[string]any{
+		"action": "add", "email": "nobucket@example.invalid", "alias": "NoBucket", "source": "direct", "intent": "renew", "revision": 6, "quotaLimitX": 3.0,
+		"term": map[string]any{"start": "2026-12-20", "end": "2027-01-20", "fen": 10000, "product": "Ultra"},
+	})
+	env.bindClock()
+
+	// Redeem a real member token for /v1/check (agy-usage 0.4.18) testing.
+	inv := adminPost(map[string]any{"action": "invite", "email": "memberb@example.invalid", "revision": 7})
+	proof := identityTag(inv.Invite[:64], "memberb@example.invalid")
+	redeemReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/redeem", nil)
+	redeemReq.RemoteAddr = "127.0.0.1:50009"
+	redeemReq.Header.Set("Authorization", "Bearer "+proof)
+	redeemReq.Header.Set(edgeProxyHeader, edgeMemberProxy)
+	redeemReq.Header.Set("X-Real-IP", "198.51.100.77")
+	redeemReq.Header.Set("X-Forwarded-For", "198.51.100.77")
+	redeemRec := httptest.NewRecorder()
+	manager.ServeHTTP(redeemRec, redeemReq)
+	if redeemRec.Code != 200 {
+		t.Fatalf("redeem failed: %d %s", redeemRec.Code, redeemRec.Body.String())
+	}
+	var cred redemption
+	if err := json.Unmarshal(redeemRec.Body.Bytes(), &cred); err != nil {
+		t.Fatal(err)
+	}
+
+	saveDev := func(email, devID string, at int64, w Window) {
+		t.Helper()
+		if err := manager.service.saveDevice(grant{group: manager.service.groups["Test-Ultra"], writer: email}, devID, Snapshot{
+			Basis: Basis, At: at, Windows: []Window{w},
+		}, resetMS-weekMS); err != nil {
+			t.Fatalf("save %s/%s failed: %v", email, devID, err)
+		}
+	}
+
+	preAt := bjtTime(2026, 12, 25, 7, 25, 0).UnixMilli()
+	// 1) Owner multi-device pre-reset uploads: PC ($613.44) + Tablet ($17.50) = $630.94.
+	pcPreB := UsageBucket{At: bjtTime(2026, 12, 25, 6, 30, 0).Unix(), Input: 200.0, Output: 113.44, Cache: 300.0}
+	tabPreB := UsageBucket{At: bjtTime(2026, 12, 25, 6, 0, 0).Unix(), Input: 9.5, Output: 2.5, Cache: 5.5}
+	saveDev("owner@example.invalid", "default", preAt, Window{
+		Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: preAt, Reset: resetMS, Used: testFloatPtr(47.954),
+		Last: preAt - 1000, AtRead: 613.44, Buckets: []UsageBucket{pcPreB},
+		Amount: Amount{
+			Input: 200.0, Output: 113.44, Cache: 300.0,
+			Models: []ModelAmount{
+				{Model: "gemini-4-neon", Amount: Amount{Input: 170.0, Output: 100.0, Cache: 242.20}},
+				{Model: "gemini-4-hydrogen", Amount: Amount{Input: 12.0, Output: 7.48, Cache: 32.0}},
+				{Model: "gemini-4-helium", Amount: Amount{Input: 8.0, Output: 3.17, Cache: 22.0}},
+				{Model: "gemini-4-carbon-ultra", Amount: Amount{Input: 10.0, Output: 2.79, Cache: 3.80}},
+			},
+		},
+	})
+	saveDev("owner@example.invalid", "dev_tablet", preAt+1000, Window{
+		Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: preAt, Reset: resetMS, Used: testFloatPtr(47.954),
+		Last: preAt - 1000, AtRead: 17.50, Buckets: []UsageBucket{tabPreB},
+		Amount: Amount{
+			Input: 9.5, Output: 2.5, Cache: 5.5,
+			Models: []ModelAmount{
+				{Model: "gemini-4-helium", Amount: Amount{Input: 9.25, Output: 2.35, Cache: 5.45}},
+				{Model: "gemini-4-neon", Amount: Amount{Input: 0.25, Output: 0.15, Cache: 0.05}},
+			},
+		},
+	})
+	// Simulate a 07:54 upload carrying stale Read=07:25 (<= floorMS) BEFORE early reset detection!
+	pcEarlyPostB := UsageBucket{At: bjtTime(2026, 12, 25, 7, 30, 0).Unix(), Input: 0.20, Output: 0.15, Cache: 0.12}
+	saveDev("owner@example.invalid", "default", bjtTime(2026, 12, 25, 7, 54, 0).UnixMilli(), Window{
+		Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: preAt, Reset: resetMS, Used: testFloatPtr(47.96),
+		Last: bjtTime(2026, 12, 25, 7, 50, 0).UnixMilli(), AtRead: 613.44, Buckets: []UsageBucket{pcPreB, pcEarlyPostB},
+		Amount: Amount{
+			Input: 200.20, Output: 113.59, Cache: 300.12,
+			Models: []ModelAmount{
+				{Model: "gemini-4-neon", Amount: Amount{Input: 170.0, Output: 100.0, Cache: 242.20}},
+				{Model: "gemini-4-hydrogen", Amount: Amount{Input: 12.20, Output: 7.63, Cache: 32.12}},
+				{Model: "gemini-4-helium", Amount: Amount{Input: 8.0, Output: 3.17, Cache: 22.0}},
+				{Model: "gemini-4-carbon-ultra", Amount: Amount{Input: 10.0, Output: 2.79, Cache: 3.80}},
+			},
+		},
+	})
+
+	// 2) MemberB multi-device pre-reset: default ($53.11, no models) + dev_pc2 ($77.27, models).
+	mbDefPre := UsageBucket{At: bjtTime(2026, 12, 24, 15, 0, 0).Unix(), Input: 30.0, Output: 15.11, Cache: 8.0}
+	mbPc2Pre := UsageBucket{At: bjtTime(2026, 12, 25, 5, 0, 0).Unix(), Input: 25.0, Output: 27.27, Cache: 25.0}
+	saveDev("memberb@example.invalid", "default", preAt, Window{
+		Pool: "Gemini", Codes: []string{"2222222222222222"}, Read: preAt, Reset: resetMS, Used: testFloatPtr(47.954),
+		Last: bjtTime(2026, 12, 24, 15, 10, 0).UnixMilli(), AtRead: 53.11, Buckets: []UsageBucket{mbDefPre},
+		Amount: Amount{Input: 30.0, Output: 15.11, Cache: 8.0},
+	})
+	saveDev("memberb@example.invalid", "dev_pc2", preAt+1000, Window{
+		Pool: "Gemini", Codes: []string{"2222222222222222"}, Read: preAt, Reset: resetMS, Used: testFloatPtr(47.954),
+		Last: bjtTime(2026, 12, 25, 5, 20, 0).UnixMilli(), AtRead: 77.27, Buckets: []UsageBucket{mbPc2Pre},
+		Amount: Amount{
+			Input: 25.0, Output: 27.27, Cache: 25.0,
+			Models: []ModelAmount{
+				{Model: "gemini-4-carbon", Amount: Amount{Input: 15.0, Output: 18.11, Cache: 17.0}},
+				{Model: "gemini-4-neon", Amount: Amount{Input: 10.0, Output: 9.16, Cache: 8.0}},
+			},
+		},
+	})
+
+	// 3) ZeroPost: $164.20 pre-reset, ZERO post-reset, continuous post-reset heartbeats!
+	zpPre1 := UsageBucket{At: bjtTime(2026, 12, 22, 21, 30, 0).Unix(), Input: 40.0, Output: 20.0, Cache: 4.20}
+	zpPre2 := UsageBucket{At: bjtTime(2026, 12, 25, 1, 30, 0).Unix(), Input: 60.0, Output: 30.0, Cache: 10.0}
+	saveDev("zeropost@example.invalid", "dev_zp", preAt, Window{
+		Pool: "Gemini", Codes: []string{"3333333333333333"}, Read: preAt, Reset: resetMS, Used: testFloatPtr(47.954),
+		Last: bjtTime(2026, 12, 25, 1, 54, 0).UnixMilli(), AtRead: 164.20, Buckets: []UsageBucket{zpPre1, zpPre2},
+		Amount: Amount{Input: 100.0, Output: 50.0, Cache: 14.20},
+	})
+	// Raw heartbeats between 07:31 and 07:57 BEFORE official reset detection — written to quota-*.jsonl with $164.20!
+	for _, minOff := range []int{31, 42, 57} {
+		hbAt := bjtTime(2026, 12, 25, 7, minOff, 0).UnixMilli()
+		saveDev("zeropost@example.invalid", "dev_zp", hbAt, Window{
+			Pool: "Gemini", Codes: []string{"3333333333333333"}, Read: hbAt, Reset: resetMS, Used: testFloatPtr(48.0),
+			Last: bjtTime(2026, 12, 25, 1, 54, 0).UnixMilli(), AtRead: 164.20, Buckets: []UsageBucket{zpPre1, zpPre2},
+			Amount: Amount{Input: 100.0, Output: 50.0, Cache: 14.20},
+		})
+	}
+
+	// 4) NoBucket member: $100 pre-reset (no buckets, Last < floorMS), $0 post-reset, continuous post-reset heartbeats!
+	saveDev("nobucket@example.invalid", "dev_nb", preAt, Window{
+		Pool: "Gemini", Codes: []string{"4444444444444444"}, Read: preAt, Reset: resetMS, Used: testFloatPtr(47.954),
+		Last: preAt - 1000, AtRead: 100.0,
+		Amount: Amount{Input: 60.0, Output: 30.0, Cache: 10.0},
+	})
+	// Unclipped post-07:30 heartbeat in quota-*.jsonl ($100, Last still < floorMS) before early reset triggers.
+	nbEarlyAt := bjtTime(2026, 12, 25, 7, 45, 0).UnixMilli()
+	saveDev("nobucket@example.invalid", "dev_nb", nbEarlyAt, Window{
+		Pool: "Gemini", Codes: []string{"4444444444444444"}, Read: nbEarlyAt, Reset: resetMS, Used: testFloatPtr(48.1),
+		Last: preAt - 1000, AtRead: 100.0,
+		Amount: Amount{Input: 60.0, Output: 30.0, Cache: 10.0},
+	})
+
+	// Official early reset arrives (47.954% -> 0.0% -> 5.83%).
+	sessReset := bjtTime(2026, 12, 25, 14, 0, 0).UnixMilli()
+	writeOfficialSamples(t, dir, "Test-Ultra", "Gemini", []officialQuotaSample{
+		{Pool: "Gemini", Reset: resetMS, Read: preAt, Used: 47.954, SessionUsed: testFloatPtr(0.41), SessionReset: sessReset},
+		{Pool: "Gemini", Reset: resetMS, Read: bjtTime(2026, 12, 25, 7, 43, 0).UnixMilli(), Used: 0.0, SessionUsed: testFloatPtr(0.0), SessionReset: sessReset},
+		{Pool: "Gemini", Reset: resetMS, Read: bjtTime(2026, 12, 25, 11, 50, 0).UnixMilli(), Used: 5.83, SessionUsed: testFloatPtr(10.0), SessionReset: sessReset},
+	})
+
+	// Post-reset uploads (reconcile triggers automatically on save!).
+	postAt := bjtTime(2026, 12, 25, 11, 55, 0).UnixMilli()
+	// Owner PC: +$37.76 more post-reset (total post = $38.23: neon $26.61, hydrogen $4.65, helium $4.03, carbon-ultra $2.94).
+	pcPostB := UsageBucket{At: bjtTime(2026, 12, 25, 10, 30, 0).Unix(), Input: 14.80, Output: 11.85, Cache: 11.11}
+	saveDev("owner@example.invalid", "default", postAt, Window{
+		Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: bjtTime(2026, 12, 25, 11, 50, 0).UnixMilli(), Reset: resetMS, Used: testFloatPtr(5.83),
+		Last: postAt - 1000, AtRead: 651.67, Buckets: []UsageBucket{pcPreB, pcEarlyPostB, pcPostB},
+		Amount: Amount{
+			Input: 215.0, Output: 125.44, Cache: 311.23,
+			Models: []ModelAmount{
+				{Model: "gemini-4-neon", Amount: Amount{Input: 180.0, Output: 108.0, Cache: 250.81}},
+				{Model: "gemini-4-hydrogen", Amount: Amount{Input: 13.5, Output: 9.0, Cache: 33.63}},
+				{Model: "gemini-4-helium", Amount: Amount{Input: 10.0, Output: 4.5, Cache: 22.70}},
+				{Model: "gemini-4-carbon-ultra", Amount: Amount{Input: 11.5, Output: 3.94, Cache: 4.09}},
+			},
+		},
+	})
+	// Owner Tablet: +$0.96 helium post-reset.
+	tabPostB := UsageBucket{At: bjtTime(2026, 12, 25, 11, 0, 0).Unix(), Input: 0.40, Output: 0.26, Cache: 0.30}
+	saveDev("owner@example.invalid", "dev_tablet", postAt+1000, Window{
+		Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: bjtTime(2026, 12, 25, 11, 50, 0).UnixMilli(), Reset: resetMS, Used: testFloatPtr(5.83),
+		Last: postAt - 1000, AtRead: 18.46, Buckets: []UsageBucket{tabPreB, tabPostB},
+		Amount: Amount{
+			Input: 9.90, Output: 2.76, Cache: 5.80,
+			Models: []ModelAmount{
+				{Model: "gemini-4-helium", Amount: Amount{Input: 9.65, Output: 2.61, Cache: 5.75}},
+				{Model: "gemini-4-neon", Amount: Amount{Input: 0.25, Output: 0.15, Cache: 0.05}},
+			},
+		},
+	})
+	// MemberB default (0 post-reset, active heartbeat) + dev_pc2 (+$17.37 neon post-reset).
+	saveDev("memberb@example.invalid", "default", postAt, Window{
+		Pool: "Gemini", Codes: []string{"2222222222222222"}, Read: bjtTime(2026, 12, 25, 11, 50, 0).UnixMilli(), Reset: resetMS, Used: testFloatPtr(5.83),
+		Last: bjtTime(2026, 12, 24, 15, 10, 0).UnixMilli(), AtRead: 53.11, Buckets: []UsageBucket{mbDefPre},
+		Amount: Amount{Input: 30.0, Output: 15.11, Cache: 8.0},
+	})
+	mbPc2Post := UsageBucket{At: bjtTime(2026, 12, 25, 10, 0, 0).Unix(), Input: 6.0, Output: 5.37, Cache: 6.0}
+	saveDev("memberb@example.invalid", "dev_pc2", postAt+1000, Window{
+		Pool: "Gemini", Codes: []string{"2222222222222222"}, Read: bjtTime(2026, 12, 25, 11, 50, 0).UnixMilli(), Reset: resetMS, Used: testFloatPtr(5.83),
+		Last: postAt - 1000, AtRead: 94.64, Buckets: []UsageBucket{mbPc2Pre, mbPc2Post},
+		Amount: Amount{
+			Input: 31.0, Output: 32.64, Cache: 31.0,
+			Models: []ModelAmount{
+				{Model: "gemini-4-carbon", Amount: Amount{Input: 15.0, Output: 18.11, Cache: 17.0}},
+				{Model: "gemini-4-neon", Amount: Amount{Input: 16.0, Output: 14.53, Cache: 14.0}},
+			},
+		},
+	})
+	// ZeroPost continues sending heartbeats post-reset with $0 post-reset spend.
+	saveDev("zeropost@example.invalid", "dev_zp", postAt, Window{
+		Pool: "Gemini", Codes: []string{"3333333333333333"}, Read: bjtTime(2026, 12, 25, 11, 50, 0).UnixMilli(), Reset: resetMS, Used: testFloatPtr(5.83),
+		Last: bjtTime(2026, 12, 25, 1, 54, 0).UnixMilli(), AtRead: 164.20, Buckets: []UsageBucket{zpPre1, zpPre2},
+		Amount: Amount{Input: 100.0, Output: 50.0, Cache: 14.20},
+	})
+	// NoBucket keeps sending post-reset heartbeats with Last < floorMS ($0 post-reset).
+	saveDev("nobucket@example.invalid", "dev_nb", postAt, Window{
+		Pool: "Gemini", Codes: []string{"4444444444444444"}, Read: bjtTime(2026, 12, 25, 11, 50, 0).UnixMilli(), Reset: resetMS, Used: testFloatPtr(5.83),
+		Last: preAt - 1000, AtRead: 100.0,
+		Amount: Amount{Input: 60.0, Output: 30.0, Cache: 10.0},
+	})
+
+	// === 1. Call AdminReports (/v1/admin/reports) ===
+	adminReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3496/v1/admin/reports", nil)
+	adminReq.RemoteAddr = "127.0.0.1:50009"
+	adminReq.Header.Set("Authorization", "Bearer "+manager.key)
+	adminReq.Header.Set("Accept", auditMediaType)
+	adminRec := httptest.NewRecorder()
+	manager.ServeHTTP(adminRec, adminReq)
+	if adminRec.Code != 200 {
+		t.Fatalf("/v1/admin/reports failed: %d %s", adminRec.Code, adminRec.Body.String())
+	}
+	var adminRes AdminReports
+	if err := json.Unmarshal(adminRec.Body.Bytes(), &adminRes); err != nil {
+		t.Fatal(err)
+	}
+	var adminPool *Pool
+	for i := range adminRes.Reports {
+		if adminRes.Reports[i].Group == "Test-Ultra" {
+			for j := range adminRes.Reports[i].Pools {
+				if adminRes.Reports[i].Pools[j].Name == "Gemini" {
+					adminPool = &adminRes.Reports[i].Pools[j]
+				}
+			}
+		}
+	}
+	if adminPool == nil {
+		t.Fatalf("missing Test-Ultra Gemini in /v1/admin/reports")
+	}
+
+	// === 2. Call MemberReport (/v1/check with agy-usage 0.4.18 headers + strict DisallowUnknownFields decode) ===
+	chkReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/check", nil)
+	chkReq.RemoteAddr = "127.0.0.1:50009"
+	chkReq.Header.Set("Authorization", "Bearer "+cred.Upload)
+	chkReq.Header.Set("Accept", "application/vnd.magpie.family-report+json")
+	chkReq.Header.Set("X-Magpie-Family-Metrics", "2")
+	chkReq.Header.Set(hdrEstimateMeta, "1")
+	chkReq.Header.Set("X-Magpie-Family-Devices", "1")
+	chkRec := httptest.NewRecorder()
+	manager.ServeHTTP(chkRec, chkReq)
+	if chkRec.Code != 200 {
+		t.Fatalf("/v1/check failed: %d %s", chkRec.Code, chkRec.Body.String())
+	}
+	type strictMemberReport struct {
+		Group         string                 `json:"group"`
+		Now           int64                  `json:"now"`
+		UploadAllowed bool                   `json:"uploadAllowed"`
+		Pools         []memberPool           `json:"pools"`
+		Members       []memberRow            `json:"members"`
+		Limits        map[string]memberLimit `json:"limits,omitempty"`
+	}
+	var memRes strictMemberReport
+	strictDec := json.NewDecoder(bytes.NewReader(chkRec.Body.Bytes()))
+	strictDec.DisallowUnknownFields()
+	if err := strictDec.Decode(&memRes); err != nil {
+		t.Fatalf("agy-usage 0.4.18 strict DisallowUnknownFields decode failed: %v\nbody=%s", err, chkRec.Body.String())
+	}
+
+	// === 3. Call AgentFamilyDetail (/v1/agent/families/Test-Ultra?detail=1) ===
+	rwAgent, _ := env.do(http.MethodGet, "/v1/agent/families/Test-Ultra?detail=1", nil, nil, true)
+	if rwAgent.Code != 200 {
+		t.Fatalf("/v1/agent/families/Test-Ultra?detail=1 failed: %d %s", rwAgent.Code, rwAgent.Body.String())
+	}
+	var agentEnv struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Family agentFamilyDetail `json:"family"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rwAgent.Body.Bytes(), &agentEnv); err != nil {
+		t.Fatal(err)
+	}
+	var agentPool *agentPoolDetail
+	for i := range agentEnv.Data.Family.Pools {
+		if agentEnv.Data.Family.Pools[i].Name == "Gemini" {
+			agentPool = &agentEnv.Data.Family.Pools[i]
+		}
+	}
+	if agentPool == nil {
+		t.Fatalf("missing Gemini in /v1/agent/families/Test-Ultra?detail=1")
+	}
+
+	// Index members by Alias across all 3 endpoints.
+	type viewMember struct {
+		postUSD  float64
+		timeline []MemberPoint
+		models   []ModelAmount
+	}
+	adminByAlias := map[string]Member{}
+	for _, m := range adminPool.Members {
+		adminByAlias[m.Alias] = m
+	}
+	agentByAlias := map[string]Member{}
+	for _, m := range agentPool.Members {
+		agentByAlias[m.Alias] = m
+	}
+	memByAlias := map[string]viewMember{}
+	for _, row := range memRes.Members {
+		var vm viewMember
+		for _, u := range row.Usage {
+			if u.Pool == "Gemini" {
+				vm.postUSD = u.Amount.USD()
+				vm.timeline = u.Timeline
+				vm.models = u.Amount.Models
+			}
+		}
+		memByAlias[row.Name] = vm
+	}
+
+	// Cross-endpoint invariant assertions for EVERY member!
+	checkInvariants := func(endpoint, alias string, postUSD float64, tl []MemberPoint, models []ModelAmount) {
+		t.Helper()
+		// Invariant 1: postUSD == 0 => Timeline must be empty or all points USD == 0, Models empty.
+		if postUSD <= 1e-6 {
+			for _, pt := range tl {
+				if pt.USD > 1e-6 {
+					t.Fatalf("[%s] %s postUSD=0 leaked non-zero timeline point: %+v", endpoint, alias, pt)
+				}
+			}
+			if len(models) != 0 {
+				t.Fatalf("[%s] %s postUSD=0 leaked non-empty models: %+v", endpoint, alias, models)
+			}
+		} else {
+			// Invariant 2: postUSD > 0 => Timeline last point USD ~= postUSD (never preUSD + postUSD!).
+			if len(tl) == 0 {
+				t.Fatalf("[%s] %s postUSD=%.2f has empty timeline", endpoint, alias, postUSD)
+			}
+			lastUSD := tl[len(tl)-1].USD
+			if math.Abs(lastUSD-postUSD) > max(0.05, postUSD*0.02) {
+				t.Fatalf("[%s] %s timeline last USD=%.4f != postUSD=%.4f", endpoint, alias, lastUSD, postUSD)
+			}
+			for _, pt := range tl {
+				if pt.USD > postUSD*1.02+0.05 {
+					t.Fatalf("[%s] %s timeline point %.4f exceeded postUSD %.4f", endpoint, alias, pt.USD, postUSD)
+				}
+			}
+		}
+		// Invariant 3b: sum(Models.USD) MUST NEVER exceed postUSD*1.05 + 0.05 (prevents slice aliasing!).
+		mSum := modelsUSD(models)
+		if mSum > postUSD*1.05+0.05 {
+			t.Fatalf("[%s] %s sum(Models)=%.4f exceeded postUSD=%.4f (models=%+v)", endpoint, alias, mSum, postUSD, models)
+		}
+	}
+
+	sameTimeline := func(a, b []MemberPoint) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i].At != b[i].At || math.Abs(a[i].USD-b[i].USD) > 1e-4 {
+				return false
+			}
+		}
+		return true
+	}
+
+	for _, alias := range []string{"Owner", "MemberB", "ZeroPost", "NoBucket"} {
+		am, okA := adminByAlias[alias]
+		ag, okAg := agentByAlias[alias]
+		mm, okM := memByAlias[alias]
+		if !okA || !okAg || !okM {
+			t.Fatalf("member %q missing across endpoints: admin=%v agent=%v member=%v", alias, okA, okAg, okM)
+		}
+		checkInvariants("AdminReports", alias, am.USD(), am.Timeline, am.Models)
+		checkInvariants("AgentFamilyDetail", alias, ag.USD(), ag.Timeline, ag.Models)
+		checkInvariants("MemberReport", alias, mm.postUSD, mm.timeline, mm.models)
+
+		// Invariant 3a: postUSD, Timeline, and Models MUST be identical across all 3 endpoints.
+		if math.Abs(am.USD()-ag.USD()) > 1e-4 || math.Abs(am.USD()-mm.postUSD) > 1e-4 {
+			t.Fatalf("%s postUSD mismatch: admin=%.4f agent=%.4f member=%.4f", alias, am.USD(), ag.USD(), mm.postUSD)
+		}
+		if !sameTimeline(am.Timeline, ag.Timeline) || !sameTimeline(am.Timeline, mm.timeline) {
+			t.Fatalf("%s Timeline mismatch: admin=%d agent=%d member=%d", alias, len(am.Timeline), len(ag.Timeline), len(mm.timeline))
+		}
+		if !sameModels(am.Models, ag.Models) || !sameModels(am.Models, mm.models) {
+			t.Fatalf("%s Models mismatch:\n  admin=%+v\n  agent=%+v\n  member=%+v", alias, am.Models, ag.Models, mm.models)
+		}
+	}
+
+	// Specific checks for Bug 1, Bug 2, Bug 3:
+	// Bug 1: ZeroPost post=0, Timeline empty, PreReset=$164.20, CycleTimeline preserved & flat after 07:30.
+	zp := adminByAlias["ZeroPost"]
+	if zp.USD() != 0 || len(zp.Timeline) != 0 {
+		t.Fatalf("ZeroPost post=%.4f timeline=%+v, want 0 and empty", zp.USD(), zp.Timeline)
+	}
+	if zp.PreReset == nil || math.Abs(zp.PreReset.USD()-164.20) > 0.02 {
+		t.Fatalf("ZeroPost PreReset=%+v, want $164.20", zp.PreReset)
+	}
+	if len(zp.CycleTimeline) < 3 || math.Abs(zp.CycleTimeline[len(zp.CycleTimeline)-1].USD-164.20) > 0.02 {
+		t.Fatalf("ZeroPost CycleTimeline not preserved: %+v", zp.CycleTimeline)
+	}
+	// Verify NoBucket post=$0 timeline is empty (never leaks $100) while PreReset=$100 is preserved.
+	nb := adminByAlias["NoBucket"]
+	if nb.USD() != 0 || len(nb.Timeline) != 0 {
+		t.Fatalf("NoBucket post=%.2f timeline=%+v, want 0 and empty", nb.USD(), nb.Timeline)
+	}
+	if nb.PreReset == nil || math.Abs(nb.PreReset.USD()-100.0) > 0.02 {
+		t.Fatalf("NoBucket PreReset=%+v, want 100.00", nb.PreReset)
+	}
+
+	// Bug 2 + Bug 3: Owner post=$39.19 with 4 models summing to ~$39.19 (NOT $571.32 and NOT $6.26!).
+	o := adminByAlias["Owner"]
+	if math.Abs(o.USD()-39.19) > 0.05 {
+		t.Fatalf("Owner postUSD=%.2f, want 39.19", o.USD())
+	}
+	if mSum := modelsUSD(o.Models); math.Abs(mSum-39.19) > 0.50 {
+		t.Fatalf("Owner post Models sum=%.2f (models=%+v), want ~39.19", mSum, o.Models)
+	}
+	if len(o.Models) != 4 {
+		t.Fatalf("Owner expected 4 post-reset models, got %d: %+v", len(o.Models), o.Models)
+	}
+	// Verify Owner PreReset & CycleModels preserved without multi-device double-counting!
+	if o.PreReset == nil || math.Abs(o.PreReset.USD()-630.94) > 0.05 {
+		t.Fatalf("Owner PreReset=%+v, want ~630.94", o.PreReset)
+	}
+	if preMSum := modelsUSD(o.PreReset.Models); math.Abs(preMSum-630.94) > 0.50 {
+		t.Fatalf("Owner PreReset.Models sum=%.2f (must NOT double-count tablet!), want ~630.94: %+v", preMSum, o.PreReset.Models)
+	}
+	if len(o.CycleModels) == 0 || math.Abs(modelsUSD(o.CycleModels)-670.13) > 0.50 {
+		t.Fatalf("Owner CycleModels=%+v, want full-cycle sum ~670.13", o.CycleModels)
+	}
+
+	// MemberB post=$17.37 with [gemini-4-neon: $17.37] (NOT $44.28!).
+	mb := adminByAlias["MemberB"]
+	if math.Abs(mb.USD()-17.37) > 0.05 {
+		t.Fatalf("MemberB postUSD=%.2f, want 17.37", mb.USD())
+	}
+	if len(mb.Models) != 1 || mb.Models[0].Model != "gemini-4-neon" || math.Abs(mb.Models[0].USD()-17.37) > 0.05 {
+		t.Fatalf("MemberB post Models=%+v, want [gemini-4-neon: 17.37]", mb.Models)
+	}
+	if mb.PreReset == nil || math.Abs(mb.PreReset.USD()-130.38) > 0.05 {
+		t.Fatalf("MemberB PreReset=%+v, want ~130.38", mb.PreReset)
+	}
+	// Verify CycleTimeline & early-reset floor metadata preserved.
+	if adminPool.EarlyResetAt != floorMS || len(adminPool.CycleUsageTimeline) == 0 {
+		t.Fatalf("expected pool EarlyResetAt=%d and non-empty CycleUsageTimeline, got at=%d len=%d", floorMS, adminPool.EarlyResetAt, len(adminPool.CycleUsageTimeline))
+	}
+}
+
+func TestWindowRetainPreservesModelsOnBucketPreserved(t *testing.T) {
+	now := bjtTime(2026, 12, 25, 11, 0, 0)
+	resetMS := bjtTime(2026, 12, 27, 17, 37, 26).UnixMilli()
+	b1 := UsageBucket{At: bjtTime(2026, 12, 24, 10, 0, 0).Unix(), Input: 20, Output: 10, Cache: 10}
+	b2 := UsageBucket{At: bjtTime(2026, 12, 25, 9, 0, 0).Unix(), Input: 30, Output: 20, Cache: 10}
+	b3 := UsageBucket{At: bjtTime(2026, 12, 25, 10, 30, 0).Unix(), Input: 10, Output: 5, Cache: 5}
+
+	before := Window{
+		Pool: "Gemini", Read: now.Add(-time.Hour).UnixMilli(), Reset: resetMS, Used: testFloatPtr(10.0),
+		Last: now.Add(-time.Hour).UnixMilli(), AtRead: 100.0, Buckets: []UsageBucket{b1, b2},
+		Amount: Amount{
+			Input: 50, Output: 30, Cache: 20,
+			Models: []ModelAmount{
+				{Model: "gemini-4-helium", Amount: Amount{Input: 20, Output: 10, Cache: 10}},
+				{Model: "gemini-4-neon", Amount: Amount{Input: 30, Output: 20, Cache: 10}},
+			},
+		},
+	}
+	// Incoming window dropped b1 ($40 helium) but added b3 ($20 hydrogen).
+	incoming := Window{
+		Pool: "Gemini", Read: now.UnixMilli(), Reset: resetMS, Used: testFloatPtr(12.0),
+		Last: now.UnixMilli(), AtRead: 80.0, Buckets: []UsageBucket{b2, b3},
+		Amount: Amount{
+			Input: 40, Output: 25, Cache: 15,
+			Models: []ModelAmount{
+				{Model: "gemini-4-neon", Amount: Amount{Input: 30, Output: 20, Cache: 10}},
+				{Model: "gemini-4-hydrogen", Amount: Amount{Input: 10, Output: 5, Cache: 5}},
+			},
+		},
+	}
+	incoming.retain(before)
+	if math.Abs(incoming.USD()-120.0) > 1e-4 {
+		t.Fatalf("retained USD=%.4f, want 120.0", incoming.USD())
+	}
+	if mSum := modelsUSD(incoming.Models); math.Abs(mSum-120.0) > 1e-4 {
+		t.Fatalf("retained Models sum=%.4f, want 120.0 (models=%+v)", mSum, incoming.Models)
+	}
+	// Ensure before.Models was not mutated.
+	if math.Abs(modelsUSD(before.Models)-100.0) > 1e-4 {
+		t.Fatalf("before.Models mutated! %+v", before.Models)
+	}
+}
+
+func TestMemberTimelineStripsPreResetFromSamples(t *testing.T) {
+	resetMS := bjtTime(2026, 12, 27, 17, 37, 26).UnixMilli()
+	floorMS := bjtTime(2026, 12, 25, 7, 30, 0).UnixMilli()
+
+	runCase := func(name string, preUSD, postUSD float64, rawUSDs []float64, wantEnd float64, wantEmpty bool) {
+		t.Helper()
+		dir := t.TempDir()
+		srv := &Server{dir: dir}
+		pool := &Pool{
+			Name:              "Gemini",
+			Start:             floorMS,
+			Reset:             resetMS,
+			Read:              bjtTime(2026, 12, 25, 11, 55, 0).UnixMilli(),
+			Used:              testFloatPtr(5.0),
+			earlyResetFloorMS: floorMS,
+		}
+		for i, u := range rawUSDs {
+			ts := bjtTime(2026, 12, 25, 7, 35+i*20, 0).UnixMilli()
+			err := srv.recordQuota("Test-Ultra", "m@example.invalid", sample{
+				At: ts,
+				Window: Window{
+					Pool:   "Gemini",
+					Reset:  resetMS,
+					Read:   ts,
+					Used:   testFloatPtr(float64(i + 1)),
+					Amount: Amount{Input: u * 0.6, Output: u * 0.3, Cache: u * 0.1},
+				},
+			})
+			if err != nil {
+				t.Fatalf("%s recordQuota: %v", name, err)
+			}
+		}
+		member := Member{
+			Name:     "m@example.invalid",
+			At:       bjtTime(2026, 12, 25, 11, 55, 0).UnixMilli(),
+			PreReset: &Amount{Input: preUSD * 0.6, Output: preUSD * 0.3, Cache: preUSD * 0.1},
+			Amount:   Amount{Input: postUSD * 0.6, Output: postUSD * 0.3, Cache: postUSD * 0.1},
+		}
+		tl := srv.memberTimeline("Test-Ultra", pool, member, member.Amount, 2218.0)
+		if wantEmpty {
+			if len(tl) != 0 {
+				t.Fatalf("%s: expected empty timeline, got %+v", name, tl)
+			}
+			return
+		}
+		if len(tl) == 0 {
+			t.Fatalf("%s: expected non-empty timeline", name)
+		}
+		for _, pt := range tl {
+			if pt.USD > postUSD+0.02 || pt.USD < 0 {
+				t.Fatalf("%s: point out of [0, %.2f]: %+v", name, postUSD, pt)
+			}
+		}
+		if math.Abs(tl[len(tl)-1].USD-wantEnd) > 0.02 {
+			t.Fatalf("%s: last point USD=%.4f, want %.4f (tl=%+v)", name, tl[len(tl)-1].USD, wantEnd, tl)
+		}
+	}
+
+	runCase("zero-post-with-prereset-heartbeats", 164.20, 0.0, []float64{164.20, 164.20, 0.0}, 0.0, true)
+	runCase("mixed-unclipped-then-clipped", 100.0, 15.0, []float64{100.0, 105.0, 10.0, 15.0}, 15.0, false)
+	runCase("all-unclipped-samples", 100.0, 15.0, []float64{100.0, 108.0, 115.0}, 15.0, false)
+	runCase("all-clipped-samples", 100.0, 15.0, []float64{0.0, 6.0, 15.0}, 15.0, false)
+}

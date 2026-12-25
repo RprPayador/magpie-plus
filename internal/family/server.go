@@ -468,12 +468,9 @@ func (srv *Server) saveDevice(access grant, deviceID string, snap Snapshot, cove
 			if acceptedPools[window.Pool] || entry.At == snap.At {
 				recEntry := entry
 				if book.Current.CycleFloorMS > 0 {
-					clipped, _ := clipSampleUsageSinceWithFloor(entry, 0, book.Current.CycleFloorMS)
-					if len(clipped.Models) == 0 && clipped.USD() > 0 && len(entry.Models) > 0 {
-						preAmt, _ := book.archivedPreResetForMember(book.Current.Reset, memberKey)
-						clipped.Models = derivePostResetModels(entry.Models, preAmt.Models, preAmt.USD(), clipped.USD())
-					}
-					recEntry = clipped
+					fullDevs := book.Current.memberDevices(memberKey)
+					_, postEntry, _, _ := book.buildMemberPostResetView(memberKey, fullDevs, entry, usageSince)
+					recEntry = postEntry
 				}
 				if err := srv.recordQuota(access.group.Name, access.writer, recEntry); err != nil {
 					return err

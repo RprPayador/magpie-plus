@@ -82,6 +82,21 @@ func (amount Amount) TotalTokens() int64 {
 	return amount.InputTokens + amount.OutputTokens + amount.CacheTokens
 }
 
+func cloneAmount(amount Amount) Amount {
+	if len(amount.Models) > 0 {
+		amount.Models = slices.Clone(amount.Models)
+	}
+	return amount
+}
+
+func modelsUSD(models []ModelAmount) float64 {
+	var sum float64
+	for _, m := range models {
+		sum += m.USD()
+	}
+	return sum
+}
+
 func (amount *Amount) addModel(model string, part Amount) {
 	if model == "" || part.USD() == 0 && part.TotalTokens() == 0 && part.Unpriced == 0 {
 		return

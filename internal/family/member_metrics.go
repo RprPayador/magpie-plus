@@ -1104,7 +1104,7 @@ func (srv *Server) enrichMemberMetrics(group string, pool *Pool) {
 		if member.Coverage == "exempt" {
 			continue
 		}
-		rawAmount := member.Amount
+		rawAmount := cloneAmount(member.Amount)
 		inTok, outTok, cacheTok, totalTok, estimated := resolveAmountTokens(rawAmount, pool.Name)
 		if len(member.Devices) > 0 {
 			var devInSum, devOutSum, devCacheSum, devTotalSum int64
@@ -1162,7 +1162,7 @@ func (srv *Server) enrichMemberMetrics(group string, pool *Pool) {
 			if member.At > mergedFullTailAt {
 				mergedFullTailAt = member.At
 			}
-			fullAmt := rawAmount
+			fullAmt := cloneAmount(rawAmount)
 			if member.PreReset != nil {
 				fullAmt.add(*member.PreReset)
 			}
@@ -1170,7 +1170,8 @@ func (srv *Server) enrichMemberMetrics(group string, pool *Pool) {
 				member.CycleTimeline = ctl
 			}
 		}
-		if member.At > 0 || memberUSD > 0 || len(member.buckets) > 0 {
+		isZeroPostReset := (hasEarlyReset || member.PreReset != nil) && memberUSD <= 1e-6 && len(member.buckets) == 0
+		if !isZeroPostReset && (member.At > 0 || memberUSD > 0 || len(member.buckets) > 0) {
 			if len(member.buckets) > 0 {
 				if tl := bucketTimeline(member.buckets, pool, member.At, rawAmount, fullWindowUSD); len(tl) > 0 {
 					member.Timeline = tl
@@ -1450,12 +1451,47 @@ func bucketTimeline(rawBuckets []UsageBucket, pool *Pool, tailAt int64, rawAmoun
 	return downsampleMemberTimeline(points, maxBucketTimelinePoints)
 }
 
+func subtractPreResetSampleAmount(amt Amount, preUSD, maxUSD float64) Amount {
+	orig := amt.USD()
+	adj := orig - preUSD
+	if adj < 0 {
+		adj = 0
+	}
+	if adj > maxUSD {
+		adj = maxUSD
+	}
+	if adj <= 1e-6 {
+		return Amount{}
+	}
+	if orig <= 1e-6 {
+		return Amount{}
+	}
+	scale := adj / orig
+	return Amount{
+		Input:        amt.Input * scale,
+		Output:       amt.Output * scale,
+		Cache:        amt.Cache * scale,
+		InputTokens:  int64(math.Round(float64(amt.InputTokens) * scale)),
+		OutputTokens: int64(math.Round(float64(amt.OutputTokens) * scale)),
+		CacheTokens:  int64(math.Round(float64(amt.CacheTokens) * scale)),
+	}
+}
+
 func (srv *Server) memberTimeline(group string, pool *Pool, member Member, rawAmount Amount, fullWindowUSD float64) []MemberPoint {
 	type rawSample struct {
 		at     int64
 		read   int64
 		amount Amount
 		used   *float64
+	}
+	isEarlyReset := pool.earlyResetFloorMS > 0 || member.PreReset != nil
+	rawUSD := rawAmount.USD()
+	if isEarlyReset && rawUSD <= 1e-6 {
+		return nil
+	}
+	var preResetUSD float64
+	if member.PreReset != nil {
+		preResetUSD = member.PreReset.USD()
 	}
 	cycleStart := pool.Start
 	if cycleStart == 0 && pool.Reset > 0 {
@@ -1515,6 +1551,46 @@ func (srv *Server) memberTimeline(group string, pool *Pool, member Member, rawAm
 		}
 	}
 
+	// Defense-in-depth for early-reset cycles: raw quota-*.jsonl samples recorded
+	// before CycleFloorMS took effect still carry full-week cumulative USD
+	// (preResetUSD + postUSD). Subtract preResetUSD from unclipped samples and
+	// clamp every sample strictly within [0, rawUSD] before appending rawAmount.
+	if isEarlyReset && len(dedup) > 0 {
+		splitIdx := -1
+		if preResetUSD > 0.01 {
+			for i := 1; i < len(dedup); i++ {
+				prevU := dedup[i-1].amount.USD()
+				curU := dedup[i].amount.USD()
+				if prevU >= preResetUSD-0.05 && curU < prevU-preResetUSD*0.5 {
+					splitIdx = i
+					break
+				}
+			}
+		}
+		if splitIdx > 0 {
+			for i := 0; i < splitIdx; i++ {
+				dedup[i].amount = subtractPreResetSampleAmount(dedup[i].amount, preResetUSD, rawUSD)
+			}
+			for i := splitIdx; i < len(dedup); i++ {
+				if dedup[i].amount.USD() > rawUSD+1e-6 {
+					dedup[i].amount = subtractPreResetSampleAmount(dedup[i].amount, 0, rawUSD)
+				}
+			}
+		} else {
+			allUnclipped := preResetUSD > 0.01 &&
+				(dedup[len(dedup)-1].amount.USD() > rawUSD+0.01 ||
+					(dedup[0].amount.USD() >= preResetUSD-0.01 && dedup[len(dedup)-1].amount.USD() >= preResetUSD+rawUSD-0.05))
+			for i := range dedup {
+				u := dedup[i].amount.USD()
+				if allUnclipped || (preResetUSD > 0.01 && u > rawUSD+0.01) {
+					dedup[i].amount = subtractPreResetSampleAmount(dedup[i].amount, preResetUSD, rawUSD)
+				} else if u > rawUSD+1e-6 {
+					dedup[i].amount = subtractPreResetSampleAmount(dedup[i].amount, 0, rawUSD)
+				}
+			}
+		}
+	}
+
 	// Ensure latest member state is reflected at the end of the series.
 	currentTS := member.At
 	if currentTS <= 0 {
@@ -1555,6 +1631,9 @@ func (srv *Server) memberTimeline(group string, pool *Pool, member Member, rawAm
 	var prevUSD float64
 	for i, s := range dedup {
 		cumUSD := s.amount.USD()
+		if isEarlyReset && cumUSD > rawUSD {
+			cumUSD = rawUSD
+		}
 		if cumUSD < prevUSD {
 			cumUSD = prevUSD
 		}

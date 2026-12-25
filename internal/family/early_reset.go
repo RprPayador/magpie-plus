@@ -270,9 +270,12 @@ func (srv *Server) findPreResetQuotaSnapshot(groupName, memberName, poolName str
 		if reset > 0 && entry.Reset != 0 && entry.Reset != reset {
 			continue
 		}
-		ts := entry.Read
+		// Require the upload/collection timestamp (At) to be at or before floorMS
+		// so a post-reset upload carrying a stale pre-reset quota Read timestamp
+		// is never mistaken for a pre-reset model snapshot.
+		ts := entry.At
 		if ts <= 0 {
-			ts = entry.At
+			ts = entry.Read
 		}
 		if ts > 0 && ts <= floorMS && len(entry.Models) > 0 {
 			return slices.Clone(entry.Models), entry.Unpriced, true
@@ -304,7 +307,7 @@ func buildArchiveMembers(past archive, groupSpec *group, capX, archiveEst float6
 			continue
 		}
 		inTok, outTok, cacheTok, totalTok, estimated := resolveAmountTokens(entry.Amount, "")
-		amt := entry.Amount
+		amt := cloneAmount(entry.Amount)
 		if totalTok > 0 && amt.TotalTokens() == 0 && estimated {
 			amt.InputTokens = inTok
 			amt.OutputTokens = outTok
@@ -399,8 +402,23 @@ func derivePostResetModels(fullModels, preModels []ModelAmount, preUSD, postUSD 
 		preSum += pm.USD()
 	}
 	// If the reported models already only cover the post-reset segment, keep them directly.
-	if fullSum <= postUSD*1.05+0.01 && preSum > postUSD*1.5+0.01 {
+	if fullSum <= postUSD*1.05+0.05 && preSum > postUSD*1.5+0.01 {
 		return slices.Clone(fullModels)
+	}
+	// Guard against legacy bloated preModels (e.g., where multi-device preModels
+	// were accidentally summed twice) so valid post-reset models are not zeroed out.
+	if preUSD > tol && preSum > preUSD*1.05+0.05 {
+		scale := preUSD / preSum
+		for key, pm := range preByKey {
+			pm.Input *= scale
+			pm.Output *= scale
+			pm.Cache *= scale
+			pm.InputTokens = int64(math.Round(float64(pm.InputTokens) * scale))
+			pm.OutputTokens = int64(math.Round(float64(pm.OutputTokens) * scale))
+			pm.CacheTokens = int64(math.Round(float64(pm.CacheTokens) * scale))
+			preByKey[key] = pm
+		}
+		preSum = preUSD
 	}
 	diff := make([]ModelAmount, 0, len(fullModels))
 	var diffSum float64
@@ -435,7 +453,21 @@ func derivePostResetModels(fullModels, preModels []ModelAmount, preUSD, postUSD 
 	if len(diff) == 0 {
 		return nil
 	}
-	if diffSum > tol && math.Abs(diffSum-postUSD) > max(0.02, postUSD*0.05) {
+	maxAllowed := postUSD*1.05 + 0.05
+	if diffSum > maxAllowed {
+		if diffSum <= postUSD*1.5+0.05 {
+			scale := postUSD / diffSum
+			for i := range diff {
+				diff[i].Input *= scale
+				diff[i].Output *= scale
+				diff[i].Cache *= scale
+			}
+		} else {
+			// Wildly inconsistent full vs pre snapshot: never emit models whose
+			// sum exceeds postUSD.
+			return nil
+		}
+	} else if diffSum > tol && math.Abs(diffSum-postUSD) > max(0.02, postUSD*0.05) {
 		// Re-normalize tiny rounding or clock-boundary discrepancy to exact postUSD.
 		if diffSum <= postUSD*1.5+0.05 && diffSum >= postUSD*0.5-0.05 {
 			scale := postUSD / diffSum
@@ -453,6 +485,99 @@ func derivePostResetModels(fullModels, preModels []ModelAmount, preUSD, postUSD 
 		return cmp.Compare(a.Model, b.Model)
 	})
 	return diff
+}
+
+func (book *ledger) archivedPreResetForDevice(reset int64, memberKey, devID string) (Amount, bool) {
+	if book == nil || reset <= 0 || memberKey == "" || devID == "" {
+		return Amount{}, false
+	}
+	var sum Amount
+	found := false
+	for _, h := range book.History {
+		if h.Reason != earlyResetReason || h.Reset != reset {
+			continue
+		}
+		if h.DeviceEntries != nil {
+			if devs := h.DeviceEntries[memberKey]; len(devs) > 0 {
+				if entry, ok := devs[devID]; ok {
+					sum.add(entry.Amount)
+					found = true
+				}
+				continue
+			}
+		}
+		if devID == defaultDeviceID {
+			if entry, ok := h.Entries[memberKey]; ok {
+				sum.add(entry.Amount)
+				found = true
+			}
+		}
+	}
+	return sum, found
+}
+
+// buildMemberPostResetView computes the isolated post-reset per-device and
+// merged member samples for a ledger with CycleFloorMS > 0, deriving clean
+// post-reset per-model breakdowns at device granularity first and falling back
+// to member granularity only when device archives lack models.
+func (book *ledger) buildMemberPostResetView(memberKey string, fullDevs map[string]sample, fullEntry sample, effSince int64) (postDevs map[string]sample, postEntry sample, preAmt Amount, hasPre bool) {
+	cycle := book.Current
+	poolFloor := cycle.CycleFloorMS
+	preAmt, hasPre = book.archivedPreResetForMember(cycle.Reset, memberKey)
+	if !hasPre && len(fullEntry.Buckets) > 0 {
+		var preBuckets []UsageBucket
+		for _, b := range fullEntry.Buckets {
+			if b.At*1000+earlyResetBucketMS <= poolFloor {
+				preBuckets = append(preBuckets, b)
+			}
+		}
+		if len(preBuckets) > 0 {
+			preAmt = sumBucketsAmount(preBuckets)
+			hasPre = preAmt.USD() > 0 || preAmt.TotalTokens() > 0
+		}
+	}
+
+	if len(fullDevs) > 0 {
+		postDevs = make(map[string]sample, len(fullDevs))
+		for devID, devSample := range fullDevs {
+			cs, _ := clipSampleUsageSinceWithFloor(devSample, effSince, poolFloor)
+			if cs.USD() <= 1e-6 {
+				cs.Models = nil
+			} else if len(cs.Models) == 0 && len(devSample.Models) > 0 {
+				preDev, hasPreDev := book.archivedPreResetForDevice(cycle.Reset, memberKey, devID)
+				if hasPreDev && len(preDev.Models) > 0 && modelsUSD(preDev.Models) <= preDev.USD()*1.05+0.05 {
+					cs.Models = derivePostResetModels(devSample.Models, preDev.Models, preDev.USD(), cs.USD())
+				} else if !hasPreDev || preDev.USD() <= 1e-6 {
+					if modelsUSD(devSample.Models) <= cs.USD()*1.05+0.05 {
+						cs.Models = slices.Clone(devSample.Models)
+					}
+				}
+			} else if len(cs.Models) > 0 && modelsUSD(cs.Models) > cs.USD()*1.05+0.05 {
+				cs.Models = nil
+			}
+			postDevs[devID] = cs
+		}
+		postEntry = mergeDeviceSamples(postDevs)
+	} else {
+		postEntry, _ = clipSampleUsageSinceWithFloor(fullEntry, effSince, poolFloor)
+		postDevs = fullDevs
+	}
+
+	if postEntry.USD() <= 1e-6 {
+		postEntry.Models = nil
+	} else if len(fullEntry.Models) > 0 {
+		gotSum := modelsUSD(postEntry.Models)
+		if len(postEntry.Models) == 0 || gotSum < postEntry.USD()*0.5-0.05 {
+			derived := derivePostResetModels(fullEntry.Models, preAmt.Models, preAmt.USD(), postEntry.USD())
+			if modelsUSD(derived) > gotSum+1e-6 {
+				postEntry.Models = derived
+			}
+		}
+		if modelsUSD(postEntry.Models) > postEntry.USD()*1.05+0.05 {
+			postEntry.Models = nil
+		}
+	}
+	return postDevs, postEntry, preAmt, hasPre
 }
 
 func (book *ledger) archivedPreResetForMember(reset int64, memberKey string) (Amount, bool) {
@@ -536,6 +661,7 @@ func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName str
 		}
 		priorArch, hasPriorArch := book.archivedPreResetForMember(cycle.Reset, memberKey)
 		mPreDevs := map[string]sample{}
+		var mixedDevIDs []string
 		for devID, s := range devs {
 			// For a 2nd+ early reset in the same natural cycle, isolate only the
 			// segment [prevStart, ev.FloorMS) so earlier archived segments are not double-counted.
@@ -543,17 +669,74 @@ func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName str
 			if cycle.CycleFloorMS > 0 {
 				segSample, _ = clipSampleUsageSinceWithFloor(s, 0, cycle.CycleFloorMS)
 			}
-			preS, _ := splitSampleAtFloor(segSample, ev.FloorMS, preModels, preUnpriced, hasPreSnap)
+			// Check whether this device has both pre- and post-reset buckets.
+			var hasPreB, hasPostB bool
+			var preBucketUSD float64
+			for _, b := range segSample.Buckets {
+				if b.At*1000+earlyResetBucketMS <= ev.FloorMS {
+					hasPreB = true
+					preBucketUSD += b.USD()
+				} else {
+					hasPostB = true
+				}
+			}
+			isMixed := hasPreB && hasPostB
+			if isMixed {
+				mixedDevIDs = append(mixedDevIDs, devID)
+			}
+			// Only pass the member-wide quota snapshot directly to a device when
+			// there is a single device AND the snapshot matches that device's pre-reset USD.
+			// Never copy a member-wide snapshot onto individual devices in multi-device setups
+			// (which would double-count other devices' models when merging!).
+			useDevSnap := len(devs) == 1 && hasPreSnap && math.Abs(modelsUSD(preModels)-preBucketUSD) <= max(0.05, preBucketUSD*0.05)
+			var preS sample
+			if useDevSnap {
+				preS, _ = splitSampleAtFloor(segSample, ev.FloorMS, preModels, preUnpriced, true)
+			} else {
+				preS, _ = splitSampleAtFloor(segSample, ev.FloorMS, nil, 0, false)
+			}
 			if len(preS.Models) == 0 && preS.USD() > 0 && hasPriorArch && len(s.Models) > 0 {
-				preS.Models = derivePostResetModels(s.Models, priorArch.Models, priorArch.USD(), preS.USD())
+				preDevPrior, hasPriorDev := book.archivedPreResetForDevice(cycle.Reset, memberKey, devID)
+				if hasPriorDev {
+					preS.Models = derivePostResetModels(s.Models, preDevPrior.Models, preDevPrior.USD(), preS.USD())
+				} else if len(devs) == 1 {
+					preS.Models = derivePostResetModels(s.Models, priorArch.Models, priorArch.USD(), preS.USD())
+				}
 			}
 			if preS.USD() > 0 || preS.Unpriced > 0 || preS.TotalTokens() > 0 {
 				mPreDevs[devID] = preS
 			}
 		}
 		if len(mPreDevs) > 0 {
-			preDevs[memberKey] = mPreDevs
+			// For multi-device members with a clean member-wide pre-reset snapshot,
+			// recover exact residual preModels if exactly one device had mixed buckets,
+			// and keep member-level mergedPre.Models exact without double-counting.
 			mergedPre := mergeDeviceSamples(mPreDevs)
+			if len(devs) > 1 && hasPreSnap && len(preModels) > 0 &&
+				math.Abs(modelsUSD(preModels)-mergedPre.USD()) <= max(0.05, mergedPre.USD()*0.05) {
+				if len(mixedDevIDs) == 1 {
+					soleMixed := mixedDevIDs[0]
+					if mixedPre, ok := mPreDevs[soleMixed]; ok && mixedPre.USD() > 1e-6 {
+						var others Amount
+						for otherID, otherPre := range mPreDevs {
+							if otherID == soleMixed {
+								continue
+							}
+							others.add(otherPre.Amount)
+						}
+						if exactMixed := derivePostResetModels(preModels, others.Models, others.USD(), mixedPre.USD()); len(exactMixed) > 0 {
+							mixedPre.Models = exactMixed
+							mPreDevs[soleMixed] = mixedPre
+							mergedPre = mergeDeviceSamples(mPreDevs)
+						}
+					}
+				}
+				if math.Abs(modelsUSD(mergedPre.Models)-mergedPre.USD()) > max(0.05, mergedPre.USD()*0.05) {
+					mergedPre.Models = slices.Clone(preModels)
+					mergedPre.Unpriced = preUnpriced
+				}
+			}
+			preDevs[memberKey] = mPreDevs
 			preEntries[memberKey] = mergedPre
 			preTotalUSD += mergedPre.USD()
 		}

@@ -1291,6 +1291,11 @@ func (snap agentSnapshot) buildFamilyDetail(name string, expiringDays int, mask 
 	for _, p := range report.Pools {
 		members := make([]Member, len(p.Members))
 		for i, m := range p.Members {
+			m.Amount = cloneAmount(m.Amount)
+			if m.PreReset != nil {
+				pr := cloneAmount(*m.PreReset)
+				m.PreReset = &pr
+			}
 			if mask {
 				m.Name = maskEmail(m.Name)
 			}
