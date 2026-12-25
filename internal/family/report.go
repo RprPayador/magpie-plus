@@ -486,6 +486,9 @@ type Report struct {
 }
 
 func decode(data []byte, into any) error {
+	if !utf8.Valid(data) {
+		return errors.New("invalid family data")
+	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(into) != nil || decoder.Decode(new(any)) != io.EOF {
@@ -560,7 +563,7 @@ func (snap Snapshot) valid() bool {
 			var bucketUSD float64
 			var bucketTokens int64
 			for _, b := range window.Buckets {
-				if !b.valid() || b.At <= prevAt || b.At < minBucketAt || b.At*1000 >= window.Reset || b.At*1000 > snap.At {
+				if !b.valid() || b.At <= prevAt || b.At < minBucketAt || b.At > math.MaxInt64/1000 || b.At*1000 >= window.Reset || b.At*1000 > snap.At {
 					return false
 				}
 				prevAt = b.At

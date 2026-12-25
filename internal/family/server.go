@@ -322,7 +322,10 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 						if applyIntegrityToSlot(&slots[i], verdict, now.UnixMilli()) {
 							rec.setDevices(slots)
 							records[accessID] = rec
-							_ = srv.storeAccess(records)
+							if srv.storeAccess(records) != nil {
+								rw.WriteHeader(http.StatusServiceUnavailable)
+								return
+							}
 						}
 						break
 					}
