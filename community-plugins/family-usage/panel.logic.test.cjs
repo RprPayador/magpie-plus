@@ -180,9 +180,11 @@ function bootPanel(fetchHandler) {
     Math, Date, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error,
     queueMicrotask,
     performance: { now: () => Date.now() },
+    navigator: { platform: "Win32", userAgent: "Windows" },
     document: doc,
     location: { hash: "#" + "a".repeat(64) },
     ResizeObserver: undefined,
+    addEventListener() {},
     setInterval(fn, ms) {
       const entry = { fn, ms, cleared: false };
       intervals.push(entry);
@@ -455,6 +457,7 @@ test("page/boot.js enforces localhost allowlist, validates familyPanel token URL
     const sandbox = {
       Date, RegExp, Promise,
       setTimeout: fn => { queueMicrotask(fn); return 1; },
+      navigator: { platform: "Win32", userAgent: "Windows" },
       magpie: { ready: Promise.resolve() },
       location: {
         hostname,
@@ -464,7 +467,7 @@ test("page/boot.js enforces localhost allowlist, validates familyPanel token URL
       document: {
         head,
         getElementById(id) { return id === "notice" ? notice : id === "retry" ? retry : null; },
-        createElement() { return { src: "", onload: null, onerror: null }; }
+        createElement() { return { src: "", onload: null, onerror: null, remove() {} }; }
       }
     };
     sandbox.globalThis = sandbox;
