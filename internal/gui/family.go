@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -37,17 +39,119 @@ type familyOptions struct {
 	Tray    *bool `json:"tray"`
 }
 
+type familySlotView struct {
+	Binding string                 `json:"binding"`
+	Code    string                 `json:"code,omitempty"`
+	Server  string                 `json:"server,omitempty"`
+	Active  bool                   `json:"active"`
+	Matched bool                   `json:"matched"`
+	State   string                 `json:"state"`
+	From    int64                  `json:"from,omitempty"`
+	Until   int64                  `json:"until,omitempty"`
+	Sync    familylocal.SyncStatus `json:"sync,omitempty"`
+}
+
+func maskFamilyLogin(login string) string {
+	norm := strings.ToLower(strings.TrimSpace(login))
+	local, domain, ok := strings.Cut(norm, "@")
+	if !ok || local == "" || domain == "" {
+		return ""
+	}
+	maskPart := func(s string) string {
+		r := []rune(s)
+		switch len(r) {
+		case 0:
+			return "*"
+		case 1:
+			return "*"
+		case 2:
+			return string(r[:1]) + "*"
+		default:
+			return string(r[:2]) + "***"
+		}
+	}
+	host, tld, hasDot := strings.Cut(domain, ".")
+	maskedDomain := maskPart(domain)
+	if hasDot && tld != "" {
+		maskedDomain = maskPart(host) + "." + tld
+	}
+	masked := maskPart(local) + "@" + maskedDomain
+	if masked == norm || strings.Contains(masked, norm) {
+		return "***"
+	}
+	return masked
+}
+
+func slotStateRank(state string) int {
+	switch state {
+	case "active":
+		return 0
+	case "standby":
+		return 1
+	case "expired":
+		return 2
+	default:
+		return 3
+	}
+}
+
 func familyStatus(web bool) (map[string]any, error) {
 	client, err := family.Load()
 	if err != nil {
 		return nil, err
 	}
+	now := time.Now()
+	nowMS := now.UnixMilli()
 	login := familyLogin()
+	slots := client.Slots()
+	slotViews := make([]familySlotView, 0, len(slots))
+	baseServer := client.BaseServer()
+	for _, slot := range slots {
+		isActive := login != "" && slot.MatchesLogin(login)
+		isMatched := isActive && slot.LocalPermit(login, now)
+		state := "standby"
+		switch {
+		case slot.Permit.From == 0 && slot.Permit.Until == 0 && slot.Binding != slot.PermitHash():
+			state = "revoked"
+		case slot.Permit.Until > 0 && nowMS >= slot.Permit.Until:
+			state = "expired"
+		case isMatched:
+			state = "active"
+		case isActive && slot.Permit.From > 0 && slot.Permit.Until > 0 && !isMatched:
+			state = "revoked"
+		}
+		effServer, _ := slot.EffectiveServer(baseServer, "")
+		slotViews = append(slotViews, familySlotView{
+			Binding: slot.Binding,
+			Code:    slot.Permit.Code,
+			Server:  effServer,
+			Active:  isActive,
+			Matched: isMatched,
+			State:   state,
+			From:    slot.Permit.From,
+			Until:   slot.Permit.Until,
+			Sync:    familylocal.SlotStatus(client, slot.Binding),
+		})
+	}
+	slices.SortFunc(slotViews, func(a, b familySlotView) int {
+		if d := cmp.Compare(slotStateRank(a.State), slotStateRank(b.State)); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.Binding, b.Binding)
+	})
+	matched := client.LocalPermit(login, now)
+	syncStatus := familylocal.StatusFor(client, login)
 	out := map[string]any{
-		"signedIn": login != "", "uploading": client.CanUpload(),
-		"matched": client.LocalPermit(login, time.Now()),
-		"desktop": sessions.Reads("antigravity"), "cli": sessions.Reads("agy"),
-		"sync": familylocal.Status(client),
+		"signedIn":      login != "",
+		"activeBinding": family.LoginBinding(login),
+		"activeAccount": maskFamilyLogin(login),
+		"uploading":     client.CanUpload(),
+		"matched":       matched,
+		"slotCount":     len(slotViews),
+		"slots":         slotViews,
+		"desktop":       sessions.Reads("antigravity"),
+		"cli":           sessions.Reads("agy"),
+		"sync":          syncStatus,
 	}
 	if !web && familyTray != nil {
 		out["tray"], out["available"] = familyTray()
@@ -477,10 +581,11 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 			return
 		}
 		var input struct {
-			Action  string
-			Options familyOptions
+			Action  string        `json:"action"`
+			Binding string        `json:"binding"`
+			Options familyOptions `json:"options"`
 		}
-		decoder := json.NewDecoder(http.MaxBytesReader(rw, req.Body, 512))
+		decoder := json.NewDecoder(http.MaxBytesReader(rw, req.Body, 1024))
 		decoder.DisallowUnknownFields()
 		if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
 			rw.WriteHeader(http.StatusBadRequest)
@@ -504,7 +609,13 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 			familylocal.EnrollmentChanged()
 			state = "configured"
 		case "stop":
-			if family.StopUploads() != nil {
+			var stopErr error
+			if strings.TrimSpace(input.Binding) != "" {
+				stopErr = family.StopUpload(input.Binding)
+			} else {
+				stopErr = family.StopUploads()
+			}
+			if stopErr != nil {
 				rw.WriteHeader(http.StatusConflict)
 				return
 			}
@@ -588,10 +699,21 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 			}
 		}
 		safeData := strings.ReplaceAll(string(data), "</", `<\/`)
-		writeJSON(rw, map[string]any{
-			"html":   strings.Replace(familyPage, "__REPORT__", safeData, 1),
+		html := strings.Replace(familyPage, "__REPORT__", safeData, 1)
+		resp := map[string]any{
 			"report": json.RawMessage(data),
-		})
+		}
+		if familyLocal(req, web) {
+			if localStat, statErr := familyStatus(web); statErr == nil {
+				if localRaw, mErr := json.Marshal(localStat); mErr == nil {
+					safeLocal := strings.ReplaceAll(string(localRaw), "</", `<\/`)
+					html = strings.Replace(html, "/*__LOCAL_STATUS__*/null", safeLocal, 1)
+					resp["localStatus"] = json.RawMessage(localRaw)
+				}
+			}
+		}
+		resp["html"] = html
+		writeJSON(rw, resp)
 	})
 }
 

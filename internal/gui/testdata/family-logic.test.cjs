@@ -714,3 +714,54 @@ test("vpsLoginCmd escapes special characters, single-quotes emails, and strips c
   assert.equal(vpsLoginCmd("$(calc)@example.com\r\nwhoami"), "family-owner-login -Email '$(calc)@example.comwhoami'");
   assert.doesNotMatch(vpsLoginCmd("x@y.com\nrm -rf /"), /[\r\n]/);
 });
+
+test("family.html renders local multi-slot upload strip for active/standby and unbound identity states", () => {
+  const validPayload = dashboardFixture();
+  const env = bootFamily(validPayload);
+  assert.equal(env.doc.querySelector("#localUploadSlots"), null, "strip stays hidden when localStatus is null");
+
+  const untilA = Date.UTC(2027, 0, 20, 0, 0, 0);
+  const untilB = Date.UTC(2027, 0, 25, 0, 0, 0);
+  env.dispatchParentMessage({
+    type: "family:local-status",
+    localStatus: {
+      signedIn: true,
+      activeAccount: "al***@ex***.invalid",
+      uploading: true,
+      matched: true,
+      slotCount: 2,
+      slots: [
+        { binding: "a".repeat(64), code: "1122334455667788", state: "active", active: true, matched: true, until: untilA, sync: { state: "sent", sent: Date.UTC(2026, 11, 26, 8, 30, 0) } },
+        { binding: "b".repeat(64), code: "99aabbccddeeff00", state: "standby", active: false, matched: false, until: untilB, sync: { state: "sent" } }
+      ]
+    }
+  });
+  const strip = env.doc.querySelector("#localUploadSlots");
+  assert.ok(strip, "expected #localUploadSlots to render when slots are present");
+  assert.match(strip.textContent, /本机多账号上报/);
+  assert.match(strip.textContent, /上报中/);
+  assert.match(strip.textContent, /待命中/);
+  assert.match(strip.textContent, /#11223344/);
+  assert.match(strip.textContent, /#99aabbcc/);
+
+  // Unbound account C -> shows paused identity notice while slots remain standby.
+  env.dispatchParentMessage({
+    type: "family:report-update",
+    payload: validPayload,
+    localStatus: {
+      signedIn: true,
+      activeAccount: "ga***@ex***.invalid",
+      uploading: true,
+      matched: false,
+      slotCount: 2,
+      slots: [
+        { binding: "a".repeat(64), code: "1122334455667788", state: "standby", active: false, matched: false, until: untilA },
+        { binding: "b".repeat(64), code: "99aabbccddeeff00", state: "standby", active: false, matched: false, until: untilB }
+      ]
+    }
+  });
+  const stripUnbound = env.doc.querySelector("#localUploadSlots");
+  assert.ok(stripUnbound);
+  assert.match(stripUnbound.textContent, /已停传.*identity/);
+  assert.doesNotMatch(stripUnbound.textContent, /NaN|Infinity|今天|近 7 天|近 30 天|5 小时/);
+});

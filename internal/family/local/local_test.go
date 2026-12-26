@@ -608,11 +608,18 @@ func TestCollectHeadlessOrcadDotOrcaPricingAndLedger(t *testing.T) {
 		t.Fatalf("expected family-verified-calls.json to be written at %s: %v", ledgerPath, err)
 	}
 	var ledger struct {
-		Calls map[string]struct {
+		Accounts map[string]map[string]struct {
 			Model string `json:"model"`
-		} `json:"calls"`
+		} `json:"accounts"`
 	}
-	if err := json.Unmarshal(rawLedger, &ledger); err != nil || len(ledger.Calls) != 3 {
-		t.Fatalf("expected 3 calls in family-verified-calls.json, err=%v got=%+v", err, ledger.Calls)
+	if err := json.Unmarshal(rawLedger, &ledger); err != nil {
+		t.Fatalf("invalid family-verified-calls.json: %v", err)
+	}
+	totalStored := 0
+	for _, calls := range ledger.Accounts {
+		totalStored += len(calls)
+	}
+	if totalStored != 3 {
+		t.Fatalf("expected 3 calls in family-verified-calls.json, got %d (%+v)", totalStored, ledger.Accounts)
 	}
 }

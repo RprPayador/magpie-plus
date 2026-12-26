@@ -203,9 +203,11 @@ type Window struct {
 }
 
 type Snapshot struct {
-	Basis   string   `json:"basis"`
-	At      int64    `json:"at"`
-	Windows []Window `json:"windows"`
+	Basis         string   `json:"basis"`
+	At            int64    `json:"at"`
+	Windows       []Window `json:"windows"`
+	Binding       string   `json:"-"`
+	PermitBinding string   `json:"-"`
 }
 
 type FamilyRefreshStatus struct {

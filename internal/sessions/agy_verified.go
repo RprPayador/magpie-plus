@@ -40,8 +40,10 @@ type verifiedCallRecord struct {
 }
 
 type verifiedCallsLedger struct {
-	Binding string                        `json:"binding"`
-	Calls   map[string]verifiedCallRecord `json:"calls"`
+	// Legacy single-account fields kept for transparent migration on read.
+	Binding  string                                   `json:"binding,omitempty"`
+	Calls    map[string]verifiedCallRecord            `json:"calls,omitempty"`
+	Accounts map[string]map[string]verifiedCallRecord `json:"accounts,omitempty"`
 }
 
 func verifiedCallsPath() string {
@@ -280,18 +282,32 @@ func syncVerifiedCallsLedger(live []Call, conflicted map[string]bool, start, now
 	}
 
 	changed := false
-	bindingMatched := false
 	if !existed {
-		ledger = verifiedCallsLedger{Binding: binding, Calls: map[string]verifiedCallRecord{}}
-	} else if ledger.Binding != binding {
-		ledger = verifiedCallsLedger{Binding: binding, Calls: map[string]verifiedCallRecord{}}
-		changed = true
+		ledger = verifiedCallsLedger{Accounts: map[string]map[string]verifiedCallRecord{}}
 	} else {
-		bindingMatched = true
-		if ledger.Calls == nil {
-			ledger.Calls = map[string]verifiedCallRecord{}
+		if ledger.Accounts == nil {
+			ledger.Accounts = map[string]map[string]verifiedCallRecord{}
+		}
+		if ledger.Binding != "" || len(ledger.Calls) > 0 {
+			if ledger.Binding != "" && len(ledger.Calls) > 0 {
+				dst := ledger.Accounts[ledger.Binding]
+				if dst == nil {
+					dst = make(map[string]verifiedCallRecord, len(ledger.Calls))
+				}
+				for id, rec := range ledger.Calls {
+					if _, exists := dst[id]; !exists {
+						dst[id] = rec
+					}
+				}
+				ledger.Accounts[ledger.Binding] = dst
+			}
+			ledger.Binding = ""
+			ledger.Calls = nil
+			changed = true
 		}
 	}
+
+	acctCalls := ledger.Accounts[binding]
 
 	liveByID := make(map[string]bool, len(live))
 	for _, c := range live {
@@ -300,12 +316,12 @@ func syncVerifiedCallsLedger(live []Call, conflicted map[string]bool, start, now
 		}
 	}
 
-	merged := make([]Call, len(live), len(live)+len(ledger.Calls))
+	merged := make([]Call, len(live), len(live)+len(acctCalls))
 	copy(merged, live)
-	if bindingMatched {
+	if len(acctCalls) > 0 {
 		startNano := start.UnixNano()
 		nowNano := now.UnixNano()
-		for id, rec := range ledger.Calls {
+		for id, rec := range acctCalls {
 			if id == "" || liveByID[id] || conflicted[id] || rec.Model == "" {
 				continue
 			}
@@ -337,12 +353,24 @@ func syncVerifiedCallsLedger(live []Call, conflicted map[string]bool, start, now
 	}
 
 	cutoff := now.Add(-verifiedCallsRetention).UnixNano()
-	for id, rec := range ledger.Calls {
-		if id == "" || rec.At < cutoff || rec.Model == "" || min(rec.Input, rec.Output, rec.CacheRead, rec.CacheWrite) < 0 {
-			delete(ledger.Calls, id)
+	for acctKey, callsMap := range ledger.Accounts {
+		if acctKey == "" {
+			delete(ledger.Accounts, acctKey)
+			changed = true
+			continue
+		}
+		for id, rec := range callsMap {
+			if id == "" || rec.At < cutoff || rec.Model == "" || min(rec.Input, rec.Output, rec.CacheRead, rec.CacheWrite) < 0 {
+				delete(callsMap, id)
+				changed = true
+			}
+		}
+		if len(callsMap) == 0 {
+			delete(ledger.Accounts, acctKey)
 			changed = true
 		}
 	}
+	acctCalls = ledger.Accounts[binding]
 	for _, c := range live {
 		if c.ResponseID == "" || c.Model == "" {
 			continue
@@ -361,18 +389,22 @@ func syncVerifiedCallsLedger(live []Call, conflicted map[string]bool, start, now
 			Reasoning:  c.Reasoning,
 			Millis:     c.Millis,
 		}
-		if old, ok := ledger.Calls[c.ResponseID]; !ok || old != rec {
-			ledger.Calls[c.ResponseID] = rec
+		if acctCalls == nil {
+			acctCalls = map[string]verifiedCallRecord{}
+			ledger.Accounts[binding] = acctCalls
+		}
+		if old, ok := acctCalls[c.ResponseID]; !ok || old != rec {
+			acctCalls[c.ResponseID] = rec
 			changed = true
 		}
 	}
-	if len(ledger.Calls) > verifiedCallsCap {
+	if len(acctCalls) > verifiedCallsCap {
 		type entry struct {
 			id string
 			at int64
 		}
-		entries := make([]entry, 0, len(ledger.Calls))
-		for id, rec := range ledger.Calls {
+		entries := make([]entry, 0, len(acctCalls))
+		for id, rec := range acctCalls {
 			entries = append(entries, entry{id: id, at: rec.At})
 		}
 		slices.SortFunc(entries, func(a, b entry) int {
@@ -382,11 +414,11 @@ func syncVerifiedCallsLedger(live []Call, conflicted map[string]bool, start, now
 			return cmp.Compare(a.id, b.id)
 		})
 		for _, e := range entries[:len(entries)-verifiedCallsCap] {
-			delete(ledger.Calls, e.id)
+			delete(acctCalls, e.id)
 		}
 		changed = true
 	}
-	if changed && (existed || len(ledger.Calls) > 0) {
+	if changed && (existed || len(ledger.Accounts) > 0) {
 		if encoded, err := json.Marshal(ledger); err == nil {
 			_ = steady.WriteFile(path, encoded, 0600)
 		}

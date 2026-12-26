@@ -221,6 +221,8 @@ func Collect(permit family.Permit, login string, now time.Time, cards []provider
 	if len(cards) == 0 || !permit.Matches(login, now) {
 		return snap
 	}
+	snap.Binding = family.LoginBinding(login)
+	snap.PermitBinding = permit.Binding()
 	since := time.UnixMilli(permit.UsageFrom())
 	costs, local := usage.OwnAgyUsage(since, now, cards, login)
 	histories := provider.QuotaHistories(since, "", login)

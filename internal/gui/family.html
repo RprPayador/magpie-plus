@@ -452,6 +452,51 @@ button.text:hover:not(:disabled) { background: var(--pill); color: var(--fg); }
 .btn-refresh-all svg { width: 12px; height: 12px; flex: none; color: var(--muted); }
 .btn-refresh-all.spinning svg { animation: spin .9s linear infinite; }
 
+.local-slots-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.local-slots-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.local-slot-chip {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--card-2);
+  font-size: 11.5px;
+  color: var(--fg-2);
+}
+.local-slot-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: none;
+}
+.local-slot-dot.good { background: var(--good); }
+.local-slot-dot.standby { background: var(--tone-3); }
+.local-slot-dot.warn { background: var(--warn); }
+.local-slot-dot.danger { background: var(--danger); }
+.local-slot-code { font-family: var(--code); font-size: 11px; color: var(--fg); }
+.local-slot-dim { color: var(--muted); }
+
 /* ---- Compact Top Summary Strip ---- */
 .summary-strip {
   display: grid;
@@ -2445,6 +2490,7 @@ footer {
 <body><main></main></body>
 <script>
 let payload = __REPORT__;
+let localStatus = /*__LOCAL_STATUS__*/null;
 const mainEl = document.querySelector("main");
 let root = mainEl;
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -4482,6 +4528,11 @@ window.addEventListener("message", event => {
     }
     return;
   }
+  if (event.data.type === "family:local-status") {
+    localStatus = event.data.localStatus || null;
+    if (hasValidData) draw({ preserveScroll: true });
+    return;
+  }
   if (!admin && event.data.type !== "family:report-update") return;
   if (event.data.type === "family:capacity-result") {
     saving?.(event.data.ok !== false);
@@ -4492,6 +4543,9 @@ window.addEventListener("message", event => {
     return;
   }
   if (event.data.type === "family:report-update") {
+    if ("localStatus" in event.data) {
+      localStatus = event.data.localStatus || null;
+    }
     const next = event.data.payload;
     if (!isValidReportPayload(next)) {
       const errCode = (next && typeof next === "object" && next.error) ? next.error : "unavailable";
@@ -4583,6 +4637,63 @@ function updateRefreshControls() {
   }
 }
 
+/* ---- Local Multi-Account Upload Slot Strip ---- */
+function formatSlotShortDate(ms) {
+  if (!numeric(ms) || ms <= 0) return "";
+  const d = new Date(ms + 8 * 3600000);
+  const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(d.getUTCDate()).padStart(2, "0");
+  return `${mm}-${dd}`;
+}
+
+function formatSlotShortTime(ms) {
+  if (!numeric(ms) || ms <= 0) return "";
+  const d = new Date(ms + 8 * 3600000);
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mi = String(d.getUTCMinutes()).padStart(2, "0");
+  return `${hh}:${mi}`;
+}
+
+function renderLocalSlotsStrip(container) {
+  if (!localStatus || typeof localStatus !== "object") return;
+  const slots = Array.isArray(localStatus.slots) ? localStatus.slots : [];
+  if (!slots.length) return;
+  const strip = add(container, "div", "", "local-slots-strip");
+  strip.id = "localUploadSlots";
+  const title = add(strip, "span", "", "local-slots-title");
+  const headDot = add(title, "span", "", "local-slot-dot " + (localStatus.matched ? "good" : "warn"));
+  headDot.setAttribute("aria-hidden", "true");
+  const acct = localStatus.activeAccount ? ` · ${localStatus.activeAccount}` : "";
+  const headText = !localStatus.signedIn
+    ? `本机上报（未登录 AGY · 已停传）`
+    : localStatus.matched
+      ? `本机多账号上报（活跃${acct}）`
+      : `本机上报已停传（当前账号未绑定 identity${acct}）`;
+  title.append(document.createTextNode(headText));
+
+  const stateText = { active: "上报中", standby: "待命中", expired: "已过期", revoked: "已失效" };
+  const stateTone = { active: "good", standby: "standby", expired: "danger", revoked: "danger" };
+  const syncText = { sent: "已同步", syncing: "同步中", quota: "待刷额度", identity: "未匹配", offline: "离线", "view-only": "免报" };
+
+  for (const slot of slots) {
+    const chip = add(strip, "span", "", "local-slot-chip");
+    chip.dataset.state = slot.state || "standby";
+    const dot = add(chip, "span", "", "local-slot-dot " + (stateTone[slot.state] || "standby"));
+    dot.setAttribute("aria-hidden", "true");
+    add(chip, "span", stateText[slot.state] || "待命中");
+    add(chip, "code", "#" + String(slot.code || slot.binding || "").slice(0, 8), "local-slot-code");
+    const extras = [];
+    const exp = formatSlotShortDate(slot.until);
+    if (exp) extras.push("到期 " + exp);
+    if (slot.sync && numeric(slot.sync.sent) && slot.sync.sent > 0) {
+      extras.push("同步 " + formatSlotShortTime(slot.sync.sent));
+    } else if (slot.sync && slot.sync.state && syncText[slot.sync.state]) {
+      extras.push(syncText[slot.sync.state]);
+    }
+    if (extras.length) add(chip, "span", extras.join(" · "), "local-slot-dim");
+  }
+}
+
 /* ---- Top Bar + Compact 4-Column Summary Strip ---- */
 function renderTopHeaderAndSummary(selected) {
   const ribbon = add(root, "header", "", "exec-ribbon");
@@ -4654,6 +4765,7 @@ function renderTopHeaderAndSummary(selected) {
     };
   }
   updateRefreshControls();
+  renderLocalSlotsStrip(ribbon);
 
   if (!admin || !selected.length) return;
 

@@ -27,9 +27,8 @@ type SyncStatus struct {
 
 var latest struct {
 	sync.Mutex
-	client   family.Client
-	status   SyncStatus
-	interval int
+	byUpload map[string]SyncStatus
+	lastKey  string
 }
 
 var syncing = make(chan struct{}, 1)
@@ -52,42 +51,92 @@ func EnrollmentChanged() {
 func Status(client family.Client) SyncStatus {
 	latest.Lock()
 	defer latest.Unlock()
-	if !client.CanUpload() || latest.client != client {
+	if !client.CanUpload() || len(latest.byUpload) == 0 {
 		return SyncStatus{}
 	}
-	return latest.status
+	slots := client.Slots()
+	for _, slot := range slots {
+		if slot.Upload == latest.lastKey {
+			return latest.byUpload[slot.Upload]
+		}
+	}
+	if len(slots) == 1 {
+		return latest.byUpload[slots[0].Upload]
+	}
+	return SyncStatus{}
 }
 
-func record(client family.Client, state string) {
+func StatusFor(client family.Client, login string) SyncStatus {
+	if !client.CanUpload() {
+		return SyncStatus{}
+	}
+	slot, ok := client.SlotForLogin(login)
+	if !ok {
+		if strings.TrimSpace(login) != "" {
+			return SyncStatus{State: "identity"}
+		}
+		return SyncStatus{}
+	}
 	latest.Lock()
 	defer latest.Unlock()
-	if latest.client != client {
-		latest.client, latest.status, latest.interval = client, SyncStatus{}, 0
-	}
-	latest.status.State = state
-	if state == "sent" {
-		latest.status.Sent = time.Now().UnixMilli()
-	}
+	return latest.byUpload[slot.Upload]
 }
 
-func recordInterval(client family.Client, seconds int) {
-	if seconds < 60 || seconds > 3600 {
+func SlotStatus(client family.Client, binding string) SyncStatus {
+	if !client.CanUpload() || binding == "" {
+		return SyncStatus{}
+	}
+	for _, slot := range client.Slots() {
+		if slot.Binding == binding || slot.PermitHash() == binding {
+			latest.Lock()
+			st := latest.byUpload[slot.Upload]
+			latest.Unlock()
+			return st
+		}
+	}
+	return SyncStatus{}
+}
+
+func recordSlot(upload, state string) {
+	if upload == "" {
 		return
 	}
 	latest.Lock()
 	defer latest.Unlock()
-	if latest.client != client {
-		latest.client, latest.status, latest.interval = client, SyncStatus{}, 0
+	if latest.byUpload == nil {
+		latest.byUpload = map[string]SyncStatus{}
 	}
-	latest.interval = seconds
-	latest.status.Interval = seconds
+	st := latest.byUpload[upload]
+	st.State = state
+	if state == "sent" {
+		st.Sent = time.Now().UnixMilli()
+	}
+	latest.byUpload[upload] = st
+	latest.lastKey = upload
+}
+
+func recordSlotInterval(upload string, seconds int) {
+	if upload == "" || seconds < 60 || seconds > 3600 {
+		return
+	}
+	latest.Lock()
+	defer latest.Unlock()
+	if latest.byUpload == nil {
+		latest.byUpload = map[string]SyncStatus{}
+	}
+	st := latest.byUpload[upload]
+	st.Interval = seconds
+	latest.byUpload[upload] = st
+	latest.lastKey = upload
 }
 
 func currentInterval() time.Duration {
 	latest.Lock()
 	defer latest.Unlock()
-	if latest.interval >= 60 && latest.interval <= 3600 {
-		return time.Duration(latest.interval) * time.Second
+	if latest.lastKey != "" {
+		if sec := latest.byUpload[latest.lastKey].Interval; sec >= 60 && sec <= 3600 {
+			return time.Duration(sec) * time.Second
+		}
 	}
 	return 0
 }
@@ -108,14 +157,14 @@ func clientVersion() string {
 	return strings.Join(parts, ".")
 }
 
-func pollPolicy(ctx context.Context, client family.Client, state string) {
-	policy, err := client.Policy(ctx, "magpie-plus", clientVersion(), state)
+func pollPolicy(ctx context.Context, client family.Client, login, upload, state string) {
+	policy, err := client.PolicyFor(ctx, login, "magpie-plus", clientVersion(), state)
 	if err != nil {
 		return
 	}
-	recordInterval(client, policy.IntervalSeconds)
+	recordSlotInterval(upload, policy.IntervalSeconds)
 	if !policy.UploadAllowed {
-		record(client, "view-only")
+		recordSlot(upload, "view-only")
 	}
 }
 
@@ -140,21 +189,39 @@ func syncUsage(ctx context.Context, identity func() string, cards quotaSource, r
 	if err != nil || !client.CanUpload() {
 		return family.ErrDenied
 	}
-	record(client, "syncing")
+	login := identity()
+	slot, hasSlot := client.SlotForLogin(login)
+	if strings.TrimSpace(login) == "" || (!hasSlot && !client.HasUnidentifiedLegacySlot()) {
+		return family.ErrDenied
+	}
+	slotUpload := slot.Upload
+	if slotUpload != "" {
+		recordSlot(slotUpload, "syncing")
+	}
 	if refresh != nil {
-		login := identity()
 		if !client.LocalPermit(login, time.Now()) {
 			err = family.ErrDenied
 		} else if _, err = client.Check(ctx, login, time.Now()); err == nil {
-			if current, loadErr := family.Load(); loadErr != nil || current != client || login != identity() {
+			current, loadErr := family.Load()
+			curSlot, curOK := current.SlotForLogin(login)
+			if loadErr != nil || !curOK || (slot.Upload != "" && (curSlot.Upload != slot.Upload || curSlot.PermitHash() != slot.PermitHash())) || login != identity() {
 				err = family.ErrDenied
 			} else {
+				client = current
+				slot = curSlot
+				slotUpload = curSlot.Upload
 				refresh(login)
 			}
 		}
 	}
 	if err == nil {
 		err = send(ctx, client, time.Now(), identity, cards)
+	}
+	if reloaded, rErr := family.Load(); rErr == nil {
+		if curSlot, ok := reloaded.SlotForLogin(login); ok {
+			client = reloaded
+			slotUpload = curSlot.Upload
+		}
 	}
 	state := "offline"
 	switch err {
@@ -165,8 +232,10 @@ func syncUsage(ctx context.Context, identity func() string, cards quotaSource, r
 	case ErrNoQuota:
 		state = "quota"
 	}
-	record(client, state)
-	pollPolicy(ctx, client, state)
+	if slotUpload != "" {
+		recordSlot(slotUpload, state)
+		pollPolicy(ctx, client, login, slotUpload, state)
+	}
 	return err
 }
 
@@ -228,6 +297,7 @@ func scheduleWith(ctx context.Context, wake <-chan struct{}, syncNow func() erro
 type activity struct {
 	client   family.Client
 	matched  bool
+	binding  string
 	ids      []int
 	observer sessions.AgyDesktopObserver
 }
@@ -235,22 +305,40 @@ type activity struct {
 func (seen *activity) sample(ctx context.Context, root string, identity func() string, processes func(context.Context, bool, bool) ([]int, error)) bool {
 	client, err := family.Load()
 	if err != nil || !client.CanUpload() {
+		if seen.matched && seen.observer.Flush() != nil {
+			log.Print("family: cannot flush desktop usage evidence")
+		}
 		*seen = activity{}
 		return false
 	}
 	changed := client != seen.client
 	if changed {
+		if seen.matched && seen.observer.Flush() != nil {
+			log.Print("family: cannot flush desktop usage evidence")
+		}
 		*seen = activity{client: client}
 	}
 	now := time.Now()
 	login := identity()
+	binding := family.LoginBinding(login)
 	matched := client.LocalPermit(login, now)
-	changed = changed || matched && !seen.matched
-	seen.matched = matched
-	if !matched {
+	switchedAccount := matched && (!seen.matched || seen.binding != binding)
+	if switchedAccount && seen.matched {
+		if seen.observer.Flush() != nil {
+			log.Print("family: cannot flush desktop usage evidence")
+		}
 		seen.observer, seen.ids = sessions.AgyDesktopObserver{}, nil
+	}
+	changed = changed || switchedAccount
+	if !matched {
+		if seen.matched && seen.observer.Flush() != nil {
+			log.Print("family: cannot flush desktop usage evidence")
+		}
+		seen.matched, seen.binding, seen.observer, seen.ids = false, "", sessions.AgyDesktopObserver{}, nil
 		return changed
 	}
+	seen.matched = true
+	seen.binding = binding
 	err = seen.observer.Observe(root, now, func(owner string) bool {
 		return strings.EqualFold(owner, login) && strings.EqualFold(identity(), login)
 	})

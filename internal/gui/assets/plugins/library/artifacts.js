@@ -115,6 +115,7 @@ function artifactsPage() {
           frame.contentWindow?.postMessage({
             type: "family:report-update",
             payload: page.report,
+            localStatus: page.localStatus || null,
             fromPoll,
           }, "*");
           return "ok";
@@ -1715,6 +1716,7 @@ function artifactsPage() {
     <div id="artFamilyManage" hidden>
       <div id="familyInactive" hidden data-t>Automatic sync is paused. Check that this Magpie is running the local gateway.</div>
       <div id="familyProgress"></div>
+      <div id="familySlots" class="family-slots" hidden></div>
       <button class="art-ask" type="button" data-action="configure" data-t>Save permissions</button>
       <button class="art-ask" type="button" data-action="refresh" data-t>Refresh AGY allowance once and sync</button>
       <button class="art-ask" type="button" data-action="sync" data-t>Sync usage now</button>
@@ -1800,6 +1802,7 @@ function artifactsPage() {
       const manage = join.querySelector("#artFamilyManage");
       const identity = join.querySelector("#familyIdentity");
       const progress = join.querySelector("#familyProgress");
+      const slotsBox = join.querySelector("#familySlots");
       const states = {
         sent: t("The server received the weekly snapshot."),
         syncing: t("Syncing usage…"),
@@ -1818,7 +1821,60 @@ function artifactsPage() {
         configured: t("Permissions saved."),
         unavailable: t("Sync failed. Magpie will retry while running."),
       };
-      let status, timer, revision = 0, busy = false, renewing = false;
+      const slotStateLabels = {
+        active: () => t("Uploading now"),
+        standby: () => t("Standby slot"),
+        expired: () => t("Permit expired"),
+        revoked: () => t("Permit invalid"),
+      };
+      let status, timer, revision = 0, busy = false, renewing = false, armedUnbind = "";
+      function renderSlots(info) {
+        const list = Array.isArray(info?.slots) ? info.slots : [];
+        slotsBox.hidden = list.length === 0;
+        slotsBox.replaceChildren();
+        if (!list.length) return;
+        const head = el("div", "family-slots-head", t("Bound upload accounts ({n})", { n: list.length }));
+        slotsBox.append(head);
+        for (const slot of list) {
+          const row = el("div", "family-slot-row");
+          row.dataset.state = slot.state || "standby";
+          const mainCol = el("div", "family-slot-main");
+          const top = el("div", "family-slot-top");
+          const badge = el("span", "family-slot-badge family-slot-" + (slot.state || "standby"));
+          const dot = el("span", "family-slot-dot");
+          badge.append(dot, document.createTextNode((slotStateLabels[slot.state] || slotStateLabels.standby)()));
+          const tag = el("code", "family-slot-code", "#" + String(slot.code || slot.binding || "").slice(0, 8));
+          top.append(badge, tag);
+          if (slot.active && info.activeAccount) {
+            top.append(el("span", "family-slot-who", info.activeAccount));
+          }
+          if (slot.server) {
+            let host = slot.server;
+            try { host = new URL(slot.server).host || slot.server; } catch {}
+            top.append(el("span", "family-slot-server", host));
+          }
+          mainCol.append(top);
+          const metaParts = [];
+          if (slot.until > 0) {
+            metaParts.push(t("Expires {date}", { date: new Date(slot.until).toLocaleDateString() }));
+          }
+          if (slot.sync?.sent) {
+            metaParts.push(t("Last sent") + " " + new Date(slot.sync.sent).toLocaleString());
+          } else if (slot.sync?.state && states[slot.sync.state]) {
+            metaParts.push(states[slot.sync.state]);
+          }
+          if (metaParts.length) {
+            mainCol.append(el("div", "family-slot-meta", metaParts.join(" · ")));
+          }
+          const btn = el("button", "art-ask family-slot-unbind", armedUnbind === slot.binding ? t("Confirm unbind") : t("Unbind slot"));
+          btn.type = "button";
+          btn.dataset.action = "stop-slot";
+          btn.dataset.binding = slot.binding;
+          if (armedUnbind === slot.binding) btn.dataset.armed = "1";
+          row.append(mainCol, btn);
+          slotsBox.append(row);
+        }
+      }
       function showInvite(show) {
         form.hidden = join.querySelector("#familyConsent").hidden = !show;
         form.reset();
@@ -1835,11 +1891,14 @@ function artifactsPage() {
         try {
           const info = await api("artifacts/family/manage", {action:"status"});
           if (current !== revision || !join.open) return;
+          const acctSuffix = info.activeAccount ? " · " + info.activeAccount : "";
           identity.textContent = !info.signedIn ? t("Sign in to AGY and allow account discovery in Settings → Privacy.") :
-            !info.uploading ? t("AGY signed in. Your invitation will verify this account.") :
-            info.matched ? t("AGY account verified") : states.denied;
+            !info.uploading ? t("AGY signed in. Your invitation will verify this account.") + acctSuffix :
+            info.matched ? t("AGY account verified") + acctSuffix :
+            t("Active AGY account is not bound on this device; uploads are paused.") + acctSuffix;
           if (reset || status?.uploading !== info.uploading) {
             renewing = false;
+            armedUnbind = "";
             showInvite(!info.uploading);
             desktop.checked = desktop.disabled = info.desktop;
             cli.checked = cli.disabled = info.cli;
@@ -1849,13 +1908,14 @@ function artifactsPage() {
             join.querySelector("#familyOther").hidden = info.available !== false;
           }
           status = info;
+          renderSlots(info);
           join.querySelector("#familyInactive").hidden = info.running !== false;
           submit.disabled = !info.signedIn;
           manage.hidden = !info.uploading;
           const last = info.sync?.sent ? " · " + t("Last sent") + " " + new Date(info.sync.sent).toLocaleString() : "";
           const text = states[info.sync?.state] || t("Waiting for the first sync.");
           progress.textContent = text + last;
-          progress.hidden = !info.matched;
+          progress.hidden = !info.matched && !(info.uploading && info.sync?.state === "identity");
           if (message.textContent === text || message.textContent === identity.textContent) message.textContent = "";
         } catch {
           if (current === revision) {
@@ -1875,17 +1935,27 @@ function artifactsPage() {
         if (join.open) return check(true);
         ++revision;
         clearTimeout(timer);
+        armedUnbind = "";
         form.reset();
         manage.querySelector("details").open = false;
         message.textContent = "";
         submit.disabled = true;
       };
-      async function perform(action) {
+      async function perform(action, targetBinding = "") {
         if (busy) return;
         if (action === "renew") {
           renewing = !renewing;
           showInvite(renewing);
           return;
+        }
+        if (action === "stop-slot") {
+          if (!targetBinding) return;
+          if (armedUnbind !== targetBinding) {
+            armedUnbind = targetBinding;
+            if (status) renderSlots(status);
+            return;
+          }
+          armedUnbind = "";
         }
         busy = true;
         ++revision;
@@ -1903,6 +1973,10 @@ function artifactsPage() {
             reset = true;
             message.textContent = result.configured ? t("Uploads enabled for the verified AGY account.") :
               t("Invitation redeemed. Check account and permissions, then save again.");
+          } else if (action === "stop-slot") {
+            await api("artifacts/family/manage", {action: "stop", binding: targetBinding});
+            reset = true;
+            message.textContent = t("Account slot unbound.");
           } else {
             const result = await api("artifacts/family/manage", action === "configure" ? {action, options: options()} : {action});
             reset = action === "configure" || action === "stop";
@@ -1930,8 +2004,9 @@ function artifactsPage() {
         }
       }
       manage.onclick = event => {
-        const action = event.target.closest("button")?.dataset.action;
-        if (action) perform(action);
+        const btn = event.target.closest("button");
+        const action = btn?.dataset.action;
+        if (action) perform(action, btn.dataset.binding || "");
       };
       form.onsubmit = event => {
         event.preventDefault();

@@ -397,6 +397,30 @@ func (permit Permit) binding() string {
 	return digest(string(data))
 }
 
+// Binding returns the SHA-256 digest of this permit for local slot pinning.
+func (permit Permit) Binding() string {
+	return permit.binding()
+}
+
+// LoginBinding returns the anonymous SHA-256 hex key for a normalized login email.
+func LoginBinding(login string) string {
+	norm := strings.ToLower(strings.TrimSpace(login))
+	if norm == "" {
+		return ""
+	}
+	return digest(norm)
+}
+
+// MatchesIdentity reports whether this permit belongs to login regardless of
+// whether the permit time window is still active.
+func (permit Permit) MatchesIdentity(login string) bool {
+	if !validHex(permit.Salt, 64) || !validHex(permit.Code, 16) {
+		return false
+	}
+	tag := identityTag(permit.Salt, login)
+	return len(tag) == 64 && hmac.Equal([]byte(tag[:16]), []byte(permit.Code))
+}
+
 func randomKey() string {
 	var key [32]byte
 	rand.Read(key[:])

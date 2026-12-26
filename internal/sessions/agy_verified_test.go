@@ -302,7 +302,8 @@ func TestVerifiedAgyCallsLedgerDeleteSafeAndIsolated(t *testing.T) {
 		t.Fatalf("streaming update total mismatch: got $%.4f, want $7.1000", totalUSD)
 	}
 
-	// 4. Switching login account isolates & resets ledger cleanly (0 calls from loginA leak to loginB).
+	// 4. Switching login account isolates buckets without wiping loginA (0 calls leak A -> B,
+	// and switching back B -> A preserves loginA's deleted-on-disk calls!).
 	callsB := VerifiedAgyCalls(start, now, loginB)
 	if len(callsB) != 0 {
 		t.Fatalf("account switch leaked calls from loginA to loginB: %+v", callsB)
@@ -312,8 +313,99 @@ func TestVerifiedAgyCallsLedgerDeleteSafeAndIsolated(t *testing.T) {
 	if err != nil || json.Unmarshal(dataAfterSwitch, &switched) != nil {
 		t.Fatalf("failed to read ledger after account switch: %v", err)
 	}
-	if switched.Binding != verifiedCallsBinding(loginB) || len(switched.Calls) != 0 {
-		t.Fatalf("account switch did not reset binding/calls: %+v", switched)
+	if len(switched.Accounts[verifiedCallsBinding(loginA)]) != 2 {
+		t.Fatalf("account switch wiped loginA bucket: %+v", switched)
+	}
+	if len(switched.Accounts[verifiedCallsBinding(loginB)]) != 0 {
+		t.Fatalf("account switch leaked calls into loginB bucket: %+v", switched)
+	}
+
+	// Add a verified call for loginB, then delete loginB's files too and switch B -> A -> B.
+	dbC := filepath.Join(cliDir, "conversations", "conv-secret-gamma.db")
+	logC := filepath.Join(cliDir, "log", "cli-20261222_210522.log")
+	makeVerifiedTestDB(t, dbC, "gemini-4-helium", atB.Add(2*time.Minute), "resp-gamma-000003", 100_000, 10_000, 0)
+	writeVerifiedTestLog(t, cliDir, "cli-20261222_210522.log", loginB, "resp-gamma-000003")
+	callsB2 := VerifiedAgyCalls(start, now, loginB)
+	if len(callsB2) != 1 || callsB2[0].ResponseID != "resp-gamma-000003" {
+		t.Fatalf("expected 1 call for loginB, got %+v", callsB2)
+	}
+	if err := os.Remove(dbC); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(logC); err != nil {
+		t.Fatal(err)
+	}
+	// Delete loginB's live files and loginA's remaining live file, then verify round-trip A <-> B <-> A.
+	if err := os.Remove(dbB); err != nil {
+		t.Fatal(err)
+	}
+	callsAReturn := VerifiedAgyCalls(start, now, loginA)
+	if len(callsAReturn) != 2 {
+		t.Fatalf("switching B -> A lost loginA verified calls: %+v", callsAReturn)
+	}
+	for _, c := range callsAReturn {
+		if c.ResponseID == "resp-gamma-000003" {
+			t.Fatalf("loginB call leaked into loginA: %+v", callsAReturn)
+		}
+	}
+	callsBReturn := VerifiedAgyCalls(start, now, loginB)
+	if len(callsBReturn) != 1 || callsBReturn[0].ResponseID != "resp-gamma-000003" {
+		t.Fatalf("switching A -> B lost loginB verified calls: %+v", callsBReturn)
+	}
+}
+
+func TestVerifiedAgyCallsMigratesLegacySingleAccountLedger(t *testing.T) {
+	root := t.TempDir()
+	testenv.SetHome(t, root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("ORCA_USER_DATA_PATH", filepath.Join(root, "orca"))
+	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+
+	const loginA = "legacy-a@example.invalid"
+	const loginB = "new-b@example.invalid"
+	now := time.Now().Truncate(time.Second)
+	start := now.Add(-2 * time.Hour)
+	atA := now.Add(-30 * time.Minute)
+	atB := now.Add(-10 * time.Minute)
+
+	// Seed a legacy single-slot family-verified-calls.json owned by loginA.
+	legacyPath := verifiedCallsPath()
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	legacyRaw, err := json.Marshal(map[string]any{
+		"binding": verifiedCallsBinding(loginA),
+		"calls": map[string]any{
+			"resp-legacy-a-0001": map[string]any{
+				"at":     atA.UnixNano(),
+				"model":  "gemini-4-neon",
+				"input":  100_000,
+				"output": 20_000,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, legacyRaw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Switch to loginB FIRST (before ever scanning loginA under the new code):
+	// loginA's legacy calls must migrate safely and NOT be wiped by loginB!
+	cliDir := AgyDir()
+	makeVerifiedTestDB(t, filepath.Join(cliDir, "conversations", "conv-b.db"), "gemini-4-helium", atB, "resp-new-b-0002", 50_000, 5_000, 0)
+	writeVerifiedTestLog(t, cliDir, "cli-20261226_120000.log", loginB, "resp-new-b-0002")
+
+	callsB := VerifiedAgyCalls(start, now, loginB)
+	if len(callsB) != 1 || callsB[0].ResponseID != "resp-new-b-0002" {
+		t.Fatalf("unexpected loginB calls during legacy migration: %+v", callsB)
+	}
+
+	// Now switch back to loginA: legacy call must still be intact!
+	callsA := VerifiedAgyCalls(start, now, loginA)
+	if len(callsA) != 1 || callsA[0].ResponseID != "resp-legacy-a-0001" || callsA[0].Model != "gemini-4-neon" {
+		t.Fatalf("legacy loginA call was lost during migration: %+v", callsA)
 	}
 }
 
@@ -421,8 +513,8 @@ func TestVerifiedAgyCallsHeadlessOrcadDotOrca(t *testing.T) {
 	if err := json.Unmarshal(rawLedger, &ledger); err != nil {
 		t.Fatalf("invalid ledger JSON: %v", err)
 	}
-	if len(ledger.Calls) != 3 {
-		t.Fatalf("expected 3 calls in family-verified-calls.json, got %d: %+v", len(ledger.Calls), ledger.Calls)
+	if len(ledger.Accounts[verifiedCallsBinding(member)]) != 3 {
+		t.Fatalf("expected 3 calls in family-verified-calls.json for member, got %d: %+v", len(ledger.Accounts[verifiedCallsBinding(member)]), ledger.Accounts)
 	}
 	for _, forbidden := range []string{"@", "member", "example.invalid", ".orca", "conv-helium"} {
 		if bytes.Contains(rawLedger, []byte(forbidden)) {

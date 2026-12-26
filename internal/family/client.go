@@ -2,6 +2,7 @@ package family
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -14,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,6 +24,51 @@ import (
 	"github.com/yetone/magpie/internal/steady"
 )
 
+// UploadSlot stores one account's local family upload credentials.
+// Binding is sha256(lower(login)) for multi-slot entries, or the legacy
+// permit digest until the account login is next observed.
+type UploadSlot struct {
+	Binding       string `json:"binding"`
+	PermitBinding string `json:"permitBinding,omitempty"`
+	Upload        string `json:"upload"`
+	Permit        Permit `json:"permit"`
+	Server        string `json:"server,omitempty"`
+	MemberURL     string `json:"memberURL,omitempty"`
+	Cert          string `json:"cert,omitempty"`
+}
+
+func (slot UploadSlot) PermitHash() string {
+	if slot.PermitBinding != "" {
+		return slot.PermitBinding
+	}
+	return slot.Binding
+}
+
+func (slot UploadSlot) EffectiveServer(defaultBase, defaultCert string) (string, string) {
+	if slot.Server != "" {
+		return slot.Server, slot.Cert
+	}
+	return defaultBase, defaultCert
+}
+
+func (slot UploadSlot) MatchesLogin(login string) bool {
+	if strings.TrimSpace(login) == "" {
+		return false
+	}
+	if lb := LoginBinding(login); lb != "" && slot.Binding == lb {
+		return true
+	}
+	return slot.Permit.MatchesIdentity(login)
+}
+
+func (slot UploadSlot) LocalPermit(login string, now time.Time) bool {
+	return slot.MatchesLogin(login) && slot.Permit.binding() == slot.PermitHash() && slot.Permit.Matches(login, now)
+}
+
+func (slot UploadSlot) isUnidentifiedLegacy() bool {
+	return slot.Permit == (Permit{}) && slot.Binding == slot.PermitHash()
+}
+
 type Client struct {
 	base, upload, view, binding string
 	permit                      Permit
@@ -29,6 +76,7 @@ type Client struct {
 	webOrigin, webPeer          string
 	memberURL, memberCert       string
 	cert                        string
+	uploadsRaw                  string
 }
 
 var ErrDenied = errors.New("family access denied")
@@ -37,6 +85,68 @@ var errUnavailable = errors.New("family service unavailable")
 type MemberPolicy struct {
 	IntervalSeconds int
 	UploadAllowed   bool
+}
+
+func encodeSlots(slots []UploadSlot) string {
+	if len(slots) == 0 {
+		return ""
+	}
+	cloned := slices.Clone(slots)
+	slices.SortFunc(cloned, func(a, b UploadSlot) int {
+		if d := cmp.Compare(a.Binding, b.Binding); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.Upload, b.Upload)
+	})
+	raw, err := json.Marshal(cloned)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func (client Client) Slots() []UploadSlot {
+	if client.uploadsRaw != "" {
+		var slots []UploadSlot
+		if json.Unmarshal([]byte(client.uploadsRaw), &slots) == nil {
+			return slots
+		}
+	}
+	if client.upload != "" && validHex(client.binding, 64) {
+		return []UploadSlot{{
+			Binding:       client.binding,
+			PermitBinding: client.binding,
+			Upload:        client.upload,
+			Permit:        client.permit,
+			Server:        client.base,
+			MemberURL:     client.memberURL,
+			Cert:          client.cert,
+		}}
+	}
+	return nil
+}
+
+func (client Client) BaseServer() string { return client.base }
+
+func (client Client) SlotForLogin(login string) (UploadSlot, bool) {
+	if strings.TrimSpace(login) == "" {
+		return UploadSlot{}, false
+	}
+	for _, slot := range client.Slots() {
+		if slot.MatchesLogin(login) {
+			return slot, true
+		}
+	}
+	return UploadSlot{}, false
+}
+
+func (client Client) HasUnidentifiedLegacySlot() bool {
+	for _, slot := range client.Slots() {
+		if slot.isUnidentifiedLegacy() {
+			return true
+		}
+	}
+	return false
 }
 
 func Load() (Client, error) {
@@ -49,25 +159,32 @@ func Load() (Client, error) {
 		return Client{}, nil
 	}
 	var config struct {
-		Server     string `json:"server"`
-		Upload     string `json:"upload"`
-		View       string `json:"view"`
-		Binding    string `json:"binding"`
-		Permit     Permit `json:"permit"`
-		Admin      string `json:"admin"`
-		WebOrigin  string `json:"webOrigin"`
-		WebPeer    string `json:"webPeer"`
-		MemberURL  string `json:"memberURL"`
-		MemberCert string `json:"memberCert"`
-		Cert       string `json:"cert"`
+		Server     string                `json:"server"`
+		Upload     string                `json:"upload"`
+		View       string                `json:"view"`
+		Binding    string                `json:"binding"`
+		Permit     Permit                `json:"permit"`
+		Admin      string                `json:"admin"`
+		WebOrigin  string                `json:"webOrigin"`
+		WebPeer    string                `json:"webPeer"`
+		MemberURL  string                `json:"memberURL"`
+		MemberCert string                `json:"memberCert"`
+		Cert       string                `json:"cert"`
+		Uploads    map[string]UploadSlot `json:"uploads"`
 	}
-	if err != nil || decode(data, &config) != nil || config.View == config.Upload ||
-		config.View != "" && !validHex(config.View, 64) || config.Upload != "" && !validHex(config.Upload, 64) {
+	if err != nil || decode(data, &config) != nil ||
+		(config.View != "" && !validHex(config.View, 64)) ||
+		(config.Upload != "" && !validHex(config.Upload, 64)) ||
+		(config.View != "" && config.View == config.Upload) ||
+		(config.View == "" && config.Upload == "" && len(config.Uploads) == 0) {
 		return Client{}, errors.New("invalid family settings")
 	}
-	base, err := serverBase(config.Server)
-	if err != nil {
-		return Client{}, err
+	var base string
+	if config.Server != "" || config.View != "" || config.Admin != "" || len(config.Uploads) == 0 {
+		base, err = serverBase(config.Server)
+		if err != nil {
+			return Client{}, err
+		}
 	}
 	if config.Admin != "" && (!validHex(config.Admin, 64) || config.View != viewerKey(config.Admin)) {
 		return Client{}, ErrDenied
@@ -89,13 +206,85 @@ func Load() (Client, error) {
 			return Client{}, err
 		}
 	}
-	return Client{base: base, upload: config.Upload, view: config.View, binding: config.Binding, permit: config.Permit,
+	var slots []UploadSlot
+	if config.Uploads != nil {
+		keys := make([]string, 0, len(config.Uploads))
+		for k := range config.Uploads {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		seenUploads := make(map[string]bool, len(keys))
+		for _, k := range keys {
+			slot := config.Uploads[k]
+			if !validHex(k, 64) {
+				return Client{}, errors.New("invalid family settings")
+			}
+			if slot.Binding == "" {
+				slot.Binding = k
+			}
+			if slot.Binding != k || !validHex(slot.Upload, 64) || !validHex(slot.PermitHash(), 64) {
+				return Client{}, errors.New("invalid family settings")
+			}
+			if slot.Upload == config.View || (config.Admin != "" && slot.Upload == config.Admin) || seenUploads[slot.Upload] {
+				return Client{}, errors.New("invalid family settings")
+			}
+			seenUploads[slot.Upload] = true
+			if slot.Server != "" {
+				sBase, err := serverBase(slot.Server)
+				if err != nil {
+					return Client{}, err
+				}
+				slot.Server = sBase
+			} else if base == "" {
+				return Client{}, errors.New("invalid family server")
+			}
+			effBase, _ := slot.EffectiveServer(base, config.Cert)
+			if slot.Cert != "" {
+				if _, err := trustedMemberCert(effBase, slot.Cert); err != nil {
+					return Client{}, err
+				}
+			}
+			if slot.MemberURL != "" {
+				mBase, err := serverBase(slot.MemberURL)
+				if err != nil || !strings.HasPrefix(mBase, "https://") {
+					return Client{}, ErrDenied
+				}
+				slot.MemberURL = mBase
+			}
+			slots = append(slots, slot)
+		}
+	} else if config.Upload != "" && validHex(config.Binding, 64) {
+		slots = []UploadSlot{{
+			Binding:       config.Binding,
+			PermitBinding: config.Binding,
+			Upload:        config.Upload,
+			Permit:        config.Permit,
+			Server:        base,
+			MemberURL:     config.MemberURL,
+			Cert:          config.Cert,
+		}}
+	}
+	if len(slots) == 0 {
+		config.Upload, config.Binding, config.Permit = "", "", Permit{}
+	} else if config.Upload == "" {
+		config.Upload = slots[0].Upload
+		config.Binding = slots[0].PermitHash()
+		config.Permit = slots[0].Permit
+	}
+	return Client{
+		base: base, upload: config.Upload, view: config.View, binding: config.Binding, permit: config.Permit,
 		admin: config.Admin, webOrigin: config.WebOrigin, webPeer: config.WebPeer,
-		memberURL: config.MemberURL, memberCert: config.MemberCert, cert: config.Cert}, nil
+		memberURL: config.MemberURL, memberCert: config.MemberCert, cert: config.Cert,
+		uploadsRaw: encodeSlots(slots),
+	}, nil
 }
 
 func (client Client) LocalPermit(login string, now time.Time) bool {
-	return client.CanUpload() && client.permit.binding() == client.binding && client.permit.Matches(login, now)
+	slot, ok := client.SlotForLogin(login)
+	if !ok {
+		return false
+	}
+	return slot.LocalPermit(login, now)
 }
 
 func StopUploads() error {
@@ -113,14 +302,137 @@ func StopUploads() error {
 	if err != nil || !client.CanUpload() {
 		return err
 	}
-	if client.CanView() {
-		client.upload, client.binding, client.permit = "", "", Permit{}
+	if client.CanView() || client.CanAdmin() {
+		client.upload, client.binding, client.permit, client.uploadsRaw = "", "", Permit{}, ""
 		return client.save(path)
 	}
 	return os.Remove(path)
 }
 
+// StopUpload removes one upload binding slot (matched by slot binding, permit
+// binding, or login email) while leaving all other slots and admin/view access
+// intact.
+func StopUpload(bindingOrLogin string) error {
+	target := strings.TrimSpace(bindingOrLogin)
+	if target == "" {
+		return ErrDenied
+	}
+	home, err := appdir.Home()
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(home, ".magpie-family.json")
+	unlock, held := filelock.Lock(path+".lock", filelock.Wait)
+	if !held {
+		return errUnavailable
+	}
+	defer unlock()
+	client, err := Load()
+	if err != nil {
+		return err
+	}
+	slots := client.Slots()
+	if len(slots) == 0 {
+		return ErrDenied
+	}
+	kept := make([]UploadSlot, 0, len(slots))
+	removed := false
+	for _, slot := range slots {
+		if slot.Binding == target || slot.PermitHash() == target || slot.MatchesLogin(target) {
+			removed = true
+			continue
+		}
+		kept = append(kept, slot)
+	}
+	if !removed {
+		return ErrDenied
+	}
+	if len(kept) == 0 {
+		if client.CanView() || client.CanAdmin() {
+			client.upload, client.binding, client.permit, client.uploadsRaw = "", "", Permit{}, ""
+			return client.save(path)
+		}
+		return os.Remove(path)
+	}
+	client.uploadsRaw = encodeSlots(kept)
+	stillMirrored := false
+	for _, slot := range kept {
+		if slot.Upload == client.upload {
+			stillMirrored = true
+			break
+		}
+	}
+	if !stillMirrored {
+		client.upload = kept[0].Upload
+		client.binding = kept[0].PermitHash()
+		client.permit = kept[0].Permit
+		if !client.CanView() && !client.CanAdmin() && kept[0].Server != "" {
+			client.base, client.cert = kept[0].Server, kept[0].Cert
+		}
+	}
+	return client.save(path)
+}
+
+func snapshotUniqueCode(snap Snapshot) string {
+	var code string
+	for _, w := range snap.Windows {
+		if len(w.Codes) != 1 || w.Codes[0] == "" {
+			return ""
+		}
+		if code == "" {
+			code = w.Codes[0]
+		} else if code != w.Codes[0] {
+			return ""
+		}
+	}
+	return code
+}
+
+func (client Client) matchSlotForSnapshot(snap Snapshot) (UploadSlot, bool) {
+	slots := client.Slots()
+	if len(slots) == 0 {
+		return UploadSlot{}, false
+	}
+	code := snapshotUniqueCode(snap)
+	if snap.Binding != "" || snap.PermitBinding != "" {
+		for _, slot := range slots {
+			if (snap.Binding != "" && slot.Binding == snap.Binding) ||
+				(snap.PermitBinding != "" && slot.PermitHash() == snap.PermitBinding) {
+				if code != "" && slot.Permit.Code != "" && slot.Permit.Code != code {
+					return UploadSlot{}, false
+				}
+				return slot, true
+			}
+		}
+		return UploadSlot{}, false
+	}
+	if code != "" {
+		var matched UploadSlot
+		hits := 0
+		for _, slot := range slots {
+			if slot.Permit.Code == code {
+				matched = slot
+				hits++
+			}
+		}
+		if hits == 1 {
+			return matched, true
+		}
+		if hits > 1 {
+			return UploadSlot{}, false
+		}
+	}
+	if len(slots) == 1 {
+		return slots[0], true
+	}
+	return UploadSlot{}, false
+}
+
 func (client Client) UploadIfEnrolled(ctx context.Context, snap Snapshot) error {
+	expected, ok := client.matchSlotForSnapshot(snap)
+	if !ok {
+		return ErrDenied
+	}
 	home, err := appdir.Home()
 	if err != nil {
 		return err
@@ -131,10 +443,19 @@ func (client Client) UploadIfEnrolled(ctx context.Context, snap Snapshot) error 
 	}
 	defer unlock()
 	current, err := Load()
-	if err != nil || current.upload != client.upload || current.binding != client.binding || current.base != client.base || !current.CanUpload() {
+	if err != nil || !current.CanUpload() {
 		return ErrDenied
 	}
-	return current.Upload(ctx, snap)
+	currentSlot, ok := current.matchSlotForSnapshot(snap)
+	if !ok {
+		return ErrDenied
+	}
+	expBase, expCert := expected.EffectiveServer(client.base, client.cert)
+	curBase, curCert := currentSlot.EffectiveServer(current.base, current.cert)
+	if currentSlot.Upload != expected.Upload || currentSlot.PermitHash() != expected.PermitHash() || curBase != expBase || curCert != expCert {
+		return ErrDenied
+	}
+	return current.uploadSlot(ctx, currentSlot, snap)
 }
 
 func serverBase(address string) (string, error) {
@@ -148,7 +469,7 @@ func serverBase(address string) (string, error) {
 }
 
 func (client Client) CanView() bool   { return client.view != "" }
-func (client Client) CanUpload() bool { return client.upload != "" && validHex(client.binding, 64) }
+func (client Client) CanUpload() bool { return len(client.Slots()) > 0 }
 func (client Client) CanAdmin() bool  { return client.admin != "" }
 
 func (client Client) WebAccess() (string, string) {
@@ -156,7 +477,11 @@ func (client Client) WebAccess() (string, string) {
 }
 
 func (client Client) exchange(ctx context.Context, path, token string, result any) error {
-	response, err := client.request(ctx, http.MethodPost, path, token, nil)
+	return client.exchangeAt(ctx, client.base, client.cert, path, token, result)
+}
+
+func (client Client) exchangeAt(ctx context.Context, base, cert, path, token string, result any) error {
+	response, err := client.requestAt(ctx, base, cert, http.MethodPost, path, token, nil)
 	if err != nil {
 		return err
 	}
@@ -169,18 +494,44 @@ func (client Client) exchange(ctx context.Context, path, token string, result an
 }
 
 func (client Client) Check(ctx context.Context, login string, now time.Time) (Permit, error) {
+	if strings.TrimSpace(login) == "" {
+		return Permit{}, ErrDenied
+	}
+	if slot, ok := client.SlotForLogin(login); ok {
+		return client.checkSlot(ctx, slot, login, now)
+	}
+	// Legacy configs written without a cached permit have no local identity tag
+	// until the first /v1/check succeeds. Probe only such unidentified slots.
+	for _, slot := range client.Slots() {
+		if !slot.isUnidentifiedLegacy() {
+			continue
+		}
+		permit, err := client.checkSlot(ctx, slot, login, now)
+		if err == nil {
+			return permit, nil
+		}
+		if !errors.Is(err, ErrDenied) {
+			return Permit{}, err
+		}
+	}
+	return Permit{}, ErrDenied
+}
+
+func (client Client) checkSlot(ctx context.Context, slot UploadSlot, login string, now time.Time) (Permit, error) {
+	base, cert := slot.EffectiveServer(client.base, client.cert)
 	var permit Permit
-	if err := client.exchange(ctx, "/v1/check", client.upload, &permit); err != nil {
-		if err == ErrDenied && client.permit != (Permit{}) {
-			client.cachePermit(Permit{})
+	if err := client.exchangeAt(ctx, base, cert, "/v1/check", slot.Upload, &permit); err != nil {
+		if errors.Is(err, ErrDenied) && slot.Permit != (Permit{}) {
+			client.cacheSlotPermit(slot.Binding, slot.Upload, Permit{}, "")
 		}
 		return Permit{}, err
 	}
-	if permit.binding() != client.binding || !permit.Matches(login, now) {
+	if permit.binding() != slot.PermitHash() || !permit.Matches(login, now) {
 		return Permit{}, ErrDenied
 	}
-	if client.permit != permit {
-		client.cachePermit(permit)
+	wantBinding := LoginBinding(login)
+	if slot.Permit != permit || (wantBinding != "" && slot.Binding != wantBinding) {
+		client.cacheSlotPermit(slot.Binding, slot.Upload, permit, wantBinding)
 	}
 	return permit, nil
 }
@@ -190,11 +541,43 @@ func (client Client) Check(ctx context.Context, login string, now time.Time) (Pe
 // built-in Magpie Plus client uses its own kind so it never receives a
 // member plugin update or overwrites the plugin's version.
 func (client Client) Policy(ctx context.Context, kind, version, state string) (MemberPolicy, error) {
+	slots := client.Slots()
+	if len(slots) == 0 {
+		return MemberPolicy{}, ErrDenied
+	}
+	slot := slots[0]
+	if len(slots) > 1 {
+		found := false
+		for _, s := range slots {
+			if s.Upload == client.upload {
+				slot = s
+				found = true
+				break
+			}
+		}
+		if !found {
+			return MemberPolicy{}, ErrDenied
+		}
+	}
+	return client.policySlot(ctx, slot, kind, version, state)
+}
+
+// PolicyFor reports sync policy telemetry strictly using the slot bound to login.
+func (client Client) PolicyFor(ctx context.Context, login, kind, version, state string) (MemberPolicy, error) {
+	slot, ok := client.SlotForLogin(login)
+	if !ok {
+		return MemberPolicy{}, ErrDenied
+	}
+	return client.policySlot(ctx, slot, kind, version, state)
+}
+
+func (client Client) policySlot(ctx context.Context, slot UploadSlot, kind, version, state string) (MemberPolicy, error) {
 	data, err := json.Marshal(clientHello{Client: kind, Version: version, State: state})
 	if err != nil {
 		return MemberPolicy{}, err
 	}
-	res, err := client.request(ctx, http.MethodPost, "/v1/policy", client.upload, data)
+	base, cert := slot.EffectiveServer(client.base, client.cert)
+	res, err := client.requestAt(ctx, base, cert, http.MethodPost, "/v1/policy", slot.Upload, data)
 	if err != nil {
 		return MemberPolicy{}, err
 	}
@@ -210,7 +593,7 @@ func (client Client) Policy(ctx context.Context, kind, version, state string) (M
 	return MemberPolicy{IntervalSeconds: policy.IntervalSeconds, UploadAllowed: policy.UploadAllowed}, nil
 }
 
-func (client Client) cachePermit(permit Permit) {
+func (client Client) cacheSlotPermit(oldBinding, upload string, permit Permit, newBinding string) {
 	home, err := appdir.Home()
 	if err != nil {
 		return
@@ -221,15 +604,70 @@ func (client Client) cachePermit(permit Permit) {
 		return
 	}
 	defer unlock()
-	if current, err := Load(); err == nil && current == client {
-		client.permit = permit
-		_ = client.save(path)
+	current, err := Load()
+	if err != nil {
+		return
 	}
+	slots := current.Slots()
+	idx := -1
+	for i, s := range slots {
+		if s.Binding == oldBinding && s.Upload == upload {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	slot := slots[idx]
+	if slot.PermitBinding == "" {
+		slot.PermitBinding = slot.PermitHash()
+	}
+	slot.Permit = permit
+	if newBinding != "" && validHex(newBinding, 64) && slot.Binding != newBinding {
+		conflict := false
+		for i, s := range slots {
+			if i != idx && s.Binding == newBinding {
+				conflict = true
+				break
+			}
+		}
+		if !conflict {
+			slot.Binding = newBinding
+		}
+	}
+	slots[idx] = slot
+	current.uploadsRaw = encodeSlots(slots)
+	if current.upload == upload {
+		current.binding = slot.PermitHash()
+		current.permit = permit
+	}
+	_ = current.save(path)
 }
 
 func (client Client) save(path string) error {
-	data, err := json.Marshal(map[string]any{"server": client.base, "upload": client.upload, "binding": client.binding, "view": client.view, "permit": client.permit, "admin": client.admin,
-		"webOrigin": client.webOrigin, "webPeer": client.webPeer, "memberURL": client.memberURL, "memberCert": client.memberCert, "cert": client.cert})
+	slots := client.Slots()
+	payload := map[string]any{
+		"server":     client.base,
+		"upload":     client.upload,
+		"binding":    client.binding,
+		"view":       client.view,
+		"permit":     client.permit,
+		"admin":      client.admin,
+		"webOrigin":  client.webOrigin,
+		"webPeer":    client.webPeer,
+		"memberURL":  client.memberURL,
+		"memberCert": client.memberCert,
+		"cert":       client.cert,
+	}
+	if len(slots) > 0 {
+		uploads := make(map[string]UploadSlot, len(slots))
+		for _, slot := range slots {
+			uploads[slot.Binding] = slot
+		}
+		payload["uploads"] = uploads
+	}
+	data, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
@@ -252,6 +690,10 @@ func Join(ctx context.Context, address, invite, login string) error {
 	if tag == "" || tag[:16] != invite[64:] {
 		return ErrDenied
 	}
+	accountBinding := LoginBinding(login)
+	if !validHex(accountBinding, 64) {
+		return ErrDenied
+	}
 	home, err := appdir.Home()
 	if err != nil {
 		return errUnavailable
@@ -263,23 +705,52 @@ func Join(ctx context.Context, address, invite, login string) error {
 	}
 	defer unlock()
 	client, err := Load()
-	if client.CanAdmin() && base == client.memberURL && cert == client.memberCert {
-		base, cert = client.base, client.cert
-	}
-	if err != nil || client.base != "" && (client.base != base || client.cert != cert) {
+	if err != nil {
 		return ErrDenied
 	}
-	client.base, client.cert = base, cert
+	slotBase, slotCert, slotMemberURL := base, cert, ""
+	if client.CanAdmin() && base == client.memberURL && cert == client.memberCert {
+		slotBase, slotCert, slotMemberURL = client.base, client.cert, client.memberURL
+	}
 	var result redemption
-	if err := client.exchange(ctx, "/v1/redeem", identityTag(secret, login), &result); err != nil {
+	if err := client.exchangeAt(ctx, slotBase, slotCert, "/v1/redeem", identityTag(secret, login), &result); err != nil {
 		return err
 	}
-	if !validHex(result.Upload, 64) || result.Upload == client.view || result.Permit.Salt != digest(secret) ||
-		result.Permit.Code != invite[64:] || result.Permit.From <= 0 || result.Permit.Until <= result.Permit.From ||
+	if !validHex(result.Upload, 64) || result.Upload == client.view || (client.admin != "" && result.Upload == client.admin) ||
+		result.Permit.Salt != digest(secret) || result.Permit.Code != invite[64:] ||
+		result.Permit.From <= 0 || result.Permit.Until <= result.Permit.From ||
 		result.Permit.Until-result.Permit.From > (30*24*time.Hour).Milliseconds() {
 		return ErrDenied
 	}
-	client.upload, client.binding, client.permit = result.Upload, result.Permit.binding(), result.Permit
+	permitHash := result.Permit.binding()
+	newSlot := UploadSlot{
+		Binding:       accountBinding,
+		PermitBinding: permitHash,
+		Upload:        result.Upload,
+		Permit:        result.Permit,
+		Server:        slotBase,
+		MemberURL:     slotMemberURL,
+		Cert:          slotCert,
+	}
+	existing := client.Slots()
+	next := make([]UploadSlot, 0, len(existing)+1)
+	for _, slot := range existing {
+		if slot.MatchesLogin(login) || slot.Binding == accountBinding {
+			continue
+		}
+		if slot.Upload == newSlot.Upload {
+			return ErrDenied
+		}
+		next = append(next, slot)
+	}
+	next = append(next, newSlot)
+	if client.base == "" {
+		client.base, client.cert = slotBase, slotCert
+	}
+	client.upload = newSlot.Upload
+	client.binding = permitHash
+	client.permit = result.Permit
+	client.uploadsRaw = encodeSlots(next)
 	if client.save(path) != nil {
 		return errUnavailable
 	}
@@ -356,10 +827,14 @@ func trustedMemberCert(address, encoded string) (*x509.Certificate, error) {
 }
 
 func (client Client) request(ctx context.Context, method, path, token string, body []byte) (*http.Response, error) {
-	if token == "" {
+	return client.requestAt(ctx, client.base, client.cert, method, path, token, body)
+}
+
+func (client Client) requestAt(ctx context.Context, base, pinnedCert, method, path, token string, body []byte) (*http.Response, error) {
+	if token == "" || base == "" {
 		return nil, ErrDenied
 	}
-	req, err := http.NewRequestWithContext(ctx, method, client.base+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, base+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, errUnavailable
 	}
@@ -373,8 +848,8 @@ func (client Client) request(ctx context.Context, method, path, token string, bo
 		req.Header.Set("Content-Type", "application/json")
 	}
 	sender := transport
-	if client.cert != "" {
-		cert, err := trustedMemberCert(client.base, client.cert)
+	if pinnedCert != "" {
+		cert, err := trustedMemberCert(base, pinnedCert)
 		if err != nil {
 			return nil, err
 		}
@@ -396,6 +871,18 @@ func (client Client) request(ctx context.Context, method, path, token string, bo
 }
 
 func (client Client) Upload(ctx context.Context, snap Snapshot) error {
+	slot, ok := client.matchSlotForSnapshot(snap)
+	if !ok {
+		if client.uploadsRaw == "" && client.upload != "" && snap.Binding == "" && snap.PermitBinding == "" {
+			slot = UploadSlot{Upload: client.upload, Server: client.base, Cert: client.cert}
+		} else {
+			return ErrDenied
+		}
+	}
+	return client.uploadSlot(ctx, slot, snap)
+}
+
+func (client Client) uploadSlot(ctx context.Context, slot UploadSlot, snap Snapshot) error {
 	if !snap.valid() {
 		return errors.New("invalid family snapshot")
 	}
@@ -403,7 +890,8 @@ func (client Client) Upload(ctx context.Context, snap Snapshot) error {
 	if err != nil {
 		return err
 	}
-	res, err := client.request(ctx, http.MethodPost, "/v1/usage", client.upload, data)
+	base, cert := slot.EffectiveServer(client.base, client.cert)
+	res, err := client.requestAt(ctx, base, cert, http.MethodPost, "/v1/usage", slot.Upload, data)
 	if err != nil {
 		return err
 	}

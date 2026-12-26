@@ -1192,3 +1192,176 @@ Promise.resolve()
 		t.Fatalf("family clipboard/command regression harness failed: %v\n%s", err, out)
 	}
 }
+
+func TestFamilyMultiSlotManageAndStatus(t *testing.T) {
+	home := sandboxHome(t)
+	_ = home
+	dir := t.TempDir()
+	manager, err := family.NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(manager)
+	defer srv.Close()
+
+	adminKeyBytes, err := os.ReadFile(filepath.Join(dir, "admin.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminKey := string(adminKeyBytes)
+
+	res, err := family.Admin(t.Context(), srv.URL, adminKey, family.AdminRequest{Action: "list"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fam1, fam2 := "Family-Alpha", "Family-Beta"
+	res, err = family.Admin(t.Context(), "", "", family.AdminRequest{Action: "create", Revision: res.Revision, Name: fam1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = family.Admin(t.Context(), "", "", family.AdminRequest{Action: "create", Revision: res.Revision, Name: fam2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		loginA = "alpha-main@example.invalid"
+		loginB = "beta-second@example.invalid"
+		loginC = "gamma-unbound@example.invalid"
+	)
+	res, err = family.Admin(t.Context(), "", "", family.AdminRequest{
+		Action: "add", Revision: res.Revision, Email: loginA, Family: &fam1,
+		Source: "self", Intent: "active", Term: family.Term{Start: "2026-12-01", End: "2027-01-01", Fen: 100},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = family.Admin(t.Context(), "", "", family.AdminRequest{
+		Action: "add", Revision: res.Revision, Email: loginB, Family: &fam2,
+		Source: "self", Intent: "active", Term: family.Term{Start: "2026-12-01", End: "2027-01-01", Fen: 100},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	invA, err := family.Admin(t.Context(), "", "", family.AdminRequest{Action: "invite", Revision: res.Revision, Email: loginA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	invB, err := family.Admin(t.Context(), "", "", family.AdminRequest{Action: "invite", Revision: invA.Revision, Email: loginB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, codeA, _ := strings.Cut(invA.Invite, "#")
+	_, codeB, _ := strings.Cut(invB.Invite, "#")
+
+	prevLogin := familyLogin
+	t.Cleanup(func() { familyLogin = prevLogin })
+	currentLogin := loginA
+	familyLogin = func() string { return currentLogin }
+
+	mux := http.NewServeMux()
+	familyArtifact(mux, false)
+	window := ownWindow(noFramedAPI(mux))
+
+	callAPI := func(method, path, body string, wantCode int) string {
+		t.Helper()
+		req := httptest.NewRequest(method, "http://wails.localhost/api/artifacts/family"+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://wails.localhost")
+		rw := httptest.NewRecorder()
+		window.ServeHTTP(rw, req)
+		if rw.Code != wantCode {
+			t.Fatalf("%s %s status=%d want=%d body=%s", method, path, rw.Code, wantCode, rw.Body.String())
+		}
+		if path != "" {
+			for _, rawEmail := range []string{loginA, loginB, loginC} {
+				if strings.Contains(rw.Body.String(), rawEmail) {
+					t.Fatalf("%s %s leaked raw login %q", method, path, rawEmail)
+				}
+			}
+		}
+		return rw.Body.String()
+	}
+
+	// 1. Join account A
+	callAPI(http.MethodPost, "/join", `{"server":"`+srv.URL+`","invite":"`+codeA+`","consent":true,"options":{}}`, http.StatusOK)
+
+	// 2. Switch to account B and join B without overwriting A
+	currentLogin = loginB
+	callAPI(http.MethodPost, "/join", `{"server":"`+srv.URL+`","invite":"`+codeB+`","consent":true,"options":{}}`, http.StatusOK)
+
+	// 3. Status while logged in as B shows 2 slots: B active, A standby
+	var st struct {
+		SignedIn      bool             `json:"signedIn"`
+		ActiveBinding string           `json:"activeBinding"`
+		ActiveAccount string           `json:"activeAccount"`
+		Uploading     bool             `json:"uploading"`
+		Matched       bool             `json:"matched"`
+		SlotCount     int              `json:"slotCount"`
+		Slots         []familySlotView `json:"slots"`
+		Sync          struct {
+			State string `json:"state"`
+		} `json:"sync"`
+	}
+	rawSt := callAPI(http.MethodPost, "/manage", `{"action":"status"}`, http.StatusOK)
+	if err := json.Unmarshal([]byte(rawSt), &st); err != nil {
+		t.Fatal(err)
+	}
+	if !st.SignedIn || !st.Uploading || !st.Matched || st.SlotCount != 2 || len(st.Slots) != 2 {
+		t.Fatalf("unexpected dual status for B: %+v", st)
+	}
+	if st.ActiveBinding != family.LoginBinding(loginB) || st.ActiveAccount == "" {
+		t.Fatalf("missing active identity metadata: %+v", st)
+	}
+	if st.Slots[0].Binding != family.LoginBinding(loginB) || st.Slots[0].State != "active" ||
+		st.Slots[1].Binding != family.LoginBinding(loginA) || st.Slots[1].State != "standby" {
+		t.Fatalf("unexpected slot ordering/states: %+v", st.Slots)
+	}
+
+	// 4. Switch to unbound account C -> matched=false, sync.state=identity, both A & B standby, sync=denied
+	currentLogin = loginC
+	rawStC := callAPI(http.MethodPost, "/manage", `{"action":"status"}`, http.StatusOK)
+	st = struct {
+		SignedIn      bool             `json:"signedIn"`
+		ActiveBinding string           `json:"activeBinding"`
+		ActiveAccount string           `json:"activeAccount"`
+		Uploading     bool             `json:"uploading"`
+		Matched       bool             `json:"matched"`
+		SlotCount     int              `json:"slotCount"`
+		Slots         []familySlotView `json:"slots"`
+		Sync          struct {
+			State string `json:"state"`
+		} `json:"sync"`
+	}{}
+	if err := json.Unmarshal([]byte(rawStC), &st); err != nil {
+		t.Fatal(err)
+	}
+	if !st.SignedIn || !st.Uploading || st.Matched || st.Sync.State != "identity" || len(st.Slots) != 2 {
+		t.Fatalf("unexpected unbound status for C: %+v", st)
+	}
+	for _, s := range st.Slots {
+		if s.State != "standby" || s.Active || s.Matched {
+			t.Fatalf("expected standby slot for unbound C, got %+v", s)
+		}
+	}
+	if syncRes := callAPI(http.MethodPost, "/manage", `{"action":"sync"}`, http.StatusOK); !strings.Contains(syncRes, `"state":"denied"`) {
+		t.Fatalf("expected denied sync for unbound C, got %s", syncRes)
+	}
+
+	// 5. GET /api/artifacts/family locally returns both families (admin intact) AND localStatus with 2 slots.
+	rawFam := callAPI(http.MethodGet, "", "", http.StatusOK)
+	if !strings.Contains(rawFam, "Family-Alpha") || !strings.Contains(rawFam, "Family-Beta") || !strings.Contains(rawFam, `"localStatus"`) {
+		t.Fatalf("GET /api/artifacts/family missing admin families or localStatus")
+	}
+
+	// 6. Unbind ONLY slot A -> slot B stays, admin stays!
+	callAPI(http.MethodPost, "/manage", `{"action":"stop","binding":"`+family.LoginBinding(loginA)+`"}`, http.StatusOK)
+	currentLogin = loginB
+	rawAfter := callAPI(http.MethodPost, "/manage", `{"action":"status"}`, http.StatusOK)
+	if !strings.Contains(rawAfter, `"slotCount":1`) || !strings.Contains(rawAfter, `"matched":true`) || strings.Contains(rawAfter, family.LoginBinding(loginA)) {
+		t.Fatalf("single-slot unbind did not preserve slot B only: %s", rawAfter)
+	}
+	loaded, err := family.Load()
+	if err != nil || !loaded.CanAdmin() || !loaded.CanView() || len(loaded.Slots()) != 1 {
+		t.Fatalf("single-slot unbind damaged admin/view: %+v err=%v", loaded, err)
+	}
+}
