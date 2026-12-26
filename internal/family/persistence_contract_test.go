@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/steady"
 )
 
@@ -100,6 +101,59 @@ func TestPersistenceAtomicWriteFailureCleanup(t *testing.T) {
 			if keys[i] != keys[0] {
 				t.Fatalf("worker %d got mismatched key %q != %q", i, keys[i], keys[0])
 			}
+		}
+	})
+
+	t.Run("NewManaged reads admin.key under admin.key.lock", func(t *testing.T) {
+		dir := t.TempDir()
+		initial, err := NewManaged(dir)
+		if err != nil {
+			t.Fatalf("initial NewManaged failed: %v", err)
+		}
+
+		path := filepath.Join(dir, "admin.key")
+		unlock, held := filelock.Lock(path+".lock", filelock.Wait)
+		if !held {
+			t.Fatalf("failed to acquire admin.key.lock in test")
+		}
+		unlocked := false
+		defer func() {
+			if !unlocked {
+				unlock()
+			}
+		}()
+
+		type result struct {
+			key string
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			m, err := NewManaged(dir)
+			if err != nil {
+				done <- result{err: err}
+				return
+			}
+			done <- result{key: m.key}
+		}()
+
+		time.Sleep(50 * time.Millisecond)
+		updatedKey := randomKey()
+		if updatedKey == initial.key {
+			t.Fatalf("randomKey returned duplicate key")
+		}
+		if err := steady.WriteFile(path, []byte(updatedKey), 0600); err != nil {
+			t.Fatalf("update admin.key under lock: %v", err)
+		}
+		unlock()
+		unlocked = true
+
+		res := <-done
+		if res.err != nil {
+			t.Fatalf("NewManaged failed: %v", res.err)
+		}
+		if res.key != updatedKey {
+			t.Fatalf("NewManaged read stale admin.key without waiting for admin.key.lock: got %q, want %q (initial %q)", res.key, updatedKey, initial.key)
 		}
 	})
 
