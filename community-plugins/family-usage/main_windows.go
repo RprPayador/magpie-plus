@@ -22,7 +22,7 @@ import (
 
 const clientKind = "magpie"
 
-var version = "1.2.5"
+var version = "1.2.6"
 var releasePublicKey string
 
 //go:embed panel.html
