@@ -235,27 +235,26 @@ type Managed struct {
 const adminMediaType = "application/vnd.magpie.family-admin+json"
 const auditMediaType = "application/vnd.magpie.family-audit+json"
 
+func readOrCreateAdminKey(path string) ([]byte, error) {
+	unlock, held := filelock.Lock(path+".lock", filelock.Wait)
+	if !held {
+		return nil, errUnavailable
+	}
+	defer unlock()
+	key, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		key = []byte(randomKey())
+		err = steady.WriteFile(path, key, 0600)
+	}
+	return key, err
+}
+
 func NewManaged(dir string) (*Managed, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, "admin.key")
-	key, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		unlock, held := filelock.Lock(path+".lock", filelock.Wait)
-		if !held {
-			return nil, errUnavailable
-		}
-		key, err = os.ReadFile(path)
-		if errors.Is(err, os.ErrNotExist) {
-			key = []byte(randomKey())
-			err = steady.WriteFile(path, key, 0600)
-		}
-		unlock()
-		if err != nil {
-			return nil, err
-		}
-	} else if err != nil {
+	key, err := readOrCreateAdminKey(filepath.Join(dir, "admin.key"))
+	if err != nil {
 		return nil, err
 	}
 	defaultClock := time.Now
