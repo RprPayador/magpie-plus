@@ -129,6 +129,7 @@ type deviceAccess struct {
 	Permit                   Permit   `json:"permit"`
 	History                  bool     `json:"history,omitempty"`
 	ExplicitHistoryFrom      int64    `json:"explicitHistoryFrom,omitempty"`
+	AllowNativeRemote        bool     `json:"allowNativeRemote,omitempty"`
 	IssuedAt                 int64    `json:"issuedAt,omitempty"`
 	RedeemedAt               int64    `json:"redeemedAt,omitempty"`
 	Revoked                  bool     `json:"revoked,omitempty"`
@@ -200,15 +201,16 @@ func (slot deviceAccess) clientInfo(now time.Time, interval int) (client, versio
 }
 
 type authorization struct {
-	Exchange string `json:"exchange,omitempty"`
-	Expires  int64  `json:"expires,omitempty"`
-	Upload   string `json:"upload,omitempty"`
-	Permit   Permit `json:"permit"`
-	History  bool   `json:"history,omitempty"`
-	Client   string `json:"client,omitempty"`
-	Version  string `json:"version,omitempty"`
-	State    string `json:"state,omitempty"`
-	LastSeen int64  `json:"lastSeen,omitempty"`
+	Exchange          string `json:"exchange,omitempty"`
+	Expires           int64  `json:"expires,omitempty"`
+	Upload            string `json:"upload,omitempty"`
+	Permit            Permit `json:"permit"`
+	History           bool   `json:"history,omitempty"`
+	AllowNativeRemote bool   `json:"allowNativeRemote,omitempty"`
+	Client            string `json:"client,omitempty"`
+	Version           string `json:"version,omitempty"`
+	State             string `json:"state,omitempty"`
+	LastSeen          int64  `json:"lastSeen,omitempty"`
 	// Built-in Magpie Plus uploader telemetry, kept apart from the member
 	// plugin's so it cannot overwrite what the plugin reports.
 	PlusVersion string         `json:"plusVersion,omitempty"`
@@ -232,20 +234,21 @@ func (record authorization) slots() []deviceAccess {
 		return nil
 	}
 	return []deviceAccess{{
-		DeviceID:    defaultDeviceID,
-		Exchange:    record.Exchange,
-		Expires:     record.Expires,
-		Upload:      record.Upload,
-		Permit:      record.Permit,
-		History:     record.History,
-		IssuedAt:    record.Permit.From,
-		Client:      record.Client,
-		Version:     record.Version,
-		State:       record.State,
-		LastSeen:    record.LastSeen,
-		PlusVersion: record.PlusVersion,
-		PlusState:   record.PlusState,
-		PlusSeen:    record.PlusSeen,
+		DeviceID:          defaultDeviceID,
+		Exchange:          record.Exchange,
+		Expires:           record.Expires,
+		Upload:            record.Upload,
+		Permit:            record.Permit,
+		History:           record.History,
+		AllowNativeRemote: record.AllowNativeRemote,
+		IssuedAt:          record.Permit.From,
+		Client:            record.Client,
+		Version:           record.Version,
+		State:             record.State,
+		LastSeen:          record.LastSeen,
+		PlusVersion:       record.PlusVersion,
+		PlusState:         record.PlusState,
+		PlusSeen:          record.PlusSeen,
 	}}
 }
 
@@ -377,14 +380,15 @@ func nextDefaultDeviceLabel(existing []deviceAccess) string {
 }
 
 type issueResult struct {
-	Code         string
-	DeviceID     string
-	Label        string
-	Mode         string
-	ExpiresAt    time.Time
-	ActiveCount  int
-	PendingCount int
-	HistoryFrom  int64
+	Code              string
+	DeviceID          string
+	Label             string
+	Mode              string
+	ExpiresAt         time.Time
+	ActiveCount       int
+	PendingCount      int
+	HistoryFrom       int64
+	AllowNativeRemote bool
 }
 
 type redemption struct {
@@ -593,10 +597,10 @@ func resolveExplicitHistoryFrom(access grant, explicitHistoryFrom int64, now tim
 }
 
 func (srv *Server) previewIssueDevice(id, login string, ttl time.Duration, mode, label string) (issueResult, error) {
-	return srv.previewIssueDeviceWithHistory(id, login, ttl, mode, label, 0)
+	return srv.previewIssueDeviceWithHistory(id, login, ttl, mode, label, 0, false)
 }
 
-func (srv *Server) previewIssueDeviceWithHistory(id, login string, ttl time.Duration, mode, label string, explicitHistoryFrom int64) (issueResult, error) {
+func (srv *Server) previewIssueDeviceWithHistory(id, login string, ttl time.Duration, mode, label string, explicitHistoryFrom int64, allowNativeRemote bool) (issueResult, error) {
 	if ttl == 0 {
 		ttl = defaultInviteTTL
 	}
@@ -632,20 +636,21 @@ func (srv *Server) previewIssueDeviceWithHistory(id, login string, ttl time.Dura
 		}
 	}
 	return issueResult{
-		Label:        effectiveLabel,
-		Mode:         effectiveMode,
-		ExpiresAt:    now.Add(ttl),
-		ActiveCount:  activeCount,
-		PendingCount: pendingCount,
-		HistoryFrom:  resolvedHistoryFrom,
+		Label:             effectiveLabel,
+		Mode:              effectiveMode,
+		ExpiresAt:         now.Add(ttl),
+		ActiveCount:       activeCount,
+		PendingCount:      pendingCount,
+		HistoryFrom:       resolvedHistoryFrom,
+		AllowNativeRemote: allowNativeRemote,
 	}, nil
 }
 
 func (srv *Server) issueDevice(id, login string, fullLedger, history bool, ttl time.Duration, mode, label string) (issueResult, error) {
-	return srv.issueDeviceWithHistory(id, login, fullLedger, history, 0, ttl, mode, label)
+	return srv.issueDeviceWithHistory(id, login, fullLedger, history, 0, ttl, mode, label, false)
 }
 
-func (srv *Server) issueDeviceWithHistory(id, login string, fullLedger, history bool, explicitHistoryFrom int64, ttl time.Duration, mode, label string) (issueResult, error) {
+func (srv *Server) issueDeviceWithHistory(id, login string, fullLedger, history bool, explicitHistoryFrom int64, ttl time.Duration, mode, label string, allowNativeRemote bool) (issueResult, error) {
 	if ttl == 0 {
 		ttl = defaultInviteTTL
 	}
@@ -690,6 +695,7 @@ func (srv *Server) issueDeviceWithHistory(id, login string, fullLedger, history 
 		Expires:             expiresAt.UnixMilli(),
 		History:             history,
 		ExplicitHistoryFrom: resolvedHistoryFrom,
+		AllowNativeRemote:   allowNativeRemote,
 		IssuedAt:            now.UnixMilli(),
 		Permit:              Permit{Salt: salt, Code: code, From: now.UnixMilli(), Until: now.Add(30 * 24 * time.Hour).UnixMilli(), FullLedger: fullLedger},
 	}
@@ -707,14 +713,15 @@ func (srv *Server) issueDeviceWithHistory(id, login string, fullLedger, history 
 		}
 	}
 	return issueResult{
-		Code:         secret + code,
-		DeviceID:     devID,
-		Label:        effectiveLabel,
-		Mode:         effectiveMode,
-		ExpiresAt:    expiresAt,
-		ActiveCount:  activeCount,
-		PendingCount: pendingCount,
-		HistoryFrom:  resolvedHistoryFrom,
+		Code:              secret + code,
+		DeviceID:          devID,
+		Label:             effectiveLabel,
+		Mode:              effectiveMode,
+		ExpiresAt:         expiresAt,
+		ActiveCount:       activeCount,
+		PendingCount:      pendingCount,
+		HistoryFrom:       resolvedHistoryFrom,
+		AllowNativeRemote: allowNativeRemote,
 	}, nil
 }
 

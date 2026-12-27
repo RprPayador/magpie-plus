@@ -293,10 +293,12 @@ func slotRequiresAgyIntegrity(slot deviceAccess) bool {
 //   - direct-loopback magpie-plus built-in uploader & magpie family-usage plugin
 //     (with no reverse-proxy headers) are exempt, even on a slot shared with agy;
 //   - remote/proxied magpie 1.2.x community plugin & magpie-plus clients on slots
-//     NOT bound to agy (and not previously tampered / >= 0.4.6) remain exempt and
-//     are never marked tampered;
-//   - slots already bound to agy (or with >= 0.4.6 history / tampered status)
-//     spoofing magpie or magpie-plus over non-loopback are HARD REJECTED (403);
+//     already bound to native clients (not bound to agy / not tampered / < 0.4.6),
+//     or brand-new slots explicitly authorized via AllowNativeRemote at invite
+//     issuance, remain exempt and are never marked tampered;
+//   - brand-new unshaken slots without AllowNativeRemote, or slots already bound
+//     to agy (or with >= 0.4.6 history / tampered status), spoofing magpie or
+//     magpie-plus over non-loopback are HARD REJECTED (403);
 //   - official signed >= 0.4.6 builds matching updates/agy/*.json SHA-256 + valid
 //     Ed25519 manifest signature are ALLOWED and marked "verified";
 //   - official historical legacy versions (< 0.4.6, e.g. 0.4.3/0.4.4/0.4.5) on
@@ -358,9 +360,7 @@ func (srv *Server) evaluateStaticClientIntegrity(req *http.Request, hello *clien
 			if requireDirectLoopback(req) {
 				return integrityVerdict{Allowed: true}
 			}
-			// Preserve exemption for remote/proxied original magpie 1.2.x plugins
-			// and magpie-plus clients whose slots are NOT bound to agy. Only reject
-			// when a slot already bound to agy (or previously tampered / >= 0.4.6)
+			// Reject when a slot already bound to agy (or previously tampered / >= 0.4.6)
 			// attempts to spoof magpie/magpie-plus over non-loopback to bypass checks.
 			if slotRequiresAgyIntegrity(slot) {
 				return integrityVerdict{
@@ -372,7 +372,34 @@ func (srv *Server) evaluateStaticClientIntegrity(req *http.Request, hello *clien
 					ShouldRecord:    true,
 				}
 			}
-			return integrityVerdict{Allowed: true}
+			// Preserve upgrade compatibility for pre-existing native-bound remote slots.
+			if slot.Client == "magpie" || (slot.Client == "" && slot.PlusVersion != "") {
+				return integrityVerdict{Allowed: true}
+			}
+			// Brand-new unshaken slots require explicit AllowNativeRemote authorization
+			// granted at invite issuance over loopback; reject unauthorized spoofing so
+			// recordHelloDevice never persists Client or PlusVersion.
+			if slot.Client == "" && slot.PlusVersion == "" {
+				if slot.AllowNativeRemote {
+					return integrityVerdict{Allowed: true}
+				}
+				return integrityVerdict{
+					Allowed:         false,
+					Status:          integrityStatusTampered,
+					Reason:          fmt.Sprintf("未授权远程原生客户端的全新槽位禁止经非回环请求声明 %q 绕过完整性校验", hello.Client),
+					ObservedHash:    hdrHash,
+					ObservedVersion: strings.TrimSpace(hello.Version),
+					ShouldRecord:    true,
+				}
+			}
+			return integrityVerdict{
+				Allowed:         false,
+				Status:          integrityStatusTampered,
+				Reason:          fmt.Sprintf("槽位已绑定 %q，禁止经非回环请求声明 %q 绕过完整性校验", slot.Client, hello.Client),
+				ObservedHash:    hdrHash,
+				ObservedVersion: strings.TrimSpace(hello.Version),
+				ShouldRecord:    true,
+			}
 		}
 		if hdrVer == "" {
 			hdrVer = strings.TrimSpace(hello.Version)

@@ -4412,18 +4412,19 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 	}
 	var input struct {
 		agentWriteMeta
-		Action          string `json:"action,omitempty"`
-		CustomerID      string `json:"customerId,omitempty"`
-		Email           string `json:"email,omitempty"`
-		Backfill7d      bool   `json:"backfill7d,omitempty"`
-		History         bool   `json:"history,omitempty"`
-		HistoryFrom     int64  `json:"historyFrom,omitempty"`
-		TTL             string `json:"ttl,omitempty"`
-		TTLMinutes      int    `json:"ttlMinutes,omitempty"`
-		Mode            string `json:"mode,omitempty"`
-		ReplaceExisting bool   `json:"replaceExisting,omitempty"`
-		DeviceLabel     string `json:"deviceLabel,omitempty"`
-		DeviceID        string `json:"deviceId,omitempty"`
+		Action            string `json:"action,omitempty"`
+		CustomerID        string `json:"customerId,omitempty"`
+		Email             string `json:"email,omitempty"`
+		Backfill7d        bool   `json:"backfill7d,omitempty"`
+		History           bool   `json:"history,omitempty"`
+		HistoryFrom       int64  `json:"historyFrom,omitempty"`
+		TTL               string `json:"ttl,omitempty"`
+		TTLMinutes        int    `json:"ttlMinutes,omitempty"`
+		Mode              string `json:"mode,omitempty"`
+		ReplaceExisting   bool   `json:"replaceExisting,omitempty"`
+		DeviceLabel       string `json:"deviceLabel,omitempty"`
+		DeviceID          string `json:"deviceId,omitempty"`
+		AllowNativeRemote bool   `json:"allowNativeRemote,omitempty"`
 	}
 	if decode(raw, &input) != nil {
 		writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "invalid JSON payload or unknown field", nil)
@@ -4495,14 +4496,18 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "historyFrom is only supported for action=issue", nil)
 			return
 		}
+		if input.AllowNativeRemote {
+			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "allowNativeRemote is only supported for action=issue", nil)
+			return
+		}
 	}
 	backfill := input.Backfill7d || input.History
 
 	actionKey := "POST /v1/agent/invites"
 	payloadHash := hashAgentPayload(map[string]any{
 		"action": action, "target": strings.ToLower(target), "backfill7d": backfill,
-		"historyFrom": input.HistoryFrom,
-		"ttlSeconds":  int(ttl / time.Second), "mode": requestedMode,
+		"historyFrom": input.HistoryFrom, "allowNativeRemote": input.AllowNativeRemote,
+		"ttlSeconds": int(ttl / time.Second), "mode": requestedMode,
 		"deviceLabel": deviceLabel, "deviceId": deviceID, "expectedRevision": expectedRev,
 	})
 
@@ -4592,7 +4597,7 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 			})
 			return
 		}
-		previewRes, err := manager.service.previewIssueDeviceWithHistory(pid, customer.Email, ttl, requestedMode, deviceLabel, input.HistoryFrom)
+		previewRes, err := manager.service.previewIssueDeviceWithHistory(pid, customer.Email, ttl, requestedMode, deviceLabel, input.HistoryFrom, input.AllowNativeRemote)
 		if err != nil {
 			if errors.Is(err, errValidation) {
 				writeAgentError(rw, http.StatusBadRequest, manager.book.Revision, "validation_error", strings.TrimPrefix(err.Error(), errValidation.Error()+": "), nil)
@@ -4612,6 +4617,7 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 			"customerId":         strconv.Itoa(idx + 1),
 			"family":             customer.Family,
 			"backfill7d":         effectiveBackfill,
+			"allowNativeRemote":  previewRes.AllowNativeRemote,
 			"mode":               previewRes.Mode,
 			"deviceLabel":        previewRes.Label,
 			"activeDeviceCount":  previewRes.ActiveCount,
@@ -4627,6 +4633,7 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 			"stableId":           agentCustomerStableID(customer.Email),
 			"family":             customer.Family,
 			"backfill7d":         effectiveBackfill,
+			"allowNativeRemote":  previewRes.AllowNativeRemote,
 			"mode":               previewRes.Mode,
 			"deviceLabel":        previewRes.Label,
 			"activeDeviceCount":  previewRes.ActiveCount,
@@ -4681,7 +4688,7 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		return
 	}
 
-	issued, err := manager.service.issueDeviceWithHistory(pid, customer.Email, false, effectiveBackfill, input.HistoryFrom, ttl, requestedMode, deviceLabel)
+	issued, err := manager.service.issueDeviceWithHistory(pid, customer.Email, false, effectiveBackfill, input.HistoryFrom, ttl, requestedMode, deviceLabel, input.AllowNativeRemote)
 	if err != nil {
 		if errors.Is(err, errValidation) {
 			writeAgentError(rw, http.StatusBadRequest, manager.book.Revision, "validation_error", strings.TrimPrefix(err.Error(), errValidation.Error()+": "), nil)
@@ -4701,6 +4708,7 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		"stableId":           agentCustomerStableID(customer.Email),
 		"family":             customer.Family,
 		"backfill7d":         effectiveBackfill,
+		"allowNativeRemote":  issued.AllowNativeRemote,
 		"mode":               issued.Mode,
 		"deviceId":           issued.DeviceID,
 		"deviceLabel":        issued.Label,
