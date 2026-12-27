@@ -503,20 +503,24 @@ func TestProtocolContracts(t *testing.T) {
 		manager, env, token, permit := setupContractServer(t)
 		now := env.now()
 
-		postUsage := func(name string, payload []byte) {
+		postUsageStatus := func(name string, payload []byte, want int) {
 			t.Helper()
 			req := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(payload))
 			req.RemoteAddr = "127.0.0.1:12345"
 			req.Header.Set("Authorization", "Bearer "+token)
 			rw := httptest.NewRecorder()
 			manager.ServeHTTP(rw, req)
-			if rw.Code != http.StatusBadRequest {
-				t.Fatalf("/v1/usage %s: got %d, want 400", name, rw.Code)
+			if rw.Code != want {
+				t.Fatalf("/v1/usage %s: got %d, want %d", name, rw.Code, want)
 			}
+		}
+		postUsage := func(name string, payload []byte) {
+			t.Helper()
+			postUsageStatus(name, payload, http.StatusBadRequest)
 		}
 
 		// 1. >256KiB request body
-		postUsage(">256KiB body", bytes.Repeat([]byte(" "), (256<<10)+1))
+		postUsageStatus(">256KiB body", bytes.Repeat([]byte(" "), (256<<10)+1), http.StatusRequestEntityTooLarge)
 
 		// 2. Nested models inside ModelAmount
 		nested := makeValidSnapshot(now, permit)
