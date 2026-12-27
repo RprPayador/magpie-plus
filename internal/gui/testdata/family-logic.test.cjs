@@ -925,8 +925,9 @@ test("family.html drawColumnPlot mounts .chart-tip into #chartTipLayer with touc
   assert.equal(buttons.length, 2);
   assert.equal(host.querySelector(".bar-tip"), null, "bar-tip must not be mounted locally inside .bar-plot");
 
-  // Touch tap opens tip in #chartTipLayer
+  // Touch tap opens tip in #chartTipLayer (ignoring synthetic mouseenter/focus before click)
   buttons[0].onpointerdown({ pointerType: "touch" });
+  buttons[0].onmouseenter({});
   buttons[0].onfocus({});
   buttons[0].click();
   const layer = env.doc.getElementById("chartTipLayer");
@@ -938,6 +939,8 @@ test("family.html drawColumnPlot mounts .chart-tip into #chartTipLayer with touc
 
   // Tapping same column again toggles closed
   buttons[0].onpointerdown({ pointerType: "touch" });
+  buttons[0].onmouseenter({});
+  buttons[0].onfocus({});
   buttons[0].click();
   assert.equal(tip.hidden, true);
 

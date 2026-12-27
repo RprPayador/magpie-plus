@@ -7145,10 +7145,12 @@ function drawColumnPlot(target, rows, series, format, history) {
   let activeBtn = null;
   let openedByClick = false;
   let lastPointerType = "";
+  let wasOpenBeforePointerDown = false;
   const hideBarTip = () => {
     activeIdx = -1;
     activeBtn = null;
     openedByClick = false;
+    wasOpenBeforePointerDown = false;
     hideChartTip(tip);
   };
   const anchorForBtn = (btn, idx) => {
@@ -7194,8 +7196,12 @@ function drawColumnPlot(target, rows, series, format, history) {
     if (!history) caption.push("未解释  " + times(row.unknownX));
     else if (partial(row)) caption.push(partial(row));
     btn.setAttribute("aria-label", caption.join("，"));
-    btn.onpointerdown = ev => { lastPointerType = ev?.pointerType || ""; };
+    btn.onpointerdown = ev => {
+      lastPointerType = ev?.pointerType || "";
+      wasOpenBeforePointerDown = activeIdx === idx && !tip.hidden;
+    };
     btn.onmouseenter = () => {
+      if (lastPointerType === "touch") return;
       openedByClick = false;
       showBarTip(idx, btn, caption);
     };
@@ -7206,8 +7212,10 @@ function drawColumnPlot(target, rows, series, format, history) {
     };
     btn.onclick = () => {
       const isTouch = lastPointerType === "touch";
+      const wasOpen = wasOpenBeforePointerDown;
       lastPointerType = "";
-      if (activeIdx === idx && !tip.hidden && (isTouch || openedByClick)) {
+      wasOpenBeforePointerDown = false;
+      if (activeIdx === idx && !tip.hidden && ((isTouch && wasOpen) || openedByClick)) {
         hideBarTip();
       } else {
         openedByClick = true;
