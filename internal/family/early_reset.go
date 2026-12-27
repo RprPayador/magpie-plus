@@ -865,7 +865,7 @@ func poolCleanUsedForEarlyReset(pool *Pool) (rawUsed, reserve, cleanUsed float64
 		return 0, 0, 0
 	}
 	rawUsed = *pool.Used
-	resTotal := pool.reserve.total
+	resTotal := max(pool.reserve.rawTotal, pool.reserve.total)
 	if resTotal == 0 && pool.activeReserve > 0 {
 		resTotal = pool.activeReserve
 	}
@@ -984,7 +984,8 @@ func applyEarlyResetCycleSummary(pool *Pool, singleEst float64) {
 				bias = EstimateBiasUncertain
 				note = ""
 			}
-			rawUsed, reserve, _ := poolCleanUsedForEarlyReset(pool)
+			rawUsed, rawReserve, _ := poolCleanUsedForEarlyReset(pool)
+			reserve := capEffectiveReserve(rawUsed, rawReserve)
 			if !pool.reserve.leakSuspect && reserve > 0 && rawUsed > 0 {
 				spend := pool.AtRead
 				if spend <= 0 {
@@ -992,6 +993,11 @@ func applyEarlyResetCycleSummary(pool *Pool, singleEst float64) {
 				}
 				if spend > 0 {
 					meta := pool.reserve
+					if reserve+1e-6 < min(rawReserve, maxActiveReserve) {
+						meta.capped = true
+						meta.same = math.Round(min(meta.same, reserve)*100) / 100
+						meta.carry = math.Round(max(0, reserve-meta.same)*100) / 100
+					}
 					meta.total = reserve
 					note = reservedNote(note, meta, roundMoney2(spend/(rawUsed/100.0)))
 				}

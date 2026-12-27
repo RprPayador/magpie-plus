@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1015,5 +1016,355 @@ func TestAnalyzeReserveFiltersLateJoinerPreJoinBuckets(t *testing.T) {
 		if strings.Contains(lower, forbidden) {
 			t.Fatalf("internal field %q leaked into JSON: %s", forbidden, data)
 		}
+	}
+}
+
+func TestCapEffectiveReserveLowUsedBoundaries(t *testing.T) {
+	cases := []struct {
+		name    string
+		used    float64
+		reserve float64
+		want    float64
+	}{
+		{name: "at-1pct-floor", used: 1.0, reserve: 1.0, want: 0},
+		{name: "tiny-2.5pct-2pct-reserve", used: 2.5, reserve: 2.0, want: 0},
+		{name: "tiny-2.5pct-1pct-reserve", used: 2.5, reserve: 1.0, want: 0},
+		{name: "ultra-2015-5.10pct-1pct-reserve", used: 5.10084, reserve: 1.0, want: 1.0},
+		{name: "ultra-2058-7.35pct-3pct-reserve", used: 7.3548, reserve: 3.0, want: 1.47},
+		{name: "ultra-2244-8.87pct-3pct-reserve", used: 8.870292, reserve: 3.0, want: 1.77},
+		{name: "low-12pct-3pct-reserve", used: 12.0, reserve: 3.0, want: 2.4},
+		{name: "low-12pct-2pct-reserve-uncapped", used: 12.0, reserve: 2.0, want: 2.0},
+		{name: "threshold-15pct-4pct-reserve", used: 15.0, reserve: 4.0, want: 3.0},
+		{name: "transition-17.5pct-5pct-reserve", used: 17.5, reserve: 5.0, want: 4.0},
+		{name: "unlocked-20pct-5pct-reserve", used: 20.0, reserve: 5.0, want: 5.0},
+		{name: "unlocked-20pct-3pct-reserve", used: 20.0, reserve: 3.0, want: 3.0},
+		{name: "high-45pct-6pct-clamped-max", used: 45.0, reserve: 6.0, want: 5.0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := capEffectiveReserve(tc.used, tc.reserve)
+			if math.Abs(got-tc.want) > 1e-9 {
+				t.Fatalf("capEffectiveReserve(%.4f, %.2f) = %.2f, want %.2f", tc.used, tc.reserve, got, tc.want)
+			}
+			if got > 0 {
+				if tc.used-got < minReservedUsedLeft-1e-9 {
+					t.Fatalf("denominator floor violated: used=%.4f got=%.2f left=%.4f", tc.used, got, tc.used-got)
+				}
+				if tc.used <= lowUsedReserveCapThreshold {
+					amp := tc.used / (tc.used - got)
+					if amp > 1.251 {
+						t.Fatalf("low-used amplification %.4fx exceeds 1.25x at used=%.4f got=%.2f", amp, tc.used, got)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestMemberDropReleasesCarryBeforeSame(t *testing.T) {
+	sr1 := bjtMS(12, 27, 19, 0)
+	sr2 := bjtMS(12, 28, 0, 0)
+	t0 := bjtMS(12, 27, 17, 0)
+	// Session 1 opens 2% reserve; Session 2 carries 2% and opens 1% same-session reserve (total=3% at used=35%).
+	samples := []officialQuotaSample{
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 30.0, SessionUsed: f64(4.0), SessionReset: sr1},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 15*60000, Used: 30.0, SessionUsed: f64(4.0), SessionReset: sr1},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 30*60000, Used: 32.0, SessionUsed: f64(6.0), SessionReset: sr1}, // +2% same -> carried into sr2
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 130*60000, Used: 32.0, SessionUsed: f64(1.0), SessionReset: sr2},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 145*60000, Used: 32.5, SessionUsed: f64(3.0), SessionReset: sr2},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 160*60000, Used: 35.0, SessionUsed: f64(9.0), SessionReset: sr2}, // +1% same -> same=1, carry=2, total=3
+	}
+	basePool := Pool{
+		Name: "Gemini", Reset: testCycleReset, Read: t0 + 165*60000,
+		AtRead: 700.0, Coverage: "complete", Members: makeSpenders(),
+	}
+
+	// Sanity check exact official reading: same=1, carry=2, total=3.
+	exact := basePool
+	exact.Used = f64(35.0)
+	resExact := analyzeReserve(samples, &exact)
+	if resExact.same != 1 || resExact.carry != 2 || resExact.total != 3 {
+		t.Fatalf("exact reading: got same=%v carry=%v total=%v, want 1/2/3", resExact.same, resExact.carry, resExact.total)
+	}
+
+	// Member drop -1.0% must deduct from carry first (carry 2 -> 1, same stays 1).
+	drop1 := basePool
+	drop1.Used = f64(34.0)
+	resDrop1 := analyzeReserve(samples, &drop1)
+	if !resDrop1.memberDropped || resDrop1.carry != 1 || resDrop1.same != 1 || resDrop1.total != 2 {
+		t.Fatalf("drop 1%%: got %+v, want memberDropped=true carry=1 same=1 total=2", resDrop1)
+	}
+
+	// Member drop -2.0% must clear carry completely (carry 2 -> 0, same stays 1).
+	drop2 := basePool
+	drop2.Used = f64(33.0)
+	resDrop2 := analyzeReserve(samples, &drop2)
+	if !resDrop2.memberDropped || resDrop2.carry != 0 || resDrop2.same != 1 || resDrop2.total != 1 {
+		t.Fatalf("drop 2%%: got %+v, want memberDropped=true carry=0 same=1 total=1", resDrop2)
+	}
+}
+
+func TestCarryUnitByUnitAbsorptionWithoutFRestFallback(t *testing.T) {
+	sr1 := bjtMS(12, 27, 19, 0)
+	sr2 := bjtMS(12, 28, 0, 0)
+	t0 := bjtMS(12, 27, 17, 0)
+	// No rest anchor (sessionUsed > 0.5 everywhere) and no earlyBaseline.
+	// Session 1 opens 2% reserve carried into sr2.
+	// In sr2, USD grows by $20 at +150m (+1.0% implied at ~$2000 median) -> carry 2 -> 1;
+	// then grows by another $20 at +180m (+1.0% implied) -> carry 1 -> 0.
+	samples := []officialQuotaSample{
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 20.0, SessionUsed: f64(4.0), SessionReset: sr1},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 15*60000, Used: 20.0, SessionUsed: f64(4.0), SessionReset: sr1},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 30*60000, Used: 22.0, SessionUsed: f64(6.0), SessionReset: sr1},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 130*60000, Used: 22.0, SessionUsed: f64(1.0), SessionReset: sr2},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 150*60000, Used: 22.0, SessionUsed: f64(5.0), SessionReset: sr2},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 180*60000, Used: 22.0, SessionUsed: f64(9.0), SessionReset: sr2},
+	}
+	obs := []QuotaObservation{
+		{At: t0, Used: 20.0, USD: f64(400.0)},
+		{At: t0 + 15*60000, Used: 20.0, USD: f64(400.0)},
+		{At: t0 + 30*60000, Used: 22.0, USD: f64(400.0)},
+		{At: t0 + 130*60000, Used: 22.0, USD: f64(400.0)},
+		{At: t0 + 150*60000, Used: 22.0, USD: f64(420.0)}, // +$20 absorbs 1st carried unit (2 -> 1)
+		{At: t0 + 180*60000, Used: 22.0, USD: f64(440.0)}, // +$20 absorbs 2nd carried unit (1 -> 0)
+	}
+
+	// Verify unit-by-unit absorption directly in buildReserveTimeline.
+	states := buildReserveTimeline(samples, obs, 2000.0)
+	if states[3].carry != 2 {
+		t.Fatalf("at +130m before absorption: got carry=%v, want 2", states[3].carry)
+	}
+	if states[4].carry != 1 {
+		t.Fatalf("at +150m after 1st $20 absorption: got carry=%v, want 1", states[4].carry)
+	}
+	if states[5].carry != 0 || states[5].total != 0 {
+		t.Fatalf("at +180m after 2nd $20 absorption: got carry=%v total=%v, want 0", states[5].carry, states[5].total)
+	}
+
+	// Verify analyzeReserve with fRest == 0 && earlyBaseline == 0 falls back to
+	// cycle observation median (~$1,909) and absorbs both carried units.
+	poolMid := Pool{
+		Name: "Gemini", Reset: testCycleReset, Read: t0 + 150*60000,
+		Used: f64(22.0), AtRead: 420.0, Coverage: "complete",
+		Members: makeSpenders(), Observations: obs[:5],
+	}
+	resMid := analyzeReserve(samples[:5], &poolMid)
+	if resMid.fRest != 0 {
+		t.Fatalf("expected fRest=0 (no rest anchor), got %.2f", resMid.fRest)
+	}
+	if resMid.carry != 1 {
+		t.Fatalf("fallback median at +150m: got carry=%v, want 1", resMid.carry)
+	}
+
+	poolEnd := Pool{
+		Name: "Gemini", Reset: testCycleReset, Read: t0 + 180*60000,
+		Used: f64(22.0), AtRead: 440.0, Coverage: "complete",
+		Members: makeSpenders(), Observations: obs,
+	}
+	resEnd := analyzeReserve(samples, &poolEnd)
+	if resEnd.carry != 0 || resEnd.total != 0 {
+		t.Fatalf("fallback median at +180m: got carry=%v total=%v, want 0", resEnd.carry, resEnd.total)
+	}
+
+	// Also verify prior-cycle closed estimate fallback when observations < 3.
+	poolPrior := Pool{
+		Name: "Gemini", Reset: testCycleReset, Read: t0 + 180*60000,
+		Used: f64(22.0), AtRead: 440.0, Coverage: "complete",
+		Members: makeSpenders(),
+		Observations: []QuotaObservation{
+			{At: t0 + 30*60000, Used: 22.0, USD: f64(400.0)},
+			{At: t0 + 180*60000, Used: 22.0, USD: f64(440.0)},
+		},
+		History: []Closed{{Reset: testCycleReset - weekMS, Estimate: 2000.0}},
+	}
+	resPrior := analyzeReserve(samples, &poolPrior)
+	if resPrior.carry != 0 || resPrior.total != 0 {
+		t.Fatalf("prior-cycle fallback: got carry=%v total=%v, want 0", resPrior.carry, resPrior.total)
+	}
+}
+
+func TestUltra095LowUsedCarryReleaseCapAndNoFalseEstimateAnomaly(t *testing.T) {
+	cycleStart := bjtTime(2026, 12, 27, 17, 37, 26).UnixMilli()
+	cycleReset := bjtTime(2027, 1, 3, 17, 37, 26).UnixMilli()
+	sr1 := bjtTime(2026, 12, 27, 19, 4, 17).UnixMilli()
+	sr2 := bjtTime(2026, 12, 28, 0, 4, 17).UnixMilli()
+
+	// Cold-start natural cycle (fRest == 0, no earlyBaseline).
+	// Session 1 opens 2% active reserve carried into sr2; sr2 has 20:15, 20:58, and 22:44 snapshots.
+	t1800 := bjtTime(2026, 12, 27, 18, 0, 0).UnixMilli()
+	t1820 := bjtTime(2026, 12, 27, 18, 20, 0).UnixMilli()
+	t1850 := bjtTime(2026, 12, 27, 18, 50, 0).UnixMilli()
+	t2015 := bjtTime(2026, 12, 27, 20, 15, 0).UnixMilli()
+	t2035 := bjtTime(2026, 12, 27, 20, 35, 0).UnixMilli()
+	t2058 := bjtTime(2026, 12, 27, 20, 58, 0).UnixMilli()
+	t2244 := bjtTime(2026, 12, 27, 22, 44, 0).UnixMilli()
+
+	samples := []officialQuotaSample{
+		{Pool: "Gemini", Reset: cycleReset, Read: t1800, Used: 2.50, SessionUsed: f64(4.0), SessionReset: sr1},
+		{Pool: "Gemini", Reset: cycleReset, Read: t1820, Used: 2.50, SessionUsed: f64(4.0), SessionReset: sr1},
+		{Pool: "Gemini", Reset: cycleReset, Read: t1850, Used: 4.50, SessionUsed: f64(6.0), SessionReset: sr1}, // +2% carry into sr2
+		{Pool: "Gemini", Reset: cycleReset, Read: t2015, Used: 5.10084, SessionUsed: f64(6.4), SessionReset: sr2},
+		{Pool: "Gemini", Reset: cycleReset, Read: t2035, Used: 5.80, SessionUsed: f64(9.2), SessionReset: sr2},
+		{Pool: "Gemini", Reset: cycleReset, Read: t2058, Used: 7.3548, SessionUsed: f64(15.2417), SessionReset: sr2},
+		{Pool: "Gemini", Reset: cycleReset, Read: t2244, Used: 8.870292, SessionUsed: f64(21.5918), SessionReset: sr2},
+	}
+	obs2058 := []QuotaObservation{
+		{At: t1800, Used: 2.50, USD: f64(43.00)},
+		{At: t1850, Used: 4.50, USD: f64(77.45)},
+		{At: t2015, Used: 5.10084, USD: f64(95.1585)},
+		{At: t2035, Used: 5.80, USD: f64(99.82)},
+		{At: t2058, Used: 7.3548, USD: f64(132.0517)},
+	}
+	obs2244 := append(slices.Clone(obs2058),
+		QuotaObservation{At: t2244, Used: 8.870292, USD: f64(175.7847)},
+	)
+
+	members2058 := []Member{
+		{Name: "m1", Amount: Amount{Input: 80}},
+		{Name: "m2", Amount: Amount{Input: 52.0517}},
+	}
+	members2244 := []Member{
+		{Name: "m1", Amount: Amount{Input: 100}},
+		{Name: "m2", Amount: Amount{Input: 75.7847}},
+	}
+
+	// 1. 20:58 snapshot: rawEst = $1795.45, median ~$1721.
+	// Even with carried reserve active, reported estimate must not exceed +25% over raw,
+	// and audit must not emit false-positive estimate_anomaly.
+	pool2058 := Pool{
+		Name: "Gemini", Start: cycleStart, Reset: cycleReset, Read: t2058,
+		Used: f64(7.3548), AtRead: 132.0517, Total: Amount{Input: 80, Output: 52.0517},
+		Coverage: "complete", Members: members2058, Observations: obs2058,
+	}
+	res2058 := analyzeReserve(samples[:6], &pool2058)
+	pool2058.reserve = res2058
+	pool2058.activeReserve = res2058.total
+	est2058 := (*Server)(nil).resolvePoolEstimateLocal("", &pool2058)
+	raw2058 := roundMoney2(132.0517 / (7.3548 / 100.0))
+	if est2058.Value > raw2058*1.251 {
+		t.Fatalf("20:58 estimate amplified >+25%%: got $%.2f vs raw $%.2f (reserve=%+v)", est2058.Value, raw2058, res2058)
+	}
+	if est2058.Bias == EstimateBiasHigh && strings.Contains(est2058.Note, "明显偏高") {
+		t.Fatalf("20:58 false high bias: got %+v", est2058)
+	}
+
+	audit2058 := QuotaAudit{Status: "ok"}
+	audit2058.applyStructuredAnomalies(QuotaInput{
+		Pool: "Gemini", Start: cycleStart, Reset: cycleReset, Read: t2058,
+		Used: pool2058.Used, AtRead: pool2058.AtRead, Total: pool2058.Total,
+		Members: pool2058.Members, Observations: obs2058, reserve: res2058,
+	})
+	for _, sig := range audit2058.Signals {
+		if sig.Kind == "estimate_anomaly" {
+			t.Fatalf("20:58 unexpected estimate_anomaly false positive: %+v", sig)
+		}
+	}
+
+	// 2. 22:44 snapshot: USD grew from $77.45 -> $175.78 (+$98.33, ~5.5% implied vs +4.37% used rise)
+	// so carry=2% must be absorbed unit-by-unit, reported estimate <= +25% over raw, and no estimate_anomaly.
+	pool2244 := Pool{
+		Name: "Gemini", Start: cycleStart, Reset: cycleReset, Read: t2244,
+		Used: f64(8.870292), AtRead: 175.7847, Total: Amount{Input: 100, Output: 75.7847},
+		Coverage: "complete", Members: members2244, Observations: obs2244,
+	}
+	res2244 := analyzeReserve(samples, &pool2244)
+	if res2244.carry >= 2.0 {
+		t.Fatalf("22:44 carry=2%% was not absorbed as totalUSD grew: got carry=%v (%+v)", res2244.carry, res2244)
+	}
+	pool2244.reserve = res2244
+	pool2244.activeReserve = res2244.total
+	est2244 := (*Server)(nil).resolvePoolEstimateLocal("", &pool2244)
+	raw2244 := roundMoney2(175.7847 / (8.870292 / 100.0))
+	if est2244.Value > raw2244*1.251 {
+		t.Fatalf("22:44 estimate amplified >+25%%: got $%.2f vs raw $%.2f (reserve=%+v)", est2244.Value, raw2244, res2244)
+	}
+	audit2244 := QuotaAudit{Status: "ok"}
+	audit2244.applyStructuredAnomalies(QuotaInput{
+		Pool: "Gemini", Start: cycleStart, Reset: cycleReset, Read: t2244,
+		Used: pool2244.Used, AtRead: pool2244.AtRead, Total: pool2244.Total,
+		Members: pool2244.Members, Observations: obs2244, reserve: res2244,
+	})
+	for _, sig := range audit2244.Signals {
+		if sig.Kind == "estimate_anomaly" {
+			t.Fatalf("22:44 unexpected estimate_anomaly false positive: %+v", sig)
+		}
+	}
+
+	// 3. Direct worst-case cap check: even if reserve=3% (same=1%, carry=2%) were
+	// unabsorbed at 20:58 (used=7.3548%), capEffectiveReserve caps it to 1.47%,
+	// keeping estimate <= +25% over raw, annotating "低占比限幅" + "未剔除 $1795",
+	// and suppressing false estimate_anomaly.
+	worst := pool2058
+	worst.reserve = reserveEstimate{same: 1, carry: 2, total: 3}
+	worst.activeReserve = 3
+	estWorst := (*Server)(nil).resolvePoolEstimateLocal("", &worst)
+	if estWorst.Value > raw2058*1.251 {
+		t.Fatalf("worst-case 20:58 capped estimate exceeded +25%%: got $%.2f vs raw $%.2f", estWorst.Value, raw2058)
+	}
+	if !strings.Contains(estWorst.Note, "低占比限幅") || !strings.Contains(estWorst.Note, "未剔除 $1795") {
+		t.Fatalf("worst-case note should explain cap and raw estimate: %q", estWorst.Note)
+	}
+	if estWorst.Bias == EstimateBiasHigh && strings.Contains(estWorst.Note, "明显偏高") {
+		t.Fatalf("worst-case 20:58 should not be flagged 明显偏高: %+v", estWorst)
+	}
+	auditWorst := QuotaAudit{Status: "ok"}
+	auditWorst.applyStructuredAnomalies(QuotaInput{
+		Pool: "Gemini", Start: cycleStart, Reset: cycleReset, Read: t2058,
+		Used: worst.Used, AtRead: worst.AtRead, Total: worst.Total,
+		Members: worst.Members, Observations: obs2058, reserve: worst.reserve,
+	})
+	for _, sig := range auditWorst.Signals {
+		if sig.Kind == "estimate_anomaly" {
+			t.Fatalf("worst-case 20:58 unexpected estimate_anomaly: %+v", sig)
+		}
+	}
+}
+
+func TestDualBasisAnomalyCheckStillCatchesRealHistoricalPollution(t *testing.T) {
+	cycleStart := bjtTime(2026, 12, 27, 17, 37, 26).UnixMilli()
+	cycleReset := bjtTime(2027, 1, 3, 17, 37, 26).UnixMilli()
+	tNow := bjtTime(2026, 12, 27, 22, 44, 0).UnixMilli()
+
+	// Steady median baseline = $1,786 (from 3 observations).
+	obs := []QuotaObservation{
+		{At: tNow - 3*3600000, Used: 5.0, USD: f64(89.30)},
+		{At: tNow - 2*3600000, Used: 6.0, USD: f64(107.16)},
+		{At: tNow - 1*3600000, Used: 7.0, USD: f64(125.02)},
+	}
+	// Real historical pollution: used = 8.87%, spend = $225 -> rawEst = $2,536.64 (+42% > +30% over $1,786).
+	// Even with active reserve deducted and fRest == 0, both rawEst and currentEst exceed 1.30x baseline.
+	used := 8.87
+	spend := 225.0
+	res := reserveEstimate{same: 1, carry: 1, total: 2}
+	members := []Member{
+		{Name: "m1", Amount: Amount{Input: 125}},
+		{Name: "m2", Amount: Amount{Input: 100}},
+	}
+	pool := Pool{
+		Name: "Gemini", Start: cycleStart, Reset: cycleReset, Read: tNow,
+		Used: f64(used), AtRead: spend, Total: Amount{Input: 125, Output: 100},
+		Coverage: "complete", Members: members, Observations: obs,
+		reserve: res, activeReserve: 2,
+	}
+
+	est := (*Server)(nil).resolvePoolEstimateLocal("", &pool)
+	if est.Bias != EstimateBiasHigh {
+		t.Fatalf("real historical pollution should keep high bias: got %+v", est)
+	}
+
+	audit := QuotaAudit{Status: "ok"}
+	audit.applyStructuredAnomalies(QuotaInput{
+		Pool: "Gemini", Start: cycleStart, Reset: cycleReset, Read: tNow,
+		Used: pool.Used, AtRead: pool.AtRead, Total: pool.Total,
+		Members: pool.Members, Observations: obs, reserve: res,
+	})
+	found := false
+	for _, sig := range audit.Signals {
+		if sig.Kind == "estimate_anomaly" && strings.Contains(sig.Detail, "疑似含组外或入组前历史消费") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("real historical pollution (rawEst > 1.30x baseline) must still trigger estimate_anomaly, got %+v", audit.Signals)
 	}
 }
