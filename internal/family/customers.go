@@ -227,7 +227,7 @@ type Managed struct {
 	refresher        *VPSRefresher
 	limiter          *rateLimiter
 	challenges       *challengeStore
-	releasePublicKey string
+	releasePublicKey atomic.Pointer[string]
 	idempotency      map[string]agentIdempotencyRecord
 	idempLoaded      bool
 }
@@ -355,30 +355,28 @@ func (manager *Managed) build(book directory) (*Server, error) {
 	if manager.challenges != nil {
 		service.challenges = manager.challenges
 	}
-	clockFn := time.Now
-	if fnPtr := manager.clock.Load(); fnPtr != nil && *fnPtr != nil {
-		clockFn = *fnPtr
-	}
 	if manager.service != nil && manager.service.Now != nil {
-		if reflect.ValueOf(manager.service.Now).Pointer() != reflect.ValueOf(time.Now).Pointer() {
-			clockFn = manager.service.Now
+		prevNowPtr := reflect.ValueOf(manager.service.Now).Pointer()
+		if prevNowPtr != reflect.ValueOf(time.Now).Pointer() &&
+			prevNowPtr != reflect.ValueOf(manager.now).Pointer() {
+			clockFn := manager.service.Now
 			manager.clock.Store(&clockFn)
 		}
 	}
-	service.Now = clockFn
-	service.releasePublicKey = manager.releasePublicKey
+	service.Now = manager.now
+	service.releasePublicKey = &manager.releasePublicKey
 	return service, nil
 }
 
 // SetReleasePublicKey overrides the Ed25519 release public key used to verify
 // updates/agy/*.json descriptors and client manifests (used in unit tests).
 func (manager *Managed) SetReleasePublicKey(hexKey string) {
-	manager.mu.Lock()
-	defer manager.mu.Unlock()
-	manager.releasePublicKey = strings.TrimSpace(hexKey)
-	if manager.service != nil {
-		manager.service.releasePublicKey = manager.releasePublicKey
+	trimmed := strings.TrimSpace(hexKey)
+	if trimmed == "" {
+		manager.releasePublicKey.Store(nil)
+		return
 	}
+	manager.releasePublicKey.Store(&trimmed)
 }
 
 // SetVPSRefresher attaches or replaces the server-side VPS isolated AGY
@@ -495,11 +493,6 @@ func (manager *Managed) SetNow(fn func() time.Time) {
 		fn = time.Now
 	}
 	manager.clock.Store(&fn)
-	manager.mu.Lock()
-	if manager.service != nil {
-		manager.service.Now = fn
-	}
-	manager.mu.Unlock()
 }
 
 func (manager *Managed) now() time.Time {
@@ -646,14 +639,14 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 			interval = p.IntervalSeconds
 			hasPolicy = true
 		}
-		if service != nil {
-			if loaded, unlock, err := service.lockAccess(); err == nil {
-				records = make(map[string]authorization, len(loaded))
-				for k, v := range loaded {
-					records[k] = v
-				}
-				unlock()
+	}
+	if service != nil {
+		if loaded, unlock, err := service.lockAccess(); err == nil {
+			records = make(map[string]authorization, len(loaded))
+			for k, v := range loaded {
+				records[k] = v
 			}
+			unlock()
 		}
 	}
 	for _, name := range book.Families {
@@ -673,10 +666,20 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 		}
 		result.Reports = append(result.Reports, report)
 	}
+	for rIdx := range result.Reports {
+		report := &result.Reports[rIdx]
+		joinAt := extractMemberJoinTimes(report.Group, book, records)
+		for index := range report.Pools {
+			pool := &report.Pools[index]
+			pool.memberJoinAt = joinAt
+			if pool.ownerEmail == "" {
+				pool.ownerEmail = book.Owners[report.Group]
+			}
+		}
+	}
 	if withAudit {
 		for rIdx := range result.Reports {
 			report := &result.Reports[rIdx]
-			joinAt := extractMemberJoinTimes(report.Group, book, records)
 			for index := range report.Pools {
 				pool := &report.Pools[index]
 				if pool.QuotaOnly {
@@ -689,19 +692,15 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 					continue
 				}
 				if service != nil && service.groups[report.Group] != nil {
-					pool.memberJoinAt = joinAt
-					if pool.ownerEmail == "" {
-						pool.ownerEmail = book.Owners[report.Group]
-					}
 					service.populatePoolAlignment(report.Group, pool)
 					qIn := service.quotaInput(report.Group, pool, book.Capacities[report.Group][pool.Name], interval)
-					obs := mergeOfficialQuotaObservationsWithJoin(manager.dir, report.Group, pool, quotaObservations(qIn), joinAt, book.Owners[report.Group])
+					obs := mergeOfficialQuotaObservationsWithJoin(manager.dir, report.Group, pool, quotaObservations(qIn), pool.memberJoinAt, pool.ownerEmail)
 					pool.Observations = obs
-					annotateActiveReserveFiltered(manager.dir, report.Group, pool, joinAt, book.Owners[report.Group])
+					annotateActiveReserveFiltered(manager.dir, report.Group, pool, pool.memberJoinAt, pool.ownerEmail)
 					qIn.Observations = obs
 					qIn.reserve = pool.reserve
-					qIn.Owner = book.Owners[report.Group]
-					qIn.MemberJoinAt = joinAt
+					qIn.Owner = pool.ownerEmail
+					qIn.MemberJoinAt = pool.memberJoinAt
 					inputs = append(inputs, qIn)
 					targets = append(targets, pool)
 				}
@@ -812,8 +811,8 @@ func (manager *Managed) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if req.URL.Path != "/v1/admin" {
-		upload := readUpload(rw, req)
-		if upload == nil {
+		upload, uploadStatus := readUpload(rw, req)
+		if upload == nil && uploadStatus == 0 {
 			upload = readPolicyRequest(rw, req)
 		}
 		manager.mu.RLock()
@@ -834,7 +833,7 @@ func (manager *Managed) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			json.NewEncoder(rw).Encode(Report{Basis: Basis, Now: time.Now().UnixMilli(), Group: bookName, Pools: []Pool{}, Setup: setup})
 			return
 		}
-		service.serve(rw, req, upload)
+		service.serve(rw, req, upload, uploadStatus)
 		return
 	}
 	if !requireDirectLoopback(req) {

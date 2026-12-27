@@ -1154,6 +1154,11 @@ section.card.pad {
   font-size: 11px;
   pointer-events: none;
 }
+.chart-tip.is-scrollable {
+  pointer-events: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+}
 .chart-tip b { display: block; margin-bottom: 3px; font-weight: 600; color: var(--fg); }
 .chart-tip-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; line-height: 1.5; color: var(--fg-2); }
 .chart-tip-row span { display: inline-flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2341,18 +2346,7 @@ section.card.pad {
   min-height: 2px;
 }
 .bar-tip {
-  position: absolute;
-  top: 4px;
-  z-index: 3;
-  max-width: 240px;
-  padding: 6px 9px;
-  border-radius: 7px;
-  background: var(--pop-bg);
-  border: 1px solid var(--line);
-  box-shadow: var(--shadow-pop);
-  font-size: 11px;
   white-space: pre-line;
-  pointer-events: none;
 }
 
 /* Hairline Tables */
@@ -2746,11 +2740,53 @@ function renderMemberDiagBadges(container, m, report, options = {}) {
   return summary;
 }
 
+function parseAuditTag(entry) {
+  const raw = typeof entry === "string" ? entry.trim() : "";
+  if (!raw) return null;
+  const idx = raw.indexOf(":");
+  const prefix = idx > 0 ? raw.slice(0, idx) : raw;
+  const detail = idx > 0 ? raw.slice(idx + 1).trim() : "";
+  if (prefix === "endpoint-override") {
+    return { tone: "danger", label: "端点覆盖", detail: detail || "检测到 API 端点覆盖" };
+  }
+  if (prefix === "hosts-hijack") {
+    return { tone: "danger", label: "Hosts 劫持", detail: detail || "检测到官方域名静态劫持" };
+  }
+  if (prefix === "custom-ca") {
+    return { tone: "warn", label: "自定义 CA", detail: detail || "检测到自定义 CA 证书" };
+  }
+  if (prefix === "env-signin") {
+    return { tone: "warn", label: "环境变量登录", detail: detail || "检测到环境变量凭据覆盖" };
+  }
+  if (prefix === "proxy-env") {
+    return { tone: "accent", label: "代理环境变量", detail: detail || "检测到代理环境变量" };
+  }
+  if (prefix === "wininet-proxy") {
+    return { tone: "accent", label: "系统代理", detail: detail || "检测到 Windows 系统代理配置" };
+  }
+  return { tone: "warn", label: "传输审计信号", detail: raw };
+}
+
 function collectMemberAuditSignals(m) {
   const signals = [];
   const pushSignal = (scope, tone, label, detail) => {
     if (!label && !detail) return;
     signals.push({ scope, tone, label, detail });
+  };
+  const coveredAuditTags = new Set();
+  const inspectAuditList = (list, scope, skipCovered) => {
+    if (!Array.isArray(list)) return;
+    const localSeen = new Set();
+    for (const entry of list) {
+      if (typeof entry !== "string") continue;
+      const raw = entry.trim();
+      if (!raw || localSeen.has(raw)) continue;
+      if (skipCovered && coveredAuditTags.has(raw)) continue;
+      localSeen.add(raw);
+      if (!skipCovered) coveredAuditTags.add(raw);
+      const parsed = parseAuditTag(raw);
+      if (parsed) pushSignal(scope, parsed.tone, parsed.label, parsed.detail);
+    }
   };
   const inspectTransport = (ta, scope) => {
     if (!ta || typeof ta !== "object") return;
@@ -2815,15 +2851,17 @@ function collectMemberAuditSignals(m) {
     }
   };
 
-  inspectTransport(m?.transportAudit || m?.envAudit, "");
-  inspectTruncation(m, "");
   if (Array.isArray(m?.devices)) {
     for (const d of m.devices) {
       const scope = deviceDisplayLabel(d);
+      inspectAuditList(d?.audit, scope, false);
       inspectTransport(d?.transportAudit || d?.envAudit, scope);
       inspectTruncation(d, scope);
     }
   }
+  inspectAuditList(m?.audit, "", true);
+  inspectTransport(m?.transportAudit || m?.envAudit, "");
+  inspectTruncation(m, "");
   return signals.length ? signals : null;
 }
 
@@ -2985,8 +3023,42 @@ function getChartTipLayer() {
   }
   return chartTipLayerEl;
 }
+function cancelTipDismiss(tip) {
+  if (tip && tip._dismissTimer) {
+    clearTimeout(tip._dismissTimer);
+    tip._dismissTimer = 0;
+  }
+}
+function bindTipHoverBridge(stage, tip, dismiss) {
+  tip.onpointerenter = () => cancelTipDismiss(tip);
+  tip.onpointerleave = ev => {
+    if (ev.pointerType === "touch") return;
+    if (ev.relatedTarget && (stage.contains(ev.relatedTarget) || tip.contains(ev.relatedTarget))) return;
+    cancelTipDismiss(tip);
+    dismiss();
+  };
+  stage.onpointerenter = () => cancelTipDismiss(tip);
+  return ev => {
+    if (ev.pointerType === "touch") return;
+    if (ev.relatedTarget && tip.contains(ev.relatedTarget)) return;
+    if (tip.classList?.contains("is-scrollable")) {
+      cancelTipDismiss(tip);
+      tip._dismissTimer = setTimeout(() => {
+        tip._dismissTimer = 0;
+        if (!tip.hidden) dismiss();
+      }, 120);
+    } else {
+      dismiss();
+    }
+  };
+}
 function positionChartTip(stage, tip, anchorXInStage, anchorYInStage) {
-  if (!stage.isConnected) { tip.hidden = true; return; }
+  cancelTipDismiss(tip);
+  if (!stage.isConnected) {
+    tip.hidden = true;
+    tip.classList?.remove("is-scrollable");
+    return;
+  }
   const layer = getChartTipLayer();
   if (tip.parentNode !== layer) layer.append(tip);
   tip.hidden = false;
@@ -3017,10 +3089,14 @@ function positionChartTip(stage, tip, anchorXInStage, anchorYInStage) {
   }
   tip.style.left = left.toFixed(1) + "px";
   tip.style.top = top.toFixed(1) + "px";
+  const scrollable = (tip.scrollHeight || 0) > (tip.clientHeight || 0) + 1;
+  tip.classList?.toggle("is-scrollable", scrollable);
 }
 function hideChartTip(tip) {
   if (!tip) return;
+  cancelTipDismiss(tip);
   tip.hidden = true;
+  tip.classList?.remove("is-scrollable");
   if (tip.parentNode === chartTipLayerEl) tip.remove();
   if (activeTipCtrl && activeTipCtrl.tip === tip) activeTipCtrl = null;
 }
@@ -3040,7 +3116,7 @@ function cleanupStaleChartTip() {
 }
 document.addEventListener("pointerdown", ev => {
   if (!activeTipCtrl) return;
-  if (!activeTipCtrl.stage.isConnected || !activeTipCtrl.stage.contains(ev.target)) {
+  if (!activeTipCtrl.stage.isConnected || (!activeTipCtrl.stage.contains(ev.target) && !(activeTipCtrl.tip && activeTipCtrl.tip.contains(ev.target)))) {
     const ctrl = activeTipCtrl;
     activeTipCtrl = null;
     ctrl.dismiss();
@@ -3866,6 +3942,7 @@ let refreshBanner = null;
 let pollTimer = null, pollAttempts = 0;
 const maxPollAttempts = 6;
 let scrollLockRaf = 0;
+let clearScrollLockListeners = null;
 const selectedPoolByGroup = new Map();
 const openDrawerByGroup = new Map();
 const memberFilterByGroup = new Map();
@@ -4167,7 +4244,7 @@ function fallbackCopy(text) {
 
 /* ---- Capacity & Member Limit Editors + Parent Bridge ---- */
 let saving = null;
-let savingLimit = null;
+const savingLimits = new Map();
 
 function capacityEditor(target, trigger, report, pool) {
   const { revision } = payload;
@@ -4218,20 +4295,29 @@ function capacityEditor(target, trigger, report, pool) {
     };
     save.onclick = () => {
       if (saving || !input.validity.valid) return;
+      if (savingLimits.size > 0) {
+        feedback.textContent = "已有其他保存请求进行中，请稍候重试";
+        return;
+      }
       const capacityX = input.valueAsNumber;
       if (!numeric(capacityX) || capacityX < 0 || capacityX > 10000) return;
       const controls = [...root.querySelectorAll("button:enabled,select:enabled,input:enabled")];
       for (const control of controls) control.disabled = true;
       feedback.textContent = "正在保存…";
+      let settled = false;
       const clearSaving = ok => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timeout);
-        saving = null;
+        if (saving === clearSaving) saving = null;
+        if (ok) editor.remove();
+        for (const control of controls) {
+          if (control.isConnected) control.disabled = false;
+        }
         if (!ok) {
-          for (const control of controls) control.disabled = false;
           feedback.textContent = "保存失败，请刷新报表后重试";
         } else {
-          editor.remove();
-          trigger.disabled = false;
+          if (trigger.isConnected) trigger.disabled = false;
           flushPendingPollUpdate();
         }
       };
@@ -4357,26 +4443,40 @@ function attachMemberLimitEditor(slot, trigger, member, pool) {
     validate();
 
     const submit = (valX, valPct, isCycleOnly) => {
-      if (savingLimit) return;
+      const email = member.name;
+      if (!email || savingLimits.has(email)) return;
+      if (saving || savingLimits.size > 0) {
+        feedback.textContent = "已有其他保存请求进行中，请稍候重试";
+        return;
+      }
       const controls = [...bar.querySelectorAll("button,input")];
       for (const c of controls) c.disabled = true;
       feedback.textContent = "正在保存…";
+      let settled = false;
       const onResult = ok => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        savingLimit = null;
+        if (savingLimits.get(email) === onResult) savingLimits.delete(email);
+        if (!bar.isConnected) {
+          flushPendingPollUpdate();
+          return;
+        }
         if (ok) {
           closeEditor(true);
         } else {
-          for (const c of controls) c.disabled = false;
+          for (const c of controls) {
+            if (c.isConnected) c.disabled = false;
+          }
           validate();
           feedback.textContent = "保存失败，请刷新重试";
         }
       };
-      savingLimit = onResult;
+      savingLimits.set(email, onResult);
       const timer = setTimeout(() => onResult(false), 18000);
       const msg = {
         type: "family:member-limit",
-        email: member.name,
+        email,
         quotaLimitX: valX,
         quotaLimitPct: valPct,
         revision
@@ -4415,8 +4515,8 @@ function attachMemberLimitEditor(slot, trigger, member, pool) {
 }
 
 function hasActiveInlineEdit() {
-  if (saving || savingLimit) return true;
-  if (mainEl.querySelector(".editor, .limit-editor-bar")) return true;
+  if (saving || savingLimits.size > 0) return true;
+  if (mainEl.querySelector(".capacity-bar, .limit-editor-bar")) return true;
   const ae = document.activeElement;
   if (ae && mainEl.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return true;
   return false;
@@ -4539,7 +4639,12 @@ window.addEventListener("message", event => {
     return;
   }
   if (event.data.type === "family:member-limit-result") {
-    savingLimit?.(!!event.data.ok);
+    const email = typeof event.data.email === "string" ? event.data.email : "";
+    if (!email) return;
+    const onResult = savingLimits.get(email);
+    if (!onResult) return;
+    savingLimits.delete(email);
+    onResult(!!event.data.ok);
     return;
   }
   if (event.data.type === "family:report-update") {
@@ -5562,9 +5667,7 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
     });
     positionChartTip(hbStage, hbTip, hbAnchor.x, hbAnchor.y);
   };
-  hbStage.onpointerleave = ev => {
-    if (ev.pointerType !== "touch") hideHbTip();
-  };
+  hbStage.onpointerleave = bindTipHoverBridge(hbStage, hbTip, hideHbTip);
 }
 
 function renderAnalyticsRow(parent, report, pool, memberColors, onScopeChange) {
@@ -6219,9 +6322,7 @@ function renderInteractiveAreaChart(target, pool, rows, bucketSeries, mode, memb
       touchPendingToggle = false;
       touchDragged = false;
     };
-    stage.onpointerleave = ev => {
-      if (ev.pointerType !== "touch") show(scrubValues.length - 1, false);
-    };
+    stage.onpointerleave = bindTipHoverBridge(stage, tip, () => show(scrubValues.length - 1, false));
     stage.onkeydown = ev => {
       if (ev.key === "Escape") {
         ev.preventDefault();
@@ -6593,9 +6694,7 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
         touchPendingToggle = false;
         touchDragged = false;
       };
-      stage.onpointerleave = ev => {
-        if (ev.pointerType !== "touch") show(points.length - 1, false);
-      };
+      stage.onpointerleave = bindTipHoverBridge(stage, tip, () => show(points.length - 1, false));
       stage.onkeydown = ev => {
         if (ev.key === "Escape") {
           ev.preventDefault();
@@ -7083,8 +7182,51 @@ function drawColumnPlot(target, rows, series, format, history) {
     if (max || !frac) add(rule, "small", v >= 1000 ? +(v / 1000).toFixed(1) + "k" : decimal(v));
   }
   const cols = add(plot, "div", "", "bar-cols");
-  const tip = add(plot, "div", "", "bar-tip");
+  const tip = document.createElement("div");
+  tip.className = "chart-tip bar-tip";
   tip.hidden = true;
+  let activeIdx = -1;
+  let activeBtn = null;
+  let openedByClick = false;
+  let lastPointerType = "";
+  let wasOpenBeforePointerDown = false;
+  const hideBarTip = () => {
+    activeIdx = -1;
+    activeBtn = null;
+    openedByClick = false;
+    wasOpenBeforePointerDown = false;
+    hideChartTip(tip);
+  };
+  const anchorForBtn = (btn, idx) => {
+    const pr = plot.getBoundingClientRect();
+    const br = btn.getBoundingClientRect();
+    const x = br.width > 0
+      ? (br.left - pr.left + br.width / 2)
+      : (pr.width * ((idx + 0.5) / Math.max(1, rows.length)));
+    const y = br.height > 0
+      ? Math.max(0, br.top - pr.top + br.height * 0.25)
+      : pr.height * 0.25;
+    return { x, y };
+  };
+  const repositionBarTip = () => {
+    if (activeIdx < 0 || !activeBtn) return;
+    const { x, y } = anchorForBtn(activeBtn, activeIdx);
+    positionChartTip(plot, tip, x, y);
+  };
+  const showBarTip = (idx, btn, caption) => {
+    activeIdx = idx;
+    activeBtn = btn;
+    tip.textContent = caption.join("\n");
+    setActiveTipCtrl({
+      stage: plot,
+      tip,
+      reposition: repositionBarTip,
+      dismiss: hideBarTip
+    });
+    repositionBarTip();
+  };
+  const handlePlotLeave = bindTipHoverBridge(plot, tip, hideBarTip);
+  plot.onpointerleave = handlePlotLeave;
   for (const [idx, row] of rows.entries()) {
     const btn = add(cols, "button");
     btn.type = "button";
@@ -7098,15 +7240,41 @@ function drawColumnPlot(target, rows, series, format, history) {
     if (!history) caption.push("未解释  " + times(row.unknownX));
     else if (partial(row)) caption.push(partial(row));
     btn.setAttribute("aria-label", caption.join("，"));
-    btn.onfocus = btn.onmouseenter = btn.onclick = () => {
-      tip.textContent = caption.join("\n");
-      const side = idx < rows.length / 2 ? "left" : "right";
-      tip.style.left = tip.style.right = "auto";
-      tip.style[side] = Math.min(idx, rows.length - 1 - idx) / rows.length * 60 + "%";
-      tip.hidden = false;
+    btn.onpointerdown = ev => {
+      lastPointerType = ev?.pointerType || "";
+      wasOpenBeforePointerDown = activeIdx === idx && !tip.hidden;
     };
-    btn.onblur = btn.onmouseleave = () => { tip.hidden = true; };
-    btn.onkeydown = ev => { if (ev.key === "Escape") tip.hidden = true; };
+    btn.onmouseenter = () => {
+      if (lastPointerType === "touch") return;
+      openedByClick = false;
+      showBarTip(idx, btn, caption);
+    };
+    btn.onfocus = () => {
+      if (lastPointerType === "touch") return;
+      openedByClick = false;
+      showBarTip(idx, btn, caption);
+    };
+    btn.onclick = () => {
+      const isTouch = lastPointerType === "touch";
+      const wasOpen = wasOpenBeforePointerDown;
+      lastPointerType = "";
+      wasOpenBeforePointerDown = false;
+      if (activeIdx === idx && !tip.hidden && ((isTouch && wasOpen) || openedByClick)) {
+        hideBarTip();
+      } else {
+        openedByClick = true;
+        showBarTip(idx, btn, caption);
+      }
+    };
+    btn.onblur = ev => {
+      if (ev?.relatedTarget && (plot.contains(ev.relatedTarget) || tip.contains(ev.relatedTarget))) return;
+      hideBarTip();
+    };
+    btn.onmouseleave = ev => {
+      if (ev?.relatedTarget && (plot.contains(ev.relatedTarget) || tip.contains(ev.relatedTarget))) return;
+      handlePlotLeave(ev || {});
+    };
+    btn.onkeydown = ev => { if (ev.key === "Escape") hideBarTip(); };
   }
   const axis = add(target, "div", "", "chart-x-axis");
   const sameDay = isSameShanghaiDay(rows[0].end, rows.at(-1).end);
@@ -7865,19 +8033,31 @@ function draw(opts = {}) {
   cleanupStaleChartTip();
   flushPendingChartDraws();
   queueMicrotask(sweepChartObservers);
+  if (scrollLockRaf) {
+    cancelAnimationFrame(scrollLockRaf);
+    scrollLockRaf = 0;
+  }
+  if (clearScrollLockListeners) {
+    clearScrollLockListeners();
+    clearScrollLockListeners = null;
+  }
   if (preserveScroll) {
     restoreScrollInstant(savedX, savedY);
-    if (scrollLockRaf) cancelAnimationFrame(scrollLockRaf);
     let userMoved = false;
     const markUserMoved = () => { userMoved = true; };
+    const clearListeners = () => {
+      window.removeEventListener("wheel", markUserMoved);
+      window.removeEventListener("touchstart", markUserMoved);
+      window.removeEventListener("pointerdown", markUserMoved);
+      if (clearScrollLockListeners === clearListeners) clearScrollLockListeners = null;
+    };
+    clearScrollLockListeners = clearListeners;
     window.addEventListener("wheel", markUserMoved, { passive: true, once: true });
     window.addEventListener("touchstart", markUserMoved, { passive: true, once: true });
     window.addEventListener("pointerdown", markUserMoved, { passive: true, once: true });
     scrollLockRaf = requestAnimationFrame(() => {
       scrollLockRaf = 0;
-      window.removeEventListener("wheel", markUserMoved);
-      window.removeEventListener("touchstart", markUserMoved);
-      window.removeEventListener("pointerdown", markUserMoved);
+      clearListeners();
       mainEl.style.minHeight = "";
       if (!userMoved && savedY > 0 && Math.abs(window.scrollY - savedY) > 1) {
         restoreScrollInstant(savedX, savedY);

@@ -135,7 +135,7 @@ func TestFamilyGrantsAndSnapshots(t *testing.T) {
 	check("POST", "/v1/usage", home, data, 403)
 	check("POST", "/v1/usage?member=Bob", alice, data, 403)
 	check("POST", "/v1/usage?", alice, data, 403)
-	check("POST", "/v1/usage", alice, bytes.Repeat([]byte(" "), 256<<10+1), 400)
+	check("POST", "/v1/usage", alice, bytes.Repeat([]byte(" "), 256<<10+1), http.StatusRequestEntityTooLarge)
 	for _, extra := range []string{`"member":"Bob"`, `"group":"Away"`, `"prompt":"private"`, `"session":{}`, `"credential":"private"`} {
 		check("POST", "/v1/usage", alice, append([]byte("{"+extra+","), data[1:]...), 400)
 	}

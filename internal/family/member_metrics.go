@@ -777,7 +777,7 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 		pool.Start,
 		pool.Reset,
 		pool.Used,
-		nil,
+		pool.memberJoinAt,
 		ownerEmail,
 		resMeta,
 		used,
