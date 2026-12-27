@@ -228,10 +228,8 @@ func poolCycleBaselineEstimateFromData(
 	if earlyBaseline > 0 {
 		return earlyBaseline, 0
 	}
-	for _, h := range history {
-		if h.Estimate > 0 && !math.IsNaN(h.Estimate) && !math.IsInf(h.Estimate, 0) {
-			return roundMoney2(h.Estimate), 0
-		}
+	if est, _, ok := selectReliableHistoryEstimate(history); ok {
+		return est, 0
 	}
 	return 0, 0
 }
