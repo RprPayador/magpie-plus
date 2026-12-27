@@ -287,8 +287,8 @@ func resolveAuditBaselineAndEstimate(input QuotaInput) (baselineEst, earlyBaseli
 		rawUsed = *input.Used
 	}
 	reserveDeduct := 0.0
-	if !input.reserve.leakSuspect && input.reserve.total > 0 && rawUsed-input.reserve.total >= minReservedUsedLeft {
-		reserveDeduct = input.reserve.total
+	if !input.reserve.leakSuspect && input.reserve.total > 0 {
+		reserveDeduct = capEffectiveReserve(rawUsed, input.reserve.total)
 	}
 	cleanUsed = max(0.0, rawUsed-reserveDeduct)
 
@@ -454,17 +454,65 @@ func (audit *QuotaAudit) applyStructuredAnomalies(input QuotaInput) {
 		})
 	}
 
+	// Pre-compute prejoin_pollution suspects so estimate_anomaly can perform
+	// dual-basis verification when active reserves are deducted against a non-rest baseline.
+	suspects := detectPrejoinPollution(
+		input.Members,
+		input.Start,
+		input.Reset,
+		input.Read,
+		input.Used,
+		input.QuotaBehindUsage,
+		input.Total.USD(),
+		baselineEst,
+		input.Observations,
+		input.MemberJoinAt,
+		input.Owner,
+	)
+
 	// 1. estimate_anomaly: current clean single-pool estimate deviates >+30% or <-25%
 	// from steady baseline. Suppress during the cold-start early-reset anchor/blend
 	// window (cleanUsed < 3%) where singlePoolEstimate has not yet converged 100% to live.
-	earlyAnchorPhase := earlyBaseline > 0 && cleanUsed < earlyResetFullLiveCleanUsedPct
+	earlyCleanUsed := cleanUsed
+	if !input.reserve.leakSuspect && input.Used != nil && *input.Used > 0 && *input.Used <= 100 && input.reserve.rawTotal > 0 && *input.Used-input.reserve.rawTotal >= minReservedUsedLeft {
+		earlyCleanUsed = min(earlyCleanUsed, max(0.0, *input.Used-input.reserve.rawTotal))
+	}
+	earlyAnchorPhase := earlyBaseline > 0 && earlyCleanUsed < earlyResetFullLiveCleanUsedPct
 	if !earlyAnchorPhase && baselineEst > 0 && currentEst > 0 {
 		ratio := (currentEst - baselineEst) / baselineEst
 		if ratio > 0.30 {
 			// Guard: early post-reset rawUsed observations carry open reservations
 			// that depress the post-reset median; never flag a clean single-pool
 			// estimate as "异常偏高" when it is <= 1.30x of the same-cycle pre-reset baseline.
-			if earlyBaseline <= 0 || currentEst > earlyBaseline*1.30 {
+			allowHigh := earlyBaseline <= 0 || currentEst > earlyBaseline*1.30
+			// Dual-basis guard: when active reserves were deducted and baseline did
+			// not come from a clean rest anchor (fRest <= 0), require raw un-deducted
+			// estimate to also exceed 1.30x baseline (or independent prejoin_pollution
+			// evidence) before emitting a high-severity historical-spend anomaly.
+			if allowHigh {
+				rawUsed := 0.0
+				if input.Used != nil && *input.Used > 0 && *input.Used <= 100 {
+					rawUsed = *input.Used
+				}
+				reserveDeduct := 0.0
+				if !input.reserve.leakSuspect && input.reserve.total > 0 {
+					reserveDeduct = capEffectiveReserve(rawUsed, input.reserve.total)
+				}
+				hasCleanRestBaseline := input.reserve.fRest > 0 && input.reserve.restCount >= 1
+				if reserveDeduct > 0 && !hasCleanRestBaseline && len(suspects) == 0 && rawUsed > 0 {
+					spend := input.AtRead
+					if spend <= 0 {
+						spend = input.Total.USD()
+					}
+					if spend > 0 {
+						rawEst := roundMoney2(spend / (rawUsed / 100.0))
+						if rawEst <= baselineEst*1.30 {
+							allowHigh = false
+						}
+					}
+				}
+			}
+			if allowHigh {
 				highSignals = append(highSignals, QuotaSignal{
 					Kind:   "estimate_anomaly",
 					Detail: fmt.Sprintf("整窗估值 $%.0f 较本周期稳态中位数 $%.0f 异常偏高 +%d%%，疑似含组外或入组前历史消费。", currentEst, baselineEst, int(math.Round(ratio*100))),
@@ -479,19 +527,6 @@ func (audit *QuotaAudit) applyStructuredAnomalies(input QuotaInput) {
 	}
 
 	// 2. prejoin_pollution: single member outlier or heavy pre-join buckets.
-	suspects := detectPrejoinPollution(
-		input.Members,
-		input.Start,
-		input.Reset,
-		input.Read,
-		input.Used,
-		input.QuotaBehindUsage,
-		input.Total.USD(),
-		baselineEst,
-		input.Observations,
-		input.MemberJoinAt,
-		input.Owner,
-	)
 	for _, s := range suspects {
 		highSignals = append(highSignals, QuotaSignal{
 			Kind:   "prejoin_pollution",

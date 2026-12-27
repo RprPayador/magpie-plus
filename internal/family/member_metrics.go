@@ -432,7 +432,33 @@ func classifyEstimateBiasWithBaseline(pool *Pool, basis string, currentEst, base
 	}
 
 	// 1. Hard over-reported / spike-high detection (overrides static recovered/stale flags).
+	// When an active reserve was deducted against a non-rest baseline (fRest <= 0),
+	// require the raw un-deducted estimate to also exceed 1.30x baseline so
+	// low-used% reserve subtraction never falsely flags normal spend as high.
 	spikeByBaseline := baselineEst > 0 && currentEst > baselineEst*1.30
+	if spikeByBaseline && pool != nil {
+		resMeta := pool.reserve
+		if r := pool.activeReserve; r > 0 && resMeta.total == 0 {
+			resMeta.total = r
+		}
+		reserveDeduct := 0.0
+		if !resMeta.leakSuspect && resMeta.total > 0 {
+			reserveDeduct = capEffectiveReserve(used, resMeta.total)
+		}
+		hasCleanRestBaseline := resMeta.fRest > 0 && resMeta.restCount >= 1
+		if reserveDeduct > 0 && !hasCleanRestBaseline && used > 0 {
+			spend := pool.AtRead
+			if spend <= 0 {
+				spend = totalUSD
+			}
+			if spend > 0 {
+				rawEst := roundMoney2(spend / (used / 100.0))
+				if rawEst <= baselineEst*1.30 {
+					spikeByBaseline = false
+				}
+			}
+		}
+	}
 	spikeByPoolShare := baselineEst > 0 && used > 0 && (totalUSD/baselineEst)*100.0 > used*1.30
 	if spikeByBaseline || spikeByPoolShare || hasPrejoinSuspect {
 		if hasPrejoinSuspect {
@@ -796,9 +822,17 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 		resMeta.total = r
 		resMeta.same = r
 	}
-	if !resMeta.leakSuspect && resMeta.total > 0 && used-resMeta.total >= minReservedUsedLeft {
-		reserve = resMeta.total
-		used -= reserve
+	if !resMeta.leakSuspect && resMeta.total > 0 {
+		capped := capEffectiveReserve(used, resMeta.total)
+		if capped > 0 {
+			if capped+1e-6 < min(resMeta.total, maxActiveReserve) {
+				resMeta.capped = true
+				resMeta.same = math.Round(min(resMeta.same, capped)*100) / 100
+				resMeta.carry = math.Round(max(0, capped-resMeta.same)*100) / 100
+			}
+			reserve = capped
+			used -= reserve
+		}
 	}
 	withReserve := func(res estimateResult, spend float64) estimateResult {
 		if resMeta.leakSuspect && resMeta.leakGapUSD > 0 {

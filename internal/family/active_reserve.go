@@ -29,31 +29,66 @@ import (
 //     refund below the new session's starting q, rest settlement, or ΔtotalUSD
 //     absorption.
 const (
-	sessionScale              = 4.0
-	reserveStep               = 1 - 1/sessionScale // 0.75 of q per +1.00 reservation
-	reserveUnit               = 1.0                // what one reservation adds to weekly used%
-	reserveRoundUp            = 0.2                // a step of 0.8+ counts as a whole reservation
-	maxActiveReserve          = 5.0                // never take off more than this many points
-	maxSessionOnlyBias        = 2.5                // cap neutralized session-only -0.25 shifts per 5h window
-	minReserveSamples         = 3                  // samples in the current session
-	reserveUsedSlack          = 0.05               // exact official match slack
-	reserveReadSlackMS        = int64(20 * 60 * 1000)
-	reserveBridgeSlackMS      = int64(25 * 60 * 1000) // member-side reading bridge freshness
-	reserveClockSkewMS        = int64(5 * 60 * 1000)  // small negative age tolerance for clock skew / polling offset
-	reserveBridgeDropSlack    = 0.10                  // member used% may sit slightly below official
-	reserveBridgeRefundMin    = 0.70                  // member drop >= 0.7% releases whole reserve unit(s)
-	reserveCarryTTLMS         = int64(6 * 60 * 60 * 1000)
-	minReserveMembers         = 2 // concurrent members; one member is never corrected
-	minReservedUsedLeft       = 1.0
-	restMaxSessionUsed        = 0.5
-	slopeMinDurationMS        = int64(3 * 60 * 60 * 1000)
-	slopeMinDeltaUsed         = 1.0
-	leakMinExcessUsed         = 1.5
-	leakFallbackMinExcessUsed = 2.5  // conservative threshold for fSlope / earlyReset fallback baselines
-	leakReserveMargin         = 0.75 // margin above active reserve for fRest leak checks
-	leakFallbackReserveMargin = 1.0  // conservative margin above active reserve for fallback baselines
-	leakPrevWindowLookbackMS  = int64(6 * 60 * 60 * 1000)
+	sessionScale                = 4.0
+	reserveStep                 = 1 - 1/sessionScale // 0.75 of q per +1.00 reservation
+	reserveUnit                 = 1.0                // what one reservation adds to weekly used%
+	reserveRoundUp              = 0.2                // a step of 0.8+ counts as a whole reservation
+	maxActiveReserve            = 5.0                // never take off more than this many points
+	maxSessionOnlyBias          = 2.5                // cap neutralized session-only -0.25 shifts per 5h window
+	minReserveSamples           = 3                  // samples in the current session
+	reserveUsedSlack            = 0.05               // exact official match slack
+	reserveReadSlackMS          = int64(20 * 60 * 1000)
+	reserveBridgeSlackMS        = int64(25 * 60 * 1000) // member-side reading bridge freshness
+	reserveClockSkewMS          = int64(5 * 60 * 1000)  // small negative age tolerance for clock skew / polling offset
+	reserveBridgeDropSlack      = 0.10                  // member used% may sit slightly below official
+	reserveBridgeRefundMin      = 0.70                  // member drop >= 0.7% releases whole reserve unit(s)
+	reserveCarryTTLMS           = int64(6 * 60 * 60 * 1000)
+	minReserveMembers           = 2 // concurrent members; one member is never corrected
+	minReservedUsedLeft         = 1.0
+	lowUsedReserveCapThreshold  = 15.0 // apply relative reserve cap below 15% used
+	lowUsedReserveFullUnlockPct = 20.0 // smoothly unlock full maxActiveReserve by 20% used
+	lowUsedReserveRampSpan      = 4.0  // smooth ramp span above minReservedUsedLeft (1% -> 5%)
+	maxLowUsedReserveRatio      = 0.20 // <= 20% of used% bounds denominator blowup to <= +25%
+	restMaxSessionUsed          = 0.5
+	slopeMinDurationMS          = int64(3 * 60 * 60 * 1000)
+	slopeMinDeltaUsed           = 1.0
+	leakMinExcessUsed           = 1.5
+	leakFallbackMinExcessUsed   = 2.5  // conservative threshold for fSlope / earlyReset fallback baselines
+	leakReserveMargin           = 0.75 // margin above active reserve for fRest leak checks
+	leakFallbackReserveMargin   = 1.0  // conservative margin above active reserve for fallback baselines
+	leakPrevWindowLookbackMS    = int64(6 * 60 * 60 * 1000)
 )
+
+// capEffectiveReserve bounds the active reservation deduction against used%.
+// It always preserves used - capped >= minReservedUsedLeft (1.0%) and caps
+// deductions in the low-used% regime (<= 20% of used% below 15%, smoothly
+// ramping from 0 at 1% to 20% at 5%, and from 3% at 15% to maxActiveReserve at 20%)
+// so low-denominator estimates cannot be amplified past +25%.
+func capEffectiveReserve(used, reserve float64) float64 {
+	if used <= minReservedUsedLeft || reserve <= 0 || math.IsNaN(used) || math.IsInf(used, 0) || math.IsNaN(reserve) || math.IsInf(reserve, 0) {
+		return 0
+	}
+	var ratioCap float64
+	switch {
+	case used < minReservedUsedLeft+lowUsedReserveRampSpan:
+		ramp := (used - minReservedUsedLeft) / lowUsedReserveRampSpan
+		ratioCap = used * maxLowUsedReserveRatio * ramp
+	case used <= lowUsedReserveCapThreshold:
+		ratioCap = used * maxLowUsedReserveRatio
+	case used < lowUsedReserveFullUnlockPct:
+		baseCap := lowUsedReserveCapThreshold * maxLowUsedReserveRatio
+		t := (used - lowUsedReserveCapThreshold) / (lowUsedReserveFullUnlockPct - lowUsedReserveCapThreshold)
+		ratioCap = baseCap + t*(maxActiveReserve-baseCap)
+	default:
+		ratioCap = maxActiveReserve
+	}
+	capped := min(reserve, maxActiveReserve, used-minReservedUsedLeft, ratioCap)
+	capped = math.Round(capped*100) / 100
+	if capped < reserveUnit/2 || used-capped < minReservedUsedLeft-1e-9 {
+		return 0
+	}
+	return capped
+}
 
 // supportsActiveReserveModel reports whether the given model pool has a
 // calibrated 4:1 active-window reservation model (currently Gemini only).
@@ -67,6 +102,8 @@ type reserveEstimate struct {
 	same          float64
 	carry         float64
 	total         float64
+	rawTotal      float64
+	capped        bool
 	fromOfficial  bool
 	bridged       bool
 	memberDropped bool
@@ -100,7 +137,11 @@ type sampleReserveState struct {
 	qAdj        float64
 	same        float64
 	carry       float64
+	rawSame     float64
+	rawCarry    float64
 	total       float64
+	rawTotal    float64
+	capped      bool
 	usedAtFloor float64
 	sessCount   int
 }
@@ -594,15 +635,23 @@ func buildReserveTimelineWithUSD(samples []officialQuotaSample, usdAt func(int64
 				}
 			}
 
-			// Layer 2 release: real spend ΔtotalUSD absorbed the carried reservation
-			// while weekly used% barely rose.
+			// Layer 2 release: real spend ΔtotalUSD absorbed carried reservation(s)
+			// while weekly used% rose less than implied by ΔtotalUSD. Release
+			// unit-by-unit and advance the USD/used anchor after each partial release
+			// without extending carryFromRead TTL.
 			if carry > 0 && carryHasFromUSD && fRest > 0 {
 				if uCur, ok := usdAt(cur.Read); ok && uCur > carryFromUSD {
 					impliedRise := (uCur - carryFromUSD) / fRest * 100.0
 					actualRise := max(0, cur.Used-carryFromUsed)
 					absorbed := max(0, impliedRise-actualRise)
-					if carry-absorbed < 0.35 {
-						resetCarry()
+					if released := math.Floor((absorbed+0.35)/reserveUnit + 1e-9); released >= 1 {
+						carry = max(0, carry-released*reserveUnit)
+						if carry < reserveUnit/2 {
+							resetCarry()
+						} else {
+							carryFromUSD = uCur
+							carryFromUsed = cur.Used
+						}
 					}
 				}
 			}
@@ -632,11 +681,16 @@ func buildReserveTimelineWithUSD(samples []officialQuotaSample, usdAt func(int64
 				same = 0
 			}
 		}
-		total := min(same+carry, maxActiveReserve, cur.Used-minReservedUsedLeft)
-		if total < reserveUnit/2 {
-			total = 0
+		rawTotal := min(same+carry, maxActiveReserve, cur.Used-minReservedUsedLeft)
+		if rawTotal < reserveUnit/2 {
+			rawTotal = 0
 		}
-		// Keep carry capped cleanly to remaining headroom after same.
+		rawTotal = math.Round(rawTotal*100) / 100
+		rawSame := math.Round(min(same, rawTotal)*100) / 100
+		rawCarry := math.Round(max(0, rawTotal-rawSame)*100) / 100
+		total := capEffectiveReserve(cur.Used, rawTotal)
+		capped := total > 0 && total+1e-6 < rawTotal
+		// Keep carry capped cleanly to remaining headroom after same (trim carry first).
 		effSame := math.Round(min(same, total)*100) / 100
 		effCarry := math.Round(max(0, total-effSame)*100) / 100
 		effTotal := math.Round((effSame+effCarry)*100) / 100
@@ -650,7 +704,11 @@ func buildReserveTimelineWithUSD(samples []officialQuotaSample, usdAt func(int64
 			qAdj:        qAdj,
 			same:        effSame,
 			carry:       effCarry,
+			rawSame:     rawSame,
+			rawCarry:    rawCarry,
 			total:       effTotal,
+			rawTotal:    rawTotal,
+			capped:      capped,
 			usedAtFloor: usedAtMin,
 			sessCount:   sessCount,
 		})
@@ -1196,13 +1254,32 @@ func analyzeReserveFiltered(samples []officialQuotaSample, pool *Pool, memberJoi
 	res.fRest = fRest
 	res.restCount = restCount
 
-	// Pass 2: rebuild timeline with fRest (or same-cycle pre-reset baseline when
-	// post-reset rest anchors haven't arrived yet) for ΔtotalUSD absorption & cross-window detection.
+	// Pass 2: rebuild timeline with fRest (falling back conservatively to
+	// same-cycle early-reset baseline, current-cycle observation median, or
+	// prior-cycle closed estimate) for ΔtotalUSD absorption & cross-window detection.
 	states := rawStates
 	earlyBaseline := sameCycleEarlyResetBaseline(pool.History, pool.Reset)
 	refEstForCarry := fRest
 	if refEstForCarry <= 0 {
 		refEstForCarry = earlyBaseline
+	}
+	if refEstForCarry <= 0 {
+		if obsBase, _ := poolCycleBaselineEstimateFromData(
+			pool.Observations,
+			pool.History,
+			pool.Members,
+			nil,
+			pool.Start,
+			pool.Reset,
+			pool.Used,
+			memberJoinAt,
+			ownerEmail,
+		); obsBase > 0 {
+			refEstForCarry = obsBase
+		}
+	}
+	if refEstForCarry <= 0 {
+		refEstForCarry = priorCycleEstimate(pool, false)
 	}
 	if refEstForCarry > 0 {
 		states = buildReserveTimelineWithUSD(samples, usdLookup.at, refEstForCarry)
@@ -1264,6 +1341,8 @@ func analyzeReserveFiltered(samples []officialQuotaSample, pool *Pool, memberJoi
 		res.same = last.same
 		res.carry = last.carry
 		res.total = last.total
+		res.rawTotal = last.rawTotal
+		res.capped = last.capped
 	} else if freshForBridge && last.total > 0 {
 		// Member-side reading is newer/different from the latest official snapshot.
 		if used >= last.used-reserveBridgeDropSlack {
@@ -1273,6 +1352,8 @@ func analyzeReserveFiltered(samples []officialQuotaSample, pool *Pool, memberJoi
 			res.same = last.same
 			res.carry = last.carry
 			res.total = last.total
+			res.rawTotal = last.rawTotal
+			res.capped = last.capped
 		} else if pool.QuotaSource == obsSourceMember {
 			// Guard against cross-source baseline bias (official vs member):
 			// only treat as a member drop when the member's own recent readings
@@ -1285,23 +1366,7 @@ func analyzeReserveFiltered(samples []officialQuotaSample, pool *Pool, memberJoi
 				if released < 1 {
 					released = 1
 				}
-				rem := max(0, last.total-released*reserveUnit)
-				rem = math.Round(rem*100) / 100
-				if rem >= reserveUnit/2 {
-					res.bridged = true
-					res.memberDropped = true
-					res.total = rem
-					if last.same >= released*reserveUnit {
-						res.same = math.Round((last.same-released*reserveUnit)*100) / 100
-						res.carry = last.carry
-					} else {
-						left := released*reserveUnit - last.same
-						res.same = 0
-						res.carry = math.Round(max(0, last.carry-left)*100) / 100
-					}
-				} else {
-					res.memberDropped = true
-				}
+				applyMemberDropToReserve(&res, last, used, released)
 			} else {
 				// Persistent cross-source offset without a same-source member drop:
 				// safely bridge the official open reserve without false drop deduction.
@@ -1309,6 +1374,8 @@ func analyzeReserveFiltered(samples []officialQuotaSample, pool *Pool, memberJoi
 				res.same = last.same
 				res.carry = last.carry
 				res.total = last.total
+				res.rawTotal = last.rawTotal
+				res.capped = last.capped
 			}
 		} else {
 			// Member reading dropped below official reading: release refunded units!
@@ -1320,34 +1387,25 @@ func analyzeReserveFiltered(samples []officialQuotaSample, pool *Pool, memberJoi
 					released = 1
 				}
 			}
-			rem := max(0, last.total-released*reserveUnit)
-			rem = math.Round(rem*100) / 100
-			if rem >= reserveUnit/2 {
-				res.bridged = true
-				res.memberDropped = true
-				res.total = rem
-				// Release same-session units first, then carried units.
-				if last.same >= released*reserveUnit {
-					res.same = math.Round((last.same-released*reserveUnit)*100) / 100
-					res.carry = last.carry
-				} else {
-					left := released*reserveUnit - last.same
-					res.same = 0
-					res.carry = math.Round(max(0, last.carry-left)*100) / 100
-				}
-			} else {
-				res.memberDropped = true
-			}
+			applyMemberDropToReserve(&res, last, used, released)
 		}
 	}
 
-	// Enforce safety bounds against actual pool.Used.
+	// Enforce safety bounds (including low-used% relative cap) against actual pool.Used.
 	if res.total > 0 {
-		res.total = min(res.total, maxActiveReserve, used-minReservedUsedLeft)
-		if res.total < reserveUnit/2 {
-			res.same, res.carry, res.total = 0, 0, 0
+		rawTotal := res.total
+		if res.rawTotal > rawTotal {
+			rawTotal = min(res.rawTotal, maxActiveReserve, used-minReservedUsedLeft)
+		}
+		res.rawTotal = math.Round(max(0, rawTotal)*100) / 100
+		capped := capEffectiveReserve(used, res.total)
+		if capped < reserveUnit/2 {
+			res.same, res.carry, res.total, res.capped = 0, 0, 0, false
 		} else {
-			res.total = math.Round(res.total*100) / 100
+			if capped+1e-6 < min(res.rawTotal, maxActiveReserve) {
+				res.capped = true
+			}
+			res.total = capped
 			if res.same+res.carry > res.total {
 				res.same = math.Round(min(res.same, res.total)*100) / 100
 				res.carry = math.Round(max(0, res.total-res.same)*100) / 100
@@ -1364,6 +1422,51 @@ func analyzeReserveFiltered(samples []officialQuotaSample, pool *Pool, memberJoi
 	}
 	res.consistency = classifyConsistency(res.fRest, res.fSlope, res.fLiveClean)
 	return res
+}
+
+// applyMemberDropToReserve deducts released reservation units from the uncapped
+// official reserve (releasing carried units before same-session units), then
+// re-applies capEffectiveReserve against the member's actual used% so low-used%
+// capped states are never prematurely zeroed out by a partial 1% refund.
+func applyMemberDropToReserve(res *reserveEstimate, last sampleReserveState, used, released float64) {
+	res.memberDropped = true
+	baseTotal := max(last.rawTotal, last.total)
+	releasedUnits := released * reserveUnit
+	remRaw := math.Round(max(0, baseTotal-releasedUnits)*100) / 100
+	if remRaw < reserveUnit/2 {
+		return
+	}
+	baseSame := last.rawSame
+	baseCarry := last.rawCarry
+	if baseSame == 0 && baseCarry == 0 {
+		baseSame = math.Round(min(last.same, baseTotal)*100) / 100
+		baseCarry = math.Round(max(0, baseTotal-baseSame)*100) / 100
+	}
+	// Release carried units first, then same-session units.
+	var remSame, remCarry float64
+	if baseCarry >= releasedUnits {
+		remCarry = math.Round((baseCarry-releasedUnits)*100) / 100
+		remSame = baseSame
+	} else {
+		left := releasedUnits - baseCarry
+		remCarry = 0
+		remSame = math.Round(max(0, baseSame-left)*100) / 100
+	}
+	remRaw = math.Round(min(remRaw, maxActiveReserve, max(0, used-minReservedUsedLeft))*100) / 100
+	if remRaw < reserveUnit/2 {
+		return
+	}
+	res.rawTotal = remRaw
+	capped := capEffectiveReserve(used, remRaw)
+	if capped < reserveUnit/2 {
+		return
+	}
+	res.bridged = true
+	res.total = capped
+	res.capped = capped+1e-6 < min(remRaw, maxActiveReserve)
+	// Keep carry capped cleanly to remaining headroom after same (trim carry first).
+	res.same = math.Round(min(remSame, capped)*100) / 100
+	res.carry = math.Round(min(remCarry, max(0, capped-res.same))*100) / 100
 }
 
 // confirmMemberSelfDrop verifies whether a member-sourced reading actually
@@ -1529,6 +1632,9 @@ func reservedNote(note string, res reserveEstimate, rawEstimate float64) string 
 	var details []string
 	if res.carry >= reserveUnit/2 {
 		details = append(details, "含跨窗残留 "+fmtReservePct(res.carry))
+	}
+	if res.capped {
+		details = append(details, "低占比限幅")
 	}
 	if res.bridged {
 		if res.memberDropped {
