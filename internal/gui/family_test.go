@@ -1720,7 +1720,7 @@ async function run() {
   // Instead, re-run with a tiny test hook that activates family preview cleanly:
   const hooked = artifactsSrc
     .replace("familyOffice();", "")
-    .replace('return {\n    key: "artifacts",', 'globalThis.__activateFamily = () => { list = [family]; active = { id: family.id, version: 0 }; };\n  return {\n    key: "artifacts",');
+    .replace(/return \{\r?\n    key: "artifacts",/, 'globalThis.__activateFamily = () => { list = [family]; active = { id: family.id, version: 0 }; };\n  return {\n    key: "artifacts",');
   page.unmount();
   assert.equal(docListeners.get("visibilitychange")?.size || 0, 0, "unmount must remove visibilitychange listener");
 
