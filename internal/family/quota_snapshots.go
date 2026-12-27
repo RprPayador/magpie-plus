@@ -240,6 +240,26 @@ func sortPools(pools []Pool) {
 	})
 }
 
+const officialFusionFreshWindowMS = int64(15 * 60 * 1000)
+
+func shouldPreferOfficialSnapshot(pool *Pool, snap QuotaSnapshot) bool {
+	if pool.Used == nil || snap.Read > pool.Read {
+		return true
+	}
+	if !isOfficialObsSource(snap.Source) || snap.Read <= 0 || pool.Read <= 0 {
+		return false
+	}
+	if snap.Reset > 0 && pool.Reset > 0 && snap.Reset != pool.Reset {
+		return false
+	}
+	memberLead := pool.Read - snap.Read
+	if memberLead < 0 || memberLead > officialFusionFreshWindowMS {
+		return false
+	}
+	drop := *snap.Used - *pool.Used
+	return drop > 0 && drop < earlyResetMinDrop
+}
+
 func fuseQuotaSnapshots(report *Report, book directory, snaps map[string]QuotaSnapshot) {
 	if len(snaps) == 0 {
 		return
@@ -260,9 +280,9 @@ func fuseQuotaSnapshots(report *Report, book directory, snaps map[string]QuotaSn
 				pool.SessionReset = snap.SessionReset
 			}
 			pool.QuotaRead = snap.Read
-			if pool.Used == nil || snap.Read > pool.Read {
-				if pool.Read > 0 && snap.Read > pool.Read {
-					// Official snapshot advanced beyond the previous aligned estimate;
+			if shouldPreferOfficialSnapshot(pool, snap) {
+				if pool.Read > 0 && snap.Read != pool.Read {
+					// Official snapshot replaced the previous aligned estimate;
 					// clear stale AtRead/Estimate so alignment recalculates at snap.Read.
 					pool.AtRead = 0
 					pool.Estimate = 0

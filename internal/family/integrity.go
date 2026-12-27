@@ -13,6 +13,10 @@ import (
 const (
 	defaultReleasePublicKeyHex = "3878f705a8b1f3c95e4b1436de7f3092c5d61b46d2a039bf8011835ef786da2e"
 	minIntegrityVersion        = "0.4.6"
+	// minManifestV2Version aligns with agy-family-usage DefaultManifestV2MinVersion.
+	// Releases at or above this version must use platform-bound manifest/v2 signatures
+	// and never fall back to legacy 5-field manifest/v1.
+	minManifestV2Version = "0.4.23"
 
 	integrityStatusVerified = "verified"
 	integrityStatusLegacy   = "legacy"
@@ -70,6 +74,11 @@ func releaseSignMessageFor(platform, client, version string, size int64, sha256H
 func manifestSignMessage(client, version, binarySHA256, manifestHash string) []byte {
 	return fmt.Appendf(nil, "agy-family-usage/manifest/v1\n%s\n%s\n%s\n%s\n",
 		client, version, strings.ToLower(binarySHA256), strings.ToLower(manifestHash))
+}
+
+func manifestSignMessageV2(client, version, platform, binarySHA256, manifestHash string) []byte {
+	return fmt.Appendf(nil, "agy-family-usage/manifest/v2\n%s\n%s\n%s\n%s\n%s\n",
+		client, version, effectiveUpdatePlatform(platform), strings.ToLower(binarySHA256), strings.ToLower(manifestHash))
 }
 
 func verifyReleaseSignature(pub ed25519.PublicKey, rel updateRelease) bool {
@@ -180,8 +189,17 @@ func verifyManifestOrReleaseSignature(pub ed25519.PublicKey, rel updateRelease, 
 	if !validHex(mh, 64) {
 		return false
 	}
-	msg := manifestSignMessage(rel.Client, rel.Version, rel.SHA256, mh)
-	return ed25519.Verify(pub, msg, sig)
+	msgV2 := manifestSignMessageV2(rel.Client, rel.Version, rel.effectivePlatform(), rel.SHA256, mh)
+	if ed25519.Verify(pub, msgV2, sig) {
+		return true
+	}
+	// Only allow fallback to legacy 5-field manifest/v1 for historical releases
+	// strictly below minManifestV2Version (0.4.23) to prevent downgrade attacks.
+	if !validUpdateVersion(rel.Version) || compareUpdateVersions(rel.Version, minManifestV2Version) >= 0 {
+		return false
+	}
+	msgV1 := manifestSignMessage(rel.Client, rel.Version, rel.SHA256, mh)
+	return ed25519.Verify(pub, msgV1, sig)
 }
 
 type officialAllowlist struct {
