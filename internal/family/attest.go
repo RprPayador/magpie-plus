@@ -1,6 +1,7 @@
 package family
 
 import (
+	"container/list"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -35,7 +36,7 @@ const (
 	defaultAttestClockSkew = 120 * time.Second
 	maxAttestClockSkew     = 300 * time.Second
 	defaultMaxChallenges   = 4096
-	defaultMaxSessionSalts = 2048
+	defaultMaxSessionSalts = 8192
 )
 
 type challengeEntry struct {
@@ -46,10 +47,16 @@ type challengeEntry struct {
 	used        bool
 }
 
+type sessionSaltEntry struct {
+	slotKey string
+	salt    string
+}
+
 type issuedChallenge struct {
 	nonce       string
 	expiresAt   time.Time
 	sessionSalt string
+	saltCreated bool
 }
 
 type challengeConsumeResult int
@@ -68,7 +75,8 @@ const (
 type challengeStore struct {
 	mu         sync.Mutex
 	entries    map[string]*challengeEntry
-	salts      map[string]string
+	salts      map[string]*list.Element
+	saltLRU    *list.List
 	ttl        time.Duration
 	maxEntries int
 	maxSalts   int
@@ -77,7 +85,8 @@ type challengeStore struct {
 func newChallengeStore() *challengeStore {
 	return &challengeStore{
 		entries:    make(map[string]*challengeEntry),
-		salts:      make(map[string]string),
+		salts:      make(map[string]*list.Element),
+		saltLRU:    list.New(),
 		ttl:        defaultChallengeTTL,
 		maxEntries: defaultMaxChallenges,
 		maxSalts:   defaultMaxSessionSalts,
@@ -174,20 +183,40 @@ func (cs *challengeStore) issue(accessID, deviceID string, now time.Time, ensure
 
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
+	if cs.entries == nil {
+		cs.entries = make(map[string]*challengeEntry)
+	}
+	if cs.salts == nil {
+		cs.salts = make(map[string]*list.Element)
+	}
+	if cs.saltLRU == nil {
+		cs.saltLRU = list.New()
+	}
 	cs.sweepLocked(now)
-	salt := cs.salts[slotKey]
-	if ensureSalt && salt == "" {
+	var salt string
+	saltCreated := false
+	if elem, ok := cs.salts[slotKey]; ok {
+		cs.saltLRU.MoveToFront(elem)
+		salt = elem.Value.(*sessionSaltEntry).salt
+	} else if ensureSalt {
 		if cs.maxSalts <= 0 {
 			cs.maxSalts = defaultMaxSessionSalts
 		}
-		if len(cs.salts) >= cs.maxSalts {
-			for k := range cs.salts {
-				delete(cs.salts, k)
+		for len(cs.salts) >= cs.maxSalts {
+			oldest := cs.saltLRU.Back()
+			if oldest == nil {
 				break
 			}
+			cs.saltLRU.Remove(oldest)
+			delete(cs.salts, oldest.Value.(*sessionSaltEntry).slotKey)
 		}
 		salt = candidateSalt
-		cs.salts[slotKey] = salt
+		elem := cs.saltLRU.PushFront(&sessionSaltEntry{
+			slotKey: slotKey,
+			salt:    salt,
+		})
+		cs.salts[slotKey] = elem
+		saltCreated = true
 	}
 	cs.entries[nonce] = &challengeEntry{
 		accessID:    accessID,
@@ -200,6 +229,7 @@ func (cs *challengeStore) issue(accessID, deviceID string, now time.Time, ensure
 		nonce:       nonce,
 		expiresAt:   expiresAt,
 		sessionSalt: salt,
+		saltCreated: saltCreated,
 	}
 }
 
@@ -233,6 +263,11 @@ func (cs *challengeStore) consume(nonce, accessID, deviceID string, now time.Tim
 		return challengeConsumeExpired, ""
 	}
 	entry.used = true
+	if cs.salts != nil && cs.saltLRU != nil {
+		if elem, ok := cs.salts[challengeSlotKey(accessID, deviceID)]; ok {
+			cs.saltLRU.MoveToFront(elem)
+		}
+	}
 	return challengeConsumeOK, entry.sessionSalt
 }
 

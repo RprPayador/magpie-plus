@@ -2,6 +2,7 @@ package family
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/ed25519"
 	"crypto/hmac"
@@ -646,5 +647,133 @@ func TestChallengeStoreTTLCapAndCapacity(t *testing.T) {
 	refMac.Write([]byte("agy-family-usage/device-session-key/v1\nsalt-1\ncode-1\nabcd\nrelease:100\nsess-salt\n"))
 	if !hmac.Equal(key, refMac.Sum(nil)) {
 		t.Fatalf("deriveDeviceAttestKey does not match protocol reference vector")
+	}
+}
+
+func TestChallengeStoreSessionSaltLRUEviction(t *testing.T) {
+	cs := newChallengeStore()
+	if cs.maxSalts < 8192 {
+		t.Fatalf("expected default maxSalts >= 8192, got %d", cs.maxSalts)
+	}
+	cs.maxSalts = 3
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+	issA := cs.issue("accA", "dev1", now, true)
+	issB := cs.issue("accB", "dev1", now.Add(time.Second), true)
+	issC := cs.issue("accC", "dev1", now.Add(2*time.Second), true)
+	if !issA.saltCreated || !issB.saltCreated || !issC.saltCreated {
+		t.Fatalf("expected initial issues to report saltCreated=true: A=%v B=%v C=%v", issA.saltCreated, issB.saltCreated, issC.saltCreated)
+	}
+
+	// Touch accA via issue and accB via consume so accC becomes least recently used.
+	issA2 := cs.issue("accA", "dev1", now.Add(3*time.Second), true)
+	if issA2.saltCreated || issA2.sessionSalt != issA.sessionSalt {
+		t.Fatalf("expected accA to reuse existing salt without recreating: %+v vs %+v", issA2, issA)
+	}
+	resB, saltB := cs.consume(issB.nonce, "accB", "dev1", now.Add(4*time.Second))
+	if resB != challengeConsumeOK || saltB != issB.sessionSalt {
+		t.Fatalf("consume accB failed: res=%v salt=%q", resB, saltB)
+	}
+
+	// Issuing accD must evict accC (LRU) while keeping active accA and accB.
+	issD := cs.issue("accD", "dev1", now.Add(5*time.Second), true)
+	if !issD.saltCreated || !validHex(issD.sessionSalt, 64) {
+		t.Fatalf("expected accD to create a new salt: %+v", issD)
+	}
+
+	cs.mu.Lock()
+	_, hasA := cs.salts[challengeSlotKey("accA", "dev1")]
+	_, hasB := cs.salts[challengeSlotKey("accB", "dev1")]
+	_, hasC := cs.salts[challengeSlotKey("accC", "dev1")]
+	_, hasD := cs.salts[challengeSlotKey("accD", "dev1")]
+	total := len(cs.salts)
+	cs.mu.Unlock()
+
+	if total != 3 || !hasA || !hasB || hasC || !hasD {
+		t.Fatalf("unexpected LRU state: total=%d hasA=%v hasB=%v hasC=%v hasD=%v", total, hasA, hasB, hasC, hasD)
+	}
+}
+
+func TestAttestV1OnDemandSaltReissueAfterEvictionOrClear(t *testing.T) {
+	f := newAttestTestFixture(t)
+	c := f.addAndRedeemMember(t, "alice@example.invalid", false)
+
+	// Complete initial /v1/policy handshake.
+	polRec, attempts := f.doAttestWithRetry(c, http.MethodPost, "/v1/policy", f.policyBody(), nil)
+	if polRec.Code != http.StatusOK || attempts != 1 {
+		t.Fatalf("initial /v1/policy got %d/%d, want 200/1", polRec.Code, attempts)
+	}
+
+	// Normal /v1/check while salt is present does not needlessly emit X-Magpie-Challenge-Salt.
+	chkRec, attempts := f.doAttestWithRetry(c, http.MethodPost, "/v1/check", nil, nil)
+	if chkRec.Code != http.StatusOK || attempts != 1 {
+		t.Fatalf("normal /v1/check got %d/%d, want 200/1", chkRec.Code, attempts)
+	}
+	if gotSalt := chkRec.Header().Get(hdrChallengeSalt); gotSalt != "" {
+		t.Fatalf("expected no salt header when slot salt unchanged, got %q", gotSalt)
+	}
+
+	evictAliceSalt := func() {
+		cs := f.manager.service.challenges
+		cs.mu.Lock()
+		defer cs.mu.Unlock()
+		cs.salts = make(map[string]*list.Element)
+		cs.saltLRU.Init()
+	}
+
+	// 1. Evict salt before /v1/check (permit) while active nonce is still valid:
+	// /v1/check must recreate salt, emit X-Magpie-Challenge-Salt, and next request succeeds in 1 attempt.
+	oldSalt := c.sessionSalt
+	evictAliceSalt()
+	chkAfterEvict, attempts := f.doAttestWithRetry(c, http.MethodPost, "/v1/check", nil, nil)
+	if chkAfterEvict.Code != http.StatusOK || attempts != 1 {
+		t.Fatalf("/v1/check after salt eviction got %d/%d, want 200/1", chkAfterEvict.Code, attempts)
+	}
+	newSalt1 := chkAfterEvict.Header().Get(hdrChallengeSalt)
+	if !validHex(newSalt1, 64) || newSalt1 == oldSalt {
+		t.Fatalf("/v1/check did not reissue fresh salt header after eviction: got %q old %q", newSalt1, oldSalt)
+	}
+
+	// 2. Next /v1/check (report) uses the reissued salt and succeeds in 1 attempt.
+	// Evict salt again before this call to verify /v1/check (report) also reissues salt.
+	evictAliceSalt()
+	repAfterEvict, attempts := f.doAttestWithRetry(c, http.MethodPost, "/v1/check", nil, map[string]string{
+		"Accept": "application/vnd.magpie.family-report+json",
+	})
+	if repAfterEvict.Code != http.StatusOK || attempts != 1 {
+		t.Fatalf("/v1/check report after salt eviction got %d/%d, want 200/1", repAfterEvict.Code, attempts)
+	}
+	newSalt2 := repAfterEvict.Header().Get(hdrChallengeSalt)
+	if !validHex(newSalt2, 64) || newSalt2 == newSalt1 {
+		t.Fatalf("/v1/check report did not reissue fresh salt header after eviction: got %q prev %q", newSalt2, newSalt1)
+	}
+
+	// 3. Evict salt again before /v1/usage: /v1/usage succeeds and reissues salt for subsequent request.
+	evictAliceSalt()
+	snapBytes, _ := json.Marshal(makeIntegrityTestSnapshot(f.now, c.permit))
+	useAfterEvict, attempts := f.doAttestWithRetry(c, http.MethodPost, "/v1/usage", snapBytes, nil)
+	if useAfterEvict.Code != http.StatusNoContent || attempts != 1 {
+		t.Fatalf("/v1/usage after salt eviction got %d/%d, want 204/1", useAfterEvict.Code, attempts)
+	}
+	newSalt3 := useAfterEvict.Header().Get(hdrChallengeSalt)
+	if !validHex(newSalt3, 64) || newSalt3 == newSalt2 {
+		t.Fatalf("/v1/usage did not reissue fresh salt header after eviction: got %q prev %q", newSalt3, newSalt2)
+	}
+
+	// 4. Follow-up /v1/check using the salt reissued by /v1/usage succeeds in 1 attempt.
+	followUp, attempts := f.doAttestWithRetry(c, http.MethodPost, "/v1/check", nil, nil)
+	if followUp.Code != http.StatusOK || attempts != 1 {
+		t.Fatalf("follow-up /v1/check after /v1/usage salt reissue got %d/%d, want 200/1", followUp.Code, attempts)
+	}
+
+	// Verify slot was never marked tampered or had reject counts incremented.
+	records, unlock, err := f.manager.service.lockAccess()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := records[personID("Family-Attest", "alice@example.invalid")].slots()[0]
+	unlock()
+	if slot.IntegrityStatus != integrityStatusVerified || slot.IntegrityRejectCount != 0 {
+		t.Fatalf("slot integrity polluted after salt eviction recovery: status=%q rejectCount=%d", slot.IntegrityStatus, slot.IntegrityRejectCount)
 	}
 }
