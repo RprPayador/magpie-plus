@@ -19,7 +19,17 @@ const (
 	quotaHistoryBytes         = 4 << 20
 	officialQuotaHistoryBytes = 256 << 10
 	officialQuotaMaxLines     = 504
+
+	obsSourceMember             = "member"
+	obsSourceLive               = "agy-live"
+	obsOfficialDebounceWindowMS = int64(20 * 60 * 1000) // 20m proximity debounce around official track
+	memberShortDropWindowMS     = int64(5 * 60 * 1000)  // 5m cross-member cache-skew debounce window
+	memberShortDropMax          = 2.0                   // max small cross-member reverse dip (%) to debounce
 )
+
+func isOfficialObsSource(src string) bool {
+	return src == vpsQuotaSource || src == obsSourceLive
+}
 
 type officialQuotaSample struct {
 	Pool         string   `json:"pool"`
@@ -141,6 +151,14 @@ func mergeOfficialQuotaObservationsWithJoin(dir, group string, pool *Pool, membe
 	if pool == nil {
 		return memberObs
 	}
+	taggedMemberObs := make([]QuotaObservation, len(memberObs))
+	for i, obs := range memberObs {
+		if obs.source == "" {
+			obs.source = obsSourceMember
+		}
+		taggedMemberObs[i] = obs
+	}
+	pool.memberObservations = taggedMemberObs
 	if dir != "" && group != "" {
 		annotateActiveReserveFiltered(dir, group, pool, memberJoinAt, ownerEmail)
 	}
@@ -172,6 +190,10 @@ func mergeOfficialQuotaObservationsWithJoin(dir, group string, pool *Pool, membe
 		if !(entry.Used >= 0 && entry.Used <= 100) {
 			continue
 		}
+		src := entry.Source
+		if src == "" {
+			src = vpsQuotaSource
+		}
 		if pool.Reset > 0 {
 			if entry.Reset > 0 && entry.Reset != pool.Reset {
 				continue
@@ -181,8 +203,9 @@ func mergeOfficialQuotaObservationsWithJoin(dir, group string, pool *Pool, membe
 			}
 			if hasEarlyReset && entry.Read >= naturalStart {
 				fullOfficial = append(fullOfficial, QuotaObservation{
-					At:   entry.Read,
-					Used: entry.Used,
+					At:     entry.Read,
+					Used:   entry.Used,
+					source: src,
 				})
 			}
 			if entry.Read < cycleStart {
@@ -192,25 +215,13 @@ func mergeOfficialQuotaObservationsWithJoin(dir, group string, pool *Pool, membe
 			continue
 		}
 		official = append(official, QuotaObservation{
-			At:   entry.Read,
-			Used: entry.Used,
+			At:     entry.Read,
+			Used:   entry.Used,
+			source: src,
 		})
 	}
 
-	byAt := make(map[int64]QuotaObservation, len(memberObs)+len(official))
-	for _, obs := range memberObs {
-		byAt[obs.At] = obs
-	}
-	for _, obs := range official {
-		if _, exists := byAt[obs.At]; !exists {
-			byAt[obs.At] = obs
-		}
-	}
-	times := slices.Sorted(maps.Keys(byAt))
-	merged := make([]QuotaObservation, 0, len(times))
-	for _, at := range times {
-		merged = append(merged, byAt[at])
-	}
+	merged := mergeTaggedQuotaObservations(official, taggedMemberObs)
 
 	// Anchor observations[].usd strictly to full-group cumulative USD across all
 	// non-exempt members' 30-min buckets (at >= pool.Start, excluding late
@@ -288,10 +299,104 @@ func readQuotaHistory(path string) ([]byte, error) {
 	return data, err
 }
 
+func mergeTaggedQuotaObservations(official, memberObs []QuotaObservation) []QuotaObservation {
+	offByAt := make(map[int64]QuotaObservation, len(official))
+	for _, obs := range official {
+		if obs.source == "" {
+			obs.source = vpsQuotaSource
+		}
+		offByAt[obs.At] = obs
+	}
+	if len(offByAt) == 0 {
+		memByAt := make(map[int64]QuotaObservation, len(memberObs))
+		for _, obs := range memberObs {
+			if obs.source == "" {
+				obs.source = obsSourceMember
+			}
+			memByAt[obs.At] = obs
+		}
+		times := slices.Sorted(maps.Keys(memByAt))
+		merged := make([]QuotaObservation, 0, len(times))
+		for _, at := range times {
+			merged = append(merged, memByAt[at])
+		}
+		return merged
+	}
+
+	offTimes := slices.Sorted(maps.Keys(offByAt))
+	offSorted := make([]QuotaObservation, 0, len(offTimes))
+	for _, at := range offTimes {
+		offSorted = append(offSorted, offByAt[at])
+	}
+
+	byAt := make(map[int64]QuotaObservation, len(offSorted)+len(memberObs))
+	for _, obs := range offSorted {
+		byAt[obs.At] = obs
+	}
+
+	for _, m := range memberObs {
+		if m.source == "" {
+			m.source = obsSourceMember
+		}
+		if _, exists := byAt[m.At]; exists {
+			continue
+		}
+		// Locate adjacent official observations bracketing m.At.
+		pos, _ := slices.BinarySearchFunc(offSorted, m.At, func(obs QuotaObservation, target int64) int {
+			return cmp.Compare(obs.At, target)
+		})
+		var prevOff, nextOff *QuotaObservation
+		if pos > 0 {
+			prevOff = &offSorted[pos-1]
+		}
+		if pos < len(offSorted) {
+			nextOff = &offSorted[pos]
+		}
+
+		// Preserve early-reset drops (>= 10%) unless immediately contradicted by a high next official point.
+		isEarlyResetDrop := prevOff != nil && prevOff.Used-m.Used >= earlyResetMinDrop &&
+			(nextOff == nil || prevOff.Used-nextOff.Used >= earlyResetMinDrop || nextOff.Used <= m.Used+earlyResetMinDrop/2)
+		if !isEarlyResetDrop {
+			if prevOff != nil && m.At-prevOff.At <= obsOfficialDebounceWindowMS {
+				continue
+			}
+			if nextOff != nil && nextOff.At-m.At <= obsOfficialDebounceWindowMS {
+				continue
+			}
+			if prevOff != nil && m.Used < prevOff.Used {
+				continue
+			}
+			if nextOff != nil && m.Used > nextOff.Used && m.Used-nextOff.Used < earlyResetMinDrop {
+				continue
+			}
+		}
+		byAt[m.At] = m
+	}
+
+	times := slices.Sorted(maps.Keys(byAt))
+	merged := make([]QuotaObservation, 0, len(times))
+	for _, at := range times {
+		obs := byAt[at]
+		if len(merged) > 0 {
+			prev := merged[len(merged)-1]
+			crossSource := isOfficialObsSource(prev.source) != isOfficialObsSource(obs.source)
+			if crossSource && obs.Used < prev.Used && prev.Used-obs.Used < earlyResetMinDrop {
+				if !isOfficialObsSource(obs.source) {
+					// Never let a member fallback point dip below the primary official track.
+					continue
+				}
+			}
+		}
+		merged = append(merged, obs)
+	}
+	return merged
+}
+
 type QuotaObservation struct {
-	At   int64    `json:"at"`
-	Used float64  `json:"used"`
-	USD  *float64 `json:"usd"`
+	At     int64    `json:"at"`
+	Used   float64  `json:"used"`
+	USD    *float64 `json:"usd"`
+	source string
 }
 
 func quotaObservations(input QuotaInput) []QuotaObservation {
@@ -300,15 +405,20 @@ func quotaObservations(input QuotaInput) []QuotaObservation {
 		return cmp.Compare(left.Window.Read, right.Window.Read)
 	})
 	var observations []QuotaObservation
+	var prevMembers []string
 	amounts := make(map[string]float64)
 	var total float64
 	for index := 0; index < len(points); {
 		window := points[index].Window
 		conflict := window.Used == nil
+		var curMembers []string
 		for index < len(points) && points[index].Window.Read == window.Read {
 			point := points[index]
 			current := point.Window
 			index++
+			if point.Name != "" && !slices.Contains(curMembers, point.Name) {
+				curMembers = append(curMembers, point.Name)
+			}
 			if current.Conflict || current.Used == nil || window.Used == nil || *current.Used != *window.Used {
 				conflict = true
 			}
@@ -323,11 +433,32 @@ func quotaObservations(input QuotaInput) []QuotaObservation {
 		if conflict {
 			continue
 		}
-		observation := QuotaObservation{At: window.Read, Used: *window.Used}
+		// Short-window cross-member conflict debounce: suppress small reverse dips
+		// from a different member within memberShortDropWindowMS (cache skew),
+		// while preserving same-member drops and early resets (>= 10%).
+		if len(observations) > 0 && len(curMembers) > 0 && len(prevMembers) > 0 {
+			prev := observations[len(observations)-1]
+			dt := window.Read - prev.At
+			drop := prev.Used - *window.Used
+			if dt >= 0 && dt <= memberShortDropWindowMS && drop > 0 && drop <= memberShortDropMax && drop < earlyResetMinDrop {
+				sameMember := false
+				for _, m := range curMembers {
+					if slices.Contains(prevMembers, m) {
+						sameMember = true
+						break
+					}
+				}
+				if !sameMember {
+					continue
+				}
+			}
+		}
+		observation := QuotaObservation{At: window.Read, Used: *window.Used, source: obsSourceMember}
 		if len(amounts) > 0 {
 			observation.USD = new(math.Max(0, total))
 		}
 		observations = append(observations, observation)
+		prevMembers = curMembers
 	}
 	if len(observations) <= 504 {
 		return observations
