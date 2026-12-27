@@ -2746,11 +2746,53 @@ function renderMemberDiagBadges(container, m, report, options = {}) {
   return summary;
 }
 
+function parseAuditTag(entry) {
+  const raw = typeof entry === "string" ? entry.trim() : "";
+  if (!raw) return null;
+  const idx = raw.indexOf(":");
+  const prefix = idx > 0 ? raw.slice(0, idx) : raw;
+  const detail = idx > 0 ? raw.slice(idx + 1).trim() : "";
+  if (prefix === "endpoint-override") {
+    return { tone: "danger", label: "端点覆盖", detail: detail || "检测到 API 端点覆盖" };
+  }
+  if (prefix === "hosts-hijack") {
+    return { tone: "danger", label: "Hosts 劫持", detail: detail || "检测到官方域名静态劫持" };
+  }
+  if (prefix === "custom-ca") {
+    return { tone: "warn", label: "自定义 CA", detail: detail || "检测到自定义 CA 证书" };
+  }
+  if (prefix === "env-signin") {
+    return { tone: "warn", label: "环境变量登录", detail: detail || "检测到环境变量凭据覆盖" };
+  }
+  if (prefix === "proxy-env") {
+    return { tone: "accent", label: "代理环境变量", detail: detail || "检测到代理环境变量" };
+  }
+  if (prefix === "wininet-proxy") {
+    return { tone: "accent", label: "系统代理", detail: detail || "检测到 Windows 系统代理配置" };
+  }
+  return { tone: "warn", label: "传输审计信号", detail: raw };
+}
+
 function collectMemberAuditSignals(m) {
   const signals = [];
   const pushSignal = (scope, tone, label, detail) => {
     if (!label && !detail) return;
     signals.push({ scope, tone, label, detail });
+  };
+  const coveredAuditTags = new Set();
+  const inspectAuditList = (list, scope, skipCovered) => {
+    if (!Array.isArray(list)) return;
+    const localSeen = new Set();
+    for (const entry of list) {
+      if (typeof entry !== "string") continue;
+      const raw = entry.trim();
+      if (!raw || localSeen.has(raw)) continue;
+      if (skipCovered && coveredAuditTags.has(raw)) continue;
+      localSeen.add(raw);
+      if (!skipCovered) coveredAuditTags.add(raw);
+      const parsed = parseAuditTag(raw);
+      if (parsed) pushSignal(scope, parsed.tone, parsed.label, parsed.detail);
+    }
   };
   const inspectTransport = (ta, scope) => {
     if (!ta || typeof ta !== "object") return;
@@ -2815,15 +2857,17 @@ function collectMemberAuditSignals(m) {
     }
   };
 
-  inspectTransport(m?.transportAudit || m?.envAudit, "");
-  inspectTruncation(m, "");
   if (Array.isArray(m?.devices)) {
     for (const d of m.devices) {
       const scope = deviceDisplayLabel(d);
+      inspectAuditList(d?.audit, scope, false);
       inspectTransport(d?.transportAudit || d?.envAudit, scope);
       inspectTruncation(d, scope);
     }
   }
+  inspectAuditList(m?.audit, "", true);
+  inspectTransport(m?.transportAudit || m?.envAudit, "");
+  inspectTruncation(m, "");
   return signals.length ? signals : null;
 }
 
@@ -4551,6 +4595,11 @@ window.addEventListener("message", event => {
     }
     return;
   }
+  if (event.data.type === "family:local-status") {
+    localStatus = event.data.localStatus || null;
+    if (hasValidData) draw({ preserveScroll: true });
+    return;
+  }
   if (!admin && event.data.type !== "family:report-update") return;
   if (event.data.type === "family:capacity-result") {
     saving?.(event.data.ok !== false);
@@ -4691,7 +4740,7 @@ function renderLocalSlotsStrip(container) {
     ? `本机上报（未登录 AGY · 已停传）`
     : localStatus.matched
       ? `本机多账号上报（活跃${acct}）`
-      : `本机上报已停传（当前账号未绑定${acct}）`;
+      : `本机上报已停传（当前账号未绑定上报凭据${acct}）`;
   title.append(document.createTextNode(headText));
 
   const stateText = { active: "上报中", standby: "待命中", expired: "已过期", revoked: "已失效" };

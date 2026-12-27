@@ -43,9 +43,10 @@ class FakeElement {
     this.disabled = false;
     this.type = "";
     this.src = "";
-    this.clientWidth = 560;
-    this.clientHeight = 146;
+    this._clientWidth = 560;
+    this._clientHeight = 146;
     this.offsetWidth = 160;
+    this.offsetHeight = 146;
     this.onclick = null;
     this.oninput = null;
     this.onload = null;
@@ -55,7 +56,26 @@ class FakeElement {
     this.onpointerleave = null;
   }
 
-  get isConnected() { return true; }
+  get clientWidth() {
+    const ov = this.ownerDocument && this.ownerDocument._sizeOverride;
+    return ov ? ov.width : this._clientWidth;
+  }
+  set clientWidth(v) { this._clientWidth = v; }
+  get clientHeight() {
+    const ov = this.ownerDocument && this.ownerDocument._sizeOverride;
+    return ov ? ov.height : this._clientHeight;
+  }
+  set clientHeight(v) { this._clientHeight = v; }
+
+  get isConnected() {
+    if (!this.ownerDocument || !this.ownerDocument._trackConnected) return true;
+    let cur = this;
+    while (cur) {
+      if (cur === this.ownerDocument.body) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
   get firstChild() { return this.children[0] || null; }
 
   get textContent() {
@@ -128,7 +148,19 @@ class FakeElement {
   }
 
   getBoundingClientRect() {
-    return { left: 0, top: 0, width: this.clientWidth, height: this.clientHeight };
+    const ov = this.ownerDocument && this.ownerDocument._sizeOverride;
+    const w = ov ? ov.width : this.clientWidth;
+    const h = ov ? ov.height : this.clientHeight;
+    return { left: 0, top: 0, width: w, height: h };
+  }
+
+  contains(target) {
+    let cur = target;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
   }
 
   querySelectorAll(sel) {
@@ -156,17 +188,40 @@ class FakeElement {
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
 }
 
-function bootPanel(fetchHandler) {
+function bootPanel(fetchHandler, opts = {}) {
   const byId = new Map();
   const intervals = [];
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const rafQueue = [];
+  const scrollCalls = [];
   const doc = {
     hidden: false,
-    addEventListener() {},
-    removeEventListener() {},
+    _trackConnected: !!opts.trackConnected,
+    _sizeOverride: opts.sizeOverride || null,
+    documentElement: null,
+    body: null,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
     createElement(tag) { return new FakeElement(tag, doc); },
     createElementNS(ns, tag) { return new FakeElement(tag, doc, ns); },
-    getElementById(id) { return byId.get(id) || null; }
+    getElementById(id) { return byId.get(id) || null; },
+    querySelector(sel) {
+      if (sel === "main") return mainEl;
+      return doc.body.querySelector(sel);
+    }
   };
+  doc.documentElement = new FakeElement("html", doc);
+  doc.body = new FakeElement("body", doc);
+  doc.documentElement.append(doc.body);
+  const mainEl = new FakeElement("main", doc);
+  mainEl.offsetHeight = opts.mainHeight || 920;
+  doc.body.append(mainEl);
   for (const id of [
     "syncBtn", "readFamily", "state", "setup", "invite", "server", "join",
     "familyReport", "familyName", "familyState", "familyPools", "familyPoolPick", "familyTrend", "familyMembers",
@@ -175,18 +230,37 @@ function bootPanel(fetchHandler) {
     const el = new FakeElement("div", doc);
     el.id = id;
     byId.set(id, el);
+    mainEl.append(el);
   }
   const fetchCalls = [];
+  const parentWin = opts.parentWindow || null;
+  let rafId = 0;
   const sandbox = {
     console,
-    Math, Date, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error,
+    Math, Date, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error, Intl,
     queueMicrotask,
     performance: { now: () => Date.now() },
     navigator: { platform: "Win32", userAgent: "Windows" },
     document: doc,
-    location: { hash: "#" + "a".repeat(64) },
-    ResizeObserver: undefined,
-    addEventListener() {},
+    location: { hash: "#" + "a".repeat(64), origin: "http://127.0.0.1:4321" },
+    scrollX: 0,
+    scrollY: 0,
+    scrollTo(arg1, arg2) {
+      const left = typeof arg1 === "object" && arg1 !== null ? (arg1.left || 0) : (arg1 || 0);
+      const top = typeof arg1 === "object" && arg1 !== null ? (arg1.top || 0) : (arg2 || 0);
+      const behavior = typeof arg1 === "object" && arg1 !== null ? arg1.behavior : undefined;
+      sandbox.scrollX = left;
+      sandbox.scrollY = top;
+      scrollCalls.push({ left, top, behavior });
+    },
+    ResizeObserver: opts.ResizeObserver,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
     setInterval(fn, ms) {
       const entry = { fn, ms, cleared: false };
       intervals.push(entry);
@@ -197,22 +271,36 @@ function bootPanel(fetchHandler) {
     },
     setTimeout(fn) { fn(); return 1; },
     clearTimeout() {},
-    requestAnimationFrame() { return 1; },
-    cancelAnimationFrame() {},
-    async fetch(url, opts) {
-      const body = JSON.parse(opts.body);
-      fetchCalls.push({ url, body, auth: opts.headers?.Authorization });
-      return fetchHandler(body, opts);
+    requestAnimationFrame(fn) {
+      const id = ++rafId;
+      rafQueue.push({ id, fn, cancelled: false });
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      const item = rafQueue.find(x => x.id === id);
+      if (item) item.cancelled = true;
+    },
+    async fetch(url, optsArg) {
+      const body = JSON.parse(optsArg.body);
+      fetchCalls.push({ url, body, auth: optsArg.headers?.Authorization });
+      return fetchHandler(body, optsArg);
     }
   };
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
+  sandbox.parent = parentWin || sandbox;
   const ctx = vm.createContext(sandbox);
   const hook = `
 ;globalThis.__panelExports = {
   evalAt,
   continuousLine,
   preview,
+  isErrorState,
+  markSessionExpired,
+  flushPendingChartDraws,
+  date,
+  shortDate,
+  poolEarlyResetMarkers,
   renderFamilyReport,
   renderFamilyTrend,
   renderMemberTimeline,
@@ -222,7 +310,28 @@ function bootPanel(fetchHandler) {
   getFlags: () => ({ reportLoaded, hasRenderedReport, reportAllowed, sending })
 };`;
   new vm.Script(panelScriptSource + hook, { filename: "community-plugins/family-usage/panel.html" }).runInContext(ctx);
-  return { doc, byId, intervals, fetchCalls, exports: sandbox.__panelExports };
+  return {
+    doc,
+    mainEl,
+    byId,
+    intervals,
+    fetchCalls,
+    scrollCalls,
+    sandbox,
+    exports: sandbox.__panelExports,
+    emitWindow(type, ev = {}) {
+      for (const fn of [...(winListeners.get(type) || [])]) fn(ev);
+    },
+    emitDocument(type, ev = {}) {
+      for (const fn of [...(docListeners.get(type) || [])]) fn(ev);
+    },
+    flushRaf() {
+      const pending = rafQueue.splice(0, rafQueue.length);
+      for (const item of pending) {
+        if (!item.cancelled) item.fn();
+      }
+    }
+  };
 }
 
 const MINUTE = 60_000;
@@ -552,4 +661,308 @@ test("host.mjs exports default async function and safely returns {} when magpie 
   if (process.platform !== "win32") {
     assert.deepEqual(await mod.default({ directory: pluginDir, magpie: {} }), {});
   }
+});
+
+test("panel.html marks all error states and quota:* prefixes as data-err and holds 10s lock across 1700ms polls", async () => {
+  let syncState = "rejected";
+  let pollState = "waiting";
+  const env = bootPanel(async body => {
+    if (body.op === "sync") return okJson({ server: "https://family.test", state: syncState });
+    if (body.op === "report") return okJson({ state: "offline" });
+    return okJson({ server: "https://family.test", state: pollState });
+  });
+  await new Promise(r => setImmediate(r));
+
+  const allErrorStates = [
+    "denied", "expired", "identity", "invite", "storage", "refresh", "offline",
+    "rejected", "proxy-env-blocked", "integrity",
+    "quota:no_exe", "quota:timeout", "quota:exec_err", "quota:parse_err", "quota:email_mismatch", "quota:no_reset", "quota:custom_err"
+  ];
+  for (const state of allErrorStates) {
+    assert.equal(env.exports.isErrorState(state), true, `isErrorState(${state}) must be true`);
+    env.exports.render({ server: "https://family.test", state }, false);
+    assert.equal(env.byId.get("state").dataset.err, "true", `render(${state}) must set dataset.err="true"`);
+  }
+  for (const nonErr of ["sent", "waiting", "off", "view-only", "quota", "evidence", "busy"]) {
+    assert.equal(env.exports.isErrorState(nonErr), false, `isErrorState(${nonErr}) must be false`);
+    env.exports.render({ server: "https://family.test", state: nonErr }, false);
+    assert.equal(env.byId.get("state").dataset.err, "false", `render(${nonErr}) must set dataset.err="false"`);
+  }
+
+  // Manual sync returning newly covered states locks error banner for 10s against 1700ms status poll
+  for (const state of ["rejected", "proxy-env-blocked", "integrity", "quota:no_exe", "quota:timeout"]) {
+    syncState = state;
+    pollState = "sent";
+    await env.exports.act("sync");
+    const st = env.byId.get("state");
+    assert.equal(st.dataset.err, "true", `manual sync(${state}) must set dataset.err="true"`);
+    assert.equal(st.dataset.ok, "false", `manual sync(${state}) must set dataset.ok="false"`);
+    const lockedMsg = st.textContent;
+
+    // Trigger 1700ms poll immediately: must NOT overwrite the locked error message or data-err
+    await env.exports.act("status", {}, true);
+    assert.equal(st.textContent, lockedMsg, `1700ms poll must not overwrite locked ${state} error`);
+    assert.equal(st.dataset.err, "true", `1700ms poll must keep dataset.err="true" for ${state}`);
+  }
+});
+
+test("panel.html markSessionExpired sets dataset.ok='false' and dataset.err='true' on 403", async () => {
+  const env = bootPanel(async body => {
+    if (body.op === "status") return { ok: false, status: 403, async json() { return {}; } };
+    return okJson({});
+  });
+  await new Promise(r => setImmediate(r));
+
+  const st = env.byId.get("state");
+  assert.equal(st.dataset.ok, "false");
+  assert.equal(st.dataset.err, "true");
+  assert.match(st.textContent, /会话令牌已失效/);
+});
+
+test("panel.html mounts member card before drawing timeline and flushes pending charts when host becomes visible", async () => {
+  const observed = [];
+  class FakeResizeObserver {
+    constructor(cb) { this.cb = cb; }
+    observe(el) { observed.push({ el, connectedAtObserve: el.isConnected }); }
+    disconnect() {}
+  }
+  const fakeParent = { postMessage() {} };
+  const env = bootPanel(
+    async body => {
+      if (body.op === "status") return okJson({ state: "off", server: "" });
+      return okJson({});
+    },
+    {
+      trackConnected: true,
+      sizeOverride: { width: 0, height: 0 }, // start hidden / unmeasured
+      ResizeObserver: FakeResizeObserver,
+      parentWindow: fakeParent
+    }
+  );
+  await new Promise(r => setImmediate(r));
+
+  // Hide panel from host side first
+  env.emitWindow("message", {
+    source: fakeParent,
+    origin: "http://127.0.0.1:4321",
+    data: { familyBridge: 1, type: "visibility", visible: false }
+  });
+
+  env.exports.renderFamilyReport({
+    group: "晴空家庭",
+    now: NOW,
+    uploadAllowed: true,
+    pools: [{
+      name: "Gemini", start: START, reset: RESET, read: NOW, used: 25, estimate: 1000,
+      observations: [{ at: START, used: 0, usd: 0 }, { at: START + HOUR, used: 25, usd: 250 }]
+    }],
+    members: [{
+      name: "林尘", you: true,
+      usage: [{
+        pool: "Gemini", input: 100, output: 150, cache: 0,
+        timeline: [{ at: START, usd: 0 }, { at: START + HOUR, usd: 250 }]
+      }]
+    }]
+  });
+
+  // Member card must already be connected to DOM when watchChartBox observes its stage
+  assert.ok(observed.length >= 2, "ResizeObserver should observe trend and member timeline stages");
+  assert.ok(observed.every(o => o.connectedAtObserve === true), "every chart stage must be connected before watchChartBox observes it");
+  // While hidden (0x0), no SVG drawn yet (queued in pendingChartDraws)
+  assert.equal(env.byId.get("familyTrend").querySelectorAll("svg").length, 0, "unmeasured trend chart waits in pending queue");
+  assert.equal(env.byId.get("familyMembers").querySelectorAll("svg").length, 0, "unmeasured member chart waits in pending queue");
+
+  // Panel becomes visible with real layout dimensions -> visibility message flushes pendingChartDraws
+  env.doc._sizeOverride = { width: 560, height: 146 };
+  env.emitWindow("message", {
+    source: fakeParent,
+    origin: "http://127.0.0.1:4321",
+    data: { familyBridge: 1, type: "visibility", visible: true }
+  });
+  assert.ok(env.byId.get("familyTrend").querySelectorAll("svg").length >= 2, "trend & heartbeat SVGs flushed on visibility=true");
+  assert.equal(env.byId.get("familyMembers").querySelectorAll("svg").length, 1, "member timeline SVG flushed on visibility=true");
+});
+
+test("panel.html supports early reset full/post scope toggle, divider markers, and single-point centered rendering", async () => {
+  const env = bootPanel(async () => okJson({ state: "off", server: "" }));
+  await new Promise(r => setImmediate(r));
+
+  // 1. Early reset report: renders 全周期 / 仅重置后 toggle + divider line & badge
+  const cycleStart = START - 24 * HOUR;
+  const earlyResetAt = START;
+  const earlyReport = {
+    group: "提前重置家庭",
+    now: NOW,
+    uploadAllowed: true,
+    pools: [{
+      name: "Gemini",
+      cycleStart,
+      start: earlyResetAt,
+      reset: RESET,
+      read: NOW,
+      used: 15,
+      estimate: 1000,
+      earlyResetCount: 1,
+      earlyResetAt,
+      earlyResets: [earlyResetAt],
+      cycleObservations: [
+        { at: cycleStart + HOUR, used: 40, usd: 400 },
+        { at: earlyResetAt - HOUR, used: 80, usd: 800 },
+        { at: earlyResetAt + HOUR, used: 15, usd: 150 }
+      ],
+      observations: [
+        { at: earlyResetAt + HOUR, used: 15, usd: 150 }
+      ]
+    }],
+    members: [{
+      name: "林尘", you: true,
+      usage: [{
+        pool: "Gemini", input: 75, output: 75, cache: 0,
+        preReset: { input: 400, output: 400, cache: 0 },
+        cycleTimeline: [
+          { at: cycleStart + HOUR, usd: 400 },
+          { at: earlyResetAt - HOUR, usd: 800 },
+          { at: earlyResetAt + HOUR, usd: 950 }
+        ],
+        timeline: [
+          { at: earlyResetAt + HOUR, usd: 150 }
+        ]
+      }]
+    }]
+  };
+
+  env.exports.renderFamilyReport(earlyReport);
+  const trendEl = env.byId.get("familyTrend");
+  const membersEl = env.byId.get("familyMembers");
+  const buttons = trendEl.querySelectorAll("button");
+  const fullBtn = buttons.find(b => b.textContent === "全周期");
+  const postBtn = buttons.find(b => b.textContent === "仅重置后");
+  assert.ok(fullBtn && postBtn, "early reset report must render 全周期 and 仅重置后 buttons");
+  assert.equal(fullBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(trendEl.querySelectorAll(".early-reset-line").length, 1, "full-cycle trend must draw early-reset-line");
+  assert.equal(trendEl.querySelectorAll(".early-reset-badge").length, 1, "full-cycle trend must draw early-reset-badge");
+  assert.equal(membersEl.querySelectorAll(".early-reset-line").length, 1, "full-cycle member timeline must draw early-reset-line");
+
+  // Switch to 仅重置后: single post-reset point still renders centered without early-reset divider
+  postBtn.click();
+  assert.equal(trendEl.querySelectorAll(".early-reset-line").length, 0, "post-reset scope hides early-reset-line");
+  assert.equal(membersEl.querySelectorAll(".early-reset-line").length, 0, "post-reset member timeline hides early-reset-line");
+  assert.ok(trendEl.querySelectorAll("svg").length >= 1, "single post-reset point still renders trend SVG");
+  assert.equal(membersEl.querySelector(".mem-tl").querySelectorAll("svg").length, 1, "single post-reset point still renders member timeline SVG");
+
+  // 2. Single-point report without early reset: no scope toggle, point centered at padL + plotW / 2, hover tooltip works
+  const singleAt = Date.UTC(2026, 11, 20, 4, 0, 0);
+  env.exports.renderFamilyReport({
+    group: "单点家庭",
+    now: singleAt,
+    uploadAllowed: true,
+    pools: [{
+      name: "Claude",
+      start: singleAt - HOUR,
+      reset: singleAt + 167 * HOUR,
+      read: singleAt,
+      used: 12,
+      estimate: 500,
+      observations: [{ at: singleAt, used: 12, usd: 60 }]
+    }],
+    members: [{
+      name: "苏砚", you: true,
+      usage: [{
+        pool: "Claude", input: 20, output: 40, cache: 0,
+        timeline: [{ at: singleAt, usd: 60 }]
+      }]
+    }]
+  });
+  const singleTrend = env.byId.get("familyTrend");
+  assert.equal(singleTrend.querySelectorAll("button").some(b => b.textContent === "全周期"), false, "no scope toggle when earlyReset metadata absent");
+  const svg = singleTrend.querySelector(".svg-stage").querySelector("svg");
+  assert.ok(svg, "single-point family trend must render SVG instead of returning empty");
+  const circles = svg.querySelectorAll("circle");
+  assert.ok(circles.length >= 2, "single-point chart must render plotted point circles");
+  const cross = svg.querySelector(".chart-crosshair");
+  assert.ok(cross, "single-point chart must have crosshair");
+  const cx = Number(cross.getAttribute("x1"));
+  assert.ok(cx > 150 && cx < 420, `single-point x (${cx}) should be centered in plot area`);
+  assert.equal(env.byId.get("familyMembers").querySelector(".mem-tl").querySelectorAll("svg").length, 1, "single-point member timeline renders SVG");
+});
+
+test("panel.html formats dates in fixed Asia/Shanghai timezone and adds year on cross-year ranges", async () => {
+  const env = bootPanel(async () => okJson({ state: "off", server: "" }));
+  await new Promise(r => setImmediate(r));
+
+  // 2026-12-31T18:30:00Z is 2027-01-01 02:30:00 in Asia/Shanghai (UTC+8)
+  const crossTs = Date.UTC(2026, 11, 31, 18, 30, 0);
+  assert.equal(env.exports.date(crossTs), "2027/01/01 02:30:00");
+  assert.equal(env.exports.shortDate(crossTs), "01/01 02:30");
+  assert.equal(env.exports.shortDate(crossTs, true), "02:30");
+  assert.equal(env.exports.shortDate(crossTs, false, true), "2027/01/01 02:30");
+
+  // Cross-year trend chart includes 2026/ and 2027/ in X-axis ticks and pool meta bar
+  const t2026 = Date.UTC(2026, 11, 29, 10, 0, 0); // 2026/12/29 18:00 CST
+  const t2027 = Date.UTC(2027, 0, 2, 10, 0, 0);   // 2027/01/02 18:00 CST
+  const reset2027 = Date.UTC(2027, 0, 5, 10, 0, 0);
+  env.exports.renderFamilyReport({
+    group: "跨年家庭",
+    now: t2027,
+    uploadAllowed: true,
+    pools: [{
+      name: "Gemini", start: t2026, reset: reset2027, read: t2027, used: 20, estimate: 1000,
+      observations: [{ at: t2026, used: 5, usd: 50 }, { at: t2027, used: 20, usd: 200 }]
+    }],
+    members: [{
+      name: "小林", you: true,
+      usage: [{
+        pool: "Gemini", input: 80, output: 120, cache: 0,
+        timeline: [{ at: t2026, usd: 50 }, { at: t2027, usd: 200 }]
+      }]
+    }]
+  });
+  const xAxisText = env.byId.get("familyTrend").querySelector(".chart-x-axis").textContent;
+  assert.match(xAxisText, /2026\/12\/29/);
+  assert.match(xAxisText, /2027\/01\/02/);
+  const poolMetaText = env.byId.get("familyPools").querySelector(".pool-meta-bar").textContent;
+  assert.match(poolMetaText, /2026\/12\/29/);
+  assert.match(poolMetaText, /2027\/01\/05/);
+});
+
+test("panel.html preserves scroll position on manual readFamily refresh and unlocks immediately on wheel/touchstart", async () => {
+  const sampleReport = {
+    group: "晴空家庭",
+    now: NOW,
+    uploadAllowed: true,
+    pools: [{ name: "Gemini", start: START, reset: RESET, read: NOW, used: 30, estimate: 1000 }],
+    members: [{ name: "小林", you: true, usage: [{ pool: "Gemini", input: 100, output: 200, cache: 0 }] }]
+  };
+  const env = bootPanel(async body => {
+    if (body.op === "status") return okJson({ server: "https://family.test", state: "sent", sent: NOW, until: RESET });
+    if (body.op === "report") return okJson(sampleReport);
+    return okJson({});
+  }, { mainHeight: 1200 });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  // Initial load complete; simulate user scrolled down to member list
+  env.sandbox.scrollY = 460;
+  env.scrollCalls.length = 0;
+
+  await env.exports.readFamily();
+  assert.equal(env.mainEl.style.minHeight, "1200px", "minHeight lock active during re-render frame");
+  assert.ok(env.scrollCalls.some(c => c.top === 460 && c.behavior === "instant"), "scroll position restored immediately");
+
+  // Complete rAF without user scroll -> minHeight lock released
+  env.flushRaf();
+  assert.equal(env.mainEl.style.minHeight, "", "minHeight lock cleared after rAF");
+
+  // Second refresh: user scrolls via wheel before rAF -> lock immediately released and rAF does not snap back
+  env.sandbox.scrollY = 520;
+  env.scrollCalls.length = 0;
+  await env.exports.readFamily();
+  assert.equal(env.mainEl.style.minHeight, "1200px");
+  env.sandbox.scrollY = 680;
+  env.emitWindow("wheel", {});
+  assert.equal(env.mainEl.style.minHeight, "", "wheel must immediately release minHeight lock");
+  const callsAfterWheel = env.scrollCalls.length;
+  env.flushRaf();
+  assert.equal(env.scrollCalls.length, callsAfterWheel, "rAF must not override user scroll after wheel");
+  assert.equal(env.sandbox.scrollY, 680);
 });
