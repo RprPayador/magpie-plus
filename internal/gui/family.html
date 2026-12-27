@@ -4528,11 +4528,6 @@ window.addEventListener("message", event => {
     }
     return;
   }
-  if (event.data.type === "family:local-status") {
-    localStatus = event.data.localStatus || null;
-    if (hasValidData) draw({ preserveScroll: true });
-    return;
-  }
   if (!admin && event.data.type !== "family:report-update") return;
   if (event.data.type === "family:capacity-result") {
     saving?.(event.data.ok !== false);
@@ -4668,7 +4663,7 @@ function renderLocalSlotsStrip(container) {
     ? `本机上报（未登录 AGY · 已停传）`
     : localStatus.matched
       ? `本机多账号上报（活跃${acct}）`
-      : `本机上报已停传（当前账号未绑定 identity${acct}）`;
+      : `本机上报已停传（当前账号未绑定${acct}）`;
   title.append(document.createTextNode(headText));
 
   const stateText = { active: "上报中", standby: "待命中", expired: "已过期", revoked: "已失效" };
