@@ -639,14 +639,14 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 			interval = p.IntervalSeconds
 			hasPolicy = true
 		}
-		if service != nil {
-			if loaded, unlock, err := service.lockAccess(); err == nil {
-				records = make(map[string]authorization, len(loaded))
-				for k, v := range loaded {
-					records[k] = v
-				}
-				unlock()
+	}
+	if service != nil {
+		if loaded, unlock, err := service.lockAccess(); err == nil {
+			records = make(map[string]authorization, len(loaded))
+			for k, v := range loaded {
+				records[k] = v
 			}
+			unlock()
 		}
 	}
 	for _, name := range book.Families {
@@ -666,10 +666,20 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 		}
 		result.Reports = append(result.Reports, report)
 	}
+	for rIdx := range result.Reports {
+		report := &result.Reports[rIdx]
+		joinAt := extractMemberJoinTimes(report.Group, book, records)
+		for index := range report.Pools {
+			pool := &report.Pools[index]
+			pool.memberJoinAt = joinAt
+			if pool.ownerEmail == "" {
+				pool.ownerEmail = book.Owners[report.Group]
+			}
+		}
+	}
 	if withAudit {
 		for rIdx := range result.Reports {
 			report := &result.Reports[rIdx]
-			joinAt := extractMemberJoinTimes(report.Group, book, records)
 			for index := range report.Pools {
 				pool := &report.Pools[index]
 				if pool.QuotaOnly {
@@ -682,19 +692,15 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 					continue
 				}
 				if service != nil && service.groups[report.Group] != nil {
-					pool.memberJoinAt = joinAt
-					if pool.ownerEmail == "" {
-						pool.ownerEmail = book.Owners[report.Group]
-					}
 					service.populatePoolAlignment(report.Group, pool)
 					qIn := service.quotaInput(report.Group, pool, book.Capacities[report.Group][pool.Name], interval)
-					obs := mergeOfficialQuotaObservationsWithJoin(manager.dir, report.Group, pool, quotaObservations(qIn), joinAt, book.Owners[report.Group])
+					obs := mergeOfficialQuotaObservationsWithJoin(manager.dir, report.Group, pool, quotaObservations(qIn), pool.memberJoinAt, pool.ownerEmail)
 					pool.Observations = obs
-					annotateActiveReserveFiltered(manager.dir, report.Group, pool, joinAt, book.Owners[report.Group])
+					annotateActiveReserveFiltered(manager.dir, report.Group, pool, pool.memberJoinAt, pool.ownerEmail)
 					qIn.Observations = obs
 					qIn.reserve = pool.reserve
-					qIn.Owner = book.Owners[report.Group]
-					qIn.MemberJoinAt = joinAt
+					qIn.Owner = pool.ownerEmail
+					qIn.MemberJoinAt = pool.memberJoinAt
 					inputs = append(inputs, qIn)
 					targets = append(targets, pool)
 				}
