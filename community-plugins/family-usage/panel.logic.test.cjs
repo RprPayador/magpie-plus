@@ -42,7 +42,7 @@ class FakeClassList {
 }
 
 class FakeElement {
-  constructor(tag, doc, ns = null) {
+  constructor(tag, doc, ns = null, opts = null) {
     this.tagName = String(tag || "div").toUpperCase();
     this.namespaceURI = ns;
     this.ownerDocument = doc;
@@ -66,9 +66,9 @@ class FakeElement {
     this.disabled = false;
     this.type = "";
     this.src = "";
-    this._clientWidth = 560;
+    this._clientWidth = opts?.defaultClientWidth ?? 560;
     this._clientHeight = 146;
-    this.offsetWidth = 160;
+    this.offsetWidth = opts?.defaultClientWidth ?? 160;
     this.offsetHeight = 146;
     this.scrollHeight = 146;
     this.onclick = null;
@@ -77,7 +77,11 @@ class FakeElement {
     this.onerror = null;
     this.onpointermove = null;
     this.onpointerdown = null;
+    this.onpointerup = null;
+    this.onpointercancel = null;
     this.onpointerleave = null;
+    this.onkeydown = null;
+    this.onblur = null;
   }
 
   get clientWidth() {
@@ -184,7 +188,7 @@ class FakeElement {
     const ov = this.ownerDocument && this.ownerDocument._sizeOverride;
     const w = ov ? ov.width : this.clientWidth;
     const h = ov ? ov.height : this.clientHeight;
-    return { left: 0, top: 0, width: w, height: h };
+    return { left: 0, top: 0, right: w, bottom: h, width: w, height: h };
   }
 
   querySelectorAll(sel) {
@@ -234,18 +238,18 @@ function bootPanel(fetchHandler, opts = {}) {
     removeEventListener(type, fn) {
       docListeners.get(type)?.delete(fn);
     },
-    createElement(tag) { return new FakeElement(tag, doc); },
-    createElementNS(ns, tag) { return new FakeElement(tag, doc, ns); },
+    createElement(tag) { return new FakeElement(tag, doc, null, opts); },
+    createElementNS(ns, tag) { return new FakeElement(tag, doc, ns, opts); },
     getElementById(id) { return byId.get(id) || doc.body?.querySelector(`#${id}`) || null; },
     querySelector(sel) {
       if (sel === "main") return mainEl;
       return doc.body.querySelector(sel);
     }
   };
-  doc.documentElement = new FakeElement("html", doc);
-  doc.body = new FakeElement("body", doc);
+  doc.documentElement = new FakeElement("html", doc, null, opts);
+  doc.body = new FakeElement("body", doc, null, opts);
   doc.documentElement.append(doc.body);
-  const mainEl = new FakeElement("main", doc);
+  const mainEl = new FakeElement("main", doc, null, opts);
   mainEl.offsetHeight = opts.mainHeight || 920;
   doc.body.append(mainEl);
   for (const id of [
@@ -253,7 +257,7 @@ function bootPanel(fetchHandler, opts = {}) {
     "familyReport", "familyName", "familyState", "familyPools", "familyPoolPick", "familyTrend", "familyMembers",
     "member", "remote", "until", "scope", "sent", "pools", "stopBox", "stop", "confirm", "cancel", "remove"
   ]) {
-    const el = new FakeElement("div", doc);
+    const el = new FakeElement("div", doc, null, opts);
     el.id = id;
     byId.set(id, el);
     mainEl.append(el);
@@ -348,6 +352,7 @@ function bootPanel(fetchHandler, opts = {}) {
   render,
   readFamily,
   act,
+  getActiveTipCtrl: () => activeTipCtrl,
   getFlags: () => ({ reportLoaded, hasRenderedReport, reportAllowed, sending })
 };`;
   new vm.Script(panelScriptSource + hook, { filename: "community-plugins/family-usage/panel.html" }).runInContext(ctx);
@@ -709,6 +714,135 @@ test("host.mjs exports default async function and safely returns {} when magpie 
   if (process.platform !== "win32") {
     assert.deepEqual(await mod.default({ directory: pluginDir, magpie: {} }), {});
   }
+});
+
+test("panel.html heartbeat enforces minW=180 alignment, syncs main crosshair on handoff, and supports touch & keyboard a11y", async () => {
+  const env = bootPanel(async () => okJson({ state: "off", server: "" }), { defaultClientWidth: 170 });
+  await new Promise(r => setImmediate(r));
+
+  const t0 = START;
+  const t1 = START + 6 * HOUR;
+  const t2 = START + 12 * HOUR;
+  const t3 = START + 18 * HOUR;
+  env.exports.renderFamilyReport({
+    group: "晴空家庭",
+    now: t3,
+    uploadAllowed: true,
+    pools: [{
+      name: "Claude",
+      start: t0,
+      reset: RESET,
+      read: t3,
+      used: 45,
+      estimate: 1000,
+      observations: [
+        { at: t0, used: 5, usd: 10 },
+        { at: t1, used: 18, usd: 35 },
+        { at: t2, used: 30, usd: 60 },
+        { at: t3, used: 45, usd: 90 }
+      ]
+    }],
+    members: [{
+      name: "小林",
+      you: true,
+      usage: [{
+        pool: "Claude",
+        at: t3,
+        input: 30,
+        output: 60,
+        cache: 0,
+        timeline: [
+          { at: t0, usd: 10, deltaUsd: 10 },
+          { at: t1, usd: 35, deltaUsd: 25 },
+          { at: t2, usd: 60, deltaUsd: 25 },
+          { at: t3, usd: 90, deltaUsd: 30 }
+        ]
+      }]
+    }]
+  });
+
+  const trendHost = env.byId.get("familyTrend");
+  const stage = trendHost.querySelector(".svg-stage");
+  const hbStage = trendHost.querySelector(".heartbeat-stage");
+  assert.ok(stage, "main chart stage must render");
+  assert.ok(hbStage, "heartbeat stage must render");
+
+  const mainSvg = stage.querySelector("svg");
+  const hbSvg = hbStage.querySelector("svg");
+  assert.equal(mainSvg.getAttribute("width"), "180", "main chart SVG width must clamp to 180px at 170px container");
+  assert.equal(hbSvg.getAttribute("width"), "180", "heartbeat SVG width must clamp to 180px at 170px container");
+
+  // Accessibility attributes
+  assert.equal(hbStage.tabIndex, 0);
+  assert.equal(hbStage.getAttribute("role"), "slider");
+  assert.equal(hbStage.getAttribute("aria-valuemin"), "1");
+  const maxBins = Number(hbStage.getAttribute("aria-valuemax"));
+  assert.ok(maxBins >= 40);
+
+  // 1. Desktop handoff: hover main chart -> move to heartbeat -> main crosshair remains highlighted (0.65)
+  stage.onpointermove({ pointerType: "mouse", clientX: 80, clientY: 50 });
+  const cross = stage.querySelector(".chart-crosshair");
+  assert.equal(cross.getAttribute("opacity"), "0.65");
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, stage);
+
+  hbStage.onpointermove({ pointerType: "mouse", clientX: 90, clientY: 6 });
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, hbStage);
+  assert.equal(cross.getAttribute("opacity"), "0.65", "main chart crosshair must stay highlighted after handoff to heartbeat");
+
+  hbStage.onpointerleave({ pointerType: "mouse" });
+  assert.equal(cross.getAttribute("opacity"), "0.22");
+  assert.equal(env.exports.getActiveTipCtrl(), null);
+
+  // 2. Touch vertical scroll disambiguation -> does NOT open tooltip
+  hbStage.onpointerdown({ pointerType: "touch", clientX: 90, clientY: 10 });
+  assert.equal(env.exports.getActiveTipCtrl(), null);
+  hbStage.onpointermove({ pointerType: "touch", clientX: 92, clientY: 32 });
+  assert.equal(env.exports.getActiveTipCtrl(), null);
+  hbStage.onpointerup({ pointerType: "touch", clientX: 92, clientY: 32 });
+  assert.equal(env.exports.getActiveTipCtrl(), null);
+
+  // 3. Touch single tap opens tip; second tap on same bin closes tip
+  hbStage.onpointerdown({ pointerType: "touch", clientX: 90, clientY: 10 });
+  hbStage.onpointerup({ pointerType: "touch", clientX: 90, clientY: 10 });
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, hbStage);
+  assert.equal(cross.getAttribute("opacity"), "0.65");
+
+  hbStage.onpointerdown({ pointerType: "touch", clientX: 90, clientY: 10 });
+  hbStage.onpointerup({ pointerType: "touch", clientX: 90, clientY: 10 });
+  assert.equal(env.exports.getActiveTipCtrl(), null);
+  assert.equal(cross.getAttribute("opacity"), "0.22");
+
+  // Touch cancel resets state
+  hbStage.onpointerdown({ pointerType: "touch", clientX: 90, clientY: 10 });
+  hbStage.onpointercancel({ pointerType: "touch" });
+  hbStage.onpointerup({ pointerType: "touch", clientX: 90, clientY: 10 });
+  assert.equal(env.exports.getActiveTipCtrl(), null);
+
+  // 4. Keyboard navigation & onblur safety
+  let prevented = 0;
+  const keyEv = key => ({ key, preventDefault() { prevented++; } });
+  hbStage.onkeydown(keyEv("ArrowRight"));
+  assert.equal(hbStage.getAttribute("aria-valuenow"), "1");
+  assert.equal(cross.getAttribute("opacity"), "0.65");
+  hbStage.onkeydown(keyEv("ArrowRight"));
+  assert.equal(hbStage.getAttribute("aria-valuenow"), "2");
+  hbStage.onkeydown(keyEv("End"));
+  assert.equal(hbStage.getAttribute("aria-valuenow"), String(maxBins));
+  hbStage.onkeydown(keyEv("Home"));
+  assert.equal(hbStage.getAttribute("aria-valuenow"), "1");
+  hbStage.onkeydown(keyEv("Escape"));
+  assert.equal(env.exports.getActiveTipCtrl(), null);
+  assert.equal(cross.getAttribute("opacity"), "0.22");
+  assert.ok(prevented >= 5);
+
+  // Main chart takes over activeTipCtrl -> hbStage.onblur must NOT clear main chart state
+  hbStage.onkeydown(keyEv("ArrowRight"));
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, hbStage);
+  stage.onpointermove({ pointerType: "mouse", clientX: 80, clientY: 50 });
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, stage);
+  hbStage.onblur();
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, stage);
+  assert.equal(cross.getAttribute("opacity"), "0.65");
 });
 
 test("panel.html toggles .is-scrollable on overflowing .chart-tip, preserves internal pointerdown, and bridges pointerleave", async () => {
