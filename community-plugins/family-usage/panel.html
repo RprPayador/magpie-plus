@@ -336,6 +336,7 @@ button:disabled { opacity: .52; cursor: default }
   padding: 6px 9px; border-radius: 8px; background: var(--pop-bg); border: 1px solid var(--line);
   box-shadow: var(--shadow-pop); font-size: 11px; pointer-events: none;
 }
+.chart-tip.is-scrollable { pointer-events: auto; overscroll-behavior: contain; touch-action: pan-y }
 .chart-tip b { display: block; margin-bottom: 3px; font-weight: 600 }
 .chart-tip-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; line-height: 1.48; color: var(--fg-2) }
 .chart-tip-row span { display: inline-flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
@@ -588,8 +589,38 @@ function getChartTipLayer() {
   }
   return chartTipLayerEl;
 }
+function cancelTipDismiss(tip) {
+  if (tip && tip._dismissTimer) {
+    clearTimeout(tip._dismissTimer);
+    tip._dismissTimer = 0;
+  }
+}
+function bindTipHoverBridge(stage, tip, dismiss) {
+  tip.onpointerenter = () => cancelTipDismiss(tip);
+  tip.onpointerleave = ev => {
+    if (ev.pointerType === "touch") return;
+    if (ev.relatedTarget && (stage.contains(ev.relatedTarget) || tip.contains(ev.relatedTarget))) return;
+    cancelTipDismiss(tip);
+    dismiss();
+  };
+  stage.onpointerenter = () => cancelTipDismiss(tip);
+  return ev => {
+    if (ev.pointerType === "touch") return;
+    if (ev.relatedTarget && tip.contains(ev.relatedTarget)) return;
+    if (tip.classList?.contains("is-scrollable")) {
+      cancelTipDismiss(tip);
+      tip._dismissTimer = setTimeout(() => {
+        tip._dismissTimer = 0;
+        if (!tip.hidden) dismiss();
+      }, 120);
+    } else {
+      dismiss();
+    }
+  };
+}
 function positionChartTip(stage, tip, anchorXInStage, anchorYInStage) {
-  if (!stage.isConnected) { tip.hidden = true; return; }
+  cancelTipDismiss(tip);
+  if (!stage.isConnected) { tip.hidden = true; tip.classList?.remove("is-scrollable"); return; }
   const layer = getChartTipLayer();
   if (tip.parentNode !== layer) layer.append(tip);
   tip.hidden = false;
@@ -619,10 +650,14 @@ function positionChartTip(stage, tip, anchorXInStage, anchorYInStage) {
   }
   tip.style.left = left.toFixed(1) + "px";
   tip.style.top = top.toFixed(1) + "px";
+  const scrollable = (tip.scrollHeight || 0) > (tip.clientHeight || 0) + 1;
+  tip.classList?.toggle("is-scrollable", scrollable);
 }
 function hideChartTip(tip) {
   if (!tip) return;
+  cancelTipDismiss(tip);
   tip.hidden = true;
+  tip.classList?.remove("is-scrollable");
   if (tip.parentNode === chartTipLayerEl) tip.remove();
   if (activeTipCtrl && activeTipCtrl.tip === tip) activeTipCtrl = null;
 }
@@ -642,7 +677,7 @@ function cleanupStaleChartTip() {
 }
 document.addEventListener("pointerdown", ev => {
   if (!activeTipCtrl) return;
-  if (!activeTipCtrl.stage.isConnected || !activeTipCtrl.stage.contains(ev.target)) {
+  if (!activeTipCtrl.stage.isConnected || (!activeTipCtrl.stage.contains(ev.target) && !(activeTipCtrl.tip && activeTipCtrl.tip.contains(ev.target)))) {
     const ctrl = activeTipCtrl;
     activeTipCtrl = null;
     ctrl.dismiss();
@@ -1619,7 +1654,7 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
         touchPendingToggle = false; touchDragged = false;
       };
       stage.onpointercancel = () => { touchPendingToggle = false; touchDragged = false; };
-      stage.onpointerleave = ev => { if (ev.pointerType !== "touch") show(grid.length - 1, false); };
+      stage.onpointerleave = bindTipHoverBridge(stage, tip, () => show(grid.length - 1, false));
       stage.onkeydown = ev => {
         if (ev.key === "Escape") { ev.preventDefault(); show(grid.length - 1, false); return; }
         const next = { ArrowRight: activeIdx + 1, ArrowLeft: activeIdx - 1, Home: 0, End: grid.length - 1 }[ev.key];
@@ -1760,9 +1795,7 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
           });
           positionChartTip(hbStage, hbTip, hbAnchor.x, hbAnchor.y);
         };
-        hbStage.onpointerleave = ev => {
-          if (ev.pointerType !== "touch") hideHbTip();
-        };
+        hbStage.onpointerleave = bindTipHoverBridge(hbStage, hbTip, hideHbTip);
       }
     };
     const modeBtns = [];
@@ -2011,7 +2044,7 @@ function renderMemberTimeline(host, use, pool, color, softLimit, now, memberKey 
       touchPendingToggle = false; touchDragged = false;
     };
     stage.onpointercancel = () => { touchPendingToggle = false; touchDragged = false; };
-    stage.onpointerleave = ev => { if (ev.pointerType !== "touch") show(pts.length - 1, false); };
+    stage.onpointerleave = bindTipHoverBridge(stage, tip, () => show(pts.length - 1, false));
     stage.onkeydown = ev => {
       if (ev.key === "Escape") { ev.preventDefault(); show(pts.length - 1, false); return; }
       const next = { ArrowRight: activeIdx + 1, ArrowLeft: activeIdx - 1, Home: 0, End: pts.length - 1 }[ev.key];
