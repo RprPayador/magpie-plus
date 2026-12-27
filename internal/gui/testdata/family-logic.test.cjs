@@ -376,6 +376,9 @@ function bootFamily(initialPayload, opts = {}) {
   evalMemberTimelineAt,
   unpricedModelSummary,
   isValidReportPayload,
+  parseAuditTag,
+  collectMemberAuditSignals,
+  renderMemberAuditFold,
   getState: () => ({ payload, hasValidData, admin, reports, refreshBanner, view }),
   setView: v => { view = v; draw(); }
 };`;
@@ -765,3 +768,227 @@ test("family.html renders local multi-slot upload strip for active/standby and u
   assert.match(stripUnbound.textContent, /已停传.*identity/);
   assert.doesNotMatch(stripUnbound.textContent, /NaN|Infinity|今天|近 7 天|近 30 天|5 小时/);
 });
+
+test("parseAuditTag maps all 6 standard prefixes, bare wininet-proxy, multi-colon values, and unknown tags", () => {
+  const env = bootFamily(baseReport([]));
+  const { parseAuditTag } = env.exports;
+  const plain = v => JSON.parse(JSON.stringify(v));
+
+  assert.deepEqual(plain(parseAuditTag("endpoint-override:https://proxy.example.com:8443/v1")), {
+    tone: "danger",
+    label: "端点覆盖",
+    detail: "https://proxy.example.com:8443/v1"
+  });
+  assert.deepEqual(plain(parseAuditTag("hosts-hijack:api.openai.com")), {
+    tone: "danger",
+    label: "Hosts 劫持",
+    detail: "api.openai.com"
+  });
+  assert.deepEqual(plain(parseAuditTag("custom-ca:SSL_CERT_FILE")), {
+    tone: "warn",
+    label: "自定义 CA",
+    detail: "SSL_CERT_FILE"
+  });
+  assert.deepEqual(plain(parseAuditTag("env-signin:GOOGLE_API_KEY")), {
+    tone: "warn",
+    label: "环境变量登录",
+    detail: "GOOGLE_API_KEY"
+  });
+  assert.deepEqual(plain(parseAuditTag("proxy-env:HTTPS_PROXY")), {
+    tone: "accent",
+    label: "代理环境变量",
+    detail: "HTTPS_PROXY"
+  });
+  assert.deepEqual(plain(parseAuditTag("wininet-proxy")), {
+    tone: "accent",
+    label: "系统代理",
+    detail: "检测到 Windows 系统代理配置"
+  });
+  assert.deepEqual(plain(parseAuditTag("wininet-proxy:127.0.0.1:7890")), {
+    tone: "accent",
+    label: "系统代理",
+    detail: "127.0.0.1:7890"
+  });
+  assert.deepEqual(plain(parseAuditTag("future-audit:foo:bar")), {
+    tone: "warn",
+    label: "传输审计信号",
+    detail: "future-audit:foo:bar"
+  });
+  assert.equal(parseAuditTag(""), null);
+  assert.equal(parseAuditTag("   "), null);
+  assert.equal(parseAuditTag(null), null);
+  assert.equal(parseAuditTag(123), null);
+});
+
+test("collectMemberAuditSignals prioritizes device audit, deduplicates member audit, and preserves fallbacks", () => {
+  const env = bootFamily(baseReport([]));
+  const { collectMemberAuditSignals } = env.exports;
+  const plain = v => JSON.parse(JSON.stringify(v));
+
+  // Missing or empty audit returns null without throwing
+  assert.equal(collectMemberAuditSignals(null), null);
+  assert.equal(collectMemberAuditSignals({ name: "clean@example.com", audit: [], devices: [{ deviceId: "d1", audit: [] }] }), null);
+
+  // Coexistence of m.audit and d.audit: device-level tags take priority with scope;
+  // member-level only appends uncovered tags; multiple devices keep their own scoped entries.
+  const deduped = collectMemberAuditSignals({
+    name: "alice@example.com",
+    audit: [
+      "endpoint-override:https://relay.example.com:8443",
+      "wininet-proxy",
+      "custom-ca:NODE_EXTRA_CA_CERTS"
+    ],
+    devices: [
+      {
+        deviceId: "dev-mac",
+        label: "MacBook Pro",
+        audit: ["endpoint-override:https://relay.example.com:8443", "wininet-proxy", "wininet-proxy"]
+      },
+      {
+        deviceId: "dev-win",
+        label: "Win 台式机",
+        audit: ["wininet-proxy"]
+      }
+    ]
+  });
+  assert.deepEqual(plain(deduped), [
+    { scope: "MacBook Pro", tone: "danger", label: "端点覆盖", detail: "https://relay.example.com:8443" },
+    { scope: "MacBook Pro", tone: "accent", label: "系统代理", detail: "检测到 Windows 系统代理配置" },
+    { scope: "Win 台式机", tone: "accent", label: "系统代理", detail: "检测到 Windows 系统代理配置" },
+    { scope: "", tone: "warn", label: "自定义 CA", detail: "NODE_EXTRA_CA_CERTS" }
+  ]);
+
+  // Fallback when devices list is absent or empty
+  const memberOnly = collectMemberAuditSignals({
+    name: "bob@example.com",
+    audit: ["hosts-hijack:generativelanguage.googleapis.com", "proxy-env:HTTP_PROXY"]
+  });
+  assert.deepEqual(plain(memberOnly), [
+    { scope: "", tone: "danger", label: "Hosts 劫持", detail: "generativelanguage.googleapis.com" },
+    { scope: "", tone: "accent", label: "代理环境变量", detail: "HTTP_PROXY" }
+  ]);
+
+  // Legacy transportAudit and truncationAudit remain supported
+  const legacy = collectMemberAuditSignals({
+    name: "legacy@example.com",
+    transportAudit: { customCAVars: ["SSL_CERT_FILE"] },
+    truncationAudit: { count: 2, reason: "log rotated" }
+  });
+  assert.equal(legacy.length, 2);
+  assert.equal(legacy[0].label, "自定义 CA 证书");
+  assert.equal(legacy[1].label, "本地证据截断审计");
+});
+
+test("renderMemberAuditFold computes worstTone and renders at both active detail and exempt member call sites", () => {
+  const env = bootFamily(baseReport([]));
+  const { renderMemberAuditFold } = env.exports;
+
+  // Direct worstTone checks: accent, warn, danger
+  const hostAccent = env.doc.createElement("div");
+  renderMemberAuditFold(hostAccent, { audit: ["proxy-env:HTTPS_PROXY", "wininet-proxy"] });
+  const foldAccent = hostAccent.querySelector("details.mem-audit-fold");
+  assert.ok(foldAccent);
+  assert.ok(foldAccent.classList.contains("accent"));
+  assert.match(foldAccent.querySelector("summary").textContent, /传输风险与截断审计 · 2 项信号/);
+
+  const hostWarn = env.doc.createElement("div");
+  renderMemberAuditFold(hostWarn, { audit: ["proxy-env:HTTPS_PROXY", "env-signin:API_KEY"] });
+  const foldWarn = hostWarn.querySelector("details.mem-audit-fold");
+  assert.ok(foldWarn.classList.contains("warn"));
+
+  const hostDanger = env.doc.createElement("div");
+  renderMemberAuditFold(hostDanger, { audit: ["wininet-proxy", "custom-ca:CA", "hosts-hijack:api.example.com"] });
+  const foldDanger = hostDanger.querySelector("details.mem-audit-fold");
+  assert.ok(foldDanger.classList.contains("danger"));
+
+  // Full page render covering both family.html call sites:
+  // 1) Active member detail panel (mem-audit-fold)
+  // 2) Exempt/passive member row (mem-audit-fold mem-exempt-audit)
+  const payload = dashboardFixture();
+  const pool = payload.reports[0].pools[0];
+  const activeMember = pool.members.find(m => m.coverage !== "exempt" && m.coverage !== "waiting");
+  assert.ok(activeMember, "fixture must include an active member");
+  activeMember.audit = ["endpoint-override:https://proxy.example.com:8443", "wininet-proxy"];
+  activeMember.devices = [
+    {
+      deviceId: "dev-1",
+      label: "主力机",
+      usd: 12.5,
+      online: true,
+      audit: ["endpoint-override:https://proxy.example.com:8443", "wininet-proxy"]
+    }
+  ];
+  pool.members.push({
+    name: "exempt-audit@example.com",
+    alias: "免报测试",
+    coverage: "exempt",
+    codes: [],
+    audit: ["custom-ca:NODE_EXTRA_CA_CERTS", "wininet-proxy:127.0.0.1:7890"]
+  });
+
+  const rendered = bootFamily(payload);
+  const allFolds = rendered.doc.querySelectorAll("details.mem-audit-fold");
+  assert.ok(allFolds.length >= 2, `expected at least 2 audit folds (active + exempt), got ${allFolds.length}`);
+
+  const activeFold = allFolds.find(el => !el.classList.contains("mem-exempt-audit"));
+  assert.ok(activeFold, "expected active member detail panel audit fold");
+  assert.ok(activeFold.classList.contains("danger"));
+  assert.match(activeFold.textContent, /传输风险与截断审计 · 2 项信号/);
+  assert.match(activeFold.textContent, /端点覆盖/);
+  assert.match(activeFold.textContent, /\[主力机\]/);
+  assert.match(activeFold.textContent, /https:\/\/proxy\.example\.com:8443/);
+  assert.match(activeFold.textContent, /系统代理/);
+
+  const exemptFold = allFolds.find(el => el.classList.contains("mem-exempt-audit"));
+  assert.ok(exemptFold, "expected exempt member row audit fold");
+  assert.ok(exemptFold.classList.contains("warn"));
+  assert.match(exemptFold.textContent, /传输风险与截断审计 · 2 项信号/);
+  assert.match(exemptFold.textContent, /自定义 CA/);
+  assert.match(exemptFold.textContent, /NODE_EXTRA_CA_CERTS/);
+  assert.match(exemptFold.textContent, /系统代理/);
+  assert.match(exemptFold.textContent, /127\.0\.0\.1:7890/);
+});
+
+test("artifacts.js formats auditBadge tooltips and auditDetailText summaries with Chinese labels while preserving blocking logic", () => {
+  const artifactsPath = path.join(__dirname, "../assets/plugins/library/artifacts.js");
+  const src = fs.readFileSync(artifactsPath, "utf8");
+  const start = src.indexOf("const isBlockingAudit =");
+  const end = src.indexOf("if (devices.length > 0)", start);
+  assert.ok(start > 0 && end > start, "must locate audit helpers in artifacts.js");
+  const snippet = src.slice(start, end);
+
+  const badge = (text, cls) => ({ text, cls, title: "" });
+  const ctx = vm.createContext({ badge });
+  const exportsObj = vm.runInContext(`(() => { ${snippet}\n return { isBlockingAudit, formatAuditTag, auditBadge, auditDetailText }; })()`, ctx);
+
+  assert.equal(exportsObj.formatAuditTag("endpoint-override:https://proxy.example.com:8443"), "端点覆盖 https://proxy.example.com:8443");
+  assert.equal(exportsObj.formatAuditTag("hosts-hijack:api.openai.com"), "Hosts 劫持 api.openai.com");
+  assert.equal(exportsObj.formatAuditTag("custom-ca:SSL_CERT_FILE"), "自定义 CA SSL_CERT_FILE");
+  assert.equal(exportsObj.formatAuditTag("proxy-env:HTTPS_PROXY"), "代理环境变量 HTTPS_PROXY");
+  assert.equal(exportsObj.formatAuditTag("wininet-proxy"), "系统代理");
+  assert.equal(exportsObj.formatAuditTag("wininet-proxy:127.0.0.1:7890"), "系统代理 127.0.0.1:7890");
+  assert.equal(exportsObj.formatAuditTag("env-signin:GOOGLE_API_KEY"), "环境变量登录 GOOGLE_API_KEY");
+  assert.equal(exportsObj.formatAuditTag("unknown-tag:foo:bar"), "unknown-tag:foo:bar");
+
+  const blockingBadge = exportsObj.auditBadge({
+    audit: ["endpoint-override:https://proxy.example.com:8443", "wininet-proxy"]
+  });
+  assert.equal(blockingBadge.text, "传输阻断 (2)");
+  assert.equal(blockingBadge.cls, "fd-danger-badge");
+  assert.equal(blockingBadge.title, "传输风险摘要：\n端点覆盖 https://proxy.example.com:8443\n系统代理");
+
+  const warnBadge = exportsObj.auditBadge({
+    audit: ["custom-ca:SSL_CERT_FILE", "proxy-env:HTTPS_PROXY", "wininet-proxy", "env-signin:API_KEY"]
+  });
+  assert.equal(warnBadge.text, "传输风险 (4)");
+  assert.equal(warnBadge.cls, "fd-warn");
+  assert.equal(
+    exportsObj.auditDetailText({
+      audit: ["custom-ca:SSL_CERT_FILE", "proxy-env:HTTPS_PROXY", "wininet-proxy", "env-signin:API_KEY"]
+    }),
+    "传输风险: 自定义 CA SSL_CERT_FILE, 代理环境变量 HTTPS_PROXY, 系统代理 等 4 项"
+  );
+  assert.equal(exportsObj.auditBadge({ audit: [] }), null);
+  assert.equal(exportsObj.auditDetailText({ audit: [] }), "");
+});
+

@@ -1136,21 +1136,36 @@ function artifactsPage() {
           return null;
         };
         const isBlockingAudit = (tag) => typeof tag === "string" && (tag.startsWith("endpoint-override:") || tag.startsWith("hosts-hijack:"));
+        const formatAuditTag = (entry) => {
+          const raw = typeof entry === "string" ? entry.trim() : "";
+          if (!raw) return "";
+          const idx = raw.indexOf(":");
+          const prefix = idx > 0 ? raw.slice(0, idx) : raw;
+          const detail = idx > 0 ? raw.slice(idx + 1).trim() : "";
+          if (prefix === "endpoint-override") return detail ? `端点覆盖 ${detail}` : "端点覆盖";
+          if (prefix === "hosts-hijack") return detail ? `Hosts 劫持 ${detail}` : "Hosts 劫持";
+          if (prefix === "custom-ca") return detail ? `自定义 CA ${detail}` : "自定义 CA";
+          if (prefix === "proxy-env") return detail ? `代理环境变量 ${detail}` : "代理环境变量";
+          if (prefix === "wininet-proxy") return detail ? `系统代理 ${detail}` : "系统代理";
+          if (prefix === "env-signin") return detail ? `环境变量登录 ${detail}` : "环境变量登录";
+          return raw;
+        };
         const auditBadge = (item) => {
-          const tags = Array.isArray(item?.audit) ? item.audit.filter(Boolean) : [];
+          const tags = Array.isArray(item?.audit) ? item.audit.map(t => typeof t === "string" ? t.trim() : "").filter(Boolean) : [];
           if (!tags.length) return null;
           const blocking = tags.filter(isBlockingAudit);
           const b = blocking.length > 0
             ? badge(`传输阻断 (${tags.length})`, "fd-danger-badge")
             : badge(`传输风险 (${tags.length})`, "fd-warn");
-          b.title = `传输风险摘要：\n${tags.join("\n")}`;
+          b.title = `传输风险摘要：\n${tags.map(formatAuditTag).join("\n")}`;
           return b;
         };
         const auditDetailText = (item) => {
-          const tags = Array.isArray(item?.audit) ? item.audit.filter(Boolean) : [];
+          const tags = Array.isArray(item?.audit) ? item.audit.map(t => typeof t === "string" ? t.trim() : "").filter(Boolean) : [];
           if (!tags.length) return "";
-          const preview = tags.slice(0, 3).join(", ");
-          return tags.length > 3 ? `传输风险: ${preview} 等 ${tags.length} 项` : `传输风险: ${preview}`;
+          const formatted = tags.map(formatAuditTag);
+          const preview = formatted.slice(0, 3).join(", ");
+          return formatted.length > 3 ? `传输风险: ${preview} 等 ${formatted.length} 项` : `传输风险: ${preview}`;
         };
         if (devices.length > 0) {
           const devList = el("div", "fd-device-list");
