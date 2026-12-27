@@ -790,6 +790,33 @@ func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName str
 	if next.Read < ev.FloorMS {
 		next.Read = ev.FirstLowReadMS
 		next.Used = ev.FirstLowUsed
+		// A member reading at or after ev.FloorMS may have been held back from
+		// updating cycle.Read/Used while waiting for early-reset confirmation.
+		// Once the early reset is applied, promote the latest valid post-reset
+		// member reading so cycle.Read/Used stay current.
+		bestRead := next.Read
+		bestUsed := next.Used
+		bestFound := false
+		bestConflict := false
+		for _, entry := range next.Entries {
+			if entry.Used == nil || entry.Conflict || entry.Read < ev.FloorMS || entry.Read <= next.Read {
+				continue
+			}
+			switch {
+			case !bestFound || entry.Read > bestRead:
+				bestRead = entry.Read
+				bestUsed = *entry.Used
+				bestFound = true
+				bestConflict = false
+			case entry.Read == bestRead && *entry.Used != bestUsed:
+				bestConflict = true
+			}
+		}
+		if bestFound {
+			next.Read = bestRead
+			next.Used = bestUsed
+			next.Conflict = bestConflict
+		}
 	}
 	book.Current = next
 	book.Pending = nil

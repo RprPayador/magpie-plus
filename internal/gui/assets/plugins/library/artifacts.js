@@ -17,7 +17,12 @@ function artifactsPage() {
   const family = { id: "builtin:family", versions: [] };
   let canJoin = false, canAdmin = false, locked = false;
   let savingCapacity = false;
-  let capacityBound = false, themeObserver = null, headObserver = null;
+  let capacityBound = false, keydownBound = false, themeObserver = null, headObserver = null;
+  const onKeydown = (e) => {
+    if (e.key !== "Escape" || !active || !main || main.hidden) return;
+    if (document.querySelector("dialog[open], .row-menu, .proto-menu")) return;
+    closePreview();
+  };
   let setup = new URLSearchParams(location.search).get("family") === "setup";
   const DOC = "M4.5 2.5h5l3 3v8h-8zM9.5 2.5v3h3M6.5 8.5h4M6.5 11h3";
   const BIN = "M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5M7 7v4M9 7v4";
@@ -1136,21 +1141,36 @@ function artifactsPage() {
           return null;
         };
         const isBlockingAudit = (tag) => typeof tag === "string" && (tag.startsWith("endpoint-override:") || tag.startsWith("hosts-hijack:"));
+        const formatAuditTag = (entry) => {
+          const raw = typeof entry === "string" ? entry.trim() : "";
+          if (!raw) return "";
+          const idx = raw.indexOf(":");
+          const prefix = idx > 0 ? raw.slice(0, idx) : raw;
+          const detail = idx > 0 ? raw.slice(idx + 1).trim() : "";
+          if (prefix === "endpoint-override") return detail ? `端点覆盖 ${detail}` : "端点覆盖";
+          if (prefix === "hosts-hijack") return detail ? `Hosts 劫持 ${detail}` : "Hosts 劫持";
+          if (prefix === "custom-ca") return detail ? `自定义 CA ${detail}` : "自定义 CA";
+          if (prefix === "proxy-env") return detail ? `代理环境变量 ${detail}` : "代理环境变量";
+          if (prefix === "wininet-proxy") return detail ? `系统代理 ${detail}` : "系统代理";
+          if (prefix === "env-signin") return detail ? `环境变量登录 ${detail}` : "环境变量登录";
+          return raw;
+        };
         const auditBadge = (item) => {
-          const tags = Array.isArray(item?.audit) ? item.audit.filter(Boolean) : [];
+          const tags = Array.isArray(item?.audit) ? item.audit.map(t => typeof t === "string" ? t.trim() : "").filter(Boolean) : [];
           if (!tags.length) return null;
           const blocking = tags.filter(isBlockingAudit);
           const b = blocking.length > 0
             ? badge(`传输阻断 (${tags.length})`, "fd-danger-badge")
             : badge(`传输风险 (${tags.length})`, "fd-warn");
-          b.title = `传输风险摘要：\n${tags.join("\n")}`;
+          b.title = `传输风险摘要：\n${tags.map(formatAuditTag).join("\n")}`;
           return b;
         };
         const auditDetailText = (item) => {
-          const tags = Array.isArray(item?.audit) ? item.audit.filter(Boolean) : [];
+          const tags = Array.isArray(item?.audit) ? item.audit.map(t => typeof t === "string" ? t.trim() : "").filter(Boolean) : [];
           if (!tags.length) return "";
-          const preview = tags.slice(0, 3).join(", ");
-          return tags.length > 3 ? `传输风险: ${preview} 等 ${tags.length} 项` : `传输风险: ${preview}`;
+          const formatted = tags.map(formatAuditTag);
+          const preview = formatted.slice(0, 3).join(", ");
+          return formatted.length > 3 ? `传输风险: ${preview} 等 ${formatted.length} 项` : `传输风险: ${preview}`;
         };
         if (devices.length > 0) {
           const devList = el("div", "fd-device-list");
@@ -2013,11 +2033,10 @@ function artifactsPage() {
         if (consent.checked && !submit.disabled) perform("join");
       };
       main.querySelector("#artQ").oninput = (e) => { q = e.target.value; draw(); };
-      document.addEventListener("keydown", (e) => {
-        if (e.key !== "Escape" || !active || !main || main.hidden) return;
-        if (document.querySelector("dialog[open], .row-menu, .proto-menu")) return;
-        closePreview();
-      });
+      if (!keydownBound) {
+        document.addEventListener("keydown", onKeydown);
+        keydownBound = true;
+      }
     },
     unmount() {
       if (themeObserver) {
@@ -2031,6 +2050,10 @@ function artifactsPage() {
       if (capacityBound) {
         window.removeEventListener("message", saveCapacity);
         capacityBound = false;
+      }
+      if (keydownBound) {
+        document.removeEventListener("keydown", onKeydown);
+        keydownBound = false;
       }
     },
     open() { return load(); },

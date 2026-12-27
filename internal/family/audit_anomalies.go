@@ -240,7 +240,7 @@ func poolCycleBaselineEstimate(pool *Pool) (float64, int) {
 	if pool == nil {
 		return 0, 0
 	}
-	return poolCycleBaselineEstimateFromData(pool.Observations, pool.History, pool.Members, nil, pool.Start, pool.Reset, pool.Used, nil, "")
+	return poolCycleBaselineEstimateFromData(pool.Observations, pool.History, pool.Members, nil, pool.Start, pool.Reset, pool.Used, pool.memberJoinAt, pool.ownerEmail)
 }
 
 // resolveSteadyBaselineEstimate arbitrates the steady-state full-window baseline
@@ -596,5 +596,5 @@ func poolHasPrejoinSuspect(pool *Pool, baselineEst float64, ownerEmail string) b
 	if ownerEmail == "" {
 		ownerEmail = pool.ownerEmail
 	}
-	return len(detectPrejoinPollution(pool.Members, pool.Start, pool.Reset, pool.Read, pool.Used, pool.QuotaBehindUsage, pool.Total.USD(), baselineEst, pool.Observations, nil, ownerEmail)) > 0
+	return len(detectPrejoinPollution(pool.Members, pool.Start, pool.Reset, pool.Read, pool.Used, pool.QuotaBehindUsage, pool.Total.USD(), baselineEst, pool.Observations, pool.memberJoinAt, ownerEmail)) > 0
 }

@@ -49,6 +49,10 @@ func (cycle *period) clearPendingEarlyReset() {
 	cycle.PendingHighUsed = 0
 }
 
+func (cycle period) hasValidPendingEarlyReset() bool {
+	return cycle.PendingLowAt > 0 && cycle.PendingHighRead > 0 && cycle.PendingHighUsed > 0
+}
+
 type archive struct {
 	Start, End    int64
 	Reset         int64   `json:"reset,omitempty"`
@@ -577,6 +581,10 @@ func (cycle *period) putDevice(member, deviceID string, at int64, window Window)
 }
 
 func (cycle *period) putDeviceWithSince(member, deviceID string, at int64, window Window, usageSince int64) bool {
+	return cycle.putDeviceWithSinceHoldWatermark(member, deviceID, at, window, usageSince, false)
+}
+
+func (cycle *period) putDeviceWithSinceHoldWatermark(member, deviceID string, at int64, window Window, usageSince int64, holdWatermark bool) bool {
 	if deviceID == "" {
 		deviceID = defaultDeviceID
 	}
@@ -616,6 +624,9 @@ func (cycle *period) putDeviceWithSince(member, deviceID string, at int64, windo
 	window.retain(before.Window)
 	devs[deviceID] = sample{at, window}
 	cycle.Entries[member] = mergeDeviceSamplesWithSince(devs, usageSince)
+	if holdWatermark && !window.Conflict {
+		return true
+	}
 	cycle.Recovered = cycle.Recovered || window.Recovered
 	if cycle.FirstRead == 0 {
 		cycle.FirstRead = window.Read
@@ -890,7 +901,8 @@ func (book *ledger) acceptDeviceWithGroup(member, deviceID string, at int64, win
 				cycle.PendingLowMin = *window.Used
 			}
 		}
-		accepted = cycle.putDeviceWithSince(member, deviceID, at, window, usageSince)
+		holdWatermark := cycle.hasValidPendingEarlyReset()
+		accepted = cycle.putDeviceWithSinceHoldWatermark(member, deviceID, at, window, usageSince, holdWatermark)
 	case window.Conflict || window.Read <= cycle.Read:
 		return false
 	case start >= cycle.Reset:

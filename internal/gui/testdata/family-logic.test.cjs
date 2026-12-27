@@ -61,6 +61,10 @@ class FakeElement {
     this._text = "";
     this.hidden = false;
     this.disabled = false;
+    this.required = false;
+    this.min = "";
+    this.max = "";
+    this.step = "";
     this.value = "";
     this.title = "";
     this.type = "";
@@ -71,6 +75,7 @@ class FakeElement {
     this.offsetWidth = 800;
     this.offsetHeight = 200;
     this.scrollWidth = 800;
+    this.scrollHeight = 200;
     this._listeners = new Map();
     this.onclick = null;
     this.onchange = null;
@@ -171,6 +176,15 @@ class FakeElement {
     this.parentElement = null;
   }
 
+  contains(target) {
+    let cur = target;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
   setAttribute(k, v) {
     const val = String(v);
     this.attributes.set(k, val);
@@ -216,8 +230,42 @@ class FakeElement {
     this.dispatchEvent(ev);
   }
 
+  get valueAsNumber() {
+    if (this.type !== "number") return NaN;
+    const raw = String(this.value ?? "").trim();
+    return raw === "" ? NaN : Number(raw);
+  }
+
+  get validity() {
+    if (this.type === "number") {
+      const raw = String(this.value ?? "").trim();
+      if (raw === "") return { valid: !this.required };
+      const num = Number(raw);
+      if (!Number.isFinite(num)) return { valid: false };
+      if (this.min !== "" && num < Number(this.min)) return { valid: false };
+      if (this.max !== "" && num > Number(this.max)) return { valid: false };
+    }
+    return { valid: true };
+  }
+
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
   select() { this.selected = true; }
-  focus() {}
+  focus() {
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+  blur() {
+    if (this.ownerDocument && this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
+  }
   scrollIntoView() {}
   getBoundingClientRect() {
     return { left: 0, top: 0, right: this.clientWidth, bottom: this.clientHeight, width: this.clientWidth, height: this.clientHeight };
@@ -226,6 +274,17 @@ class FakeElement {
   _matchesSimple(sel) {
     sel = sel.trim();
     if (!sel) return false;
+    let requireEnabled = false;
+    let requireDisabled = false;
+    if (sel.endsWith(":enabled")) {
+      requireEnabled = true;
+      sel = sel.slice(0, -":enabled".length);
+    } else if (sel.endsWith(":disabled")) {
+      requireDisabled = true;
+      sel = sel.slice(0, -":disabled".length);
+    }
+    if (requireEnabled && this.disabled) return false;
+    if (requireDisabled && !this.disabled) return false;
     if (sel.startsWith("#")) return this.id === sel.slice(1);
     if (sel.startsWith(".")) {
       const classes = sel.slice(1).split(".");
@@ -278,6 +337,7 @@ class FakeElement {
 function bootFamily(initialPayload, opts = {}) {
   const postedMessages = [];
   const windowListeners = new Map();
+  const docListeners = new Map();
   const timers = [];
   let nextTimerId = 1;
   let execCopyResult = opts.execCopyResult ?? false;
@@ -285,11 +345,15 @@ function bootFamily(initialPayload, opts = {}) {
 
   const doc = {
     hidden: false,
+    activeElement: null,
     documentElement: null,
     body: null,
     head: null,
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
     createElement(tag) { return new FakeElement(tag, doc); },
     createElementNS(ns, tag) { return new FakeElement(tag, doc, ns); },
     createTextNode(text) { return String(text ?? ""); },
@@ -376,6 +440,16 @@ function bootFamily(initialPayload, opts = {}) {
   evalMemberTimelineAt,
   unpricedModelSummary,
   isValidReportPayload,
+  positionChartTip,
+  hideChartTip,
+  setActiveTipCtrl,
+  bindTipHoverBridge,
+  drawColumnPlot,
+  draw,
+  parseAuditTag,
+  collectMemberAuditSignals,
+  renderMemberAuditFold,
+  hasActiveInlineEdit,
   getState: () => ({ payload, hasValidData, admin, reports, refreshBanner, view }),
   setView: v => { view = v; draw(); }
 };`;
@@ -387,10 +461,15 @@ function bootFamily(initialPayload, opts = {}) {
     mainEl,
     parentObj,
     postedMessages,
+    windowListeners,
+    docListeners,
     timers,
     exports: sandbox.__testExports,
     setExecCopyResult(v) { execCopyResult = v; },
     getExecCopyCalls() { return execCopyCalls; },
+    dispatchDocEvent(type, ev = {}) {
+      for (const fn of [...(docListeners.get(type) || [])]) fn({ type, ...ev });
+    },
     dispatchParentMessage(data) {
       for (const fn of [...(windowListeners.get("message") || [])]) {
         fn({ source: parentObj, data });
@@ -764,4 +843,626 @@ test("family.html renders local multi-slot upload strip for active/standby and u
   assert.ok(stripUnbound);
   assert.match(stripUnbound.textContent, /已停传.*identity/);
   assert.doesNotMatch(stripUnbound.textContent, /NaN|Infinity|今天|近 7 天|近 30 天|5 小时/);
+});
+
+test("family.html toggles .is-scrollable on overflowing .chart-tip, preserves internal pointerdown, and bridges pointerleave", () => {
+  const env = bootFamily(baseReport([]));
+  const { positionChartTip, hideChartTip, setActiveTipCtrl, bindTipHoverBridge } = env.exports;
+
+  const stage = env.doc.createElement("div");
+  env.mainEl.append(stage);
+  const tip = env.doc.createElement("div");
+  tip.className = "chart-tip";
+  const tipChild = env.doc.createElement("div");
+  tip.append(tipChild);
+
+  let dismissed = 0;
+  const dismiss = () => {
+    dismissed++;
+    hideChartTip(tip);
+  };
+  setActiveTipCtrl({ stage, tip, reposition: () => {}, dismiss });
+
+  // Non-overflowing tip stays non-scrollable (pointer-events: none via CSS)
+  tip.clientHeight = 120;
+  tip.scrollHeight = 120;
+  positionChartTip(stage, tip, 100, 40);
+  assert.equal(tip.classList.contains("is-scrollable"), false);
+  assert.equal(tip.parentNode.id, "chartTipLayer");
+
+  // Overflowing tip gains .is-scrollable
+  tip.clientHeight = 120;
+  tip.scrollHeight = 320;
+  positionChartTip(stage, tip, 100, 40);
+  assert.equal(tip.classList.contains("is-scrollable"), true);
+
+  // pointerdown inside tip (e.g. scrollbar drag / touch scroll) does NOT dismiss
+  env.dispatchDocEvent("pointerdown", { target: tipChild });
+  assert.equal(dismissed, 0);
+  assert.equal(tip.hidden, false);
+
+  // pointerleave from stage into tip does NOT dismiss; leaving across gap cancels if pointer enters tip
+  stage.onpointerleave = bindTipHoverBridge(stage, tip, dismiss);
+  stage.onpointerleave({ pointerType: "mouse", relatedTarget: tipChild });
+  assert.equal(dismissed, 0);
+  stage.onpointerleave({ pointerType: "mouse", relatedTarget: null });
+  assert.equal(dismissed, 0, "scrollable tip waits briefly while crossing gap");
+  tip.onpointerenter({});
+  env.flushTimers();
+  assert.equal(dismissed, 0, "entering tip cancels pending gap-dismiss timer");
+
+  // Leaving tip back into stage does NOT dismiss
+  tip.onpointerleave({ pointerType: "mouse", relatedTarget: stage });
+  assert.equal(dismissed, 0);
+
+  // Leaving tip to outside dismisses immediately and clears .is-scrollable
+  const outside = env.doc.createElement("div");
+  env.doc.body.append(outside);
+  tip.onpointerleave({ pointerType: "mouse", relatedTarget: outside });
+  assert.equal(dismissed, 1);
+  assert.equal(tip.hidden, true);
+  assert.equal(tip.classList.contains("is-scrollable"), false);
+
+  // Re-open and verify external pointerdown dismisses immediately
+  setActiveTipCtrl({ stage, tip, reposition: () => {}, dismiss });
+  positionChartTip(stage, tip, 100, 40);
+  assert.equal(tip.hidden, false);
+  env.dispatchDocEvent("pointerdown", { target: outside });
+  assert.equal(dismissed, 2);
+  assert.equal(tip.hidden, true);
+});
+
+test("family.html drawColumnPlot mounts .chart-tip into #chartTipLayer with touch toggle and outside-click dismiss", () => {
+  const env = bootFamily(baseReport([]));
+  const { drawColumnPlot } = env.exports;
+
+  const host = env.doc.createElement("div");
+  env.mainEl.append(host);
+  const rows = [
+    { start: START, end: START + 24 * HOUR, usd: 12.5 },
+    { start: START + 24 * HOUR, end: START + 48 * HOUR, usd: 25.0 }
+  ];
+  drawColumnPlot(host, rows, [["usd", "已计价", "tone-3"]], v => `$${v}`, true);
+
+  const buttons = host.querySelectorAll(".bar-cols button");
+  assert.equal(buttons.length, 2);
+  assert.equal(host.querySelector(".bar-tip"), null, "bar-tip must not be mounted locally inside .bar-plot");
+
+  // Touch tap opens tip in #chartTipLayer (ignoring synthetic mouseenter/focus before click)
+  buttons[0].onpointerdown({ pointerType: "touch" });
+  buttons[0].onmouseenter({});
+  buttons[0].onfocus({});
+  buttons[0].click();
+  const layer = env.doc.getElementById("chartTipLayer");
+  assert.ok(layer, "expected #chartTipLayer to exist");
+  const tip = layer.querySelector(".chart-tip.bar-tip");
+  assert.ok(tip, "expected drawColumnPlot tooltip in #chartTipLayer");
+  assert.equal(tip.hidden, false);
+  assert.match(tip.textContent, /\$12\.5/);
+
+  // Tapping same column again toggles closed
+  buttons[0].onpointerdown({ pointerType: "touch" });
+  buttons[0].onmouseenter({});
+  buttons[0].onfocus({});
+  buttons[0].click();
+  assert.equal(tip.hidden, true);
+
+  // Opening column 2 and clicking outside dismisses via global activeTipCtrl pointerdown
+  buttons[1].onmouseenter({});
+  assert.equal(tip.hidden, false);
+  assert.match(tip.textContent, /\$25/);
+  const outside = env.doc.createElement("div");
+  env.doc.body.append(outside);
+  env.dispatchDocEvent("pointerdown", { target: outside });
+  assert.equal(tip.hidden, true);
+});
+
+test("family.html draw({ preserveScroll: true }) cleans up previous window scroll-lock listeners across rapid redraws and non-preserveScroll draws", () => {
+  const env = bootFamily(dashboardFixture());
+  const { draw } = env.exports;
+  const countListeners = () => (
+    (env.windowListeners.get("wheel")?.size || 0) +
+    (env.windowListeners.get("touchstart")?.size || 0) +
+    (env.windowListeners.get("pointerdown")?.size || 0)
+  );
+
+  assert.equal(countListeners(), 0, "initial non-preserveScroll draw leaves no scroll-lock listeners");
+
+  // Rapid consecutive preserveScroll draws must keep at most 1 set of 3 listeners
+  draw({ preserveScroll: true });
+  assert.equal(countListeners(), 3);
+  draw({ preserveScroll: true });
+  assert.equal(countListeners(), 3);
+  draw({ preserveScroll: true });
+  assert.equal(countListeners(), 3);
+
+  // A subsequent draw({ preserveScroll: false }) immediately cancels pending RAF and removes all 3 listeners
+  draw({ preserveScroll: false });
+  assert.equal(countListeners(), 0, "non-preserveScroll draw must clean up pending scroll-lock listeners");
+
+  // Flushing cancelled timers must not re-add or leave any listeners
+  env.flushTimers();
+  assert.equal(countListeners(), 0);
+});
+
+test("artifacts.js mount/unmount prevents duplicate keydown bindings and stops handling Escape after unmount", () => {
+  const artifactsPath = path.join(__dirname, "../assets/plugins/library/artifacts.js");
+  const artifactsSource = fs.readFileSync(artifactsPath, "utf8");
+  const docListeners = new Map();
+  const winListeners = new Map();
+  let closeCalled = 0;
+
+  const makeEl = () => {
+    const fieldCache = new Map();
+    const elements = new Proxy({}, {
+      get(_, key) {
+        if (!fieldCache.has(key)) {
+          fieldCache.set(key, {
+            value: "",
+            checked: false,
+            disabled: false,
+            validity: { valid: true },
+            oninput: null,
+            onchange: null
+          });
+        }
+        return fieldCache.get(key);
+      }
+    });
+    return {
+      hidden: false,
+      disabled: false,
+      checked: false,
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      dataset: {},
+      isConnected: true,
+      elements,
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      querySelector() { return makeEl(); },
+      querySelectorAll() { return []; },
+      append() {},
+      replaceChildren() {},
+      addEventListener() {},
+      removeEventListener() {}
+    };
+  };
+
+  const doc = {
+    documentElement: makeEl(),
+    head: makeEl(),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
+    querySelector() { return null; }
+  };
+
+  const sandbox = {
+    console,
+    Math, Date, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error, URL, URLSearchParams,
+    document: doc,
+    location: { search: "", origin: "http://127.0.0.1", pathname: "/", hash: "" },
+    web: false,
+    remotePage: false,
+    t: s => s,
+    api: () => Promise.resolve({}),
+    statusErr: () => {},
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { winListeners.get(type)?.delete(fn); }
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  // Instrument closePreview and expose active setter inside artifactsPage to observe Escape handling
+  const instrumented = artifactsSource
+    .replace(
+      "function closePreview() {",
+      "globalThis.__setActive = v => { active = v; }; function closePreview() { globalThis.__onClosePreview(); return;"
+    );
+  sandbox.__onClosePreview = () => { closeCalled++; };
+
+  const ctx = vm.createContext(sandbox);
+  new vm.Script(instrumented + "\n;globalThis.__page = artifactsPage();", { filename: "artifacts.js" }).runInContext(ctx);
+
+  const page = sandbox.__page;
+  const main = makeEl();
+  page.mount(main);
+  page.mount(main); // Remounting without unmount must not duplicate keydown listener
+  assert.equal(docListeners.get("keydown")?.size || 0, 1);
+
+  // While mounted with an active preview, Escape triggers closePreview exactly once
+  sandbox.__setActive({ id: "art-1", version: 0 });
+  for (const fn of [...(docListeners.get("keydown") || [])]) fn({ key: "Escape" });
+  assert.equal(closeCalled, 1);
+
+  page.unmount();
+  assert.equal(docListeners.get("keydown")?.size || 0, 0, "unmount must remove document keydown listener");
+
+  // Dispatching Escape after unmount must not invoke closePreview
+  for (const fn of [...(docListeners.get("keydown") || [])]) fn({ key: "Escape" });
+  assert.equal(closeCalled, 1);
+
+  // Remounting after unmount re-binds cleanly and unmount cleans it up again
+  page.mount(main);
+  assert.equal(docListeners.get("keydown")?.size || 0, 1);
+  page.unmount();
+  assert.equal(docListeners.get("keydown")?.size || 0, 0);
+});
+
+test("parseAuditTag maps all 6 standard prefixes, bare wininet-proxy, multi-colon values, and unknown tags", () => {
+  const env = bootFamily(baseReport([]));
+  const { parseAuditTag } = env.exports;
+  const plain = v => JSON.parse(JSON.stringify(v));
+
+  assert.deepEqual(plain(parseAuditTag("endpoint-override:https://proxy.example.com:8443/v1")), {
+    tone: "danger",
+    label: "端点覆盖",
+    detail: "https://proxy.example.com:8443/v1"
+  });
+  assert.deepEqual(plain(parseAuditTag("hosts-hijack:api.openai.com")), {
+    tone: "danger",
+    label: "Hosts 劫持",
+    detail: "api.openai.com"
+  });
+  assert.deepEqual(plain(parseAuditTag("custom-ca:SSL_CERT_FILE")), {
+    tone: "warn",
+    label: "自定义 CA",
+    detail: "SSL_CERT_FILE"
+  });
+  assert.deepEqual(plain(parseAuditTag("env-signin:GOOGLE_API_KEY")), {
+    tone: "warn",
+    label: "环境变量登录",
+    detail: "GOOGLE_API_KEY"
+  });
+  assert.deepEqual(plain(parseAuditTag("proxy-env:HTTPS_PROXY")), {
+    tone: "accent",
+    label: "代理环境变量",
+    detail: "HTTPS_PROXY"
+  });
+  assert.deepEqual(plain(parseAuditTag("wininet-proxy")), {
+    tone: "accent",
+    label: "系统代理",
+    detail: "检测到 Windows 系统代理配置"
+  });
+  assert.deepEqual(plain(parseAuditTag("wininet-proxy:127.0.0.1:7890")), {
+    tone: "accent",
+    label: "系统代理",
+    detail: "127.0.0.1:7890"
+  });
+  assert.deepEqual(plain(parseAuditTag("future-audit:foo:bar")), {
+    tone: "warn",
+    label: "传输审计信号",
+    detail: "future-audit:foo:bar"
+  });
+  assert.equal(parseAuditTag(""), null);
+  assert.equal(parseAuditTag("   "), null);
+  assert.equal(parseAuditTag(null), null);
+  assert.equal(parseAuditTag(123), null);
+});
+
+test("collectMemberAuditSignals prioritizes device audit, deduplicates member audit, and preserves fallbacks", () => {
+  const env = bootFamily(baseReport([]));
+  const { collectMemberAuditSignals } = env.exports;
+  const plain = v => JSON.parse(JSON.stringify(v));
+
+  // Missing or empty audit returns null without throwing
+  assert.equal(collectMemberAuditSignals(null), null);
+  assert.equal(collectMemberAuditSignals({ name: "clean@example.com", audit: [], devices: [{ deviceId: "d1", audit: [] }] }), null);
+
+  // Coexistence of m.audit and d.audit: device-level tags take priority with scope;
+  // member-level only appends uncovered tags; multiple devices keep their own scoped entries.
+  const deduped = collectMemberAuditSignals({
+    name: "alice@example.com",
+    audit: [
+      "endpoint-override:https://relay.example.com:8443",
+      "wininet-proxy",
+      "custom-ca:NODE_EXTRA_CA_CERTS"
+    ],
+    devices: [
+      {
+        deviceId: "dev-mac",
+        label: "MacBook Pro",
+        audit: ["endpoint-override:https://relay.example.com:8443", "wininet-proxy", "wininet-proxy"]
+      },
+      {
+        deviceId: "dev-win",
+        label: "Win 台式机",
+        audit: ["wininet-proxy"]
+      }
+    ]
+  });
+  assert.deepEqual(plain(deduped), [
+    { scope: "MacBook Pro", tone: "danger", label: "端点覆盖", detail: "https://relay.example.com:8443" },
+    { scope: "MacBook Pro", tone: "accent", label: "系统代理", detail: "检测到 Windows 系统代理配置" },
+    { scope: "Win 台式机", tone: "accent", label: "系统代理", detail: "检测到 Windows 系统代理配置" },
+    { scope: "", tone: "warn", label: "自定义 CA", detail: "NODE_EXTRA_CA_CERTS" }
+  ]);
+
+  // Fallback when devices list is absent or empty
+  const memberOnly = collectMemberAuditSignals({
+    name: "bob@example.com",
+    audit: ["hosts-hijack:generativelanguage.googleapis.com", "proxy-env:HTTP_PROXY"]
+  });
+  assert.deepEqual(plain(memberOnly), [
+    { scope: "", tone: "danger", label: "Hosts 劫持", detail: "generativelanguage.googleapis.com" },
+    { scope: "", tone: "accent", label: "代理环境变量", detail: "HTTP_PROXY" }
+  ]);
+
+  // Legacy transportAudit and truncationAudit remain supported
+  const legacy = collectMemberAuditSignals({
+    name: "legacy@example.com",
+    transportAudit: { customCAVars: ["SSL_CERT_FILE"] },
+    truncationAudit: { count: 2, reason: "log rotated" }
+  });
+  assert.equal(legacy.length, 2);
+  assert.equal(legacy[0].label, "自定义 CA 证书");
+  assert.equal(legacy[1].label, "本地证据截断审计");
+});
+
+test("renderMemberAuditFold computes worstTone and renders at both active detail and exempt member call sites", () => {
+  const env = bootFamily(baseReport([]));
+  const { renderMemberAuditFold } = env.exports;
+
+  // Direct worstTone checks: accent, warn, danger
+  const hostAccent = env.doc.createElement("div");
+  renderMemberAuditFold(hostAccent, { audit: ["proxy-env:HTTPS_PROXY", "wininet-proxy"] });
+  const foldAccent = hostAccent.querySelector("details.mem-audit-fold");
+  assert.ok(foldAccent);
+  assert.ok(foldAccent.classList.contains("accent"));
+  assert.match(foldAccent.querySelector("summary").textContent, /传输风险与截断审计 · 2 项信号/);
+
+  const hostWarn = env.doc.createElement("div");
+  renderMemberAuditFold(hostWarn, { audit: ["proxy-env:HTTPS_PROXY", "env-signin:API_KEY"] });
+  const foldWarn = hostWarn.querySelector("details.mem-audit-fold");
+  assert.ok(foldWarn.classList.contains("warn"));
+
+  const hostDanger = env.doc.createElement("div");
+  renderMemberAuditFold(hostDanger, { audit: ["wininet-proxy", "custom-ca:CA", "hosts-hijack:api.example.com"] });
+  const foldDanger = hostDanger.querySelector("details.mem-audit-fold");
+  assert.ok(foldDanger.classList.contains("danger"));
+
+  // Full page render covering both family.html call sites:
+  // 1) Active member detail panel (mem-audit-fold)
+  // 2) Exempt/passive member row (mem-audit-fold mem-exempt-audit)
+  const payload = dashboardFixture();
+  const pool = payload.reports[0].pools[0];
+  const activeMember = pool.members.find(m => m.coverage !== "exempt" && m.coverage !== "waiting");
+  assert.ok(activeMember, "fixture must include an active member");
+  activeMember.audit = ["endpoint-override:https://proxy.example.com:8443", "wininet-proxy"];
+  activeMember.devices = [
+    {
+      deviceId: "dev-1",
+      label: "主力机",
+      usd: 12.5,
+      online: true,
+      audit: ["endpoint-override:https://proxy.example.com:8443", "wininet-proxy"]
+    }
+  ];
+  pool.members.push({
+    name: "exempt-audit@example.com",
+    alias: "免报测试",
+    coverage: "exempt",
+    codes: [],
+    audit: ["custom-ca:NODE_EXTRA_CA_CERTS", "wininet-proxy:127.0.0.1:7890"]
+  });
+
+  const rendered = bootFamily(payload);
+  const allFolds = rendered.doc.querySelectorAll("details.mem-audit-fold");
+  assert.ok(allFolds.length >= 2, `expected at least 2 audit folds (active + exempt), got ${allFolds.length}`);
+
+  const activeFold = allFolds.find(el => !el.classList.contains("mem-exempt-audit"));
+  assert.ok(activeFold, "expected active member detail panel audit fold");
+  assert.ok(activeFold.classList.contains("danger"));
+  assert.match(activeFold.textContent, /传输风险与截断审计 · 2 项信号/);
+  assert.match(activeFold.textContent, /端点覆盖/);
+  assert.match(activeFold.textContent, /\[主力机\]/);
+  assert.match(activeFold.textContent, /https:\/\/proxy\.example\.com:8443/);
+  assert.match(activeFold.textContent, /系统代理/);
+
+  const exemptFold = allFolds.find(el => el.classList.contains("mem-exempt-audit"));
+  assert.ok(exemptFold, "expected exempt member row audit fold");
+  assert.ok(exemptFold.classList.contains("warn"));
+  assert.match(exemptFold.textContent, /传输风险与截断审计 · 2 项信号/);
+  assert.match(exemptFold.textContent, /自定义 CA/);
+  assert.match(exemptFold.textContent, /NODE_EXTRA_CA_CERTS/);
+  assert.match(exemptFold.textContent, /系统代理/);
+  assert.match(exemptFold.textContent, /127\.0\.0\.1:7890/);
+});
+
+test("artifacts.js formats auditBadge tooltips and auditDetailText summaries with Chinese labels while preserving blocking logic", () => {
+  const artifactsPath = path.join(__dirname, "../assets/plugins/library/artifacts.js");
+  const src = fs.readFileSync(artifactsPath, "utf8");
+  const start = src.indexOf("const isBlockingAudit =");
+  const end = src.indexOf("if (devices.length > 0)", start);
+  assert.ok(start > 0 && end > start, "must locate audit helpers in artifacts.js");
+  const snippet = src.slice(start, end);
+
+  const badge = (text, cls) => ({ text, cls, title: "" });
+  const ctx = vm.createContext({ badge });
+  const exportsObj = vm.runInContext(`(() => { ${snippet}\n return { isBlockingAudit, formatAuditTag, auditBadge, auditDetailText }; })()`, ctx);
+
+  assert.equal(exportsObj.formatAuditTag("endpoint-override:https://proxy.example.com:8443"), "端点覆盖 https://proxy.example.com:8443");
+  assert.equal(exportsObj.formatAuditTag("hosts-hijack:api.openai.com"), "Hosts 劫持 api.openai.com");
+  assert.equal(exportsObj.formatAuditTag("custom-ca:SSL_CERT_FILE"), "自定义 CA SSL_CERT_FILE");
+  assert.equal(exportsObj.formatAuditTag("proxy-env:HTTPS_PROXY"), "代理环境变量 HTTPS_PROXY");
+  assert.equal(exportsObj.formatAuditTag("wininet-proxy"), "系统代理");
+  assert.equal(exportsObj.formatAuditTag("wininet-proxy:127.0.0.1:7890"), "系统代理 127.0.0.1:7890");
+  assert.equal(exportsObj.formatAuditTag("env-signin:GOOGLE_API_KEY"), "环境变量登录 GOOGLE_API_KEY");
+  assert.equal(exportsObj.formatAuditTag("unknown-tag:foo:bar"), "unknown-tag:foo:bar");
+
+  const blockingBadge = exportsObj.auditBadge({
+    audit: ["endpoint-override:https://proxy.example.com:8443", "wininet-proxy"]
+  });
+  assert.equal(blockingBadge.text, "传输阻断 (2)");
+  assert.equal(blockingBadge.cls, "fd-danger-badge");
+  assert.equal(blockingBadge.title, "传输风险摘要：\n端点覆盖 https://proxy.example.com:8443\n系统代理");
+
+  const warnBadge = exportsObj.auditBadge({
+    audit: ["custom-ca:SSL_CERT_FILE", "proxy-env:HTTPS_PROXY", "wininet-proxy", "env-signin:API_KEY"]
+  });
+  assert.equal(warnBadge.text, "传输风险 (4)");
+  assert.equal(warnBadge.cls, "fd-warn");
+  assert.equal(
+    exportsObj.auditDetailText({
+      audit: ["custom-ca:SSL_CERT_FILE", "proxy-env:HTTPS_PROXY", "wininet-proxy", "env-signin:API_KEY"]
+    }),
+    "传输风险: 自定义 CA SSL_CERT_FILE, 代理环境变量 HTTPS_PROXY, 系统代理 等 4 项"
+  );
+  assert.equal(exportsObj.auditBadge({ audit: [] }), null);
+  assert.equal(exportsObj.auditDetailText({ audit: [] }), "");
+});
+
+test("capacity editor survives background poll updates after input focusout until closed", async () => {
+  const initial = dashboardFixture();
+  const env = bootFamily(initial);
+
+  // Open the first capacity editor ("设置整窗倍数")
+  const capBtn = env.mainEl.querySelectorAll("button").find(b => /整窗倍数/.test(b.textContent) && !b.hidden);
+  assert.ok(capBtn, "expected an admin capacity editor trigger button");
+  capBtn.click();
+
+  const bar = env.mainEl.querySelector(".capacity-bar");
+  assert.ok(bar, "capacity editor (.capacity-bar) must open");
+  const input = bar.querySelector("input");
+  assert.ok(input);
+  assert.equal(env.doc.activeElement, input);
+  assert.equal(env.exports.hasActiveInlineEdit(), true);
+
+  // Blur input and fire focusout on mainEl; editor is still open so poll must be deferred
+  input.blur();
+  assert.equal(env.exports.hasActiveInlineEdit(), true, "hasActiveInlineEdit must detect open .capacity-bar even after blur");
+
+  const updated = dashboardFixture();
+  updated.revision = 18;
+  updated.reports[0].group = "晴空家庭-轮询更新";
+  env.dispatchParentMessage({ type: "family:report-update", payload: updated, fromPoll: true });
+
+  env.mainEl.dispatchEvent({ type: "focusout", target: input });
+  await Promise.resolve();
+
+  assert.ok(env.mainEl.querySelector(".capacity-bar"), "open capacity editor must not be destroyed by poll update after focusout");
+  assert.equal(env.exports.getState().payload.revision, 17, "poll payload must stay deferred while capacity editor is open");
+
+  // Cancelling the editor flushes the deferred poll payload
+  const cancelBtn = bar.querySelectorAll("button").find(b => b.textContent === "取消");
+  assert.ok(cancelBtn);
+  cancelBtn.click();
+  assert.equal(env.mainEl.querySelector(".capacity-bar"), null);
+  assert.equal(env.exports.getState().payload.revision, 18, "deferred poll payload should flush once capacity editor closes");
+  assert.match(env.mainEl.textContent, /晴空家庭-轮询更新/);
+});
+
+test("capacity save success restores previously enabled controls even when soft refresh returns report-update-error", () => {
+  const initial = dashboardFixture();
+  const env = bootFamily(initial);
+
+  // Add a pre-existing disabled button to verify it stays disabled after save completes
+  const preDisabled = env.doc.createElement("button");
+  preDisabled.textContent = "原本禁用";
+  preDisabled.disabled = true;
+  env.mainEl.append(preDisabled);
+
+  const capBtn = env.mainEl.querySelectorAll("button").find(b => /整窗倍数/.test(b.textContent) && !b.hidden);
+  assert.ok(capBtn);
+  const otherBtn = env.mainEl.querySelectorAll("button").find(b => b !== capBtn && !b.disabled && !b.hidden);
+  assert.ok(otherBtn, "expected another enabled button on the page");
+
+  capBtn.click();
+  const bar = env.mainEl.querySelector(".capacity-bar");
+  assert.ok(bar);
+  const input = bar.querySelector("input");
+  const saveBtn = bar.querySelectorAll("button").find(b => b.textContent === "保存");
+  input.value = "150";
+  input.oninput();
+  assert.equal(saveBtn.disabled, false);
+
+  // Submitting disables all previously enabled controls on the page
+  saveBtn.click();
+  assert.equal(otherBtn.disabled, true, "page controls should be disabled while capacity save is in flight");
+  assert.equal(preDisabled.disabled, true);
+  const capMsg = env.postedMessages.find(m => m.msg?.type === "family:capacity")?.msg;
+  assert.ok(capMsg);
+  assert.equal(capMsg.capacityX, 150);
+
+  // Host reports capacity save succeeded, then softUpdateFamilyReport fails with report-update-error
+  env.dispatchParentMessage({ type: "family:capacity-result", ok: true });
+  env.dispatchParentMessage({ type: "family:report-update-error", error: "unavailable", fromPoll: false });
+
+  assert.equal(env.mainEl.querySelector(".capacity-bar"), null, "capacity editor should be removed on save success");
+  assert.equal(capBtn.disabled, false, "capacity trigger should be re-enabled on save success");
+  assert.equal(otherBtn.disabled, false, "previously enabled page controls must be restored on save success");
+  assert.equal(preDisabled.disabled, true, "controls that were already disabled before save must remain disabled");
+  assert.equal(env.exports.getState().refreshBanner?.staleNotice, true);
+});
+
+test("member limit editors isolate saves by email, show busy feedback on concurrent submit, and ignore stale/mismatched receipts", () => {
+  const initial = dashboardFixture();
+  const env = bootFamily(initial);
+
+  const limitBtns = env.mainEl.querySelectorAll("button.mem-limit-btn").filter(b => !b.hidden);
+  assert.ok(limitBtns.length >= 2, "expected at least two admin member limit buttons");
+
+  // Open two member limit editors simultaneously
+  limitBtns[0].click();
+  limitBtns[1].click();
+  const bars = env.mainEl.querySelectorAll(".limit-editor-bar");
+  assert.equal(bars.length, 2, "both member limit editors should be open simultaneously");
+
+  const barA = bars[0];
+  const barB = bars[1];
+  const inputA = barA.querySelector("input");
+  const saveA = barA.querySelectorAll("button").find(b => b.textContent === "保存");
+  const inputB = barB.querySelector("input");
+  const saveB = barB.querySelectorAll("button").find(b => b.textContent === "保存");
+  const feedbackB = barB.querySelector('[role="status"]');
+
+  inputA.value = "10";
+  inputA.oninput();
+  saveA.click();
+
+  const limitMsgs1 = env.postedMessages.filter(m => m.msg?.type === "family:member-limit");
+  assert.equal(limitMsgs1.length, 1);
+  const emailA = limitMsgs1[0].msg.email;
+  assert.ok(emailA);
+
+  // Concurrent submit on editor B while editor A is saving must show busy feedback and not post
+  inputB.value = "20";
+  inputB.oninput();
+  saveB.click();
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:member-limit").length, 1, "concurrent submit must not post a second request");
+  assert.match(feedbackB.textContent, /进行中|稍候/);
+  assert.equal(saveB.disabled, false, "editor B controls must remain interactive after busy feedback");
+
+  // Missing email or mismatched email receipt must be ignored and keep editor A saving
+  env.dispatchParentMessage({ type: "family:member-limit-result", ok: true });
+  env.dispatchParentMessage({ type: "family:member-limit-result", ok: true, email: "other@example.com" });
+  assert.equal(barA.isConnected, true, "mismatched/missing email receipt must not close editor A");
+  assert.equal(env.exports.hasActiveInlineEdit(), true);
+
+  // Matching email closes only editor A, leaving editor B open and ready to submit
+  env.dispatchParentMessage({ type: "family:member-limit-result", ok: true, email: emailA });
+  assert.equal(barA.isConnected, false, "matching email receipt must close editor A");
+  assert.equal(barB.isConnected, true, "editor B must remain open after editor A finishes");
+
+  // Now editor B can submit cleanly
+  saveB.click();
+  const limitMsgs2 = env.postedMessages.filter(m => m.msg?.type === "family:member-limit");
+  assert.equal(limitMsgs2.length, 2);
+  const emailB = limitMsgs2[1].msg.email;
+  assert.notEqual(emailB, emailA);
+
+  // Timeout clears editor B's pending entry, restores controls, and late receipt is safely ignored
+  env.flushTimers();
+  assert.equal(barB.isConnected, true, "editor B stays open after timeout failure");
+  assert.equal(saveB.disabled, false, "editor B controls re-enabled after timeout");
+  assert.match(feedbackB.textContent, /失败/);
+
+  env.dispatchParentMessage({ type: "family:member-limit-result", ok: true, email: emailB });
+  assert.equal(barB.isConnected, true, "late receipt after timeout must be safely ignored");
 });
