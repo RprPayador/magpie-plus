@@ -1273,6 +1273,43 @@ func analyzeReserveFiltered(samples []officialQuotaSample, pool *Pool, memberJoi
 			res.same = last.same
 			res.carry = last.carry
 			res.total = last.total
+		} else if pool.QuotaSource == obsSourceMember {
+			// Guard against cross-source baseline bias (official vs member):
+			// only treat as a member drop when the member's own recent readings
+			// actually dropped by >= reserveBridgeRefundMin (or >= earlyResetMinDrop).
+			rawDrop := last.used - used
+			if rawDrop >= earlyResetMinDrop {
+				// Early reset: do not bridge pre-reset reserve.
+			} else if confirmed, selfDrop := confirmMemberSelfDrop(pool, samples, used, read); confirmed {
+				released := math.Floor((selfDrop+0.30)/reserveUnit + 1e-9)
+				if released < 1 {
+					released = 1
+				}
+				rem := max(0, last.total-released*reserveUnit)
+				rem = math.Round(rem*100) / 100
+				if rem >= reserveUnit/2 {
+					res.bridged = true
+					res.memberDropped = true
+					res.total = rem
+					if last.same >= released*reserveUnit {
+						res.same = math.Round((last.same-released*reserveUnit)*100) / 100
+						res.carry = last.carry
+					} else {
+						left := released*reserveUnit - last.same
+						res.same = 0
+						res.carry = math.Round(max(0, last.carry-left)*100) / 100
+					}
+				} else {
+					res.memberDropped = true
+				}
+			} else {
+				// Persistent cross-source offset without a same-source member drop:
+				// safely bridge the official open reserve without false drop deduction.
+				res.bridged = true
+				res.same = last.same
+				res.carry = last.carry
+				res.total = last.total
+			}
 		} else {
 			// Member reading dropped below official reading: release refunded units!
 			drop := last.used - used
@@ -1327,6 +1364,97 @@ func analyzeReserveFiltered(samples []officialQuotaSample, pool *Pool, memberJoi
 	}
 	res.consistency = classifyConsistency(res.fRest, res.fSlope, res.fLiveClean)
 	return res
+}
+
+// confirmMemberSelfDrop verifies whether a member-sourced reading actually
+// dropped relative to the member's own recent readings (same-source drop >=
+// reserveBridgeRefundMin), distinguishing real active-reserve refunds from
+// persistent cross-source baseline offsets between official and member meters.
+func confirmMemberSelfDrop(pool *Pool, samples []officialQuotaSample, used float64, read int64) (bool, float64) {
+	if pool == nil || read <= 0 {
+		return false, 0
+	}
+	var memberObs []QuotaObservation
+	if len(pool.memberObservations) > 0 {
+		memberObs = pool.memberObservations
+	} else {
+		hasSourceTag := false
+		for _, o := range pool.Observations {
+			if o.source != "" {
+				hasSourceTag = true
+				break
+			}
+		}
+		if hasSourceTag {
+			for _, o := range pool.Observations {
+				if o.source == obsSourceMember {
+					memberObs = append(memberObs, o)
+				}
+			}
+		} else {
+			// Untagged fallback (e.g. direct unit test fixtures): exclude timestamps
+			// that match official samples so only member observations are inspected.
+			for _, o := range pool.Observations {
+				isOff := false
+				for _, s := range samples {
+					diff := s.Read - o.At
+					if diff < 0 {
+						diff = -diff
+					}
+					if diff <= 1000 {
+						isOff = true
+						break
+					}
+				}
+				if !isOff {
+					memberObs = append(memberObs, o)
+				}
+			}
+		}
+	}
+	if len(memberObs) == 0 {
+		return false, 0
+	}
+	var (
+		hasPrev      bool
+		prevAt       int64
+		prevUsed     float64
+		recentPeak   float64
+		hasPeak      bool
+		peakWindowMS = 2 * reserveBridgeSlackMS
+	)
+	for _, o := range memberObs {
+		if o.At <= 0 || o.At >= read {
+			continue
+		}
+		if pool.Start > 0 && o.At < pool.Start {
+			continue
+		}
+		age := read - o.At
+		if age > reserveCarryTTLMS {
+			continue
+		}
+		if !hasPrev || o.At > prevAt {
+			hasPrev = true
+			prevAt = o.At
+			prevUsed = o.Used
+		}
+		if age <= peakWindowMS && (!hasPeak || o.Used > recentPeak) {
+			hasPeak = true
+			recentPeak = o.Used
+		}
+	}
+	if !hasPrev {
+		return false, 0
+	}
+	drop := prevUsed - used
+	if hasPeak && recentPeak-used > drop {
+		drop = recentPeak - used
+	}
+	if drop >= reserveBridgeRefundMin {
+		return true, drop
+	}
+	return false, 0
 }
 
 // annotateActiveReserve populates pool.activeReserve and pool.reserve from the

@@ -460,11 +460,12 @@ type Pool struct {
 	// reservations on the newest official reading (annotateActiveReserve),
 	// taken off Used for the full-window estimate. Never serialized: older
 	// clients decode reports strictly.
-	activeReserve     float64
-	reserve           reserveEstimate
-	earlyResetFloorMS int64
-	memberJoinAt      map[string]int64
-	ownerEmail        string
+	activeReserve      float64
+	reserve            reserveEstimate
+	earlyResetFloorMS  int64
+	memberJoinAt       map[string]int64
+	ownerEmail         string
+	memberObservations []QuotaObservation
 }
 
 type Report struct {
