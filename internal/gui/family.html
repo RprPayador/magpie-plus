@@ -4167,7 +4167,7 @@ function fallbackCopy(text) {
 
 /* ---- Capacity & Member Limit Editors + Parent Bridge ---- */
 let saving = null;
-let savingLimit = null;
+const savingLimits = new Map();
 
 function capacityEditor(target, trigger, report, pool) {
   const { revision } = payload;
@@ -4218,20 +4218,29 @@ function capacityEditor(target, trigger, report, pool) {
     };
     save.onclick = () => {
       if (saving || !input.validity.valid) return;
+      if (savingLimits.size > 0) {
+        feedback.textContent = "已有其他保存请求进行中，请稍候重试";
+        return;
+      }
       const capacityX = input.valueAsNumber;
       if (!numeric(capacityX) || capacityX < 0 || capacityX > 10000) return;
       const controls = [...root.querySelectorAll("button:enabled,select:enabled,input:enabled")];
       for (const control of controls) control.disabled = true;
       feedback.textContent = "正在保存…";
+      let settled = false;
       const clearSaving = ok => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timeout);
-        saving = null;
+        if (saving === clearSaving) saving = null;
+        if (ok) editor.remove();
+        for (const control of controls) {
+          if (control.isConnected) control.disabled = false;
+        }
         if (!ok) {
-          for (const control of controls) control.disabled = false;
           feedback.textContent = "保存失败，请刷新报表后重试";
         } else {
-          editor.remove();
-          trigger.disabled = false;
+          if (trigger.isConnected) trigger.disabled = false;
           flushPendingPollUpdate();
         }
       };
@@ -4357,26 +4366,40 @@ function attachMemberLimitEditor(slot, trigger, member, pool) {
     validate();
 
     const submit = (valX, valPct, isCycleOnly) => {
-      if (savingLimit) return;
+      const email = member.name;
+      if (!email || savingLimits.has(email)) return;
+      if (saving || savingLimits.size > 0) {
+        feedback.textContent = "已有其他保存请求进行中，请稍候重试";
+        return;
+      }
       const controls = [...bar.querySelectorAll("button,input")];
       for (const c of controls) c.disabled = true;
       feedback.textContent = "正在保存…";
+      let settled = false;
       const onResult = ok => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        savingLimit = null;
+        if (savingLimits.get(email) === onResult) savingLimits.delete(email);
+        if (!bar.isConnected) {
+          flushPendingPollUpdate();
+          return;
+        }
         if (ok) {
           closeEditor(true);
         } else {
-          for (const c of controls) c.disabled = false;
+          for (const c of controls) {
+            if (c.isConnected) c.disabled = false;
+          }
           validate();
           feedback.textContent = "保存失败，请刷新重试";
         }
       };
-      savingLimit = onResult;
+      savingLimits.set(email, onResult);
       const timer = setTimeout(() => onResult(false), 18000);
       const msg = {
         type: "family:member-limit",
-        email: member.name,
+        email,
         quotaLimitX: valX,
         quotaLimitPct: valPct,
         revision
@@ -4415,8 +4438,8 @@ function attachMemberLimitEditor(slot, trigger, member, pool) {
 }
 
 function hasActiveInlineEdit() {
-  if (saving || savingLimit) return true;
-  if (mainEl.querySelector(".editor, .limit-editor-bar")) return true;
+  if (saving || savingLimits.size > 0) return true;
+  if (mainEl.querySelector(".capacity-bar, .limit-editor-bar")) return true;
   const ae = document.activeElement;
   if (ae && mainEl.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return true;
   return false;
@@ -4539,7 +4562,12 @@ window.addEventListener("message", event => {
     return;
   }
   if (event.data.type === "family:member-limit-result") {
-    savingLimit?.(!!event.data.ok);
+    const email = typeof event.data.email === "string" ? event.data.email : "";
+    if (!email) return;
+    const onResult = savingLimits.get(email);
+    if (!onResult) return;
+    savingLimits.delete(email);
+    onResult(!!event.data.ok);
     return;
   }
   if (event.data.type === "family:report-update") {

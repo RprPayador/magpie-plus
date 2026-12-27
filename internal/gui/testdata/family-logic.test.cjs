@@ -61,6 +61,10 @@ class FakeElement {
     this._text = "";
     this.hidden = false;
     this.disabled = false;
+    this.required = false;
+    this.min = "";
+    this.max = "";
+    this.step = "";
     this.value = "";
     this.title = "";
     this.type = "";
@@ -216,8 +220,42 @@ class FakeElement {
     this.dispatchEvent(ev);
   }
 
+  get valueAsNumber() {
+    if (this.type !== "number") return NaN;
+    const raw = String(this.value ?? "").trim();
+    return raw === "" ? NaN : Number(raw);
+  }
+
+  get validity() {
+    if (this.type === "number") {
+      const raw = String(this.value ?? "").trim();
+      if (raw === "") return { valid: !this.required };
+      const num = Number(raw);
+      if (!Number.isFinite(num)) return { valid: false };
+      if (this.min !== "" && num < Number(this.min)) return { valid: false };
+      if (this.max !== "" && num > Number(this.max)) return { valid: false };
+    }
+    return { valid: true };
+  }
+
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
   select() { this.selected = true; }
-  focus() {}
+  focus() {
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+  blur() {
+    if (this.ownerDocument && this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
+  }
   scrollIntoView() {}
   getBoundingClientRect() {
     return { left: 0, top: 0, right: this.clientWidth, bottom: this.clientHeight, width: this.clientWidth, height: this.clientHeight };
@@ -226,6 +264,17 @@ class FakeElement {
   _matchesSimple(sel) {
     sel = sel.trim();
     if (!sel) return false;
+    let requireEnabled = false;
+    let requireDisabled = false;
+    if (sel.endsWith(":enabled")) {
+      requireEnabled = true;
+      sel = sel.slice(0, -":enabled".length);
+    } else if (sel.endsWith(":disabled")) {
+      requireDisabled = true;
+      sel = sel.slice(0, -":disabled".length);
+    }
+    if (requireEnabled && this.disabled) return false;
+    if (requireDisabled && !this.disabled) return false;
     if (sel.startsWith("#")) return this.id === sel.slice(1);
     if (sel.startsWith(".")) {
       const classes = sel.slice(1).split(".");
@@ -285,6 +334,7 @@ function bootFamily(initialPayload, opts = {}) {
 
   const doc = {
     hidden: false,
+    activeElement: null,
     documentElement: null,
     body: null,
     head: null,
@@ -376,6 +426,7 @@ function bootFamily(initialPayload, opts = {}) {
   evalMemberTimelineAt,
   unpricedModelSummary,
   isValidReportPayload,
+  hasActiveInlineEdit,
   getState: () => ({ payload, hasValidData, admin, reports, refreshBanner, view }),
   setView: v => { view = v; draw(); }
 };`;
@@ -764,4 +815,153 @@ test("family.html renders local multi-slot upload strip for active/standby and u
   assert.ok(stripUnbound);
   assert.match(stripUnbound.textContent, /已停传.*identity/);
   assert.doesNotMatch(stripUnbound.textContent, /NaN|Infinity|今天|近 7 天|近 30 天|5 小时/);
+});
+
+test("capacity editor survives background poll updates after input focusout until closed", async () => {
+  const initial = dashboardFixture();
+  const env = bootFamily(initial);
+
+  // Open the first capacity editor ("设置整窗倍数")
+  const capBtn = env.mainEl.querySelectorAll("button").find(b => /整窗倍数/.test(b.textContent) && !b.hidden);
+  assert.ok(capBtn, "expected an admin capacity editor trigger button");
+  capBtn.click();
+
+  const bar = env.mainEl.querySelector(".capacity-bar");
+  assert.ok(bar, "capacity editor (.capacity-bar) must open");
+  const input = bar.querySelector("input");
+  assert.ok(input);
+  assert.equal(env.doc.activeElement, input);
+  assert.equal(env.exports.hasActiveInlineEdit(), true);
+
+  // Blur input and fire focusout on mainEl; editor is still open so poll must be deferred
+  input.blur();
+  assert.equal(env.exports.hasActiveInlineEdit(), true, "hasActiveInlineEdit must detect open .capacity-bar even after blur");
+
+  const updated = dashboardFixture();
+  updated.revision = 18;
+  updated.reports[0].group = "晴空家庭-轮询更新";
+  env.dispatchParentMessage({ type: "family:report-update", payload: updated, fromPoll: true });
+
+  env.mainEl.dispatchEvent({ type: "focusout", target: input });
+  await Promise.resolve();
+
+  assert.ok(env.mainEl.querySelector(".capacity-bar"), "open capacity editor must not be destroyed by poll update after focusout");
+  assert.equal(env.exports.getState().payload.revision, 17, "poll payload must stay deferred while capacity editor is open");
+
+  // Cancelling the editor flushes the deferred poll payload
+  const cancelBtn = bar.querySelectorAll("button").find(b => b.textContent === "取消");
+  assert.ok(cancelBtn);
+  cancelBtn.click();
+  assert.equal(env.mainEl.querySelector(".capacity-bar"), null);
+  assert.equal(env.exports.getState().payload.revision, 18, "deferred poll payload should flush once capacity editor closes");
+  assert.match(env.mainEl.textContent, /晴空家庭-轮询更新/);
+});
+
+test("capacity save success restores previously enabled controls even when soft refresh returns report-update-error", () => {
+  const initial = dashboardFixture();
+  const env = bootFamily(initial);
+
+  // Add a pre-existing disabled button to verify it stays disabled after save completes
+  const preDisabled = env.doc.createElement("button");
+  preDisabled.textContent = "原本禁用";
+  preDisabled.disabled = true;
+  env.mainEl.append(preDisabled);
+
+  const capBtn = env.mainEl.querySelectorAll("button").find(b => /整窗倍数/.test(b.textContent) && !b.hidden);
+  assert.ok(capBtn);
+  const otherBtn = env.mainEl.querySelectorAll("button").find(b => b !== capBtn && !b.disabled && !b.hidden);
+  assert.ok(otherBtn, "expected another enabled button on the page");
+
+  capBtn.click();
+  const bar = env.mainEl.querySelector(".capacity-bar");
+  assert.ok(bar);
+  const input = bar.querySelector("input");
+  const saveBtn = bar.querySelectorAll("button").find(b => b.textContent === "保存");
+  input.value = "150";
+  input.oninput();
+  assert.equal(saveBtn.disabled, false);
+
+  // Submitting disables all previously enabled controls on the page
+  saveBtn.click();
+  assert.equal(otherBtn.disabled, true, "page controls should be disabled while capacity save is in flight");
+  assert.equal(preDisabled.disabled, true);
+  const capMsg = env.postedMessages.find(m => m.msg?.type === "family:capacity")?.msg;
+  assert.ok(capMsg);
+  assert.equal(capMsg.capacityX, 150);
+
+  // Host reports capacity save succeeded, then softUpdateFamilyReport fails with report-update-error
+  env.dispatchParentMessage({ type: "family:capacity-result", ok: true });
+  env.dispatchParentMessage({ type: "family:report-update-error", error: "unavailable", fromPoll: false });
+
+  assert.equal(env.mainEl.querySelector(".capacity-bar"), null, "capacity editor should be removed on save success");
+  assert.equal(capBtn.disabled, false, "capacity trigger should be re-enabled on save success");
+  assert.equal(otherBtn.disabled, false, "previously enabled page controls must be restored on save success");
+  assert.equal(preDisabled.disabled, true, "controls that were already disabled before save must remain disabled");
+  assert.equal(env.exports.getState().refreshBanner?.staleNotice, true);
+});
+
+test("member limit editors isolate saves by email, show busy feedback on concurrent submit, and ignore stale/mismatched receipts", () => {
+  const initial = dashboardFixture();
+  const env = bootFamily(initial);
+
+  const limitBtns = env.mainEl.querySelectorAll("button.mem-limit-btn").filter(b => !b.hidden);
+  assert.ok(limitBtns.length >= 2, "expected at least two admin member limit buttons");
+
+  // Open two member limit editors simultaneously
+  limitBtns[0].click();
+  limitBtns[1].click();
+  const bars = env.mainEl.querySelectorAll(".limit-editor-bar");
+  assert.equal(bars.length, 2, "both member limit editors should be open simultaneously");
+
+  const barA = bars[0];
+  const barB = bars[1];
+  const inputA = barA.querySelector("input");
+  const saveA = barA.querySelectorAll("button").find(b => b.textContent === "保存");
+  const inputB = barB.querySelector("input");
+  const saveB = barB.querySelectorAll("button").find(b => b.textContent === "保存");
+  const feedbackB = barB.querySelector('[role="status"]');
+
+  inputA.value = "10";
+  inputA.oninput();
+  saveA.click();
+
+  const limitMsgs1 = env.postedMessages.filter(m => m.msg?.type === "family:member-limit");
+  assert.equal(limitMsgs1.length, 1);
+  const emailA = limitMsgs1[0].msg.email;
+  assert.ok(emailA);
+
+  // Concurrent submit on editor B while editor A is saving must show busy feedback and not post
+  inputB.value = "20";
+  inputB.oninput();
+  saveB.click();
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:member-limit").length, 1, "concurrent submit must not post a second request");
+  assert.match(feedbackB.textContent, /进行中|稍候/);
+  assert.equal(saveB.disabled, false, "editor B controls must remain interactive after busy feedback");
+
+  // Missing email or mismatched email receipt must be ignored and keep editor A saving
+  env.dispatchParentMessage({ type: "family:member-limit-result", ok: true });
+  env.dispatchParentMessage({ type: "family:member-limit-result", ok: true, email: "other@example.com" });
+  assert.equal(barA.isConnected, true, "mismatched/missing email receipt must not close editor A");
+  assert.equal(env.exports.hasActiveInlineEdit(), true);
+
+  // Matching email closes only editor A, leaving editor B open and ready to submit
+  env.dispatchParentMessage({ type: "family:member-limit-result", ok: true, email: emailA });
+  assert.equal(barA.isConnected, false, "matching email receipt must close editor A");
+  assert.equal(barB.isConnected, true, "editor B must remain open after editor A finishes");
+
+  // Now editor B can submit cleanly
+  saveB.click();
+  const limitMsgs2 = env.postedMessages.filter(m => m.msg?.type === "family:member-limit");
+  assert.equal(limitMsgs2.length, 2);
+  const emailB = limitMsgs2[1].msg.email;
+  assert.notEqual(emailB, emailA);
+
+  // Timeout clears editor B's pending entry, restores controls, and late receipt is safely ignored
+  env.flushTimers();
+  assert.equal(barB.isConnected, true, "editor B stays open after timeout failure");
+  assert.equal(saveB.disabled, false, "editor B controls re-enabled after timeout");
+  assert.match(feedbackB.textContent, /失败/);
+
+  env.dispatchParentMessage({ type: "family:member-limit-result", ok: true, email: emailB });
+  assert.equal(barB.isConnected, true, "late receipt after timeout must be safely ignored");
 });
