@@ -1099,8 +1099,106 @@ func TestMemberDropReleasesCarryBeforeSame(t *testing.T) {
 	drop2 := basePool
 	drop2.Used = f64(33.0)
 	resDrop2 := analyzeReserve(samples, &drop2)
-	if !resDrop2.memberDropped || resDrop2.carry != 0 || resDrop2.same != 1 || resDrop2.total != 1 {
-		t.Fatalf("drop 2%%: got %+v, want memberDropped=true carry=0 same=1 total=1", resDrop2)
+	if !resDrop2.memberDropped || resDrop2.carry != 0 || resDrop2.same != 1 || resDrop2.total != 1 || resDrop2.rawTotal != 1 || resDrop2.capped {
+		t.Fatalf("drop 2%%: got %+v, want memberDropped=true carry=0 same=1 total=1 rawTotal=1 capped=false", resDrop2)
+	}
+
+	// Same-source confirmed drop on QuotaSource == "member" must follow the exact
+	// same carry-first release and rawTotal/capped propagation semantics.
+	memberDrop1 := basePool
+	memberDrop1.QuotaSource = obsSourceMember
+	memberDrop1.Used = f64(34.0)
+	memberDrop1.memberObservations = []QuotaObservation{
+		{At: t0 + 162*60000, Used: 35.0, USD: f64(700.0), source: obsSourceMember},
+	}
+	resMemberDrop1 := analyzeReserve(samples, &memberDrop1)
+	if !resMemberDrop1.memberDropped || !resMemberDrop1.bridged || resMemberDrop1.carry != 1 || resMemberDrop1.same != 1 || resMemberDrop1.total != 2 || resMemberDrop1.rawTotal != 2 || resMemberDrop1.capped {
+		t.Fatalf("member-source drop 1%%: got %+v, want memberDropped=true bridged=true carry=1 same=1 total=2 rawTotal=2 capped=false", resMemberDrop1)
+	}
+
+	memberDrop2 := basePool
+	memberDrop2.QuotaSource = obsSourceMember
+	memberDrop2.Used = f64(33.0)
+	memberDrop2.memberObservations = []QuotaObservation{
+		{At: t0 + 162*60000, Used: 35.0, USD: f64(700.0), source: obsSourceMember},
+	}
+	resMemberDrop2 := analyzeReserve(samples, &memberDrop2)
+	if !resMemberDrop2.memberDropped || !resMemberDrop2.bridged || resMemberDrop2.carry != 0 || resMemberDrop2.same != 1 || resMemberDrop2.total != 1 || resMemberDrop2.rawTotal != 1 || resMemberDrop2.capped {
+		t.Fatalf("member-source drop 2%%: got %+v, want memberDropped=true bridged=true carry=0 same=1 total=1 rawTotal=1 capped=false", resMemberDrop2)
+	}
+}
+
+func TestCappedLowUsedMemberDropDeductsFromRawAndRecaps(t *testing.T) {
+	sr1 := bjtMS(12, 27, 19, 0)
+	sr2 := bjtMS(12, 28, 0, 0)
+	t0 := bjtMS(12, 27, 17, 0)
+	// Session 1 opens 2% reserve carried into sr2; sr2 opens 1% same-session reserve
+	// at used=7.35% -> rawTotal=3.0%, capped total=1.47% (capped=true, same=1.0, carry=0.47).
+	samples := []officialQuotaSample{
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 3.0, SessionUsed: f64(4.0), SessionReset: sr1},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 15*60000, Used: 3.0, SessionUsed: f64(4.0), SessionReset: sr1},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 30*60000, Used: 5.0, SessionUsed: f64(6.0), SessionReset: sr1},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 130*60000, Used: 5.0, SessionUsed: f64(1.0), SessionReset: sr2},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 145*60000, Used: 5.35, SessionUsed: f64(2.4), SessionReset: sr2},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 160*60000, Used: 7.35, SessionUsed: f64(6.4), SessionReset: sr2},
+	}
+	basePool := Pool{
+		Name: "Gemini", Reset: testCycleReset, Read: t0 + 165*60000,
+		AtRead: 132.0, Coverage: "complete", Members: makeSpenders(),
+	}
+
+	// Verify exact official reading is capped at 1.47% with rawTotal=3.0%.
+	exact := basePool
+	exact.Used = f64(7.35)
+	resExact := analyzeReserve(samples, &exact)
+	if resExact.rawTotal != 3.0 || resExact.total != 1.47 || !resExact.capped || resExact.same != 1.0 || resExact.carry != 0.47 {
+		t.Fatalf("exact capped reading: got %+v, want rawTotal=3.0 total=1.47 capped=true same=1.0 carry=0.47", resExact)
+	}
+
+	wantAfter1 := capEffectiveReserve(6.35, 2.0) // 1.27%
+	for _, tc := range []struct {
+		name        string
+		quotaSource string
+	}{
+		{name: "fallback-source", quotaSource: ""},
+		{name: "member-source-confirmed", quotaSource: obsSourceMember},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			drop1 := basePool
+			drop1.QuotaSource = tc.quotaSource
+			drop1.Used = f64(6.35)
+			if tc.quotaSource == obsSourceMember {
+				drop1.memberObservations = []QuotaObservation{
+					{At: t0 + 162*60000, Used: 7.35, USD: f64(132.0), source: obsSourceMember},
+				}
+			}
+			res1 := analyzeReserve(samples, &drop1)
+			if !res1.memberDropped || !res1.bridged {
+				t.Fatalf("drop 1%% from capped state: expected memberDropped=true bridged=true, got %+v", res1)
+			}
+			if res1.rawTotal != 2.0 || res1.total != wantAfter1 || !res1.capped {
+				t.Fatalf("drop 1%% from capped state: got rawTotal=%v total=%v capped=%v, want rawTotal=2.0 total=%v capped=true",
+					res1.rawTotal, res1.total, res1.capped, wantAfter1)
+			}
+			if res1.same != 1.0 || res1.carry != 0.27 {
+				t.Fatalf("drop 1%% from capped state: expected carry-first deduction + recapped carry (same=1.0 carry=0.27), got same=%v carry=%v",
+					res1.same, res1.carry)
+			}
+
+			// Drop 2.0% (7.35% -> 5.35%): rawTotal 3.0% -> 1.0%, which fits under 5.35%*0.20=1.07%, so capped becomes false.
+			drop2 := basePool
+			drop2.QuotaSource = tc.quotaSource
+			drop2.Used = f64(5.35)
+			if tc.quotaSource == obsSourceMember {
+				drop2.memberObservations = []QuotaObservation{
+					{At: t0 + 162*60000, Used: 7.35, USD: f64(132.0), source: obsSourceMember},
+				}
+			}
+			res2 := analyzeReserve(samples, &drop2)
+			if !res2.memberDropped || !res2.bridged || res2.rawTotal != 1.0 || res2.total != 1.0 || res2.capped || res2.same != 1.0 || res2.carry != 0 {
+				t.Fatalf("drop 2%% from capped state: got %+v, want memberDropped=true bridged=true rawTotal=1.0 total=1.0 capped=false same=1.0 carry=0", res2)
+			}
+		})
 	}
 }
 

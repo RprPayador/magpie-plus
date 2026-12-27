@@ -137,6 +137,8 @@ type sampleReserveState struct {
 	qAdj        float64
 	same        float64
 	carry       float64
+	rawSame     float64
+	rawCarry    float64
 	total       float64
 	rawTotal    float64
 	capped      bool
@@ -684,6 +686,8 @@ func buildReserveTimelineWithUSD(samples []officialQuotaSample, usdAt func(int64
 			rawTotal = 0
 		}
 		rawTotal = math.Round(rawTotal*100) / 100
+		rawSame := math.Round(min(same, rawTotal)*100) / 100
+		rawCarry := math.Round(max(0, rawTotal-rawSame)*100) / 100
 		total := capEffectiveReserve(cur.Used, rawTotal)
 		capped := total > 0 && total+1e-6 < rawTotal
 		// Keep carry capped cleanly to remaining headroom after same (trim carry first).
@@ -700,6 +704,8 @@ func buildReserveTimelineWithUSD(samples []officialQuotaSample, usdAt func(int64
 			qAdj:        qAdj,
 			same:        effSame,
 			carry:       effCarry,
+			rawSame:     rawSame,
+			rawCarry:    rawCarry,
 			total:       effTotal,
 			rawTotal:    rawTotal,
 			capped:      capped,
@@ -1360,25 +1366,7 @@ func analyzeReserveFiltered(samples []officialQuotaSample, pool *Pool, memberJoi
 				if released < 1 {
 					released = 1
 				}
-				rem := max(0, last.total-released*reserveUnit)
-				rem = math.Round(rem*100) / 100
-				if rem >= reserveUnit/2 {
-					res.bridged = true
-					res.memberDropped = true
-					res.total = rem
-					// Release carried units first, then same-session units.
-					releasedUnits := released * reserveUnit
-					if last.carry >= releasedUnits {
-						res.carry = math.Round((last.carry-releasedUnits)*100) / 100
-						res.same = last.same
-					} else {
-						left := releasedUnits - last.carry
-						res.carry = 0
-						res.same = math.Round(max(0, last.same-left)*100) / 100
-					}
-				} else {
-					res.memberDropped = true
-				}
+				applyMemberDropToReserve(&res, last, used, released)
 			} else {
 				// Persistent cross-source offset without a same-source member drop:
 				// safely bridge the official open reserve without false drop deduction.
@@ -1399,25 +1387,7 @@ func analyzeReserveFiltered(samples []officialQuotaSample, pool *Pool, memberJoi
 					released = 1
 				}
 			}
-			rem := max(0, last.total-released*reserveUnit)
-			rem = math.Round(rem*100) / 100
-			if rem >= reserveUnit/2 {
-				res.bridged = true
-				res.memberDropped = true
-				res.total = rem
-				// Release carried units first, then same-session units.
-				releasedUnits := released * reserveUnit
-				if last.carry >= releasedUnits {
-					res.carry = math.Round((last.carry-releasedUnits)*100) / 100
-					res.same = last.same
-				} else {
-					left := releasedUnits - last.carry
-					res.carry = 0
-					res.same = math.Round(max(0, last.same-left)*100) / 100
-				}
-			} else {
-				res.memberDropped = true
-			}
+			applyMemberDropToReserve(&res, last, used, released)
 		}
 	}
 
@@ -1452,6 +1422,51 @@ func analyzeReserveFiltered(samples []officialQuotaSample, pool *Pool, memberJoi
 	}
 	res.consistency = classifyConsistency(res.fRest, res.fSlope, res.fLiveClean)
 	return res
+}
+
+// applyMemberDropToReserve deducts released reservation units from the uncapped
+// official reserve (releasing carried units before same-session units), then
+// re-applies capEffectiveReserve against the member's actual used% so low-used%
+// capped states are never prematurely zeroed out by a partial 1% refund.
+func applyMemberDropToReserve(res *reserveEstimate, last sampleReserveState, used, released float64) {
+	res.memberDropped = true
+	baseTotal := max(last.rawTotal, last.total)
+	releasedUnits := released * reserveUnit
+	remRaw := math.Round(max(0, baseTotal-releasedUnits)*100) / 100
+	if remRaw < reserveUnit/2 {
+		return
+	}
+	baseSame := last.rawSame
+	baseCarry := last.rawCarry
+	if baseSame == 0 && baseCarry == 0 {
+		baseSame = math.Round(min(last.same, baseTotal)*100) / 100
+		baseCarry = math.Round(max(0, baseTotal-baseSame)*100) / 100
+	}
+	// Release carried units first, then same-session units.
+	var remSame, remCarry float64
+	if baseCarry >= releasedUnits {
+		remCarry = math.Round((baseCarry-releasedUnits)*100) / 100
+		remSame = baseSame
+	} else {
+		left := releasedUnits - baseCarry
+		remCarry = 0
+		remSame = math.Round(max(0, baseSame-left)*100) / 100
+	}
+	remRaw = math.Round(min(remRaw, maxActiveReserve, max(0, used-minReservedUsedLeft))*100) / 100
+	if remRaw < reserveUnit/2 {
+		return
+	}
+	res.rawTotal = remRaw
+	capped := capEffectiveReserve(used, remRaw)
+	if capped < reserveUnit/2 {
+		return
+	}
+	res.bridged = true
+	res.total = capped
+	res.capped = capped+1e-6 < min(remRaw, maxActiveReserve)
+	// Keep carry capped cleanly to remaining headroom after same (trim carry first).
+	res.same = math.Round(min(remSame, capped)*100) / 100
+	res.carry = math.Round(min(remCarry, max(0, capped-res.same))*100) / 100
 }
 
 // confirmMemberSelfDrop verifies whether a member-sourced reading actually
