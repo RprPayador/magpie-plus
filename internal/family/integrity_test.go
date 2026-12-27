@@ -698,9 +698,16 @@ func TestIntegrityHardeningSixDefects(t *testing.T) {
 	}
 	manager.service.Now = func() time.Time { return now }
 
-	redeem := func(email string, idx int) redemption {
+	redeemWithOpts := func(email string, idx int, allowNativeRemote bool) redemption {
 		t.Helper()
-		inv := adminCall(`{"action":"invite","email":"` + email + `","revision":` + strconvFormatInt(int64(len(members)+1)) + `}`)
+		extra := ""
+		if allowNativeRemote {
+			extra = `,"allowNativeRemote":true`
+		}
+		inv := adminCall(`{"action":"invite","email":"` + email + `","revision":` + strconvFormatInt(int64(len(members)+1)) + extra + `}`)
+		if inv.AllowNativeRemote != allowNativeRemote {
+			t.Fatalf("invite %s AllowNativeRemote = %v, want %v", email, inv.AllowNativeRemote, allowNativeRemote)
+		}
 		proof := identityTag(inv.Invite[:64], email)
 		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/redeem", nil)
 		req.RemoteAddr = "127.0.0.1:50001"
@@ -718,6 +725,9 @@ func TestIntegrityHardeningSixDefects(t *testing.T) {
 			t.Fatal(err)
 		}
 		return out
+	}
+	redeem := func(email string, idx int) redemption {
+		return redeemWithOpts(email, idx, false)
 	}
 
 	postProxied := func(path, token string, body any, hdrs map[string]string, remoteAddr string) *httptest.ResponseRecorder {
@@ -868,40 +878,42 @@ func TestIntegrityHardeningSixDefects(t *testing.T) {
 		t.Fatalf("unshaken/spoofed /v1/usage must not write ledger snapshots, got pools=%+v", repBefore.Pools)
 	}
 
-	// 3b. Legitimate proxied original magpie 1.2.x plugin & remote magpie-plus client
-	// (with X-Magpie-Edge: member-proxy + X-Forwarded-For) MUST succeed on /v1/policy,
-	// /v1/check, and /v1/usage without ever being marked tampered.
-	rProxiedMagpie := redeem("proxiedmagpie@example.invalid", 8)
+	// 3b. Brand-new slots MUST NOT be allowed to claim magpie / magpie-plus over
+	// non-loopback / reverse proxy unless explicitly authorized with allowNativeRemote=true
+	// at invite issuance. Unauthorized attempts are rejected with 403 + X-Magpie-Integrity: rejected
+	// and never persist Client or PlusVersion; explicitly authorized slots succeed on
+	// /v1/policy, /v1/check, and /v1/usage without ever being marked tampered.
+	rProxiedMagpie := redeemWithOpts("proxiedmagpie@example.invalid", 8, true)
 	if rec := postProxied("/v1/policy", rProxiedMagpie.Upload, clientHello{Client: "magpie", Version: "1.2.5", State: "sent"}, nil, ""); rec.Code != http.StatusOK {
-		t.Fatalf("proxied magpie 1.2.x /v1/policy got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
+		t.Fatalf("authorized proxied magpie 1.2.x /v1/policy got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
 	}
 	if rec := postProxied("/v1/check", rProxiedMagpie.Upload, nil, nil, ""); rec.Code != http.StatusOK {
-		t.Fatalf("proxied magpie 1.2.x /v1/check got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
+		t.Fatalf("authorized proxied magpie 1.2.x /v1/check got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
 	}
 	if rec := postProxied("/v1/usage", rProxiedMagpie.Upload, makeIntegrityTestSnapshot(now, rProxiedMagpie.Permit), nil, ""); rec.Code != http.StatusNoContent {
-		t.Fatalf("proxied magpie 1.2.x /v1/usage got %d hdr=%q, want 204", rec.Code, rec.Header().Get(hdrIntegrityResult))
+		t.Fatalf("authorized proxied magpie 1.2.x /v1/usage got %d hdr=%q, want 204", rec.Code, rec.Header().Get(hdrIntegrityResult))
 	}
 	slotPM := readSlot("proxiedmagpie@example.invalid")
-	if slotPM.Client != "magpie" || slotPM.Version != "1.2.5" || slotPM.IntegrityStatus != "" || slotPM.IntegrityRejectCount != 0 {
-		t.Fatalf("proxied magpie 1.2.x slot state unexpected: %+v", slotPM)
+	if !slotPM.AllowNativeRemote || slotPM.Client != "magpie" || slotPM.Version != "1.2.5" || slotPM.IntegrityStatus != "" || slotPM.IntegrityRejectCount != 0 {
+		t.Fatalf("authorized proxied magpie 1.2.x slot state unexpected: %+v", slotPM)
 	}
 	if hasTamperAlert("proxiedmagpie@example.invalid") {
-		t.Fatalf("proxied magpie 1.2.x must not trigger tamper alert")
+		t.Fatalf("authorized proxied magpie 1.2.x must not trigger tamper alert")
 	}
 
-	rProxiedPlus := redeem("proxiedplus@example.invalid", 9)
+	rProxiedPlus := redeemWithOpts("proxiedplus@example.invalid", 9, true)
 	if rec := postProxied("/v1/policy", rProxiedPlus.Upload, clientHello{Client: "magpie-plus", Version: "0.2.1", State: "sent"}, nil, ""); rec.Code != http.StatusOK {
-		t.Fatalf("proxied magpie-plus /v1/policy got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
+		t.Fatalf("authorized proxied magpie-plus /v1/policy got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
 	}
 	if rec := postProxied("/v1/check", rProxiedPlus.Upload, nil, nil, ""); rec.Code != http.StatusOK {
-		t.Fatalf("proxied magpie-plus /v1/check got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
+		t.Fatalf("authorized proxied magpie-plus /v1/check got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
 	}
 	if rec := postProxied("/v1/usage", rProxiedPlus.Upload, makeIntegrityTestSnapshot(now, rProxiedPlus.Permit), nil, ""); rec.Code != http.StatusNoContent {
-		t.Fatalf("proxied magpie-plus /v1/usage got %d hdr=%q, want 204", rec.Code, rec.Header().Get(hdrIntegrityResult))
+		t.Fatalf("authorized proxied magpie-plus /v1/usage got %d hdr=%q, want 204", rec.Code, rec.Header().Get(hdrIntegrityResult))
 	}
 	slotPP := readSlot("proxiedplus@example.invalid")
-	if slotPP.PlusVersion != "0.2.1" || slotPP.IntegrityStatus != "" || slotPP.IntegrityRejectCount != 0 {
-		t.Fatalf("proxied magpie-plus slot state unexpected: %+v", slotPP)
+	if !slotPP.AllowNativeRemote || slotPP.PlusVersion != "0.2.1" || slotPP.IntegrityStatus != "" || slotPP.IntegrityRejectCount != 0 {
+		t.Fatalf("authorized proxied magpie-plus slot state unexpected: %+v", slotPP)
 	}
 
 	// 4. Monotonic version floor: a slot verified at 0.4.20 CANNOT downgrade to 0.4.5,
@@ -1032,5 +1044,354 @@ func TestIntegrityHardeningSixDefects(t *testing.T) {
 	}
 	if rec := postProxied("/v1/usage", rFail.Upload, makeIntegrityTestSnapshot(now, rFail.Permit), hdr0420Valid, ""); rec.Code != http.StatusNoContent {
 		t.Fatalf("post-recovery /v1/usage got %d, want 204", rec.Code)
+	}
+}
+
+func TestAllowNativeRemoteFlag(t *testing.T) {
+	// Verify legacy single-slot authorization.slots() propagates AllowNativeRemote.
+	legacySlots := (authorization{Upload: "legacy-tok", AllowNativeRemote: true}).slots()
+	if len(legacySlots) != 1 || !legacySlots[0].AllowNativeRemote {
+		t.Fatalf("legacy authorization.slots() did not propagate AllowNativeRemote: %+v", legacySlots)
+	}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.SetReleasePublicKey(hex.EncodeToString(pub))
+
+	rel0420 := writeSignedReleaseFixture(t, dir, "0.4.20", []byte("official-agy-0.4.20-native-remote"), priv)
+	manifestHash0420Bytes := sha256.Sum256([]byte("canonical-manifest-0.4.20-native-remote"))
+	manifestHash0420 := hex.EncodeToString(manifestHash0420Bytes[:])
+	manifestSig0420 := hex.EncodeToString(ed25519.Sign(priv, manifestSignMessage("agy", "0.4.20", rel0420.SHA256, manifestHash0420)))
+
+	adminCall := func(body string) AdminResult {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/admin", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:50001"
+		req.Header.Set("Authorization", "Bearer "+manager.key)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", adminMediaType)
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("admin %s failed: %d %s", body, rec.Code, rec.Body.String())
+		}
+		var out AdminResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	agentInviteCall := func(body string) (int, map[string]any) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/agent/invites", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:50001"
+		req.Header.Set("Authorization", "Bearer "+manager.key)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode agent invite resp (%d %s): %v", rec.Code, rec.Body.String(), err)
+		}
+		return rec.Code, out
+	}
+
+	adminCall(`{"action":"create","name":"Family-NativeRemote","revision":0}`)
+	members := []string{
+		"unauth-magpie@example.invalid",
+		"unauth-plus@example.invalid",
+		"auth-agent-magpie@example.invalid",
+		"auth-agy-then-spoof@example.invalid",
+		"existing-magpie@example.invalid",
+		"existing-plus@example.invalid",
+		"loopback-new@example.invalid",
+	}
+	for i, email := range members {
+		adminCall(`{"action":"add","email":"` + email + `","source":"direct","intent":"renew","revision":` + strconvFormatInt(int64(i+1)) + `,"term":{"start":"2026-12-01","end":"2027-01-01","fen":1000,"product":"Ultra"}}`)
+	}
+	manager.service.Now = func() time.Time { return now }
+	rev := len(members) + 1
+
+	redeemCode := func(email, code string, idx int) redemption {
+		t.Helper()
+		proof := identityTag(code[:64], email)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/redeem", nil)
+		req.RemoteAddr = "127.0.0.1:50001"
+		req.Header.Set("Authorization", "Bearer "+proof)
+		req.Header.Set(edgeProxyHeader, edgeMemberProxy)
+		req.Header.Set("X-Real-IP", "198.51.100."+strconvFormatInt(int64(200+idx)))
+		req.Header.Set("X-Forwarded-For", "198.51.100."+strconvFormatInt(int64(200+idx)))
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("redeem %s failed: %d", email, rec.Code)
+		}
+		var out redemption
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	postReq := func(path, token string, body any, hdrs map[string]string, remoteAddr string, proxied bool) *httptest.ResponseRecorder {
+		var raw []byte
+		if body != nil {
+			raw, _ = json.Marshal(body)
+		}
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496"+path, bytes.NewReader(raw))
+		if remoteAddr != "" {
+			req.RemoteAddr = remoteAddr
+		} else {
+			req.RemoteAddr = "127.0.0.1:50001"
+		}
+		if proxied {
+			req.Header.Set(edgeProxyHeader, edgeMemberProxy)
+			req.Header.Set("X-Real-IP", "198.51.100.88")
+			req.Header.Set("X-Forwarded-For", "198.51.100.88")
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		return rec
+	}
+
+	readSlot := func(email string) deviceAccess {
+		t.Helper()
+		records, unlock, err := manager.service.lockAccess()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		slots := records[personID("Family-NativeRemote", email)].slots()
+		if len(slots) == 0 {
+			t.Fatalf("no slot for %s", email)
+		}
+		return slots[0]
+	}
+
+	// 1. Default brand-new slots (allowNativeRemote omitted/false) MUST reject non-loopback
+	// (proxied and public-IP) /v1/policy claiming "magpie" or "magpie-plus" with 403 +
+	// X-Magpie-Integrity: rejected, keep Client & PlusVersion empty, and block subsequent
+	// headerless /v1/check & /v1/usage with zero ledger writes.
+	invUnauthMagpie := adminCall(`{"action":"invite","email":"unauth-magpie@example.invalid","revision":` + strconvFormatInt(int64(rev)) + `}`)
+	if invUnauthMagpie.AllowNativeRemote {
+		t.Fatalf("default admin invite should have AllowNativeRemote=false")
+	}
+	rUnauthMagpie := redeemCode("unauth-magpie@example.invalid", invUnauthMagpie.Invite, 1)
+	if rec := postReq("/v1/policy", rUnauthMagpie.Upload, clientHello{Client: "magpie", Version: "1.2.5", State: "sent"}, nil, "", true); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("unauthorized proxied magpie /v1/policy got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	slotUM := readSlot("unauth-magpie@example.invalid")
+	if slotUM.Client != "" || slotUM.PlusVersion != "" || slotUM.IntegrityStatus != integrityStatusTampered || slotUM.IntegrityRejectCount != 1 {
+		t.Fatalf("unauthorized magpie slot state unexpected: %+v", slotUM)
+	}
+	if rec := postReq("/v1/check", rUnauthMagpie.Upload, nil, nil, "", true); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("unauthorized magpie post-reject /v1/check got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	if rec := postReq("/v1/usage", rUnauthMagpie.Upload, makeIntegrityTestSnapshot(now, rUnauthMagpie.Permit), nil, "", true); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("unauthorized magpie post-reject /v1/usage got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+
+	invUnauthPlus := adminCall(`{"action":"invite","email":"unauth-plus@example.invalid","revision":` + strconvFormatInt(int64(rev)) + `}`)
+	rUnauthPlus := redeemCode("unauth-plus@example.invalid", invUnauthPlus.Invite, 2)
+	if rec := postReq("/v1/policy", rUnauthPlus.Upload, clientHello{Client: "magpie-plus", Version: "0.2.1", State: "sent"}, nil, "203.0.113.77:44321", false); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("unauthorized public-IP magpie-plus /v1/policy got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	slotUP := readSlot("unauth-plus@example.invalid")
+	if slotUP.Client != "" || slotUP.PlusVersion != "" || slotUP.IntegrityStatus != integrityStatusTampered || slotUP.IntegrityRejectCount != 1 {
+		t.Fatalf("unauthorized magpie-plus slot state unexpected: %+v", slotUP)
+	}
+	if rec := postReq("/v1/check", rUnauthPlus.Upload, nil, nil, "203.0.113.77:44321", false); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("unauthorized magpie-plus post-reject /v1/check got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	if rec := postReq("/v1/usage", rUnauthPlus.Upload, makeIntegrityTestSnapshot(now, rUnauthPlus.Permit), nil, "203.0.113.77:44321", false); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("unauthorized magpie-plus post-reject /v1/usage got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	repUnauth, err := manager.service.report(manager.service.groups["Family-NativeRemote"], now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repUnauth.Pools) != 0 {
+		t.Fatalf("unauthorized native remote usage must not write ledger snapshots, got pools=%+v", repUnauth.Pools)
+	}
+
+	// 2. Agent API /v1/agent/invites: dryRun preview & formal issue echo allowNativeRemote;
+	// action=revoke rejects allowNativeRemote=true with 400 validation_error.
+	statusRevokeBad, _ := agentInviteCall(`{"action":"revoke","email":"auth-agent-magpie@example.invalid","allowNativeRemote":true}`)
+	if statusRevokeBad != http.StatusBadRequest {
+		t.Fatalf("agent revoke with allowNativeRemote=true got %d, want 400", statusRevokeBad)
+	}
+	statusDryDefault, dryDefaultResp := agentInviteCall(`{"action":"issue","email":"auth-agent-magpie@example.invalid","dryRun":true}`)
+	if statusDryDefault != http.StatusOK {
+		t.Fatalf("agent default dryRun got %d: %+v", statusDryDefault, dryDefaultResp)
+	}
+	dryDefaultData := dryDefaultResp["data"].(map[string]any)
+	if dryDefaultData["diff"].(map[string]any)["allowNativeRemote"] != false || dryDefaultData["preview"].(map[string]any)["allowNativeRemote"] != false {
+		t.Fatalf("agent default dryRun did not echo allowNativeRemote=false: %+v", dryDefaultData)
+	}
+	statusDryAuth, dryAuthResp := agentInviteCall(`{"action":"issue","email":"auth-agent-magpie@example.invalid","allowNativeRemote":true,"dryRun":true}`)
+	if statusDryAuth != http.StatusOK {
+		t.Fatalf("agent allowNativeRemote dryRun got %d: %+v", statusDryAuth, dryAuthResp)
+	}
+	dryAuthData := dryAuthResp["data"].(map[string]any)
+	if dryAuthData["diff"].(map[string]any)["allowNativeRemote"] != true || dryAuthData["preview"].(map[string]any)["allowNativeRemote"] != true {
+		t.Fatalf("agent allowNativeRemote dryRun did not echo allowNativeRemote=true: %+v", dryAuthData)
+	}
+	statusIssueAuth, issueAuthResp := agentInviteCall(`{"action":"issue","email":"auth-agent-magpie@example.invalid","allowNativeRemote":true}`)
+	if statusIssueAuth != http.StatusOK {
+		t.Fatalf("agent allowNativeRemote issue got %d: %+v", statusIssueAuth, issueAuthResp)
+	}
+	issueAuthData := issueAuthResp["data"].(map[string]any)
+	if issueAuthData["allowNativeRemote"] != true {
+		t.Fatalf("agent issue response did not echo allowNativeRemote=true: %+v", issueAuthData)
+	}
+	rAgentAuth := redeemCode("auth-agent-magpie@example.invalid", issueAuthData["inviteCode"].(string), 3)
+	if rec := postReq("/v1/policy", rAgentAuth.Upload, clientHello{Client: "magpie", Version: "1.2.5", State: "sent"}, nil, "", true); rec.Code != http.StatusOK {
+		t.Fatalf("agent-authorized magpie /v1/policy got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	if rec := postReq("/v1/check", rAgentAuth.Upload, nil, nil, "", true); rec.Code != http.StatusOK {
+		t.Fatalf("agent-authorized magpie /v1/check got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	if rec := postReq("/v1/usage", rAgentAuth.Upload, makeIntegrityTestSnapshot(now, rAgentAuth.Permit), nil, "", true); rec.Code != http.StatusNoContent {
+		t.Fatalf("agent-authorized magpie /v1/usage got %d hdr=%q, want 204", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	slotAA := readSlot("auth-agent-magpie@example.invalid")
+	if !slotAA.AllowNativeRemote || slotAA.Client != "magpie" || slotAA.IntegrityStatus != "" {
+		t.Fatalf("agent-authorized slot state unexpected: %+v", slotAA)
+	}
+
+	// 3. Even if allowNativeRemote=true was granted, once a slot binds to agy >= 0.4.6,
+	// spoofing magpie over non-loopback MUST still be hard-rejected (slotRequiresAgyIntegrity takes precedence).
+	invAgyThenSpoof := adminCall(`{"action":"invite","email":"auth-agy-then-spoof@example.invalid","allowNativeRemote":true,"revision":` + strconvFormatInt(int64(rev)) + `}`)
+	rAgyThenSpoof := redeemCode("auth-agy-then-spoof@example.invalid", invAgyThenSpoof.Invite, 4)
+	okTrue := true
+	hdr0420Valid := map[string]string{
+		hdrClientVersion:      "0.4.20",
+		hdrClientHash:         rel0420.SHA256,
+		hdrClientManifestHash: manifestHash0420,
+		hdrClientManifestSig:  manifestSig0420,
+	}
+	if rec := postReq("/v1/policy", rAgyThenSpoof.Upload, clientHello{Client: "agy", Version: "0.4.20", State: "sent", BinaryHash: rel0420.SHA256, ManifestOK: &okTrue}, hdr0420Valid, "", true); rec.Code != http.StatusOK {
+		t.Fatalf("initial agy 0.4.20 /v1/policy got %d, want 200", rec.Code)
+	}
+	if rec := postReq("/v1/policy", rAgyThenSpoof.Upload, clientHello{Client: "magpie", Version: "1.2.5", State: "sent"}, nil, "", true); rec.Code != http.StatusForbidden || rec.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("agy-bound slot spoofing magpie despite allowNativeRemote=true got %d hdr=%q, want 403/rejected", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+
+	// 4. Upgrade compatibility: pre-existing native-bound slots (Client=="magpie" or
+	// Client=="" && PlusVersion!="") with AllowNativeRemote==false MUST continue working
+	// over non-loopback /v1/policy, /v1/check, and /v1/usage.
+	invExMagpie := adminCall(`{"action":"invite","email":"existing-magpie@example.invalid","revision":` + strconvFormatInt(int64(rev)) + `}`)
+	rExMagpie := redeemCode("existing-magpie@example.invalid", invExMagpie.Invite, 5)
+	invExPlus := adminCall(`{"action":"invite","email":"existing-plus@example.invalid","revision":` + strconvFormatInt(int64(rev)) + `}`)
+	rExPlus := redeemCode("existing-plus@example.invalid", invExPlus.Invite, 6)
+	records, unlock, err := manager.service.lockAccess()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidEM := personID("Family-NativeRemote", "existing-magpie@example.invalid")
+	slotsEM := records[pidEM].slots()
+	slotsEM[0].Client = "magpie"
+	slotsEM[0].Version = "1.2.5"
+	slotsEM[0].AllowNativeRemote = false
+	recEM := records[pidEM]
+	recEM.setDevices(slotsEM)
+	records[pidEM] = recEM
+
+	pidEP := personID("Family-NativeRemote", "existing-plus@example.invalid")
+	slotsEP := records[pidEP].slots()
+	slotsEP[0].Client = ""
+	slotsEP[0].PlusVersion = "0.2.1"
+	slotsEP[0].AllowNativeRemote = false
+	recEP := records[pidEP]
+	recEP.setDevices(slotsEP)
+	records[pidEP] = recEP
+	if err := manager.service.storeAccess(records); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	unlock()
+
+	if rec := postReq("/v1/policy", rExMagpie.Upload, clientHello{Client: "magpie", Version: "1.2.5", State: "sent"}, nil, "", true); rec.Code != http.StatusOK {
+		t.Fatalf("pre-existing magpie /v1/policy got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	if rec := postReq("/v1/check", rExMagpie.Upload, nil, nil, "", true); rec.Code != http.StatusOK {
+		t.Fatalf("pre-existing magpie /v1/check got %d, want 200", rec.Code)
+	}
+	if rec := postReq("/v1/usage", rExMagpie.Upload, makeIntegrityTestSnapshot(now, rExMagpie.Permit), nil, "", true); rec.Code != http.StatusNoContent {
+		t.Fatalf("pre-existing magpie /v1/usage got %d, want 204", rec.Code)
+	}
+
+	if rec := postReq("/v1/policy", rExPlus.Upload, clientHello{Client: "magpie-plus", Version: "0.2.1", State: "sent"}, nil, "", true); rec.Code != http.StatusOK {
+		t.Fatalf("pre-existing magpie-plus /v1/policy got %d hdr=%q, want 200", rec.Code, rec.Header().Get(hdrIntegrityResult))
+	}
+	if rec := postReq("/v1/check", rExPlus.Upload, nil, nil, "", true); rec.Code != http.StatusOK {
+		t.Fatalf("pre-existing magpie-plus /v1/check got %d, want 200", rec.Code)
+	}
+	if rec := postReq("/v1/usage", rExPlus.Upload, makeIntegrityTestSnapshot(now, rExPlus.Permit), nil, "", true); rec.Code != http.StatusNoContent {
+		t.Fatalf("pre-existing magpie-plus /v1/usage got %d, want 204", rec.Code)
+	}
+
+	// 5. Direct-loopback (no proxy headers) brand-new slot with AllowNativeRemote==false
+	// MUST still succeed for magpie-plus handshake and usage upload.
+	invLoopback := adminCall(`{"action":"invite","email":"loopback-new@example.invalid","revision":` + strconvFormatInt(int64(rev)) + `}`)
+	rLoopback := redeemCode("loopback-new@example.invalid", invLoopback.Invite, 7)
+	if rec := postReq("/v1/policy", rLoopback.Upload, clientHello{Client: "magpie-plus", Version: "0.2.1", State: "sent"}, nil, "127.0.0.1:50001", false); rec.Code != http.StatusOK {
+		t.Fatalf("direct-loopback brand-new magpie-plus /v1/policy got %d, want 200", rec.Code)
+	}
+	if rec := postReq("/v1/check", rLoopback.Upload, nil, nil, "127.0.0.1:50001", false); rec.Code != http.StatusOK {
+		t.Fatalf("direct-loopback brand-new magpie-plus /v1/check got %d, want 200", rec.Code)
+	}
+	if rec := postReq("/v1/usage", rLoopback.Upload, makeIntegrityTestSnapshot(now, rLoopback.Permit), nil, "127.0.0.1:50001", false); rec.Code != http.StatusNoContent {
+		t.Fatalf("direct-loopback brand-new magpie-plus /v1/usage got %d, want 204", rec.Code)
+	}
+
+	// 6. POST /v1/admin MUST explicitly reject allowNativeRemote=true for non-invite actions
+	// (matching /v1/agent/invites validation_error behavior).
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"revoke", `{"action":"revoke","email":"loopback-new@example.invalid","allowNativeRemote":true,"revision":` + strconvFormatInt(int64(rev)) + `}`},
+		{"list", `{"action":"list","allowNativeRemote":true}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/admin", bytes.NewBufferString(tc.body))
+		req.RemoteAddr = "127.0.0.1:41001"
+		req.Header.Set("Authorization", "Bearer "+manager.key)
+		req.Header.Set("Accept", adminMediaType)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST /v1/admin %s with allowNativeRemote=true got %d (%s), want 400", tc.name, rec.Code, rec.Body.String())
+		}
+		var errBody struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil {
+			t.Fatalf("decode admin error response for %s: %v", tc.name, err)
+		}
+		if errBody.Error.Code != "validation_error" || !strings.Contains(errBody.Error.Message, "allowNativeRemote") {
+			t.Fatalf("POST /v1/admin %s unexpected error payload: %+v", tc.name, errBody)
+		}
 	}
 }

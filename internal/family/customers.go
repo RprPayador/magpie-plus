@@ -97,6 +97,7 @@ type AdminRequest struct {
 	ReplaceExisting      bool                           `json:"replaceExisting,omitempty"`
 	DeviceID             string                         `json:"deviceId,omitempty"`
 	DeviceLabel          string                         `json:"deviceLabel,omitempty"`
+	AllowNativeRemote    bool                           `json:"allowNativeRemote,omitempty"`
 	IntervalSeconds      int                            `json:"intervalSeconds,omitempty"`
 	AutoUpgrade          *bool                          `json:"autoUpgrade,omitempty"`
 	Client               string                         `json:"client,omitempty"`
@@ -191,6 +192,7 @@ type AdminResult struct {
 	DeviceLabel         string                         `json:"deviceLabel,omitempty"`
 	Mode                string                         `json:"mode,omitempty"`
 	ActiveDeviceCount   int                            `json:"activeDeviceCount,omitempty"`
+	AllowNativeRemote   bool                           `json:"allowNativeRemote,omitempty"`
 	Access              map[string]string              `json:"access"`
 	Until               map[string]int64               `json:"until"`
 	EffectiveUsageSince map[string]int64               `json:"effectiveUsageSince,omitempty"`
@@ -899,7 +901,7 @@ func (manager *Managed) legacyRequest(input *AdminRequest) bool {
 		return false
 	}
 	if input.Family != nil || input.Alias != nil || input.ViewOnly != nil || input.History || input.TTL != "" || input.TTLMinutes != 0 ||
-		input.Mode != "" || input.ReplaceExisting || input.DeviceID != "" || input.DeviceLabel != "" || input.Term.Product != "" ||
+		input.Mode != "" || input.ReplaceExisting || input.DeviceID != "" || input.DeviceLabel != "" || input.AllowNativeRemote || input.Term.Product != "" ||
 		input.IntervalSeconds != 0 || input.AutoUpgrade != nil || input.Client != "" || input.Version != "" || len(input.Selections) != 0 ||
 		input.OwnerEmail != nil || len(input.QuotaSnapshots) != 0 || len(input.RefreshStatuses) != 0 ||
 		input.QuotaLimitX != nil || input.QuotaLimitPct != nil || input.UsageSince != nil ||
@@ -967,6 +969,9 @@ func (result AdminResult) legacy() map[string]any {
 
 func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 	result := AdminResult{Access: map[string]string{}, Until: map[string]int64{}, Clients: map[string]ClientStatus{}}
+	if input.AllowNativeRemote && input.Action != "invite" {
+		return result, fmt.Errorf("%w: allowNativeRemote is only supported for action=invite", errValidation)
+	}
 	book := cloneDirectory(manager.book)
 	email := strings.ToLower(strings.TrimSpace(input.Email))
 	index := -1
@@ -1500,7 +1505,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			}
 			customer := book.Customers[index]
 			id := customer.person().id(customer.Family)
-			issued, err := manager.service.issueDevice(id, email, false, input.History && !customer.ViewOnly, ttl, mode, label)
+			issued, err := manager.service.issueDeviceWithHistory(id, email, false, input.History && !customer.ViewOnly, 0, ttl, mode, label, input.AllowNativeRemote)
 			if err != nil {
 				return result, err
 			}
@@ -1509,6 +1514,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			result.DeviceLabel = issued.Label
 			result.Mode = issued.Mode
 			result.ActiveDeviceCount = issued.ActiveCount
+			result.AllowNativeRemote = issued.AllowNativeRemote
 			if customTTL {
 				result.ExpiresAt = issued.ExpiresAt.UnixMilli()
 				result.TTLMinutes = int(ttl / time.Minute)
