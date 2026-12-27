@@ -19,7 +19,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/steady"
 )
@@ -1695,27 +1694,19 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 
 func Admin(ctx context.Context, address, key string, input AdminRequest) (AdminResult, error) {
 	var result AdminResult
-	home, err := appdir.Home()
-	if err != nil {
-		return result, err
-	}
-	path := filepath.Join(home, ".magpie-family.json")
-	unlock, held := filelock.Lock(path+".lock", filelock.Wait)
-	if !held {
-		return result, errUnavailable
-	}
-	defer unlock()
-	client, err := Load()
+	client, err := loadLockedConfig()
 	if err != nil {
 		return result, err
 	}
 	connect := key != ""
+	var connectBase, connectView string
 	if connect {
 		base, err := serverBase(address)
 		if err != nil || input.Action != "list" || !validHex(key, 64) || client.base != "" && client.base != base || client.view != "" && client.view != viewerKey(key) {
 			return result, ErrDenied
 		}
-		client.base, client.admin, client.view = base, key, viewerKey(key)
+		connectBase, connectView = base, viewerKey(key)
+		client.base, client.admin, client.view = connectBase, key, connectView
 	}
 	if client.admin == "" {
 		return result, ErrDenied
@@ -1733,8 +1724,18 @@ func Admin(ctx context.Context, address, key string, input AdminRequest) (AdminR
 	if err != nil || res.StatusCode != 200 || decode(raw, &result) != nil {
 		return result, errUnavailable
 	}
-	if connect && client.save(path) != nil {
-		return result, errUnavailable
+	if connect {
+		saved, err := updateLockedConfig(func(latest *Client) error {
+			if latest.base != "" && latest.base != connectBase || latest.view != "" && latest.view != connectView {
+				return ErrDenied
+			}
+			latest.base, latest.admin, latest.view = connectBase, key, connectView
+			return nil
+		})
+		if err != nil {
+			return result, err
+		}
+		client = saved
 	}
 	if result.Invite != "" {
 		address := client.base
