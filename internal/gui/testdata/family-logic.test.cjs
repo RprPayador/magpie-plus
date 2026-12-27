@@ -40,7 +40,7 @@ class FakeClassList {
 }
 
 class FakeElement {
-  constructor(tagName, ownerDocument, ns = null) {
+  constructor(tagName, ownerDocument, ns = null, opts = null) {
     this.tagName = String(tagName || "div").toUpperCase();
     this.nodeName = this.tagName;
     this.namespaceURI = ns;
@@ -70,11 +70,11 @@ class FakeElement {
     this.type = "";
     this.id = "";
     this.className = "";
-    this.clientWidth = 800;
+    this.clientWidth = opts?.defaultClientWidth ?? 800;
     this.clientHeight = 200;
-    this.offsetWidth = 800;
+    this.offsetWidth = opts?.defaultClientWidth ?? 800;
     this.offsetHeight = 200;
-    this.scrollWidth = 800;
+    this.scrollWidth = opts?.defaultClientWidth ?? 800;
     this.scrollHeight = 200;
     this._listeners = new Map();
     this.onclick = null;
@@ -267,6 +267,15 @@ class FakeElement {
     }
   }
   scrollIntoView() {}
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
   getBoundingClientRect() {
     return { left: 0, top: 0, right: this.clientWidth, bottom: this.clientHeight, width: this.clientWidth, height: this.clientHeight };
   }
@@ -354,8 +363,8 @@ function bootFamily(initialPayload, opts = {}) {
       docListeners.get(type).add(fn);
     },
     removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
-    createElement(tag) { return new FakeElement(tag, doc); },
-    createElementNS(ns, tag) { return new FakeElement(tag, doc, ns); },
+    createElement(tag) { return new FakeElement(tag, doc, null, opts); },
+    createElementNS(ns, tag) { return new FakeElement(tag, doc, ns, opts); },
     createTextNode(text) { return String(text ?? ""); },
     getElementById(id) { return doc.documentElement.querySelector(`#${id}`); },
     querySelector(sel) { return doc.documentElement.querySelector(sel); },
@@ -438,8 +447,11 @@ function bootFamily(initialPayload, opts = {}) {
   cycleBaselineEstimate,
   buildStackedMemberData,
   evalMemberTimelineAt,
+  renderInteractiveAreaChart,
+  renderAnalyticsRow,
   unpricedModelSummary,
   isValidReportPayload,
+  getActiveTipCtrl: () => activeTipCtrl,
   positionChartTip,
   hideChartTip,
   setActiveTipCtrl,
@@ -966,6 +978,248 @@ test("family.html maps all server sync states including abnormal and quota:* sub
     assert.match(strip.textContent, pattern, `expected Chinese label for sync state ${state}, got: ${strip.textContent}`);
     assert.doesNotMatch(strip.textContent, /等待首次同步/, `abnormal state ${state} must not fall back to waiting`);
   }
+});
+
+test("buildStackedMemberData and dual-axis fallback clear lastUsed across early reset markers in full scope", () => {
+  const earlyAt = START + 24 * HOUR;
+  const postGapAt = earlyAt + 2 * HOUR;
+  const postObsAt = earlyAt + 4 * HOUR;
+  const pool = {
+    name: "Claude",
+    cycleStart: START,
+    start: earlyAt,
+    reset: RESET,
+    read: NOW,
+    used: 12,
+    earlyResetCount: 1,
+    earlyResetAt: earlyAt,
+    earlyResets: [earlyAt],
+    members: [
+      {
+        name: "小林",
+        at: NOW,
+        coverage: "complete",
+        input: 10,
+        output: 20,
+        cache: 0,
+        preReset: { input: 40, output: 60, cache: 0 },
+        cycleTimeline: [
+          { at: START + HOUR, usd: 40, deltaUsd: 40 },
+          { at: earlyAt - HOUR, usd: 100, deltaUsd: 60 },
+          { at: postGapAt, usd: 115, deltaUsd: 15 },
+          { at: postObsAt, usd: 130, deltaUsd: 15 }
+        ]
+      }
+    ]
+  };
+  const rows = [
+    { at: START + HOUR, used: 30, usd: 40 },
+    { at: earlyAt - HOUR, used: 88, usd: 100 },
+    { at: postObsAt, used: 12, usd: 130 }
+  ];
+  const env = bootFamily(baseReport([pool]));
+  const { buildStackedMemberData, renderInteractiveAreaChart } = env.exports;
+
+  // 1. Stacked path: grid point after earlyAt and before next official obs must have used === null
+  const full = buildStackedMemberData(pool, rows, [], null, "full");
+  assert.ok(full);
+  const beforePt = full.grid.find(p => p.at === earlyAt - HOUR);
+  const gapPt = full.grid.find(p => p.at === postGapAt);
+  const afterPt = full.grid.find(p => p.at === postObsAt);
+  assert.equal(beforePt.used, 88);
+  assert.equal(gapPt.used, null, "full scope must clear carried-forward lastUsed after early reset before next official obs");
+  assert.equal(afterPt.used, 12);
+
+  // 2. Dual-axis fallback path (no active stacked members -> uses fallbackUsdPts + usedPts)
+  const fallbackPool = {
+    name: "FallbackPool",
+    cycleStart: START,
+    start: earlyAt,
+    reset: RESET,
+    read: NOW,
+    used: 12,
+    earlyResetCount: 1,
+    earlyResetAt: earlyAt,
+    earlyResets: [earlyAt],
+    members: []
+  };
+  const target = env.doc.createElement("div");
+  env.doc.body.append(target);
+  const buckets = [
+    { at: START + HOUR, usd: 40 },
+    { at: earlyAt - HOUR, usd: 100 },
+    { at: postGapAt, usd: 115 },
+    { at: postObsAt, usd: 130 }
+  ];
+  const domain = renderInteractiveAreaChart(target, fallbackPool, rows, buckets, "dual", null, "full", "g::FallbackPool");
+  assert.ok(domain);
+  // Hover at postGapAt: readout primary must show "—" instead of pre-reset 88%
+  domain.hoverAt(postGapAt);
+  const primary = target.querySelector(".tr-used");
+  assert.equal(primary.textContent, "—", "dual-axis fallback must not carry forward pre-reset used% past early reset");
+  // Hover at postObsAt: readout primary shows new official 12%
+  domain.hoverAt(postObsAt);
+  assert.match(primary.textContent, /12%/);
+});
+
+test("family.html skips renderColoredHeartbeat when renderInteractiveAreaChart returns null", () => {
+  const pool = {
+    name: "EmptyTrend",
+    start: START,
+    reset: RESET,
+    read: NOW,
+    used: 0,
+    observations: [{ at: START, usd: null, used: null }],
+    members: []
+  };
+  const env = bootFamily(baseReport([pool]));
+  const { renderInteractiveAreaChart, renderAnalyticsRow } = env.exports;
+
+  const directTarget = env.doc.createElement("div");
+  env.doc.body.append(directTarget);
+  const domain = renderInteractiveAreaChart(directTarget, pool, [], [], "used", null, "full", "g::EmptyTrend");
+  assert.equal(domain, null);
+
+  // Also verify via renderAnalyticsRow when a mode has no valid points (e.g. pool with history so trendCol renders, but empty readings for active mode)
+  const host = env.doc.createElement("div");
+  env.doc.body.append(host);
+  const poolWithEmptyUsed = {
+    name: "EmptyMode",
+    start: START,
+    reset: RESET,
+    read: NOW,
+    observations: [{ at: START, used: 10 }],
+    history: [{ start: START - 7 * 24 * HOUR, end: START, input: 1, output: 1, cache: 0 }],
+    members: [{ name: "小林", at: NOW, coverage: "complete", input: 0, output: 0, cache: 0 }]
+  };
+  // Force empty readings by passing a pool whose cycleObservations are invalid timestamps
+  poolWithEmptyUsed.earlyResetCount = 1;
+  poolWithEmptyUsed.cycleObservations = [{ at: 0, used: 10 }];
+  renderAnalyticsRow(host, { group: "晴空家庭" }, poolWithEmptyUsed, null);
+  assert.equal(host.querySelector(".heartbeat-strip"), null, "heartbeat strip must not render when domain is null");
+});
+
+test("family.html heartbeat enforces minW=180 alignment, syncs main crosshair on handoff, and supports touch & keyboard a11y", () => {
+  const t0 = START;
+  const t1 = START + 6 * HOUR;
+  const t2 = START + 12 * HOUR;
+  const t3 = START + 18 * HOUR;
+  const pool = {
+    name: "Claude",
+    start: t0,
+    reset: RESET,
+    read: t3,
+    used: 45,
+    observations: [
+      { at: t0, used: 5, usd: 10 },
+      { at: t1, used: 18, usd: 35 },
+      { at: t2, used: 30, usd: 60 },
+      { at: t3, used: 45, usd: 90 }
+    ],
+    members: [
+      {
+        name: "小林",
+        at: t3,
+        coverage: "complete",
+        input: 30,
+        output: 60,
+        cache: 0,
+        timeline: [
+          { at: t0, usd: 10, deltaUsd: 10 },
+          { at: t1, usd: 35, deltaUsd: 25 },
+          { at: t2, usd: 60, deltaUsd: 25 },
+          { at: t3, usd: 90, deltaUsd: 30 }
+        ]
+      }
+    ]
+  };
+
+  // Boot with 170px container width to verify minW=180 alignment
+  const env = bootFamily(baseReport([pool]), { defaultClientWidth: 170 });
+  const stage = env.mainEl.querySelector(".chart-stage");
+  const hbStage = env.mainEl.querySelector(".heartbeat-stage");
+  assert.ok(stage, "main chart stage must render");
+  assert.ok(hbStage, "heartbeat stage must render");
+
+  const mainSvg = stage.querySelector("svg");
+  const hbSvg = hbStage.querySelector("svg");
+  assert.equal(mainSvg.getAttribute("width"), "180", "main chart SVG width must clamp to 180px at 170px container");
+  assert.equal(hbSvg.getAttribute("width"), "180", "heartbeat SVG width must clamp to 180px at 170px container");
+
+  // Accessibility attributes on hbStage
+  assert.equal(hbStage.tabIndex, 0);
+  assert.equal(hbStage.getAttribute("role"), "slider");
+  assert.equal(hbStage.getAttribute("aria-valuemin"), "1");
+  const maxBins = Number(hbStage.getAttribute("aria-valuemax"));
+  assert.ok(maxBins >= 40, "aria-valuemax must reflect rendered bin count");
+
+  // 1. Desktop handoff: hover main chart first, then move into heartbeat strip -> main crosshair must stay highlighted (0.65)
+  stage.onpointermove({ pointerType: "mouse", clientX: 80, clientY: 50 });
+  const cross = stage.querySelector(".chart-crosshair");
+  assert.equal(cross.getAttribute("opacity"), "0.65");
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, stage);
+
+  hbStage.onpointermove({ pointerType: "mouse", clientX: 90, clientY: 6 });
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, hbStage, "heartbeat tip should become activeTipCtrl");
+  assert.equal(cross.getAttribute("opacity"), "0.65", "main chart crosshair must remain highlighted after handoff to heartbeat");
+  const hbTip = env.doc.querySelector(".heartbeat-tip");
+  assert.ok(hbTip && !hbTip.hidden, "heartbeat tip should be visible");
+
+  // Leave heartbeat via mouse -> hides tip and resets crosshair
+  hbStage.onpointerleave({ pointerType: "mouse" });
+  assert.equal(cross.getAttribute("opacity"), "0.22");
+  assert.equal(env.exports.getActiveTipCtrl(), null);
+
+  // 2. Touch vertical scroll disambiguation -> must NOT pop up tooltip
+  hbStage.onpointerdown({ pointerType: "touch", clientX: 90, clientY: 10 });
+  assert.equal(env.exports.getActiveTipCtrl(), null, "touch pointerdown must not immediately open tip before scroll disambiguation");
+  hbStage.onpointermove({ pointerType: "touch", clientX: 92, clientY: 32 }); // dy=22 > dx=2
+  assert.equal(env.exports.getActiveTipCtrl(), null, "vertical touch scroll must not open heartbeat tip");
+  hbStage.onpointerup({ pointerType: "touch", clientX: 92, clientY: 32 });
+  assert.equal(env.exports.getActiveTipCtrl(), null);
+
+  // 3. Touch single tap opens tip; second tap on same bin closes tip
+  hbStage.onpointerdown({ pointerType: "touch", clientX: 90, clientY: 10 });
+  hbStage.onpointerup({ pointerType: "touch", clientX: 90, clientY: 10 });
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, hbStage, "single touch tap should open heartbeat tip");
+  assert.equal(cross.getAttribute("opacity"), "0.65");
+
+  hbStage.onpointerdown({ pointerType: "touch", clientX: 90, clientY: 10 });
+  hbStage.onpointerup({ pointerType: "touch", clientX: 90, clientY: 10 });
+  assert.equal(env.exports.getActiveTipCtrl(), null, "second touch tap on same bin should dismiss heartbeat tip");
+  assert.equal(cross.getAttribute("opacity"), "0.22");
+
+  // Touch cancel resets pending state
+  hbStage.onpointerdown({ pointerType: "touch", clientX: 90, clientY: 10 });
+  hbStage.onpointercancel({ pointerType: "touch" });
+  hbStage.onpointerup({ pointerType: "touch", clientX: 90, clientY: 10 });
+  assert.equal(env.exports.getActiveTipCtrl(), null);
+
+  // 4. Keyboard navigation: ArrowRight, ArrowLeft, End, Home, Escape, and onblur
+  let prevented = 0;
+  const keyEv = key => ({ key, preventDefault() { prevented++; } });
+  hbStage.onkeydown(keyEv("ArrowRight"));
+  assert.equal(hbStage.getAttribute("aria-valuenow"), "1");
+  assert.equal(cross.getAttribute("opacity"), "0.65");
+  hbStage.onkeydown(keyEv("ArrowRight"));
+  assert.equal(hbStage.getAttribute("aria-valuenow"), "2");
+  hbStage.onkeydown(keyEv("End"));
+  assert.equal(hbStage.getAttribute("aria-valuenow"), String(maxBins));
+  hbStage.onkeydown(keyEv("Home"));
+  assert.equal(hbStage.getAttribute("aria-valuenow"), "1");
+  hbStage.onkeydown(keyEv("Escape"));
+  assert.equal(env.exports.getActiveTipCtrl(), null);
+  assert.equal(cross.getAttribute("opacity"), "0.22");
+  assert.ok(prevented >= 5);
+
+  // Keyboard open -> main chart takes over -> hbStage.onblur must NOT clear main chart tip/crosshair
+  hbStage.onkeydown(keyEv("ArrowRight"));
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, hbStage);
+  stage.onpointermove({ pointerType: "mouse", clientX: 80, clientY: 50 });
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, stage);
+  hbStage.onblur();
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, stage, "hbStage.onblur must not clear main chart activeTipCtrl");
+  assert.equal(cross.getAttribute("opacity"), "0.65");
 });
 
 test("family.html toggles .is-scrollable on overflowing .chart-tip, preserves internal pointerdown, and bridges pointerleave", () => {

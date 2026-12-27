@@ -39,12 +39,17 @@ type integrityVerdict struct {
 
 func (srv *Server) effectiveReleasePublicKey() (ed25519.PublicKey, bool) {
 	hexKey := ""
-	if srv != nil && strings.TrimSpace(srv.releasePublicKey) != "" {
-		hexKey = strings.TrimSpace(srv.releasePublicKey)
-	} else if envKey := strings.TrimSpace(os.Getenv("FAMILY_RELEASE_PUBLIC_KEY")); envKey != "" {
-		hexKey = envKey
-	} else {
-		hexKey = defaultReleasePublicKeyHex
+	if srv != nil && srv.releasePublicKey != nil {
+		if stored := srv.releasePublicKey.Load(); stored != nil {
+			hexKey = strings.TrimSpace(*stored)
+		}
+	}
+	if hexKey == "" {
+		if envKey := strings.TrimSpace(os.Getenv("FAMILY_RELEASE_PUBLIC_KEY")); envKey != "" {
+			hexKey = envKey
+		} else {
+			hexKey = defaultReleasePublicKeyHex
+		}
 	}
 	raw, err := hex.DecodeString(hexKey)
 	if err != nil || len(raw) != ed25519.PublicKeySize {
