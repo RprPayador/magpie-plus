@@ -326,9 +326,22 @@ function makeFamilyDeskStub(doc) {
   const cache = new Map();
   const dialog = new FakeElement("dialog", doc);
   dialog.id = "familyDesk";
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; if (typeof dialog.onclose === "function") dialog.onclose(); };
   const makeStub = sel => {
     if (!cache.has(sel)) {
       const node = new FakeElement(sel.includes("form") || sel === ".fd-editor" || sel === ".fd-connect" || sel === ".fd-create" || sel === ".fd-owner-editor" || sel === ".fd-policy" ? "form" : "div", doc);
+      node.scrollIntoView = () => {};
+      node.focus = () => {};
+      node.select = () => {};
+      node.closest = () => new FakeElement("label", doc);
+      if (sel === ".fd-family-filter" || sel === ".fd-edit-family") {
+        node.append(new FakeElement("summary", doc), new FakeElement("div", doc));
+      }
+      if (sel === ".fd-allow-native-remote") {
+        node.className = "fd-allow-native-remote";
+        node.type = "checkbox";
+      }
       node.elements = new Proxy({}, {
         get(target, prop) {
           if (!(prop in target)) {
@@ -447,7 +460,7 @@ function buildArtifactsMain(doc) {
   artView.append(artBar, artStage);
 
   main.append(toolbar, lockedDiv, desk, join, artHead, artList, artView);
-  return { main, join, identity, progress, slotsBox, manage, statusSpan, checkBtn, artList, artStage };
+  return { main, desk, officeBtn, memberSettingsBtn, join, identity, progress, slotsBox, manage, statusSpan, checkBtn, artList, artStage };
 }
 
 function bootArtifacts(apiHandler, opts = {}) {
@@ -484,6 +497,12 @@ function bootArtifacts(apiHandler, opts = {}) {
   const sandbox = {
     console,
     Math, Date, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error, TypeError, URL, URLSearchParams,
+    Option: function Option(text, value) {
+      const o = doc.createElement("option");
+      o.textContent = text === undefined || text === null ? "" : String(text);
+      o.value = value === undefined || value === null ? o.textContent : String(value);
+      return o;
+    },
     web: false,
     remotePage: false,
     DOTS: "",
@@ -807,6 +826,98 @@ test("artifacts.js saveCapacity validates family:copy origin, source, 4096 lengt
   env.setExecCopyResult(false);
   await env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:copy", id: 6, text: "fallback-fail" } });
   assert.deepEqual({ ...frame._posted.at(-1).msg }, { type: "family:copy-result", id: 6, ok: false });
+
+  env.page.unmount();
+});
+
+test("artifacts.js #familyDesk invite dialog defaults allowNativeRemote unchecked, sends true only when checked, and resets on reopen", async () => {
+  // Verify template markup itself defines .fd-allow-native-remote without a default checked attribute.
+  const checkboxMatch = artifactsSource.match(/<input[^>]*class="fd-allow-native-remote"[^>]*>/);
+  assert.ok(checkboxMatch, "artifacts.js template must render .fd-allow-native-remote checkbox");
+  assert.doesNotMatch(checkboxMatch[0], /\bchecked\b/i, ".fd-allow-native-remote must default unchecked in template HTML");
+
+  const adminRequests = [];
+  const mockBook = {
+    revision: 7,
+    families: ["Family-A"],
+    owners: { "Family-A": "owner@example.invalid" },
+    customers: [
+      { email: "alice@example.invalid", family: "Family-A", alias: "Alice", terms: [{ start: "2026-12-01", end: "2027-01-01", fen: 3000, product: "AGY 家庭组" }] },
+      { email: "bob@example.invalid", family: "Family-A", alias: "Bob", terms: [{ start: "2026-12-01", end: "2027-01-01", fen: 3000, product: "AGY 家庭组" }] }
+    ],
+    access: {},
+    until: {},
+    devices: {}
+  };
+
+  const env = bootArtifacts((endpoint, body) => {
+    if (endpoint === "artifacts") {
+      return { family: true, familyAdmin: true, familyJoin: true, artifacts: [] };
+    }
+    if (endpoint === "artifacts/family/admin") {
+      adminRequests.push(body?.request);
+      if (body?.request?.action === "list") {
+        return mockBook;
+      }
+      if (body?.request?.action === "invite") {
+        return { ...mockBook, invite: "https://family.example#code-" + adminRequests.length, allowNativeRemote: Boolean(body.request.allowNativeRemote) };
+      }
+    }
+    return {};
+  });
+
+  await env.page.open();
+  // Open #familyDesk in plugins mode ("成员与同步设置") so each customer row has an "邀请" button.
+  env.memberSettingsBtn.click();
+  await flushMicrotasks();
+
+  const tbody = env.desk.querySelector("tbody");
+  const inviteButtons = tbody.querySelectorAll("button").filter(b => b.textContent === "邀请");
+  assert.equal(inviteButtons.length, 2, "expected invite buttons for both customers");
+
+  const nativeCheckbox = env.desk.querySelector(".fd-allow-native-remote");
+  const confirmSection = env.desk.querySelector(".fd-confirm");
+  const warningEl = env.desk.querySelector(".fd-warning");
+  const confirmYes = env.desk.querySelector(".fd-yes");
+
+  // 1. Default invite for Alice: checkbox is unchecked, warning omits native remote note, request omits allowNativeRemote.
+  inviteButtons[0].click();
+  assert.equal(nativeCheckbox.checked, false, "allowNativeRemote checkbox must default unchecked");
+  assert.doesNotMatch(warningEl.textContent, /远程原生客户端/);
+
+  confirmYes.click();
+  await flushMicrotasks();
+  const defaultInviteReq = adminRequests.filter(r => r?.action === "invite")[0];
+  assert.ok(defaultInviteReq, "expected default invite admin request");
+  assert.equal(defaultInviteReq.email, "alice@example.invalid");
+  assert.equal("allowNativeRemote" in defaultInviteReq, false, "unchecked checkbox must omit allowNativeRemote (default false)");
+
+  // 2. Opt-in invite for Alice: checking checkbox updates warning and sends allowNativeRemote: true.
+  const inviteButtonsAfter1 = tbody.querySelectorAll("button").filter(b => b.textContent === "邀请");
+  inviteButtonsAfter1[0].click();
+  assert.equal(nativeCheckbox.checked, false);
+  nativeCheckbox.checked = true;
+  confirmSection.onchange({ target: nativeCheckbox });
+  assert.match(warningEl.textContent, /已允许原版 Magpie \/ 远程原生客户端接入/);
+
+  confirmYes.click();
+  await flushMicrotasks();
+  const optInInviteReq = adminRequests.filter(r => r?.action === "invite")[1];
+  assert.ok(optInInviteReq, "expected opt-in invite admin request");
+  assert.equal(optInInviteReq.email, "alice@example.invalid");
+  assert.equal(optInInviteReq.allowNativeRemote, true, "checked checkbox must send allowNativeRemote: true");
+
+  // 3. Reopening invite for Bob MUST reset checkbox back to unchecked so opt-in never leaks.
+  const inviteButtonsAfter2 = tbody.querySelectorAll("button").filter(b => b.textContent === "邀请");
+  inviteButtonsAfter2[1].click();
+  assert.equal(nativeCheckbox.checked, false, "reopening invite dialog must reset allowNativeRemote checkbox to unchecked");
+  assert.doesNotMatch(warningEl.textContent, /远程原生客户端/);
+
+  confirmYes.click();
+  await flushMicrotasks();
+  const bobInviteReq = adminRequests.filter(r => r?.action === "invite")[2];
+  assert.equal(bobInviteReq.email, "bob@example.invalid");
+  assert.equal("allowNativeRemote" in bobInviteReq, false, "subsequent invite must not leak allowNativeRemote: true");
 
   env.page.unmount();
 });

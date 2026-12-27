@@ -969,6 +969,9 @@ func (result AdminResult) legacy() map[string]any {
 
 func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 	result := AdminResult{Access: map[string]string{}, Until: map[string]int64{}, Clients: map[string]ClientStatus{}}
+	if input.AllowNativeRemote && input.Action != "invite" {
+		return result, fmt.Errorf("%w: allowNativeRemote is only supported for action=invite", errValidation)
+	}
 	book := cloneDirectory(manager.book)
 	email := strings.ToLower(strings.TrimSpace(input.Email))
 	index := -1

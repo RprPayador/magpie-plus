@@ -903,10 +903,12 @@ function artifactsPage() {
       if (pending.action === "invite") {
         const modeVal = dialog.querySelector('input[name="fdInviteMode"]:checked')?.value || "add_device";
         const ttlMin = Number(dialog.querySelector('input[name="fdInviteTTL"]:checked')?.value || 15);
+        const allowNative = Boolean(find(".fd-allow-native-remote")?.checked);
         const modeText = modeVal === "replace"
           ? "将撤销该成员全部已有设备并重新签发"
           : "保留已有活跃设备，新增 1 台设备（单人最多 5 台）";
-        find(".fd-warning").textContent = `${pending.email} · 家庭 ${pending.family || ""}。${modeText}，邀请码 ${ttlLabel(ttlMin)}内有效。`;
+        const nativeText = allowNative ? "；已允许原版 Magpie / 远程原生客户端接入" : "";
+        find(".fd-warning").textContent = `${pending.email} · 家庭 ${pending.family || ""}。${modeText}，邀请码 ${ttlLabel(ttlMin)}内有效${nativeText}。`;
       } else if (pending.action === "revoke" && pending.deviceId) {
         find(".fd-warning").textContent = `${pending.email} · 撤销设备「${pending.deviceLabel || pending.deviceId}」（${pending.deviceId}），该成员其余设备及历史用量保留。`;
       } else if (pending.action === "revoke") {
@@ -937,6 +939,8 @@ function artifactsPage() {
           if (ttlRadio) ttlRadio.checked = true;
           const labelInput = find(".fd-device-label");
           if (labelInput) labelInput.value = "";
+          const nativeInput = find(".fd-allow-native-remote");
+          if (nativeInput) nativeInput.checked = false;
         }
       }
       updateConfirmWarning();
@@ -1483,7 +1487,7 @@ function artifactsPage() {
     find(".fd-cancel").onclick = () => { editor.hidden = true; };
     find(".fd-no").onclick = () => { confirmation.hidden = true; };
     confirmation.onchange = event => {
-      if (event.target?.name === "fdInviteMode" || event.target?.name === "fdInviteTTL") updateConfirmWarning();
+      if (event.target?.name === "fdInviteMode" || event.target?.name === "fdInviteTTL" || event.target?.classList?.contains("fd-allow-native-remote")) updateConfirmWarning();
     };
     find(".fd-yes").onclick = () => {
       const req = {action: pending.action};
@@ -1498,6 +1502,7 @@ function artifactsPage() {
         req.mode = modeVal;
         if (devLabel) req.deviceLabel = devLabel;
         if (ttlMin && ttlMin !== 15) req.ttlMinutes = ttlMin;
+        if (find(".fd-allow-native-remote")?.checked) req.allowNativeRemote = true;
       }
       send(req);
     };
@@ -1614,6 +1619,7 @@ function artifactsPage() {
             <label><input type="radio" name="fdInviteTTL" value="1440">24 小时</label>
             <label><input type="radio" name="fdInviteTTL" value="4320">72 小时</label>
           </fieldset>
+          <label class="fd-native-remote-opt"><input type="checkbox" class="fd-allow-native-remote"><span>允许原版 Magpie / 远程原生客户端接入<small class="fd-opt-hint">默认不勾选（用于 agy-usage 插件或本机直连）；仅给原版 Magpie 1.2.6 / 远程 magpie-plus 成员发码时勾选</small></span></label>
         </div>
         <label class="fd-history-opt" hidden><input type="checkbox" class="fd-allow-history">自动补报当前周期内、过去 7 天可核验的记录（换绑已有旧订阅消费的账号请勿勾选）</label>
         <div class="fd-confirm-actions"><button type="button" class="fd-no">取消</button><button type="button" class="fd-yes primary"></button></div>

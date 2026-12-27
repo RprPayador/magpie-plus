@@ -1361,4 +1361,37 @@ func TestAllowNativeRemoteFlag(t *testing.T) {
 	if rec := postReq("/v1/usage", rLoopback.Upload, makeIntegrityTestSnapshot(now, rLoopback.Permit), nil, "127.0.0.1:50001", false); rec.Code != http.StatusNoContent {
 		t.Fatalf("direct-loopback brand-new magpie-plus /v1/usage got %d, want 204", rec.Code)
 	}
+
+	// 6. POST /v1/admin MUST explicitly reject allowNativeRemote=true for non-invite actions
+	// (matching /v1/agent/invites validation_error behavior).
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"revoke", `{"action":"revoke","email":"loopback-new@example.invalid","allowNativeRemote":true,"revision":` + strconvFormatInt(int64(rev)) + `}`},
+		{"list", `{"action":"list","allowNativeRemote":true}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/admin", bytes.NewBufferString(tc.body))
+		req.RemoteAddr = "127.0.0.1:41001"
+		req.Header.Set("Authorization", "Bearer "+manager.key)
+		req.Header.Set("Accept", adminMediaType)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST /v1/admin %s with allowNativeRemote=true got %d (%s), want 400", tc.name, rec.Code, rec.Body.String())
+		}
+		var errBody struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil {
+			t.Fatalf("decode admin error response for %s: %v", tc.name, err)
+		}
+		if errBody.Error.Code != "validation_error" || !strings.Contains(errBody.Error.Message, "allowNativeRemote") {
+			t.Fatalf("POST /v1/admin %s unexpected error payload: %+v", tc.name, errBody)
+		}
+	}
 }
