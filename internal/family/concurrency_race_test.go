@@ -450,3 +450,292 @@ func TestManagedConcurrentMultiEndpointRace(t *testing.T) {
 		t.Fatal("primary member not found in final /v1/admin/reports")
 	}
 }
+
+func TestManagedConcurrentSetNowAndReleasePublicKeyRace(t *testing.T) {
+	t.Setenv("FAMILY_RELEASE_PUBLIC_KEY", "")
+
+	env := newAgentTestEnv(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	env.clock.Store(now.UnixMilli())
+	env.manager.SetNow(env.now)
+
+	startDate := now.AddDate(0, -1, 0).Format("2006-01-02")
+	endDate := now.AddDate(0, 2, 0).Format("2006-01-02")
+
+	rw, _ := env.do(http.MethodPost, "/v1/agent/families", map[string]any{
+		"name":       "ClockKeyRaceFam",
+		"capacities": map[string]float64{"Gemini": 50},
+	}, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("create family failed: %d %s", rw.Code, rw.Body.String())
+	}
+	const email = "clock-key-race@example.invalid"
+	rw, _ = env.do(http.MethodPost, "/v1/agent/customers", map[string]any{
+		"email": email, "family": "ClockKeyRaceFam",
+		"order": map[string]any{"start": startDate, "end": endDate, "fen": 19900, "product": "Ultra"},
+	}, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("create customer failed: %d %s", rw.Code, rw.Body.String())
+	}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	altPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+	altPubHex := hex.EncodeToString(altPub)
+	env.manager.SetReleasePublicKey(pubHex)
+
+	updateDir := filepath.Join(env.dir, "updates", "agy")
+	if err := os.MkdirAll(updateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []string{"0.4.5", "0.5.0"} {
+		payload := []byte("signed-race-payload-" + version)
+		sum := sha256.Sum256(payload)
+		shaHex := hex.EncodeToString(sum[:])
+		sig := ed25519.Sign(priv, releaseSignMessage("agy", version, int64(len(payload)), shaHex))
+		binPath := filepath.Join(updateDir, updateBinaryFile(version, defaultUpdatePlatform))
+		if err := os.WriteFile(binPath, payload, 0600); err != nil {
+			t.Fatal(err)
+		}
+		desc := updateRelease{
+			Client:    "agy",
+			Version:   version,
+			Size:      int64(len(payload)),
+			SHA256:    shaHex,
+			Signature: hex.EncodeToString(sig),
+		}
+		raw, err := json.Marshal(desc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(updateDir, version+".json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rw, resp := env.do(http.MethodPost, "/v1/agent/invites", map[string]any{
+		"customerId":  "1",
+		"mode":        "add_device",
+		"deviceLabel": "race-device",
+	}, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("issue invite failed: %d %s", rw.Code, rw.Body.String())
+	}
+	code := resp["data"].(map[string]any)["inviteCode"].(string)
+	redReq := httptest.NewRequest(http.MethodPost, "/v1/redeem", nil)
+	redReq.RemoteAddr = "198.51.100.10:12345"
+	redReq.Header.Set("Authorization", "Bearer "+identityTag(code[:64], email))
+	redRW := httptest.NewRecorder()
+	env.manager.ServeHTTP(redRW, redReq)
+	if redRW.Code != http.StatusOK {
+		t.Fatalf("redeem failed: %d", redRW.Code)
+	}
+	var dev redemption
+	if err := json.Unmarshal(redRW.Body.Bytes(), &dev); err != nil {
+		t.Fatal(err)
+	}
+
+	helloBody := `{"client":"agy","version":"0.4.5","state":"sent"}`
+	initReq := httptest.NewRequest(http.MethodPost, "/v1/policy", bytes.NewBufferString(helloBody))
+	initReq.RemoteAddr = "198.51.100.11:12345"
+	initReq.Header.Set("Authorization", "Bearer "+dev.Upload)
+	initReq.Header.Set("Content-Type", "application/json")
+	initRW := httptest.NewRecorder()
+	env.manager.ServeHTTP(initRW, initReq)
+	if initRW.Code != http.StatusOK {
+		t.Fatalf("initial /v1/policy failed: %d", initRW.Code)
+	}
+
+	const iterations = 40
+	var wg sync.WaitGroup
+	errCh := make(chan string, 64)
+	recordErr := func(format string, args ...any) {
+		select {
+		case errCh <- fmt.Sprintf(format, args...):
+		default:
+		}
+	}
+
+	// Reader 1: /v1/policy (triggers Server.serve -> srv.Now() and effectiveReleasePublicKey)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range iterations {
+			req := httptest.NewRequest(http.MethodPost, "/v1/policy", bytes.NewBufferString(helloBody))
+			req.RemoteAddr = "198.51.100.21:12345"
+			req.Header.Set("Authorization", "Bearer "+dev.Upload)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			env.manager.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				recordErr("/v1/policy iter %d: got %d", i, rec.Code)
+				return
+			}
+		}
+	}()
+
+	// Reader 2: /v1/update (triggers openUpdate -> effectiveReleasePublicKey and srv.Now())
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range iterations {
+			req := httptest.NewRequest(http.MethodGet, "/v1/update", nil)
+			req.RemoteAddr = "198.51.100.22:12345"
+			req.Header.Set("Authorization", "Bearer "+dev.Upload)
+			rec := httptest.NewRecorder()
+			env.manager.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK && rec.Code != http.StatusNoContent && rec.Code != http.StatusNotFound {
+				recordErr("/v1/update iter %d: unexpected status %d", i, rec.Code)
+				return
+			}
+		}
+	}()
+
+	// Reader 3: /v1/admin/reports (triggers serveReports -> service.Now())
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range iterations {
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3496/v1/admin/reports", nil)
+			req.RemoteAddr = "127.0.0.1:12345"
+			req.Header.Set("Authorization", "Bearer "+env.manager.key)
+			rec := httptest.NewRecorder()
+			env.manager.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				recordErr("/v1/admin/reports iter %d: got %d", i, rec.Code)
+				return
+			}
+		}
+	}()
+
+	// Reader 4: /v1/agent/overview (triggers collectAgentSnapshot -> service.Now())
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range iterations {
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3496/v1/agent/overview", nil)
+			req.RemoteAddr = "127.0.0.1:12345"
+			req.Header.Set("Authorization", "Bearer "+env.manager.key)
+			rec := httptest.NewRecorder()
+			env.manager.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				recordErr("/v1/agent/overview iter %d: got %d", i, rec.Code)
+				return
+			}
+		}
+	}()
+
+	// Writer 1: Concurrent SetNow (including nil fallback)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range iterations * 2 {
+			if i%4 == 0 {
+				env.manager.SetNow(nil)
+			} else {
+				ts := now.Add(time.Duration(i) * time.Second)
+				env.manager.SetNow(func() time.Time { return ts })
+			}
+		}
+	}()
+
+	// Writer 2: Concurrent SetReleasePublicKey (valid key, alternate key, empty, whitespace)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		keys := []string{pubHex, altPubHex, "", "   \t\n "}
+		for i := range iterations * 2 {
+			env.manager.SetReleasePublicKey(keys[i%len(keys)])
+		}
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("concurrent SetNow/SetReleasePublicKey race test deadlocked or timed out")
+	}
+
+	close(errCh)
+	for msg := range errCh {
+		t.Fatal(msg)
+	}
+
+	// Verify deterministic clock update & nil fallback.
+	fixedTime := now.Add(5 * time.Minute)
+	env.manager.SetNow(func() time.Time { return fixedTime })
+	if got := env.manager.now(); !got.Equal(fixedTime) {
+		t.Fatalf("manager.now() = %v, want %v", got, fixedTime)
+	}
+	if got := env.manager.service.Now(); !got.Equal(fixedTime) {
+		t.Fatalf("service.Now() = %v, want %v", got, fixedTime)
+	}
+	env.manager.SetNow(nil)
+	before := time.Now().Add(-time.Second)
+	gotNilNow := env.manager.service.Now()
+	after := time.Now().Add(time.Second)
+	if gotNilNow.Before(before) || gotNilNow.After(after) {
+		t.Fatalf("SetNow(nil) returned %v, expected within [%v, %v]", gotNilNow, before, after)
+	}
+
+	// Verify release public key update & empty/whitespace fallback.
+	env.manager.SetReleasePublicKey(pubHex)
+	gotPub, ok := env.manager.service.effectiveReleasePublicKey()
+	if !ok || hex.EncodeToString(gotPub) != pubHex {
+		t.Fatalf("effectiveReleasePublicKey() = (%x, %v), want %s", gotPub, ok, pubHex)
+	}
+	updReq := httptest.NewRequest(http.MethodGet, "/v1/update", nil)
+	updReq.RemoteAddr = "198.51.100.23:12345"
+	updReq.Header.Set("Authorization", "Bearer "+dev.Upload)
+	updRW := httptest.NewRecorder()
+	env.manager.ServeHTTP(updRW, updReq)
+	if updRW.Code != http.StatusOK {
+		t.Fatalf("/v1/update with matching key got %d, want 200", updRW.Code)
+	}
+
+	for _, empty := range []string{"", "   \t "} {
+		env.manager.SetReleasePublicKey(empty)
+		fallbackPub, ok := env.manager.service.effectiveReleasePublicKey()
+		if !ok || hex.EncodeToString(fallbackPub) != defaultReleasePublicKeyHex {
+			t.Fatalf("SetReleasePublicKey(%q) fallback = (%x, %v), want %s", empty, fallbackPub, ok, defaultReleasePublicKeyHex)
+		}
+	}
+
+	// Verify standalone zero-value Server{dir: ...} does not panic with nil releasePublicKey.
+	standalone := &Server{dir: t.TempDir()}
+	standalonePub, ok := standalone.effectiveReleasePublicKey()
+	if !ok || hex.EncodeToString(standalonePub) != defaultReleasePublicKeyHex {
+		t.Fatalf("standalone Server effectiveReleasePublicKey() = (%x, %v), want %s", standalonePub, ok, defaultReleasePublicKeyHex)
+	}
+
+	// Verify legacy direct manager.service.Now override survives reloads without recursion
+	// and subsequent SetNow updates take effect on the reloaded Server.
+	legacyTime := now.Add(15 * time.Minute)
+	env.manager.service.Now = func() time.Time { return legacyTime }
+	for _, famName := range []string{"ReloadFam1", "ReloadFam2"} {
+		rw, _ = env.do(http.MethodPost, "/v1/agent/families", map[string]any{
+			"name": famName,
+		}, nil, true)
+		if rw.Code != http.StatusOK {
+			t.Fatalf("create %s failed: %d %s", famName, rw.Code, rw.Body.String())
+		}
+		if got := env.manager.service.Now(); !got.Equal(legacyTime) {
+			t.Fatalf("after %s reload service.Now() = %v, want %v", famName, got, legacyTime)
+		}
+	}
+	nextTime := now.Add(25 * time.Minute)
+	env.manager.SetNow(func() time.Time { return nextTime })
+	if got := env.manager.service.Now(); !got.Equal(nextTime) {
+		t.Fatalf("after SetNow on reloaded service, service.Now() = %v, want %v", got, nextTime)
+	}
+}
