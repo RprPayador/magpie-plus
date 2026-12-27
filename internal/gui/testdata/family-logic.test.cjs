@@ -217,7 +217,17 @@ class FakeElement {
   }
 
   select() { this.selected = true; }
-  focus() {}
+  focus() {
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
   scrollIntoView() {}
   getBoundingClientRect() {
     return { left: 0, top: 0, right: this.clientWidth, bottom: this.clientHeight, width: this.clientWidth, height: this.clientHeight };
@@ -285,6 +295,7 @@ function bootFamily(initialPayload, opts = {}) {
 
   const doc = {
     hidden: false,
+    activeElement: null,
     documentElement: null,
     body: null,
     head: null,
@@ -762,6 +773,129 @@ test("family.html renders local multi-slot upload strip for active/standby and u
   });
   const stripUnbound = env.doc.querySelector("#localUploadSlots");
   assert.ok(stripUnbound);
-  assert.match(stripUnbound.textContent, /已停传.*identity/);
+  assert.match(stripUnbound.textContent, /已停传.*未绑定上报凭据/);
+  assert.doesNotMatch(stripUnbound.textContent, /identity/i);
   assert.doesNotMatch(stripUnbound.textContent, /NaN|Infinity|今天|近 7 天|近 30 天|5 小时/);
+});
+
+test("family:local-status updates #localUploadSlots in-place without disrupting active inline edit and defers unmounted strip", async () => {
+  const validPayload = dashboardFixture();
+  const env = bootFamily(validPayload);
+  const untilA = Date.UTC(2027, 0, 20, 0, 0, 0);
+  const untilB = Date.UTC(2027, 0, 25, 0, 0, 0);
+
+  // Case 1: Strip is NOT yet mounted while an inline edit input is active -> defer mounting until edit finishes.
+  const editorWrap = env.doc.createElement("div");
+  editorWrap.className = "editor";
+  const editInput = env.doc.createElement("input");
+  editInput.value = "123.45";
+  editorWrap.append(editInput);
+  env.mainEl.append(editorWrap);
+  editInput.focus();
+
+  env.dispatchParentMessage({
+    type: "family:local-status",
+    localStatus: {
+      signedIn: true,
+      activeAccount: "al***@ex***.invalid",
+      uploading: true,
+      matched: true,
+      slotCount: 1,
+      slots: [
+        { binding: "a".repeat(64), code: "1122334455667788", state: "active", active: true, matched: true, until: untilA, sync: { state: "sent", sent: Date.UTC(2026, 11, 26, 8, 30, 0) } }
+      ]
+    }
+  });
+  assert.equal(env.doc.activeElement, editInput, "unmounted strip update must not steal focus during inline edit");
+  assert.equal(editInput.value, "123.45", "inline edit input value must remain intact");
+  assert.equal(env.doc.querySelector("#localUploadSlots"), null, "unmounted strip should wait until inline edit finishes");
+
+  // Finish inline edit -> focusout flushes deferred localStatus refresh.
+  editorWrap.remove();
+  env.doc.activeElement = null;
+  env.mainEl.dispatchEvent({ type: "focusout" });
+  await new Promise(resolve => queueMicrotask(resolve));
+  const mountedStrip = env.doc.querySelector("#localUploadSlots");
+  assert.ok(mountedStrip, "deferred #localUploadSlots should mount once inline edit ends");
+  assert.match(mountedStrip.textContent, /#11223344/);
+
+  // Case 2: Strip IS already mounted while an inline edit input is active -> update in-place immediately without redrawing page.
+  const editorWrap2 = env.doc.createElement("div");
+  editorWrap2.className = "limit-editor-bar";
+  const editInput2 = env.doc.createElement("input");
+  editInput2.value = "88.5";
+  editorWrap2.append(editInput2);
+  env.mainEl.append(editorWrap2);
+  editInput2.focus();
+
+  env.dispatchParentMessage({
+    type: "family:local-status",
+    localStatus: {
+      signedIn: true,
+      activeAccount: "be***@ex***.invalid",
+      uploading: true,
+      matched: true,
+      slotCount: 2,
+      slots: [
+        { binding: "a".repeat(64), code: "1122334455667788", state: "standby", active: false, matched: false, until: untilA, sync: { state: "sent" } },
+        { binding: "b".repeat(64), code: "99aabbccddeeff00", state: "active", active: true, matched: true, until: untilB, sync: { state: "sent", sent: Date.UTC(2026, 11, 26, 9, 15, 0) } }
+      ]
+    }
+  });
+  assert.equal(env.doc.querySelector("#localUploadSlots"), mountedStrip, "#localUploadSlots node should be updated in-place");
+  assert.match(mountedStrip.textContent, /be\*\*\*@ex\*\*\*\.invalid/);
+  assert.match(mountedStrip.textContent, /#99aabbcc/);
+  assert.equal(env.doc.activeElement, editInput2, "in-place strip update must preserve inline edit focus");
+  assert.equal(editInput2.value, "88.5", "in-place strip update must preserve uncommitted input value");
+  assert.equal(editorWrap2.isConnected, true, "in-place strip update must not destroy inline editor DOM");
+
+  // Case 3: Unbinding all slots removes #localUploadSlots in-place without destroying inline edit.
+  env.dispatchParentMessage({
+    type: "family:local-status",
+    localStatus: { signedIn: true, uploading: false, matched: false, slotCount: 0, slots: [] }
+  });
+  assert.equal(env.doc.querySelector("#localUploadSlots"), null, "empty slots should remove #localUploadSlots");
+  assert.equal(env.doc.activeElement, editInput2);
+  assert.equal(editorWrap2.isConnected, true);
+});
+
+test("family.html maps all server sync states including abnormal and quota:* substates to Chinese labels", () => {
+  const validPayload = dashboardFixture();
+  const env = bootFamily(validPayload);
+  const cases = [
+    ["proxy-env-blocked", /代理环境拦截/],
+    ["integrity", /完整性校验失败/],
+    ["rejected", /服务端已拒绝/],
+    ["expired", /授权已过期/],
+    ["quota:email_mismatch", /额度账号不匹配/],
+    ["quota:no_exe", /未找到 AGY CLI/],
+    ["quota:timeout", /读额度超时/],
+    ["quota:exec_err", /读额度失败/],
+    ["quota:parse_err", /额度解析失败/],
+    ["quota:no_reset", /缺重置时间/],
+    ["quota:unknown_future", /待刷额度/],
+    ["evidence", /待核验记录/],
+    ["refresh", /额度刷新失败/],
+    ["update-failed", /插件升级失败/],
+    ["storage", /授权数据异常/],
+  ];
+  for (const [state, pattern] of cases) {
+    env.dispatchParentMessage({
+      type: "family:local-status",
+      localStatus: {
+        signedIn: true,
+        activeAccount: "al***@ex***.invalid",
+        uploading: true,
+        matched: true,
+        slotCount: 1,
+        slots: [
+          { binding: "a".repeat(64), code: "1122334455667788", state: "active", active: true, matched: true, sync: { state } }
+        ]
+      }
+    });
+    const strip = env.doc.querySelector("#localUploadSlots");
+    assert.ok(strip, `expected strip for sync state ${state}`);
+    assert.match(strip.textContent, pattern, `expected Chinese label for sync state ${state}, got: ${strip.textContent}`);
+    assert.doesNotMatch(strip.textContent, /等待首次同步/, `abnormal state ${state} must not fall back to waiting`);
+  }
 });
