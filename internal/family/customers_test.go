@@ -364,3 +364,166 @@ func TestAdminMultiDeviceAuditAggregation(t *testing.T) {
 		t.Fatalf("dev-2 state/audit = %q %v", devs[1].ClientState, devs[1].Audit)
 	}
 }
+
+func TestAdminReportsNonAuditPopulatesJoinContextAndMatchesAuditEstimate(t *testing.T) {
+	manager, err := NewManaged(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminCall := func(req AdminRequest) AdminResult {
+		t.Helper()
+		if req.Action != "list" {
+			req.Revision = manager.book.Revision
+		}
+		res, err := manager.handle(req)
+		if err != nil {
+			t.Fatalf("admin %s failed: %v", req.Action, err)
+		}
+		return res
+	}
+
+	const groupName = "NonAudit-Join"
+	ownerEmail := "owner@example.invalid"
+	lateEmail := "late@example.invalid"
+	adminCall(AdminRequest{Action: "create", Name: groupName, OwnerEmail: &ownerEmail})
+	term := Term{Start: "2026-12-01", End: "2027-01-01", Fen: 20000, Product: "20x-Ultra"}
+	fam := groupName
+	for _, m := range []struct{ email, alias string }{
+		{ownerEmail, "Owner"},
+		{lateEmail, "Late"},
+	} {
+		alias := m.alias
+		adminCall(AdminRequest{
+			Action: "add",
+			Email:  m.email,
+			Source: "self",
+			Intent: "active",
+			Family: &fam,
+			Alias:  &alias,
+			Term:   term,
+		})
+	}
+
+	srv := httptest.NewServer(manager)
+	defer srv.Close()
+
+	cycleStart := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	cycleReset := cycleStart.Add(Week)
+	joinAt := cycleStart.Add(36 * time.Hour)
+	clock := cycleStart.Add(10 * time.Minute)
+	manager.service.Now = func() time.Time { return clock }
+
+	redeem := func(email string) redemption {
+		t.Helper()
+		inv := adminCall(AdminRequest{Action: "invite", Email: email, History: true}).Invite
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/v1/redeem", nil)
+		req.Header.Set("Authorization", "Bearer "+identityTag(inv[:64], email))
+		req.Header.Set("X-Magpie-Family-History", "allow")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out redemption
+		if res.StatusCode != http.StatusOK || json.NewDecoder(res.Body).Decode(&out) != nil {
+			t.Fatalf("redeem %s failed: status=%d", email, res.StatusCode)
+		}
+		return out
+	}
+
+	upload := func(token string, snap Snapshot) {
+		t.Helper()
+		raw, _ := json.Marshal(snap)
+		req := httptest.NewRequest(http.MethodPost, "/v1/usage", strings.NewReader(string(raw)))
+		req.RemoteAddr = "127.0.0.1:50002"
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("upload failed: status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+
+	ownerCred := redeem(ownerEmail)
+	for step := 1; step <= 6; step++ {
+		clock = cycleStart.Add(time.Duration(step*4) * time.Hour)
+		usd := float64(step) * 40.0
+		used := float64(step) * 2.0 // $2,000 steady baseline
+		s := weekly(clock, cycleReset, used, usd)
+		s.Windows[0].Codes = []string{ownerCred.Permit.Code}
+		upload(ownerCred.Upload, s)
+	}
+
+	// Late member joins mid-cycle and uploads pre-join 30m buckets ($320 pre-join + $20 post-join)
+	// with a slightly lagged quota read so Check A is skipped and Check B via pool.memberJoinAt is exercised.
+	clock = joinAt
+	lateCred := redeem(lateEmail)
+	clock = joinAt.Add(20 * time.Minute)
+	usedNow := 12.5
+	readAt := joinAt.Add(10 * time.Minute)
+	lateSnap := Snapshot{
+		Basis: Basis,
+		At:    clock.UnixMilli(),
+		Windows: []Window{{
+			Pool:  "Gemini",
+			Codes: []string{lateCred.Permit.Code},
+			Read:  readAt.UnixMilli(),
+			Reset: cycleReset.UnixMilli(),
+			Used:  &usedNow,
+			Last:  clock.UnixMilli(),
+			Buckets: []UsageBucket{
+				{At: cycleStart.Add(2 * time.Hour).Unix(), Input: 200, Output: 120},
+				{At: joinAt.Unix(), Input: 15, Output: 5},
+			},
+			Amount: Amount{Input: 215, Output: 125},
+		}},
+	}
+	upload(lateCred.Upload, lateSnap)
+
+	fetchReports := func(withAudit bool) AdminReports {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/v1/admin/reports", nil)
+		req.RemoteAddr = "127.0.0.1:41001"
+		req.Header.Set("Authorization", "Bearer "+manager.key)
+		if withAudit {
+			req.Header.Set("Accept", auditMediaType)
+		}
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("/v1/admin/reports (withAudit=%v) failed: %d %s", withAudit, rec.Code, rec.Body.String())
+		}
+		var out AdminReports
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode admin reports: %v", err)
+		}
+		return out
+	}
+
+	nonAudit := fetchReports(false)
+	withAudit := fetchReports(true)
+	if len(nonAudit.Reports) != 1 || len(nonAudit.Reports[0].Pools) != 1 {
+		t.Fatalf("unexpected non-audit reports: %+v", nonAudit)
+	}
+	if len(withAudit.Reports) != 1 || len(withAudit.Reports[0].Pools) != 1 {
+		t.Fatalf("unexpected audit reports: %+v", withAudit)
+	}
+
+	nonAuditPool := nonAudit.Reports[0].Pools[0]
+	auditPool := withAudit.Reports[0].Pools[0]
+	if nonAuditPool.Audit != nil {
+		t.Fatalf("expected nil Audit in non-audit response, got %+v", nonAuditPool.Audit)
+	}
+	if nonAuditPool.Estimate != auditPool.Estimate {
+		t.Fatalf("non-audit Estimate=%.2f != audit Estimate=%.2f", nonAuditPool.Estimate, auditPool.Estimate)
+	}
+	if nonAuditPool.EstimateBias != EstimateBiasHigh || nonAuditPool.EstimateBias != auditPool.EstimateBias {
+		t.Fatalf("expected non-audit EstimateBias=%q matching audit=%q, got nonAudit=%q (note=%q) auditNote=%q",
+			EstimateBiasHigh, auditPool.EstimateBias, nonAuditPool.EstimateBias, nonAuditPool.EstimateNote, auditPool.EstimateNote)
+	}
+	if !strings.Contains(nonAuditPool.EstimateNote, "旧账") {
+		t.Fatalf("expected non-audit EstimateNote to report pre-join old spend via memberJoinAt Check B, got %q (auditNote=%q)",
+			nonAuditPool.EstimateNote, auditPool.EstimateNote)
+	}
+}
