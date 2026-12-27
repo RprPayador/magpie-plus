@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -91,7 +92,7 @@ type Server struct {
 	Now              func() time.Time
 	onUsageSaved     func(familyName string, deltaUSD float64, lastUsageMS int64)
 	agentHandler     http.HandlerFunc
-	releasePublicKey string
+	releasePublicKey *atomic.Pointer[string]
 	limiter          *rateLimiter
 	challenges       *challengeStore
 	attestClockSkew  time.Duration

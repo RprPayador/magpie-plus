@@ -227,7 +227,7 @@ type Managed struct {
 	refresher        *VPSRefresher
 	limiter          *rateLimiter
 	challenges       *challengeStore
-	releasePublicKey string
+	releasePublicKey atomic.Pointer[string]
 	idempotency      map[string]agentIdempotencyRecord
 	idempLoaded      bool
 }
@@ -355,30 +355,28 @@ func (manager *Managed) build(book directory) (*Server, error) {
 	if manager.challenges != nil {
 		service.challenges = manager.challenges
 	}
-	clockFn := time.Now
-	if fnPtr := manager.clock.Load(); fnPtr != nil && *fnPtr != nil {
-		clockFn = *fnPtr
-	}
 	if manager.service != nil && manager.service.Now != nil {
-		if reflect.ValueOf(manager.service.Now).Pointer() != reflect.ValueOf(time.Now).Pointer() {
-			clockFn = manager.service.Now
+		prevNowPtr := reflect.ValueOf(manager.service.Now).Pointer()
+		if prevNowPtr != reflect.ValueOf(time.Now).Pointer() &&
+			prevNowPtr != reflect.ValueOf(manager.now).Pointer() {
+			clockFn := manager.service.Now
 			manager.clock.Store(&clockFn)
 		}
 	}
-	service.Now = clockFn
-	service.releasePublicKey = manager.releasePublicKey
+	service.Now = manager.now
+	service.releasePublicKey = &manager.releasePublicKey
 	return service, nil
 }
 
 // SetReleasePublicKey overrides the Ed25519 release public key used to verify
 // updates/agy/*.json descriptors and client manifests (used in unit tests).
 func (manager *Managed) SetReleasePublicKey(hexKey string) {
-	manager.mu.Lock()
-	defer manager.mu.Unlock()
-	manager.releasePublicKey = strings.TrimSpace(hexKey)
-	if manager.service != nil {
-		manager.service.releasePublicKey = manager.releasePublicKey
+	trimmed := strings.TrimSpace(hexKey)
+	if trimmed == "" {
+		manager.releasePublicKey.Store(nil)
+		return
 	}
+	manager.releasePublicKey.Store(&trimmed)
 }
 
 // SetVPSRefresher attaches or replaces the server-side VPS isolated AGY
@@ -495,11 +493,6 @@ func (manager *Managed) SetNow(fn func() time.Time) {
 		fn = time.Now
 	}
 	manager.clock.Store(&fn)
-	manager.mu.Lock()
-	if manager.service != nil {
-		manager.service.Now = fn
-	}
-	manager.mu.Unlock()
 }
 
 func (manager *Managed) now() time.Time {
