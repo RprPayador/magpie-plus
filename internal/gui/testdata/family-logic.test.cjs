@@ -75,6 +75,7 @@ class FakeElement {
     this.offsetWidth = 800;
     this.offsetHeight = 200;
     this.scrollWidth = 800;
+    this.scrollHeight = 200;
     this._listeners = new Map();
     this.onclick = null;
     this.onchange = null;
@@ -173,6 +174,15 @@ class FakeElement {
     if (idx >= 0) this.parentNode.children.splice(idx, 1);
     this.parentNode = null;
     this.parentElement = null;
+  }
+
+  contains(target) {
+    let cur = target;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
   }
 
   setAttribute(k, v) {
@@ -327,6 +337,7 @@ class FakeElement {
 function bootFamily(initialPayload, opts = {}) {
   const postedMessages = [];
   const windowListeners = new Map();
+  const docListeners = new Map();
   const timers = [];
   let nextTimerId = 1;
   let execCopyResult = opts.execCopyResult ?? false;
@@ -338,8 +349,11 @@ function bootFamily(initialPayload, opts = {}) {
     documentElement: null,
     body: null,
     head: null,
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
     createElement(tag) { return new FakeElement(tag, doc); },
     createElementNS(ns, tag) { return new FakeElement(tag, doc, ns); },
     createTextNode(text) { return String(text ?? ""); },
@@ -426,6 +440,12 @@ function bootFamily(initialPayload, opts = {}) {
   evalMemberTimelineAt,
   unpricedModelSummary,
   isValidReportPayload,
+  positionChartTip,
+  hideChartTip,
+  setActiveTipCtrl,
+  bindTipHoverBridge,
+  drawColumnPlot,
+  draw,
   parseAuditTag,
   collectMemberAuditSignals,
   renderMemberAuditFold,
@@ -441,10 +461,15 @@ function bootFamily(initialPayload, opts = {}) {
     mainEl,
     parentObj,
     postedMessages,
+    windowListeners,
+    docListeners,
     timers,
     exports: sandbox.__testExports,
     setExecCopyResult(v) { execCopyResult = v; },
     getExecCopyCalls() { return execCopyCalls; },
+    dispatchDocEvent(type, ev = {}) {
+      for (const fn of [...(docListeners.get(type) || [])]) fn({ type, ...ev });
+    },
     dispatchParentMessage(data) {
       for (const fn of [...(windowListeners.get("message") || [])]) {
         fn({ source: parentObj, data });
@@ -941,6 +966,256 @@ test("family.html maps all server sync states including abnormal and quota:* sub
     assert.match(strip.textContent, pattern, `expected Chinese label for sync state ${state}, got: ${strip.textContent}`);
     assert.doesNotMatch(strip.textContent, /等待首次同步/, `abnormal state ${state} must not fall back to waiting`);
   }
+});
+
+test("family.html toggles .is-scrollable on overflowing .chart-tip, preserves internal pointerdown, and bridges pointerleave", () => {
+  const env = bootFamily(baseReport([]));
+  const { positionChartTip, hideChartTip, setActiveTipCtrl, bindTipHoverBridge } = env.exports;
+
+  const stage = env.doc.createElement("div");
+  env.mainEl.append(stage);
+  const tip = env.doc.createElement("div");
+  tip.className = "chart-tip";
+  const tipChild = env.doc.createElement("div");
+  tip.append(tipChild);
+
+  let dismissed = 0;
+  const dismiss = () => {
+    dismissed++;
+    hideChartTip(tip);
+  };
+  setActiveTipCtrl({ stage, tip, reposition: () => {}, dismiss });
+
+  // Non-overflowing tip stays non-scrollable (pointer-events: none via CSS)
+  tip.clientHeight = 120;
+  tip.scrollHeight = 120;
+  positionChartTip(stage, tip, 100, 40);
+  assert.equal(tip.classList.contains("is-scrollable"), false);
+  assert.equal(tip.parentNode.id, "chartTipLayer");
+
+  // Overflowing tip gains .is-scrollable
+  tip.clientHeight = 120;
+  tip.scrollHeight = 320;
+  positionChartTip(stage, tip, 100, 40);
+  assert.equal(tip.classList.contains("is-scrollable"), true);
+
+  // pointerdown inside tip (e.g. scrollbar drag / touch scroll) does NOT dismiss
+  env.dispatchDocEvent("pointerdown", { target: tipChild });
+  assert.equal(dismissed, 0);
+  assert.equal(tip.hidden, false);
+
+  // pointerleave from stage into tip does NOT dismiss; leaving across gap cancels if pointer enters tip
+  stage.onpointerleave = bindTipHoverBridge(stage, tip, dismiss);
+  stage.onpointerleave({ pointerType: "mouse", relatedTarget: tipChild });
+  assert.equal(dismissed, 0);
+  stage.onpointerleave({ pointerType: "mouse", relatedTarget: null });
+  assert.equal(dismissed, 0, "scrollable tip waits briefly while crossing gap");
+  tip.onpointerenter({});
+  env.flushTimers();
+  assert.equal(dismissed, 0, "entering tip cancels pending gap-dismiss timer");
+
+  // Leaving tip back into stage does NOT dismiss
+  tip.onpointerleave({ pointerType: "mouse", relatedTarget: stage });
+  assert.equal(dismissed, 0);
+
+  // Leaving tip to outside dismisses immediately and clears .is-scrollable
+  const outside = env.doc.createElement("div");
+  env.doc.body.append(outside);
+  tip.onpointerleave({ pointerType: "mouse", relatedTarget: outside });
+  assert.equal(dismissed, 1);
+  assert.equal(tip.hidden, true);
+  assert.equal(tip.classList.contains("is-scrollable"), false);
+
+  // Re-open and verify external pointerdown dismisses immediately
+  setActiveTipCtrl({ stage, tip, reposition: () => {}, dismiss });
+  positionChartTip(stage, tip, 100, 40);
+  assert.equal(tip.hidden, false);
+  env.dispatchDocEvent("pointerdown", { target: outside });
+  assert.equal(dismissed, 2);
+  assert.equal(tip.hidden, true);
+});
+
+test("family.html drawColumnPlot mounts .chart-tip into #chartTipLayer with touch toggle and outside-click dismiss", () => {
+  const env = bootFamily(baseReport([]));
+  const { drawColumnPlot } = env.exports;
+
+  const host = env.doc.createElement("div");
+  env.mainEl.append(host);
+  const rows = [
+    { start: START, end: START + 24 * HOUR, usd: 12.5 },
+    { start: START + 24 * HOUR, end: START + 48 * HOUR, usd: 25.0 }
+  ];
+  drawColumnPlot(host, rows, [["usd", "已计价", "tone-3"]], v => `$${v}`, true);
+
+  const buttons = host.querySelectorAll(".bar-cols button");
+  assert.equal(buttons.length, 2);
+  assert.equal(host.querySelector(".bar-tip"), null, "bar-tip must not be mounted locally inside .bar-plot");
+
+  // Touch tap opens tip in #chartTipLayer (ignoring synthetic mouseenter/focus before click)
+  buttons[0].onpointerdown({ pointerType: "touch" });
+  buttons[0].onmouseenter({});
+  buttons[0].onfocus({});
+  buttons[0].click();
+  const layer = env.doc.getElementById("chartTipLayer");
+  assert.ok(layer, "expected #chartTipLayer to exist");
+  const tip = layer.querySelector(".chart-tip.bar-tip");
+  assert.ok(tip, "expected drawColumnPlot tooltip in #chartTipLayer");
+  assert.equal(tip.hidden, false);
+  assert.match(tip.textContent, /\$12\.5/);
+
+  // Tapping same column again toggles closed
+  buttons[0].onpointerdown({ pointerType: "touch" });
+  buttons[0].onmouseenter({});
+  buttons[0].onfocus({});
+  buttons[0].click();
+  assert.equal(tip.hidden, true);
+
+  // Opening column 2 and clicking outside dismisses via global activeTipCtrl pointerdown
+  buttons[1].onmouseenter({});
+  assert.equal(tip.hidden, false);
+  assert.match(tip.textContent, /\$25/);
+  const outside = env.doc.createElement("div");
+  env.doc.body.append(outside);
+  env.dispatchDocEvent("pointerdown", { target: outside });
+  assert.equal(tip.hidden, true);
+});
+
+test("family.html draw({ preserveScroll: true }) cleans up previous window scroll-lock listeners across rapid redraws and non-preserveScroll draws", () => {
+  const env = bootFamily(dashboardFixture());
+  const { draw } = env.exports;
+  const countListeners = () => (
+    (env.windowListeners.get("wheel")?.size || 0) +
+    (env.windowListeners.get("touchstart")?.size || 0) +
+    (env.windowListeners.get("pointerdown")?.size || 0)
+  );
+
+  assert.equal(countListeners(), 0, "initial non-preserveScroll draw leaves no scroll-lock listeners");
+
+  // Rapid consecutive preserveScroll draws must keep at most 1 set of 3 listeners
+  draw({ preserveScroll: true });
+  assert.equal(countListeners(), 3);
+  draw({ preserveScroll: true });
+  assert.equal(countListeners(), 3);
+  draw({ preserveScroll: true });
+  assert.equal(countListeners(), 3);
+
+  // A subsequent draw({ preserveScroll: false }) immediately cancels pending RAF and removes all 3 listeners
+  draw({ preserveScroll: false });
+  assert.equal(countListeners(), 0, "non-preserveScroll draw must clean up pending scroll-lock listeners");
+
+  // Flushing cancelled timers must not re-add or leave any listeners
+  env.flushTimers();
+  assert.equal(countListeners(), 0);
+});
+
+test("artifacts.js mount/unmount prevents duplicate keydown bindings and stops handling Escape after unmount", () => {
+  const artifactsPath = path.join(__dirname, "../assets/plugins/library/artifacts.js");
+  const artifactsSource = fs.readFileSync(artifactsPath, "utf8");
+  const docListeners = new Map();
+  const winListeners = new Map();
+  let closeCalled = 0;
+
+  const makeEl = () => {
+    const fieldCache = new Map();
+    const elements = new Proxy({}, {
+      get(_, key) {
+        if (!fieldCache.has(key)) {
+          fieldCache.set(key, {
+            value: "",
+            checked: false,
+            disabled: false,
+            validity: { valid: true },
+            oninput: null,
+            onchange: null
+          });
+        }
+        return fieldCache.get(key);
+      }
+    });
+    return {
+      hidden: false,
+      disabled: false,
+      checked: false,
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      dataset: {},
+      isConnected: true,
+      elements,
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      querySelector() { return makeEl(); },
+      querySelectorAll() { return []; },
+      append() {},
+      replaceChildren() {},
+      addEventListener() {},
+      removeEventListener() {}
+    };
+  };
+
+  const doc = {
+    documentElement: makeEl(),
+    head: makeEl(),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
+    querySelector() { return null; }
+  };
+
+  const sandbox = {
+    console,
+    Math, Date, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error, URL, URLSearchParams,
+    document: doc,
+    location: { search: "", origin: "http://127.0.0.1", pathname: "/", hash: "" },
+    web: false,
+    remotePage: false,
+    t: s => s,
+    api: () => Promise.resolve({}),
+    statusErr: () => {},
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { winListeners.get(type)?.delete(fn); }
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  // Instrument closePreview and expose active setter inside artifactsPage to observe Escape handling
+  const instrumented = artifactsSource
+    .replace(
+      "function closePreview() {",
+      "globalThis.__setActive = v => { active = v; }; function closePreview() { globalThis.__onClosePreview(); return;"
+    );
+  sandbox.__onClosePreview = () => { closeCalled++; };
+
+  const ctx = vm.createContext(sandbox);
+  new vm.Script(instrumented + "\n;globalThis.__page = artifactsPage();", { filename: "artifacts.js" }).runInContext(ctx);
+
+  const page = sandbox.__page;
+  const main = makeEl();
+  page.mount(main);
+  page.mount(main); // Remounting without unmount must not duplicate keydown listener
+  assert.equal(docListeners.get("keydown")?.size || 0, 1);
+
+  // While mounted with an active preview, Escape triggers closePreview exactly once
+  sandbox.__setActive({ id: "art-1", version: 0 });
+  for (const fn of [...(docListeners.get("keydown") || [])]) fn({ key: "Escape" });
+  assert.equal(closeCalled, 1);
+
+  page.unmount();
+  assert.equal(docListeners.get("keydown")?.size || 0, 0, "unmount must remove document keydown listener");
+
+  // Dispatching Escape after unmount must not invoke closePreview
+  for (const fn of [...(docListeners.get("keydown") || [])]) fn({ key: "Escape" });
+  assert.equal(closeCalled, 1);
+
+  // Remounting after unmount re-binds cleanly and unmount cleans it up again
+  page.mount(main);
+  assert.equal(docListeners.get("keydown")?.size || 0, 1);
+  page.unmount();
+  assert.equal(docListeners.get("keydown")?.size || 0, 0);
 });
 
 test("parseAuditTag maps all 6 standard prefixes, bare wininet-proxy, multi-colon values, and unknown tags", () => {
