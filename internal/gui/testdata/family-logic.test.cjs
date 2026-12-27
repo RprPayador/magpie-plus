@@ -1,6 +1,8 @@
 // Zero-external-dependency logic & lightweight DOM regression suite for internal/gui/family.html.
 const assert = require("node:assert/strict");
+const cp = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
@@ -82,6 +84,46 @@ class FakeElement {
     this.oninput = null;
     this.selected = false;
     this.checked = false;
+    this.required = false;
+    this.min = "";
+    this.max = "";
+  }
+
+  get validity() {
+    if (this.tagName === "INPUT" && this.type === "number") {
+      const raw = String(this.value ?? "").trim();
+      if (raw === "") return { valid: !this.required };
+      const num = Number(raw);
+      if (!Number.isFinite(num)) return { valid: false };
+      if (this.min !== "" && num < Number(this.min)) return { valid: false };
+      if (this.max !== "" && num > Number(this.max)) return { valid: false };
+      return { valid: true };
+    }
+    return { valid: true };
+  }
+
+  get valueAsNumber() {
+    const raw = String(this.value ?? "").trim();
+    return raw === "" ? NaN : Number(raw);
+  }
+
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  closest(selector) {
+    const groups = String(selector || "").split(",").map(s => s.trim()).filter(Boolean);
+    let cur = this;
+    while (cur && cur instanceof FakeElement) {
+      if (groups.some(g => cur._matchesSimple(g))) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
   }
 
   get isConnected() {
@@ -176,15 +218,6 @@ class FakeElement {
     this.parentElement = null;
   }
 
-  contains(target) {
-    let cur = target;
-    while (cur) {
-      if (cur === this) return true;
-      cur = cur.parentNode;
-    }
-    return false;
-  }
-
   setAttribute(k, v) {
     const val = String(v);
     this.attributes.set(k, val);
@@ -258,6 +291,7 @@ class FakeElement {
   }
 
   select() { this.selected = true; }
+  setSelectionRange() {}
   focus() {
     if (this.ownerDocument) this.ownerDocument.activeElement = this;
   }
@@ -294,6 +328,7 @@ class FakeElement {
     }
     if (requireEnabled && this.disabled) return false;
     if (requireDisabled && !this.disabled) return false;
+    if (!sel) return true;
     if (sel.startsWith("#")) return this.id === sel.slice(1);
     if (sel.startsWith(".")) {
       const classes = sel.slice(1).split(".");
@@ -459,10 +494,17 @@ function bootFamily(initialPayload, opts = {}) {
   drawColumnPlot,
   draw,
   parseAuditTag,
+  hasActiveInlineEdit,
+  flushPendingPollUpdate,
+  capacityEditor,
+  attachMemberLimitEditor,
   collectMemberAuditSignals,
   renderMemberAuditFold,
-  hasActiveInlineEdit,
+  renderAuditDrawer,
+  renderColoredHeartbeat,
+  date,
   getState: () => ({ payload, hasValidData, admin, reports, refreshBanner, view }),
+  getInlineState: () => ({ pendingPollPayload, saving: !!saving, savingLimit: savingLimits.size > 0, savingLimitsSize: savingLimits.size }),
   setView: v => { view = v; draw(); }
 };`;
   new vm.Script(familyScriptSource + exportsHook, { filename: "internal/gui/family.html" }).runInContext(ctx);
@@ -790,6 +832,45 @@ test("sandboxed clipboard copy proxies via parent and checks document.execComman
   assert.equal(ok4, true);
   assert.equal(envProxy.getExecCopyCalls(), 0);
   assert.equal(btn4.textContent, "已复制");
+
+  // Case 5: rapid double click clears previous feedback timer and preserves original label
+  const envRapid = bootFamily(baseReport([]), {
+    clipboard: undefined,
+    execCopyResult: true
+  });
+  const btn5 = envRapid.doc.createElement("button");
+  btn5.textContent = "复制";
+  const p5a = envRapid.exports.copyText("first-click", btn5);
+  const req5a = envRapid.postedMessages.at(-1)?.msg;
+  envRapid.dispatchParentMessage({ type: "family:copy-result", id: req5a.id, ok: false });
+  assert.equal(await p5a, true);
+  assert.equal(btn5.textContent, "已复制");
+  assert.equal(btn5.dataset.origLabel, "复制");
+  const firstFeedbackTimer = envRapid.timers.findLast(t => !t.cleared && t.delay > 800);
+  assert.ok(firstFeedbackTimer, "expected copy feedback reset timer");
+  const p5b = envRapid.exports.copyText("second-click", btn5);
+  const req5b = envRapid.postedMessages.at(-1)?.msg;
+  envRapid.dispatchParentMessage({ type: "family:copy-result", id: req5b.id, ok: false });
+  assert.equal(await p5b, true);
+  assert.equal(firstFeedbackTimer.cleared, true, "rapid click must clear previous feedback timer");
+  assert.equal(btn5.dataset.origLabel, "复制", "rapid click must not overwrite origLabel");
+  assert.equal(btn5.textContent, "已复制");
+  envRapid.flushTimers();
+  assert.equal(btn5.textContent, "复制");
+
+  // Case 6: embedded iframe 800ms parent proxy timeout degrades cleanly without hanging
+  const envTimeout = bootFamily(baseReport([]), {
+    clipboard: undefined,
+    execCopyResult: false
+  });
+  const btn6 = envTimeout.doc.createElement("button");
+  btn6.textContent = "复制";
+  const p6 = envTimeout.exports.copyText("timeout-cmd", btn6);
+  const timeoutTimer = envTimeout.timers.find(t => !t.cleared && t.delay === 800);
+  assert.ok(timeoutTimer, "expected 800ms copyViaParent timeout timer");
+  timeoutTimer.fn();
+  assert.equal(await p6, false);
+  assert.equal(btn6.textContent, "复制失败，请手动选中复制");
 });
 
 test("vpsLoginCmd escapes special characters, single-quotes emails, and strips control characters", () => {
@@ -798,62 +879,132 @@ test("vpsLoginCmd escapes special characters, single-quotes emails, and strips c
 
   assert.equal(vpsLoginCmd(""), "");
   assert.equal(vpsLoginCmd("   \r\n  "), "");
+  assert.equal(vpsLoginCmd("\r\n\t\x00  "), "");
   assert.equal(vpsLoginCmd("owner@example.com"), "family-owner-login -Email 'owner@example.com'");
   assert.equal(vpsLoginCmd("  owner+tag@sub.example.com  "), "family-owner-login -Email 'owner+tag@sub.example.com'");
+  assert.equal(vpsLoginCmd("a\r\nb\x00@example.com"), "family-owner-login -Email 'ab@example.com'");
   assert.equal(vpsLoginCmd("a b@example.com"), "family-owner-login -Email 'a b@example.com'");
   assert.equal(vpsLoginCmd("o'hara@example.com; whoami"), "family-owner-login -Email 'o''hara@example.com; whoami'");
   assert.equal(vpsLoginCmd("$(calc)@example.com\r\nwhoami"), "family-owner-login -Email '$(calc)@example.comwhoami'");
   assert.doesNotMatch(vpsLoginCmd("x@y.com\nrm -rf /"), /[\r\n]/);
+
+  const malicious = [
+    "a' ; touch /tmp/pwned ; echo '",
+    "owner@example.com; whoami",
+    "owner@example.com | cat /etc/passwd",
+    "$(id)",
+    "`id`",
+    "foo bar baz",
+    "a'b'c\nrm -rf /"
+  ];
+  for (const payload of malicious) {
+    const cmd = vpsLoginCmd(payload);
+    assert.ok(cmd.startsWith("family-owner-login -Email '") && cmd.endsWith("'"), `must be single-quoted: ${cmd}`);
+    assert.doesNotMatch(cmd, /[\r\n\x00]/, `must not contain control chars: ${cmd}`);
+    if (process.platform !== "win32") {
+      const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "fam-cmd-"));
+      const stubPath = path.join(binDir, "family-owner-login");
+      fs.writeFileSync(stubPath, '#!/bin/sh\nprintf "ARGC=%d\\nARG1=%s\\nARG2=%s\\n" "$#" "$1" "$2"\n', { mode: 0o700 });
+      try {
+        const out = cp.execFileSync("/bin/sh", ["-c", cmd], {
+          encoding: "utf8",
+          env: { ...process.env, PATH: `${binDir}:${process.env.PATH || ""}` }
+        });
+        assert.ok(out.startsWith("ARGC=2\nARG1=-Email\nARG2="), `unexpected sh tokenization for ${payload}: ${out}`);
+      } finally {
+        fs.rmSync(binDir, { recursive: true, force: true });
+      }
+    }
+  }
 });
 
-test("family.html renders local multi-slot upload strip for active/standby and unbound identity states", () => {
+test("family.html renders local multi-slot upload strip via both family:local-status and family:report-update", () => {
   const validPayload = dashboardFixture();
   const env = bootFamily(validPayload);
   assert.equal(env.doc.querySelector("#localUploadSlots"), null, "strip stays hidden when localStatus is null");
 
   const untilA = Date.UTC(2027, 0, 20, 0, 0, 0);
   const untilB = Date.UTC(2027, 0, 25, 0, 0, 0);
+  const activeStatus = {
+    signedIn: true,
+    activeAccount: "al***@ex***.invalid",
+    uploading: true,
+    matched: true,
+    slotCount: 2,
+    slots: [
+      { binding: "a".repeat(64), code: "1122334455667788", state: "active", active: true, matched: true, until: untilA, sync: { state: "sent", sent: Date.UTC(2026, 11, 26, 8, 30, 0) } },
+      { binding: "b".repeat(64), code: "99aabbccddeeff00", state: "standby", active: false, matched: false, until: untilB, sync: { state: "sent" } }
+    ]
+  };
+  const unboundStatus = {
+    signedIn: true,
+    activeAccount: "ga***@ex***.invalid",
+    uploading: true,
+    matched: false,
+    slotCount: 2,
+    slots: [
+      { binding: "a".repeat(64), code: "1122334455667788", state: "standby", active: false, matched: false, until: untilA },
+      { binding: "b".repeat(64), code: "99aabbccddeeff00", state: "standby", active: false, matched: false, until: untilB }
+    ]
+  };
+
+  // Path 1: real-time host push via family:local-status
   env.dispatchParentMessage({
     type: "family:local-status",
-    localStatus: {
-      signedIn: true,
-      activeAccount: "al***@ex***.invalid",
-      uploading: true,
-      matched: true,
-      slotCount: 2,
-      slots: [
-        { binding: "a".repeat(64), code: "1122334455667788", state: "active", active: true, matched: true, until: untilA, sync: { state: "sent", sent: Date.UTC(2026, 11, 26, 8, 30, 0) } },
-        { binding: "b".repeat(64), code: "99aabbccddeeff00", state: "standby", active: false, matched: false, until: untilB, sync: { state: "sent" } }
-      ]
-    }
+    localStatus: activeStatus
   });
-  const strip = env.doc.querySelector("#localUploadSlots");
-  assert.ok(strip, "expected #localUploadSlots to render when slots are present");
-  assert.match(strip.textContent, /本机多账号上报/);
-  assert.match(strip.textContent, /上报中/);
-  assert.match(strip.textContent, /待命中/);
-  assert.match(strip.textContent, /#11223344/);
-  assert.match(strip.textContent, /#99aabbcc/);
+  const stripLocalActive = env.doc.querySelector("#localUploadSlots");
+  assert.ok(stripLocalActive, "expected #localUploadSlots to render via family:local-status");
+  assert.deepEqual(
+    stripLocalActive.querySelectorAll(".local-slot-chip").map(el => el.dataset.state),
+    ["active", "standby"]
+  );
+  assert.match(stripLocalActive.textContent, /本机多账号上报（活跃 · al\*\*\*@ex\*\*\*\.invalid）/);
+  assert.match(stripLocalActive.textContent, /上报中/);
+  assert.match(stripLocalActive.textContent, /待命中/);
+  assert.match(stripLocalActive.textContent, /#11223344/);
+  assert.match(stripLocalActive.textContent, /#99aabbcc/);
 
-  // Unbound account C -> shows paused identity notice while slots remain standby.
+  env.dispatchParentMessage({
+    type: "family:local-status",
+    localStatus: unboundStatus
+  });
+  const stripLocalUnbound = env.doc.querySelector("#localUploadSlots");
+  assert.ok(stripLocalUnbound);
+  assert.deepEqual(
+    stripLocalUnbound.querySelectorAll(".local-slot-chip").map(el => el.dataset.state),
+    ["standby", "standby"]
+  );
+  assert.match(stripLocalUnbound.textContent, /本机上报已停传（当前账号未绑定上报凭据 · ga\*\*\*@ex\*\*\*\.invalid）/);
+  assert.doesNotMatch(stripLocalUnbound.textContent, /identity/i);
+
+  // Path 2: report refresh carrying localStatus via family:report-update
   env.dispatchParentMessage({
     type: "family:report-update",
     payload: validPayload,
-    localStatus: {
-      signedIn: true,
-      activeAccount: "ga***@ex***.invalid",
-      uploading: true,
-      matched: false,
-      slotCount: 2,
-      slots: [
-        { binding: "a".repeat(64), code: "1122334455667788", state: "standby", active: false, matched: false, until: untilA },
-        { binding: "b".repeat(64), code: "99aabbccddeeff00", state: "standby", active: false, matched: false, until: untilB }
-      ]
-    }
+    localStatus: activeStatus
+  });
+  const stripReportActive = env.doc.querySelector("#localUploadSlots");
+  assert.ok(stripReportActive, "expected #localUploadSlots to render via family:report-update");
+  assert.deepEqual(
+    stripReportActive.querySelectorAll(".local-slot-chip").map(el => el.dataset.state),
+    ["active", "standby"]
+  );
+  assert.match(stripReportActive.textContent, /本机多账号上报（活跃 · al\*\*\*@ex\*\*\*\.invalid）/);
+
+  // Unbound account C via family:report-update -> shows localized paused notice while slots remain standby.
+  env.dispatchParentMessage({
+    type: "family:report-update",
+    payload: validPayload,
+    localStatus: unboundStatus
   });
   const stripUnbound = env.doc.querySelector("#localUploadSlots");
   assert.ok(stripUnbound);
-  assert.match(stripUnbound.textContent, /已停传.*未绑定上报凭据/);
+  assert.deepEqual(
+    stripUnbound.querySelectorAll(".local-slot-chip").map(el => el.dataset.state),
+    ["standby", "standby"]
+  );
+  assert.match(stripUnbound.textContent, /本机上报已停传（当前账号未绑定上报凭据 · ga\*\*\*@ex\*\*\*\.invalid）/);
   assert.doesNotMatch(stripUnbound.textContent, /identity/i);
   assert.doesNotMatch(stripUnbound.textContent, /NaN|Infinity|今天|近 7 天|近 30 天|5 小时/);
 });
@@ -978,6 +1129,261 @@ test("family.html maps all server sync states including abnormal and quota:* sub
     assert.match(strip.textContent, pattern, `expected Chinese label for sync state ${state}, got: ${strip.textContent}`);
     assert.doesNotMatch(strip.textContent, /等待首次同步/, `abnormal state ${state} must not fall back to waiting`);
   }
+});
+
+test("inline editors defer background poll updates, flush on blur, and release save locks on failure", async () => {
+  const makeAdminPayload = (revision, used) => ({
+    revision,
+    reports: [{
+      group: "晴空家庭",
+      now: NOW,
+      pools: [{
+        name: "Gemini",
+        start: START,
+        reset: RESET,
+        read: NOW,
+        used,
+        estimate: 2000,
+        audit: { capacityX: 20 },
+        total: { input: 100, output: 150, cache: 50, unpriced: 0 },
+        members: [{ name: "alice@example.com", alias: "小林", input: 100, output: 150, cache: 50, quotaLimitX: 4 }]
+      }]
+    }]
+  });
+
+  const initial = makeAdminPayload(5, 25);
+  const env = bootFamily(initial);
+  const { hasActiveInlineEdit, capacityEditor, attachMemberLimitEditor, getState, getInlineState } = env.exports;
+  assert.equal(hasActiveInlineEdit(), false);
+
+  // 1. Capacity editor: active input protects editor from poll redraw, and capacity-result failure unlocks saving.
+  const capHost = env.doc.createElement("div");
+  const capSlot = env.doc.createElement("div");
+  const capTrigger = env.doc.createElement("button");
+  capHost.append(capTrigger, capSlot);
+  env.mainEl.append(capHost);
+  capacityEditor(capSlot, capTrigger, initial.reports[0], initial.reports[0].pools[0]);
+  capTrigger.click();
+
+  const capInput = capSlot.querySelector("input");
+  const capSave = capSlot.querySelector("button.primary");
+  const capStatus = capSlot.querySelector("[role=status]");
+  assert.ok(capInput && capSave && capStatus);
+  assert.equal(hasActiveInlineEdit(), true, "focused capacity input must mark inline edit active");
+
+  const pollV6 = makeAdminPayload(6, 40);
+  env.dispatchParentMessage({ type: "family:report-update", fromPoll: true, payload: pollV6 });
+  assert.equal(getState().payload.revision, 5, "background poll must not clobber active capacity editor");
+  assert.equal(getInlineState().pendingPollPayload.revision, 6, "background poll payload must be buffered");
+  assert.ok(capSlot.querySelector(".capacity-bar"), "capacity editor must remain mounted");
+
+  capInput.value = "10";
+  capInput.oninput();
+  capSave.click();
+  assert.equal(getInlineState().saving, true);
+  assert.equal(env.postedMessages.at(-1)?.msg?.type, "family:capacity");
+  assert.equal(capSave.disabled, true);
+
+  // Failure result must release saving lock and re-enable controls
+  env.dispatchParentMessage({ type: "family:capacity-result", ok: false });
+  assert.equal(getInlineState().saving, false, "family:capacity-result failure must release saving lock");
+  assert.equal(capSave.disabled, false);
+  assert.match(capStatus.textContent, /保存失败/);
+
+  // Blurring out after closing editor flushes buffered poll payload via focusout microtask
+  capSlot.replaceChildren();
+  env.doc.activeElement = null;
+  assert.equal(hasActiveInlineEdit(), false);
+  env.mainEl.dispatchEvent({ type: "focusout", target: capInput });
+  await Promise.resolve();
+  assert.equal(getInlineState().pendingPollPayload, null, "focusout must flush pendingPollPayload");
+  assert.equal(getState().payload.revision, 6, "flushed poll payload must update rendered revision");
+
+  // 2. Member limit editor: .limit-editor-bar defers poll updates, failure unlocks savingLimits, cancel flushes.
+  const limHost = env.doc.createElement("div");
+  const limSlot = env.doc.createElement("div");
+  const limTrigger = env.doc.createElement("button");
+  limHost.append(limTrigger, limSlot);
+  env.mainEl.append(limHost);
+  const currentPayload = getState().payload;
+  attachMemberLimitEditor(limSlot, limTrigger, currentPayload.reports[0].pools[0].members[0], currentPayload.reports[0].pools[0]);
+  limTrigger.click();
+
+  assert.ok(limSlot.querySelector(".limit-editor-bar"));
+  assert.equal(hasActiveInlineEdit(), true);
+
+  const pollV7 = makeAdminPayload(7, 55);
+  env.dispatchParentMessage({ type: "family:report-update", fromPoll: true, payload: pollV7 });
+  assert.equal(getState().payload.revision, 6, "background poll must not destroy open member limit editor");
+  assert.equal(getInlineState().pendingPollPayload.revision, 7);
+
+  const limSave = limSlot.querySelector("button.primary");
+  const limCancel = limSlot.querySelectorAll("button").find(b => b.textContent === "取消");
+  const limStatus = limSlot.querySelector("[role=status]");
+  limSave.click();
+  assert.equal(getInlineState().savingLimit, true);
+  assert.equal(env.postedMessages.at(-1)?.msg?.type, "family:member-limit");
+
+  env.dispatchParentMessage({ type: "family:member-limit-result", ok: false, email: "alice@example.com" });
+  assert.equal(getInlineState().savingLimit, false, "family:member-limit-result failure must release savingLimits lock");
+  assert.equal(limSave.disabled, false);
+  assert.match(limStatus.textContent, /保存失败/);
+
+  // Closing editor triggers flushPendingPollUpdate and applies revision 7
+  env.doc.activeElement = null;
+  limCancel.click();
+  assert.equal(getInlineState().pendingPollPayload, null);
+  assert.equal(getState().payload.revision, 7);
+});
+
+test("audit signals, audit drawer, and colored heartbeat strip render anomalies and sync time range", () => {
+  const earlyAt = NOW - 4 * HOUR;
+  const memberA = {
+    name: "alice@example.com",
+    alias: "小林",
+    input: 20,
+    output: 30,
+    cache: 5,
+    preResetTotal: { input: 10, output: 15, cache: 0 },
+    timelineSource: "buckets",
+    timeline: [
+      { at: earlyAt + 30 * 60_000, usd: 20, deltaUsd: 20 },
+      { at: NOW - 30 * 60_000, usd: 55, deltaUsd: 35 }
+    ],
+    cycleTimeline: [
+      { at: START + 2 * HOUR, usd: 25, deltaUsd: 25 },
+      { at: earlyAt + 30 * 60_000, usd: 45, deltaUsd: 20 },
+      { at: NOW - 30 * 60_000, usd: 80, deltaUsd: 35 }
+    ],
+    transportAudit: {
+      endpointVars: ["GOOGLE_API_BASE_URL"],
+      hostsHijacks: ["generativelanguage.googleapis.com"],
+      customCAVars: ["NODE_EXTRA_CA_CERTS"],
+      proxyVars: ["HTTPS_PROXY"],
+      winINetProxy: true,
+      winINetProxyHost: "127.0.0.1:7890",
+      envSignInVars: ["GEMINI_API_KEY"]
+    },
+    truncationAudit: {
+      count: 3,
+      files: ["evidence.jsonl"],
+      reason: "log rotated"
+    },
+    devices: [
+      {
+        label: "Work-PC",
+        transportAudit: { blocked: true, reasons: ["检测到代理篡改"] }
+      }
+    ]
+  };
+  const memberB = {
+    name: "bob@example.com",
+    alias: "子墨",
+    input: 10,
+    output: 10,
+    cache: 0,
+    timelineSource: "buckets",
+    timeline: [
+      { at: earlyAt + 30 * 60_000, usd: 20, deltaUsd: 20 }
+    ],
+    cycleTimeline: [
+      { at: START + 2 * HOUR, usd: 10, deltaUsd: 10 },
+      { at: earlyAt + 30 * 60_000, usd: 30, deltaUsd: 20 }
+    ]
+  };
+  const pool = {
+    name: "Gemini",
+    start: earlyAt,
+    cycleStart: START,
+    reset: RESET,
+    read: NOW,
+    used: 35,
+    earlyResetCount: 1,
+    earlyResetAt: earlyAt,
+    total: { input: 30, output: 40, cache: 5, unpriced: 0 },
+    members: [memberA, memberB],
+    audit: {
+      status: "review",
+      observedX: 8.5,
+      explainedX: 5.0,
+      unknownX: 3.5,
+      samples: 12,
+      signals: [
+        { kind: "leak_risk", member: "alice@example.com", model: "gemini-4-neon", detail: "存在未解释消耗差额" },
+        { kind: "prejoin_pollution", member: "bob@example.com", detail: "入组前旧账混入" }
+      ],
+      rates: [{ model: "gemini-4-neon", usdPerX: 12.5, samples: 10 }],
+      intervals: [
+        { start: START + HOUR, end: START + 2 * HOUR, observedX: 3.0, explainedX: 2.0, unknownX: 1.0, usd: 25, status: "review" }
+      ]
+    }
+  };
+
+  const env = bootFamily(baseReport([pool]));
+  const { collectMemberAuditSignals, renderMemberAuditFold, renderAuditDrawer, renderColoredHeartbeat, date } = env.exports;
+
+  // 1. collectMemberAuditSignals extracts member + device transport and truncation signals
+  const signals = collectMemberAuditSignals(memberA);
+  assert.ok(Array.isArray(signals) && signals.length === 8, `expected 8 audit signals, got ${signals?.length}`);
+  assert.deepEqual(
+    Array.from(signals, s => s.label),
+    ["传输审计拦截", "API 端点覆盖", "hosts 劫持信号", "自定义 CA 证书", "代理环境变量", "系统代理已启用", "环境变量凭据覆盖", "本地证据截断审计"]
+  );
+  assert.equal(signals[0].scope, "Work-PC");
+
+  // 2. renderMemberAuditFold renders danger summary and all signal rows
+  const foldHost = env.doc.createElement("div");
+  renderMemberAuditFold(foldHost, memberA);
+  const fold = foldHost.querySelector(".mem-audit-fold");
+  assert.ok(fold, "expected .mem-audit-fold");
+  assert.equal(fold.classList.contains("danger"), true);
+  assert.match(fold.textContent, /传输风险与截断审计 · 8 项信号/);
+  assert.match(fold.textContent, /Work-PC/);
+  assert.match(fold.textContent, /evidence\.jsonl/);
+
+  // 3. renderAuditDrawer renders high-severity alert, signals, rates, and intervals
+  const drawerHost = env.doc.createElement("div");
+  renderAuditDrawer(drawerHost, pool);
+  assert.match(drawerHost.textContent, /异常告警/);
+  assert.ok(drawerHost.querySelector(".audit-signals.danger"));
+  assert.match(drawerHost.textContent, /疑似漏报/);
+  assert.match(drawerHost.textContent, /疑似串账/);
+  assert.match(drawerHost.textContent, /gemini-4-neon/);
+  assert.ok(drawerHost.querySelector("table.audit-intervals"));
+
+  // 4. renderColoredHeartbeat syncs header time range with domain and renders colored ticks
+  const hbFullHost = env.doc.createElement("div");
+  const memberColors = new Map();
+  renderColoredHeartbeat(
+    hbFullHost,
+    pool,
+    [{ at: START + HOUR }, { at: NOW }],
+    [],
+    { first: START, last: NOW, padL: 8, padR: 8 },
+    memberColors,
+    "full"
+  );
+  const fullStrip = hbFullHost.querySelector(".heartbeat-strip");
+  assert.ok(fullStrip, "expected .heartbeat-strip for full scope");
+  assert.match(fullStrip.textContent, /成员采样心跳/);
+  assert.ok(fullStrip.textContent.includes(`${date(START)} → ${date(NOW)}`), "heartbeat header must sync with full domain range");
+  const fullRects = fullStrip.querySelectorAll("rect");
+  assert.ok(fullRects.length >= 4, `expected stacked member heartbeat rects, got ${fullRects.length}`);
+
+  const hbPostHost = env.doc.createElement("div");
+  renderColoredHeartbeat(
+    hbPostHost,
+    pool,
+    [{ at: earlyAt }, { at: NOW }],
+    [],
+    { first: earlyAt, last: NOW, padL: 8, padR: 8 },
+    memberColors,
+    "post"
+  );
+  const postStrip = hbPostHost.querySelector(".heartbeat-strip");
+  assert.ok(postStrip, "expected .heartbeat-strip for post scope");
+  assert.ok(postStrip.textContent.includes(`${date(earlyAt)} → ${date(NOW)}`), "heartbeat header must sync with post-reset domain range");
+  assert.ok(postStrip.querySelectorAll("rect").length < fullRects.length, "post scope should exclude pre-reset heartbeat ticks");
 });
 
 test("buildStackedMemberData and dual-axis fallback clear lastUsed across early reset markers in full scope", () => {
