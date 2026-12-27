@@ -379,7 +379,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 				rw.Header().Set("X-Magpie-Family-Device-Count", strconv.Itoa(reportedCount))
 			}
 		}
-		writeChallengeHeaders(rw, srv.issueChallenge(accessID, deviceID, now, false), false)
+		writeChallengeHeaders(rw, srv.issueChallenge(accessID, deviceID, now, true), true)
 		rw.Header().Set("Content-Type", "application/vnd.magpie.family-report+json")
 		json.NewEncoder(rw).Encode(report)
 		return
@@ -391,7 +391,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 	}
 	switch {
 	case req.URL.Path == "/v1/check" && req.Method == http.MethodPost && access.writer != "" && req.ContentLength == 0:
-		writeChallengeHeaders(rw, srv.issueChallenge(accessID, deviceID, now, false), false)
+		writeChallengeHeaders(rw, srv.issueChallenge(accessID, deviceID, now, true), true)
 		rw.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(rw).Encode(permit)
 	case req.URL.Path == "/v1/usage" && req.Method == http.MethodPost && access.writer != "":
@@ -409,7 +409,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		writeChallengeHeaders(rw, srv.issueChallenge(accessID, deviceID, now, false), false)
+		writeChallengeHeaders(rw, srv.issueChallenge(accessID, deviceID, now, true), true)
 		rw.WriteHeader(http.StatusNoContent)
 	case req.URL.Path == "/v1/report" && req.Method == http.MethodGet && access.writer == "":
 		report, err := srv.report(access.group, now)
