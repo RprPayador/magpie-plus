@@ -9,6 +9,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -646,5 +648,137 @@ func TestChallengeStoreTTLCapAndCapacity(t *testing.T) {
 	refMac.Write([]byte("agy-family-usage/device-session-key/v1\nsalt-1\ncode-1\nabcd\nrelease:100\nsess-salt\n"))
 	if !hmac.Equal(key, refMac.Sum(nil)) {
 		t.Fatalf("deriveDeviceAttestKey does not match protocol reference vector")
+	}
+}
+
+type errBodyReader struct {
+	prefix []byte
+	err    error
+}
+
+func (r *errBodyReader) Read(p []byte) (int, error) {
+	if len(r.prefix) > 0 {
+		n := copy(p, r.prefix)
+		r.prefix = r.prefix[n:]
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestAttestV1UsageUploadErrorsBeforeIntegrity(t *testing.T) {
+	f := newAttestTestFixture(t)
+	c := f.addAndRedeemMember(t, "oversized@example.invalid", false)
+
+	// Complete initial /v1/policy handshake so the slot is verified and active.
+	polRec, attempts := f.doAttestWithRetry(c, http.MethodPost, "/v1/policy", f.policyBody(), nil)
+	if polRec.Code != http.StatusOK || attempts != 1 {
+		t.Fatalf("/v1/policy got code=%d attempts=%d, want 200/1", polRec.Code, attempts)
+	}
+
+	assertSlotUntampered := func(label string) {
+		t.Helper()
+		records, unlock, err := f.manager.service.lockAccess()
+		if err != nil {
+			t.Fatal(err)
+		}
+		slot := records[personID("Family-Attest", "oversized@example.invalid")].slots()[0]
+		unlock()
+		if slot.IntegrityStatus == integrityStatusTampered || slot.IntegrityStatus != integrityStatusVerified {
+			t.Fatalf("%s: slot IntegrityStatus = %q, want %q (not tampered)", label, slot.IntegrityStatus, integrityStatusVerified)
+		}
+		if slot.IntegrityRejectCount != 0 {
+			t.Fatalf("%s: slot IntegrityRejectCount = %d, want 0", label, slot.IntegrityRejectCount)
+		}
+	}
+
+	oversizedBody := bytes.Repeat([]byte("a"), 256<<10+1)
+
+	// 1. Explicit Content-Length > 256 KiB returns 413 without triggering integrity rejection.
+	reqLen := f.buildAttestRequest(c, http.MethodPost, "/v1/usage", oversizedBody, f.now, nil, nil)
+	if reqLen.ContentLength != int64(len(oversizedBody)) {
+		t.Fatalf("expected explicit ContentLength %d, got %d", len(oversizedBody), reqLen.ContentLength)
+	}
+	recLen := httptest.NewRecorder()
+	f.manager.ServeHTTP(recLen, reqLen)
+	if recLen.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("explicit oversized /v1/usage got %d, want 413", recLen.Code)
+	}
+	if recLen.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("explicit oversized /v1/usage missing Cache-Control: no-store, got %q", recLen.Header().Get("Cache-Control"))
+	}
+	if got := recLen.Header().Get(hdrIntegrityResult); got != "" {
+		t.Fatalf("explicit oversized /v1/usage unexpectedly set %s=%q", hdrIntegrityResult, got)
+	}
+	assertSlotUntampered("explicit Content-Length oversized")
+
+	// 2. Chunked (unknown Content-Length == -1) body > 256 KiB triggers *http.MaxBytesError and returns 413.
+	reqChunked := f.buildAttestRequest(c, http.MethodPost, "/v1/usage", oversizedBody, f.now, nil, nil)
+	reqChunked.Body = io.NopCloser(struct{ io.Reader }{bytes.NewReader(oversizedBody)})
+	reqChunked.ContentLength = -1
+	recChunked := httptest.NewRecorder()
+	f.manager.ServeHTTP(recChunked, reqChunked)
+	if recChunked.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("chunked oversized /v1/usage got %d, want 413", recChunked.Code)
+	}
+	if recChunked.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("chunked oversized /v1/usage missing Cache-Control: no-store, got %q", recChunked.Header().Get("Cache-Control"))
+	}
+	if got := recChunked.Header().Get(hdrIntegrityResult); got != "" {
+		t.Fatalf("chunked oversized /v1/usage unexpectedly set %s=%q", hdrIntegrityResult, got)
+	}
+	assertSlotUntampered("chunked oversized")
+
+	// 3. Request body I/O read failure returns 400 without polluting device integrity state.
+	validSnapBytes, err := json.Marshal(makeIntegrityTestSnapshot(f.now, c.permit))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqIO := f.buildAttestRequest(c, http.MethodPost, "/v1/usage", validSnapBytes, f.now, nil, nil)
+	reqIO.Body = io.NopCloser(&errBodyReader{prefix: []byte(`{"basis":`), err: errors.New("connection reset by peer")})
+	reqIO.ContentLength = -1
+	recIO := httptest.NewRecorder()
+	f.manager.ServeHTTP(recIO, reqIO)
+	if recIO.Code != http.StatusBadRequest {
+		t.Fatalf("I/O error /v1/usage got %d, want 400", recIO.Code)
+	}
+	if recIO.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("I/O error /v1/usage missing Cache-Control: no-store, got %q", recIO.Header().Get("Cache-Control"))
+	}
+	if got := recIO.Header().Get(hdrIntegrityResult); got != "" {
+		t.Fatalf("I/O error /v1/usage unexpectedly set %s=%q", hdrIntegrityResult, got)
+	}
+	assertSlotUntampered("I/O error")
+
+	// 4. Subsequent normal attested /v1/usage upload still succeeds with 204.
+	okRec, okAttempts := f.doAttestWithRetry(c, http.MethodPost, "/v1/usage", validSnapBytes, nil)
+	if okRec.Code != http.StatusNoContent || okAttempts != 1 {
+		t.Fatalf("subsequent normal /v1/usage got code=%d attempts=%d, want 204/1", okRec.Code, okAttempts)
+	}
+	assertSlotUntampered("subsequent normal upload")
+
+	// 5. Unauthenticated oversized /v1/usage still returns 401 before upload status.
+	for _, tc := range []struct {
+		name string
+		auth string
+	}{
+		{name: "missing auth", auth: ""},
+		{name: "unknown 64-hex token", auth: "Bearer " + temporaryToken()},
+	} {
+		reqUnauth := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/usage", bytes.NewReader(oversizedBody))
+		reqUnauth.RemoteAddr = "127.0.0.1:50001"
+		reqUnauth.Header.Set(edgeProxyHeader, edgeMemberProxy)
+		reqUnauth.Header.Set("X-Real-IP", "198.51.100.30")
+		reqUnauth.Header.Set("X-Forwarded-For", "198.51.100.30")
+		if tc.auth != "" {
+			reqUnauth.Header.Set("Authorization", tc.auth)
+		}
+		recUnauth := httptest.NewRecorder()
+		f.manager.ServeHTTP(recUnauth, reqUnauth)
+		if recUnauth.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated oversized /v1/usage (%s) got %d, want 401", tc.name, recUnauth.Code)
+		}
+		if recUnauth.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("unauthenticated oversized /v1/usage (%s) missing Cache-Control: no-store", tc.name)
+		}
 	}
 }

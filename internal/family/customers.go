@@ -805,8 +805,8 @@ func (manager *Managed) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if req.URL.Path != "/v1/admin" {
-		upload := readUpload(rw, req)
-		if upload == nil {
+		upload, uploadStatus := readUpload(rw, req)
+		if upload == nil && uploadStatus == 0 {
 			upload = readPolicyRequest(rw, req)
 		}
 		manager.mu.RLock()
@@ -827,7 +827,7 @@ func (manager *Managed) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			json.NewEncoder(rw).Encode(Report{Basis: Basis, Now: time.Now().UnixMilli(), Group: bookName, Pools: []Pool{}, Setup: setup})
 			return
 		}
-		service.serve(rw, req, upload)
+		service.serve(rw, req, upload, uploadStatus)
 		return
 	}
 	if !requireDirectLoopback(req) {
