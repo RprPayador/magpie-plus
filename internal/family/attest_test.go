@@ -9,6 +9,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -646,5 +648,353 @@ func TestChallengeStoreTTLCapAndCapacity(t *testing.T) {
 	refMac.Write([]byte("agy-family-usage/device-session-key/v1\nsalt-1\ncode-1\nabcd\nrelease:100\nsess-salt\n"))
 	if !hmac.Equal(key, refMac.Sum(nil)) {
 		t.Fatalf("deriveDeviceAttestKey does not match protocol reference vector")
+	}
+}
+
+func TestAttestV1StatelessSaltBeyond2048Slots(t *testing.T) {
+	f := newAttestTestFixture(t)
+	alice := f.addAndRedeemMember(t, "alice@example.invalid", false)
+
+	// Complete initial /v1/policy so alice's slot is verified.
+	polRec, attempts := f.doAttestWithRetry(alice, http.MethodPost, "/v1/policy", f.policyBody(), nil)
+	if polRec.Code != http.StatusOK || attempts != 1 {
+		t.Fatalf("initial /v1/policy got code=%d attempts=%d, want 200/1", polRec.Code, attempts)
+	}
+	initialSalt := alice.sessionSalt
+	if !validHex(initialSalt, 64) {
+		t.Fatalf("initial sessionSalt invalid: %q", initialSalt)
+	}
+
+	// Simulate 3000 distinct (accessID, deviceID) slots triggering challenge issuance
+	// (exceeding the old defaultMaxSessionSalts=2048 cap).
+	otherStore := newChallengeStore()
+	seenSalts := make(map[string]struct{}, 3000)
+	for i := range 3000 {
+		accID := "acc-stress-" + strconv.Itoa(i)
+		devID := "dev-stress-" + strconv.Itoa(i)
+		issuedFalse := f.manager.service.issueChallenge(accID, devID, f.now, false)
+		if !validHex(issuedFalse.sessionSalt, 64) {
+			t.Fatalf("slot %d ensureSalt=false returned invalid salt %q", i, issuedFalse.sessionSalt)
+		}
+		if i < 16 {
+			// Spot-check determinism across ensureSalt=true/false and distinctness across store restarts.
+			issuedTrue := f.manager.service.issueChallenge(accID, devID, f.now, true)
+			if issuedTrue.sessionSalt != issuedFalse.sessionSalt {
+				t.Fatalf("slot %d salt not deterministic: %q != %q", i, issuedTrue.sessionSalt, issuedFalse.sessionSalt)
+			}
+			if otherSalt := otherStore.deriveSessionSalt(accID, devID); otherSalt == issuedFalse.sessionSalt {
+				t.Fatalf("slot %d salt collided across independent challengeStore instances", i)
+			}
+		}
+		seenSalts[issuedFalse.sessionSalt] = struct{}{}
+	}
+	if len(seenSalts) != 3000 {
+		t.Fatalf("expected 3000 distinct derived salts, got %d", len(seenSalts))
+	}
+
+	// Earliest registered active device (alice) continues /v1/check (permit & report) and /v1/usage
+	// without any salt eviction, 403 tampered, or IntegrityRejectCount increment.
+	chkPermitRec, attempts := f.doAttestWithRetry(alice, http.MethodPost, "/v1/check", nil, nil)
+	if chkPermitRec.Code != http.StatusOK || attempts != 1 {
+		t.Fatalf("/v1/check permit after 3000 slots got code=%d attempts=%d, want 200/1", chkPermitRec.Code, attempts)
+	}
+	if gotSalt := chkPermitRec.Header().Get(hdrChallengeSalt); gotSalt != initialSalt {
+		t.Fatalf("/v1/check permit salt = %q, want %q", gotSalt, initialSalt)
+	}
+
+	chkReportRec, attempts := f.doAttestWithRetry(alice, http.MethodPost, "/v1/check", nil, map[string]string{
+		"Accept": "application/vnd.magpie.family-report+json",
+	})
+	if chkReportRec.Code != http.StatusOK || attempts != 1 {
+		t.Fatalf("/v1/check report after 3000 slots got code=%d attempts=%d, want 200/1", chkReportRec.Code, attempts)
+	}
+	if gotSalt := chkReportRec.Header().Get(hdrChallengeSalt); gotSalt != initialSalt {
+		t.Fatalf("/v1/check report salt = %q, want %q", gotSalt, initialSalt)
+	}
+
+	snapBytes, _ := json.Marshal(makeIntegrityTestSnapshot(f.now, alice.permit))
+	useRec, attempts := f.doAttestWithRetry(alice, http.MethodPost, "/v1/usage", snapBytes, nil)
+	if useRec.Code != http.StatusNoContent || attempts != 1 {
+		t.Fatalf("/v1/usage after 3000 slots got code=%d attempts=%d, want 204/1", useRec.Code, attempts)
+	}
+	if gotSalt := useRec.Header().Get(hdrChallengeSalt); gotSalt != initialSalt {
+		t.Fatalf("/v1/usage salt = %q, want %q", gotSalt, initialSalt)
+	}
+
+	records, unlock, err := f.manager.service.lockAccess()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := records[personID("Family-Attest", "alice@example.invalid")].slots()[0]
+	unlock()
+	if slot.IntegrityStatus != integrityStatusVerified || slot.IntegrityRejectCount != 0 {
+		t.Fatalf("alice slot integrity polluted after 3000 slots: status=%q rejectCount=%d", slot.IntegrityStatus, slot.IntegrityRejectCount)
+	}
+}
+
+func TestAttestV1RenewalHeadersIncludeConsistentSalt(t *testing.T) {
+	f := newAttestTestFixture(t)
+	c := f.addAndRedeemMember(t, "renew@example.invalid", false)
+
+	polRec, attempts := f.doAttestWithRetry(c, http.MethodPost, "/v1/policy", f.policyBody(), nil)
+	if polRec.Code != http.StatusOK || attempts != 1 {
+		t.Fatalf("/v1/policy got code=%d attempts=%d, want 200/1", polRec.Code, attempts)
+	}
+	expectedSalt := c.sessionSalt
+	if !validHex(expectedSalt, 64) {
+		t.Fatalf("expected 64-hex salt, got %q", expectedSalt)
+	}
+
+	snapBytes, _ := json.Marshal(makeIntegrityTestSnapshot(f.now, c.permit))
+	steps := []struct {
+		name     string
+		path     string
+		body     []byte
+		extra    map[string]string
+		wantCode int
+	}{
+		{name: "check-permit-1", path: "/v1/check", wantCode: http.StatusOK},
+		{name: "check-report-1", path: "/v1/check", extra: map[string]string{"Accept": "application/vnd.magpie.family-report+json"}, wantCode: http.StatusOK},
+		{name: "usage-1", path: "/v1/usage", body: snapBytes, wantCode: http.StatusNoContent},
+		{name: "check-permit-2", path: "/v1/check", wantCode: http.StatusOK},
+		{name: "usage-2", path: "/v1/usage", body: snapBytes, wantCode: http.StatusNoContent},
+	}
+	for _, step := range steps {
+		prevNonce := c.nonce
+		rec, tries := f.doAttestWithRetry(c, http.MethodPost, step.path, step.body, step.extra)
+		if rec.Code != step.wantCode || tries != 1 {
+			t.Fatalf("%s got code=%d attempts=%d, want %d/1", step.name, rec.Code, tries, step.wantCode)
+		}
+		if gotNonce := rec.Header().Get(hdrChallenge); !validHex(gotNonce, 64) || gotNonce == prevNonce {
+			t.Fatalf("%s did not roll challenge header: got=%q prev=%q", step.name, gotNonce, prevNonce)
+		}
+		if gotSalt := rec.Header().Get(hdrChallengeSalt); gotSalt != expectedSalt {
+			t.Fatalf("%s %s = %q, want %q", step.name, hdrChallengeSalt, gotSalt, expectedSalt)
+		}
+	}
+
+	// Simulate process restart (new challengeStore with fresh random saltSecret).
+	f.manager.challenges = newChallengeStore()
+	f.manager.service.challenges = f.manager.challenges
+	restartRec, tries := f.doAttestWithRetry(c, http.MethodPost, "/v1/usage", snapBytes, nil)
+	if restartRec.Code != http.StatusNoContent || tries != 2 {
+		t.Fatalf("post-restart /v1/usage got code=%d attempts=%d, want 204/2", restartRec.Code, tries)
+	}
+	if !validHex(c.sessionSalt, 64) || c.sessionSalt == expectedSalt {
+		t.Fatalf("post-restart salt did not rotate to a fresh 64-hex value: old=%q new=%q", expectedSalt, c.sessionSalt)
+	}
+}
+
+func TestAttestV1EmptySessionSaltReturns409WithoutTampering(t *testing.T) {
+	f := newAttestTestFixture(t)
+	c := f.addAndRedeemMember(t, "emptysalt@example.invalid", false)
+
+	polRec, attempts := f.doAttestWithRetry(c, http.MethodPost, "/v1/policy", f.policyBody(), nil)
+	if polRec.Code != http.StatusOK || attempts != 1 {
+		t.Fatalf("initial /v1/policy got code=%d attempts=%d, want 200/1", polRec.Code, attempts)
+	}
+	accessID := personID("Family-Attest", "emptysalt@example.invalid")
+	initRecords, initUnlock, err := f.manager.service.lockAccess()
+	if err != nil {
+		t.Fatal(err)
+	}
+	deviceID := initRecords[accessID].slots()[0].DeviceID
+	initUnlock()
+
+	// 1. Inject an unconsumed challengeEntry with empty sessionSalt and verify /v1/check returns 409 + valid new salt.
+	injectedNonce1 := randomChallengeHex()
+	f.manager.challenges.mu.Lock()
+	f.manager.challenges.entries[injectedNonce1] = &challengeEntry{
+		accessID:    accessID,
+		deviceID:    normalizeChallengeDeviceID(deviceID),
+		sessionSalt: "",
+		expiresAt:   f.now.Add(defaultChallengeTTL),
+		used:        false,
+	}
+	f.manager.challenges.mu.Unlock()
+
+	req1 := f.buildAttestRequest(c, http.MethodPost, "/v1/check", nil, f.now, &injectedNonce1, nil)
+	rec1 := httptest.NewRecorder()
+	f.manager.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusConflict {
+		t.Fatalf("empty-salt challenge got HTTP %d, want 409", rec1.Code)
+	}
+	if got := rec1.Header().Get(hdrIntegrityResult); got != integrityChallengeExpired {
+		t.Fatalf("empty-salt X-Magpie-Integrity = %q, want %q", got, integrityChallengeExpired)
+	}
+	if gotChallenge := rec1.Header().Get(hdrChallenge); !validHex(gotChallenge, 64) || gotChallenge == injectedNonce1 {
+		t.Fatalf("empty-salt 409 missing fresh challenge header: %q", gotChallenge)
+	}
+	if gotSalt := rec1.Header().Get(hdrChallengeSalt); !validHex(gotSalt, 64) {
+		t.Fatalf("empty-salt 409 missing valid %s header: %q", hdrChallengeSalt, gotSalt)
+	}
+
+	// Retrying with the newly issued challenge + salt succeeds cleanly.
+	c.captureHeaders(rec1.Header())
+	retryRec, attempts := f.doAttestWithRetry(c, http.MethodPost, "/v1/check", nil, nil)
+	if retryRec.Code != http.StatusOK || attempts != 1 {
+		t.Fatalf("retry after empty-salt 409 got code=%d attempts=%d, want 200/1", retryRec.Code, attempts)
+	}
+
+	// 2. Inject another empty-salt entry and verify automatic retry on /v1/usage succeeds in 2 attempts.
+	injectedNonce2 := randomChallengeHex()
+	f.manager.challenges.mu.Lock()
+	f.manager.challenges.entries[injectedNonce2] = &challengeEntry{
+		accessID:    accessID,
+		deviceID:    normalizeChallengeDeviceID(deviceID),
+		sessionSalt: "   ",
+		expiresAt:   f.now.Add(defaultChallengeTTL),
+		used:        false,
+	}
+	f.manager.challenges.mu.Unlock()
+
+	c.nonce = injectedNonce2
+	snapBytes, _ := json.Marshal(makeIntegrityTestSnapshot(f.now, c.permit))
+	useRec, attempts := f.doAttestWithRetry(c, http.MethodPost, "/v1/usage", snapBytes, nil)
+	if useRec.Code != http.StatusNoContent || attempts != 2 {
+		t.Fatalf("auto-retry on empty-salt /v1/usage got code=%d attempts=%d, want 204/2", useRec.Code, attempts)
+	}
+
+	// Confirm the device slot was never marked tampered or had IntegrityRejectCount incremented.
+	records, unlock, err := f.manager.service.lockAccess()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := records[accessID].slots()[0]
+	unlock()
+	if slot.IntegrityStatus != integrityStatusVerified || slot.IntegrityRejectCount != 0 {
+		t.Fatalf("slot integrity polluted by empty-salt 409: status=%q rejectCount=%d", slot.IntegrityStatus, slot.IntegrityRejectCount)
+	}
+}
+
+type errBodyReader struct {
+	prefix []byte
+	err    error
+}
+
+func (r *errBodyReader) Read(p []byte) (int, error) {
+	if len(r.prefix) > 0 {
+		n := copy(p, r.prefix)
+		r.prefix = r.prefix[n:]
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestAttestV1UsageUploadErrorsBeforeIntegrity(t *testing.T) {
+	f := newAttestTestFixture(t)
+	c := f.addAndRedeemMember(t, "oversized@example.invalid", false)
+
+	// Complete initial /v1/policy handshake so the slot is verified and active.
+	polRec, attempts := f.doAttestWithRetry(c, http.MethodPost, "/v1/policy", f.policyBody(), nil)
+	if polRec.Code != http.StatusOK || attempts != 1 {
+		t.Fatalf("/v1/policy got code=%d attempts=%d, want 200/1", polRec.Code, attempts)
+	}
+
+	assertSlotUntampered := func(label string) {
+		t.Helper()
+		records, unlock, err := f.manager.service.lockAccess()
+		if err != nil {
+			t.Fatal(err)
+		}
+		slot := records[personID("Family-Attest", "oversized@example.invalid")].slots()[0]
+		unlock()
+		if slot.IntegrityStatus == integrityStatusTampered || slot.IntegrityStatus != integrityStatusVerified {
+			t.Fatalf("%s: slot IntegrityStatus = %q, want %q (not tampered)", label, slot.IntegrityStatus, integrityStatusVerified)
+		}
+		if slot.IntegrityRejectCount != 0 {
+			t.Fatalf("%s: slot IntegrityRejectCount = %d, want 0", label, slot.IntegrityRejectCount)
+		}
+	}
+
+	oversizedBody := bytes.Repeat([]byte("a"), 256<<10+1)
+
+	// 1. Explicit Content-Length > 256 KiB returns 413 without triggering integrity rejection.
+	reqLen := f.buildAttestRequest(c, http.MethodPost, "/v1/usage", oversizedBody, f.now, nil, nil)
+	if reqLen.ContentLength != int64(len(oversizedBody)) {
+		t.Fatalf("expected explicit ContentLength %d, got %d", len(oversizedBody), reqLen.ContentLength)
+	}
+	recLen := httptest.NewRecorder()
+	f.manager.ServeHTTP(recLen, reqLen)
+	if recLen.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("explicit oversized /v1/usage got %d, want 413", recLen.Code)
+	}
+	if recLen.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("explicit oversized /v1/usage missing Cache-Control: no-store, got %q", recLen.Header().Get("Cache-Control"))
+	}
+	if got := recLen.Header().Get(hdrIntegrityResult); got != "" {
+		t.Fatalf("explicit oversized /v1/usage unexpectedly set %s=%q", hdrIntegrityResult, got)
+	}
+	assertSlotUntampered("explicit Content-Length oversized")
+
+	// 2. Chunked (unknown Content-Length == -1) body > 256 KiB triggers *http.MaxBytesError and returns 413.
+	reqChunked := f.buildAttestRequest(c, http.MethodPost, "/v1/usage", oversizedBody, f.now, nil, nil)
+	reqChunked.Body = io.NopCloser(struct{ io.Reader }{bytes.NewReader(oversizedBody)})
+	reqChunked.ContentLength = -1
+	recChunked := httptest.NewRecorder()
+	f.manager.ServeHTTP(recChunked, reqChunked)
+	if recChunked.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("chunked oversized /v1/usage got %d, want 413", recChunked.Code)
+	}
+	if recChunked.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("chunked oversized /v1/usage missing Cache-Control: no-store, got %q", recChunked.Header().Get("Cache-Control"))
+	}
+	if got := recChunked.Header().Get(hdrIntegrityResult); got != "" {
+		t.Fatalf("chunked oversized /v1/usage unexpectedly set %s=%q", hdrIntegrityResult, got)
+	}
+	assertSlotUntampered("chunked oversized")
+
+	// 3. Request body I/O read failure returns 400 without polluting device integrity state.
+	validSnapBytes, err := json.Marshal(makeIntegrityTestSnapshot(f.now, c.permit))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqIO := f.buildAttestRequest(c, http.MethodPost, "/v1/usage", validSnapBytes, f.now, nil, nil)
+	reqIO.Body = io.NopCloser(&errBodyReader{prefix: []byte(`{"basis":`), err: errors.New("connection reset by peer")})
+	reqIO.ContentLength = -1
+	recIO := httptest.NewRecorder()
+	f.manager.ServeHTTP(recIO, reqIO)
+	if recIO.Code != http.StatusBadRequest {
+		t.Fatalf("I/O error /v1/usage got %d, want 400", recIO.Code)
+	}
+	if recIO.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("I/O error /v1/usage missing Cache-Control: no-store, got %q", recIO.Header().Get("Cache-Control"))
+	}
+	if got := recIO.Header().Get(hdrIntegrityResult); got != "" {
+		t.Fatalf("I/O error /v1/usage unexpectedly set %s=%q", hdrIntegrityResult, got)
+	}
+	assertSlotUntampered("I/O error")
+
+	// 4. Subsequent normal attested /v1/usage upload still succeeds with 204.
+	okRec, okAttempts := f.doAttestWithRetry(c, http.MethodPost, "/v1/usage", validSnapBytes, nil)
+	if okRec.Code != http.StatusNoContent || okAttempts != 1 {
+		t.Fatalf("subsequent normal /v1/usage got code=%d attempts=%d, want 204/1", okRec.Code, okAttempts)
+	}
+	assertSlotUntampered("subsequent normal upload")
+
+	// 5. Unauthenticated oversized /v1/usage still returns 401 before upload status.
+	for _, tc := range []struct {
+		name string
+		auth string
+	}{
+		{name: "missing auth", auth: ""},
+		{name: "unknown 64-hex token", auth: "Bearer " + temporaryToken()},
+	} {
+		reqUnauth := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/usage", bytes.NewReader(oversizedBody))
+		reqUnauth.RemoteAddr = "127.0.0.1:50001"
+		reqUnauth.Header.Set(edgeProxyHeader, edgeMemberProxy)
+		reqUnauth.Header.Set("X-Real-IP", "198.51.100.30")
+		reqUnauth.Header.Set("X-Forwarded-For", "198.51.100.30")
+		if tc.auth != "" {
+			reqUnauth.Header.Set("Authorization", tc.auth)
+		}
+		recUnauth := httptest.NewRecorder()
+		f.manager.ServeHTTP(recUnauth, reqUnauth)
+		if recUnauth.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated oversized /v1/usage (%s) got %d, want 401", tc.name, recUnauth.Code)
+		}
+		if recUnauth.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("unauthenticated oversized /v1/usage (%s) missing Cache-Control: no-store", tc.name)
+		}
 	}
 }

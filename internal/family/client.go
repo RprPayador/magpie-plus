@@ -428,32 +428,86 @@ func (client Client) matchSlotForSnapshot(snap Snapshot) (UploadSlot, bool) {
 	return UploadSlot{}, false
 }
 
+func familyConfigPath() (string, error) {
+	home, err := appdir.Home()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".magpie-family.json"), nil
+}
+
+func withLockedConfig(fn func(path string) error) error {
+	path, err := familyConfigPath()
+	if err != nil {
+		return err
+	}
+	unlock, held := filelock.Lock(path+".lock", filelock.Wait)
+	if !held {
+		return errUnavailable
+	}
+	defer unlock()
+	return fn(path)
+}
+
+func loadLockedConfig() (Client, error) {
+	var current Client
+	if err := withLockedConfig(func(_ string) error {
+		var err error
+		current, err = Load()
+		return err
+	}); err != nil {
+		return Client{}, err
+	}
+	return current, nil
+}
+
+func updateLockedConfig(update func(latest *Client) error) (Client, error) {
+	var updated Client
+	err := withLockedConfig(func(path string) error {
+		latest, err := Load()
+		if err != nil {
+			return err
+		}
+		if err := update(&latest); err != nil {
+			return err
+		}
+		if err := latest.save(path); err != nil {
+			return errUnavailable
+		}
+		updated = latest
+		return nil
+	})
+	return updated, err
+}
+
 func (client Client) UploadIfEnrolled(ctx context.Context, snap Snapshot) error {
 	expected, ok := client.matchSlotForSnapshot(snap)
 	if !ok {
 		return ErrDenied
 	}
-	home, err := appdir.Home()
-	if err != nil {
+	var (
+		current     Client
+		currentSlot UploadSlot
+	)
+	if err := withLockedConfig(func(_ string) error {
+		var err error
+		current, err = Load()
+		if err != nil || !current.CanUpload() {
+			return ErrDenied
+		}
+		var matched bool
+		currentSlot, matched = current.matchSlotForSnapshot(snap)
+		if !matched {
+			return ErrDenied
+		}
+		expBase, expCert := expected.EffectiveServer(client.base, client.cert)
+		curBase, curCert := currentSlot.EffectiveServer(current.base, current.cert)
+		if currentSlot.Upload != expected.Upload || currentSlot.PermitHash() != expected.PermitHash() || curBase != expBase || curCert != expCert {
+			return ErrDenied
+		}
+		return nil
+	}); err != nil {
 		return err
-	}
-	unlock, held := filelock.Lock(filepath.Join(home, ".magpie-family.json.lock"), filelock.Wait)
-	if !held {
-		return errUnavailable
-	}
-	defer unlock()
-	current, err := Load()
-	if err != nil || !current.CanUpload() {
-		return ErrDenied
-	}
-	currentSlot, ok := current.matchSlotForSnapshot(snap)
-	if !ok {
-		return ErrDenied
-	}
-	expBase, expCert := expected.EffectiveServer(client.base, client.cert)
-	curBase, curCert := currentSlot.EffectiveServer(current.base, current.cert)
-	if currentSlot.Upload != expected.Upload || currentSlot.PermitHash() != expected.PermitHash() || curBase != expBase || curCert != expCert {
-		return ErrDenied
 	}
 	return current.uploadSlot(ctx, currentSlot, snap)
 }
@@ -694,18 +748,14 @@ func Join(ctx context.Context, address, invite, login string) error {
 	if !validHex(accountBinding, 64) {
 		return ErrDenied
 	}
-	home, err := appdir.Home()
-	if err != nil {
+	if _, err := familyConfigPath(); err != nil {
 		return errUnavailable
 	}
-	path := filepath.Join(home, ".magpie-family.json")
-	unlock, held := filelock.Lock(path+".lock", filelock.Wait)
-	if !held {
-		return errUnavailable
-	}
-	defer unlock()
-	client, err := Load()
+	client, err := loadLockedConfig()
 	if err != nil {
+		if errors.Is(err, errUnavailable) {
+			return errUnavailable
+		}
 		return ErrDenied
 	}
 	slotBase, slotCert, slotMemberURL := base, cert, ""
@@ -716,7 +766,7 @@ func Join(ctx context.Context, address, invite, login string) error {
 	if err := client.exchangeAt(ctx, slotBase, slotCert, "/v1/redeem", identityTag(secret, login), &result); err != nil {
 		return err
 	}
-	if !validHex(result.Upload, 64) || result.Upload == client.view || (client.admin != "" && result.Upload == client.admin) ||
+	if !validHex(result.Upload, 64) ||
 		result.Permit.Salt != digest(secret) || result.Permit.Code != invite[64:] ||
 		result.Permit.From <= 0 || result.Permit.Until <= result.Permit.From ||
 		result.Permit.Until-result.Permit.From > (30*24*time.Hour).Milliseconds() {
@@ -732,27 +782,36 @@ func Join(ctx context.Context, address, invite, login string) error {
 		MemberURL:     slotMemberURL,
 		Cert:          slotCert,
 	}
-	existing := client.Slots()
-	next := make([]UploadSlot, 0, len(existing)+1)
-	for _, slot := range existing {
-		if slot.MatchesLogin(login) || slot.Binding == accountBinding {
-			continue
-		}
-		if slot.Upload == newSlot.Upload {
+	_, err = updateLockedConfig(func(latest *Client) error {
+		if result.Upload == latest.view || (latest.admin != "" && result.Upload == latest.admin) {
 			return ErrDenied
 		}
-		next = append(next, slot)
-	}
-	next = append(next, newSlot)
-	if client.base == "" {
-		client.base, client.cert = slotBase, slotCert
-	}
-	client.upload = newSlot.Upload
-	client.binding = permitHash
-	client.permit = result.Permit
-	client.uploadsRaw = encodeSlots(next)
-	if client.save(path) != nil {
-		return errUnavailable
+		existing := latest.Slots()
+		next := make([]UploadSlot, 0, len(existing)+1)
+		for _, slot := range existing {
+			if slot.MatchesLogin(login) || slot.Binding == accountBinding {
+				continue
+			}
+			if slot.Upload == newSlot.Upload {
+				return ErrDenied
+			}
+			next = append(next, slot)
+		}
+		next = append(next, newSlot)
+		if latest.base == "" {
+			latest.base, latest.cert = slotBase, slotCert
+		}
+		latest.upload = newSlot.Upload
+		latest.binding = permitHash
+		latest.permit = result.Permit
+		latest.uploadsRaw = encodeSlots(next)
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errUnavailable) {
+			return errUnavailable
+		}
+		return ErrDenied
 	}
 	return nil
 }

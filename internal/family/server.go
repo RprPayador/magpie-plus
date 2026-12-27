@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -91,7 +92,7 @@ type Server struct {
 	Now              func() time.Time
 	onUsageSaved     func(familyName string, deltaUSD float64, lastUsageMS int64)
 	agentHandler     http.HandlerFunc
-	releasePublicKey string
+	releasePublicKey *atomic.Pointer[string]
 	limiter          *rateLimiter
 	challenges       *challengeStore
 	attestClockSkew  time.Duration
@@ -157,16 +158,23 @@ func NewServer(config []byte, dir string) (*Server, error) {
 	return srv, nil
 }
 
-func readUpload(rw http.ResponseWriter, req *http.Request) []byte {
-	if req.URL.Path != "/v1/usage" || req.Method != http.MethodPost || req.ContentLength > 256<<10 ||
+func readUpload(rw http.ResponseWriter, req *http.Request) ([]byte, int) {
+	if req.URL.Path != "/v1/usage" || req.Method != http.MethodPost ||
 		len(req.Header.Get("Authorization")) != len("Bearer ")+64 {
-		return nil
+		return nil, 0
+	}
+	if req.ContentLength > 256<<10 {
+		return nil, http.StatusRequestEntityTooLarge
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(rw, req.Body, 256<<10))
 	if err != nil {
-		return nil
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, http.StatusRequestEntityTooLarge
+		}
+		return nil, http.StatusBadRequest
 	}
-	return data
+	return data, 0
 }
 
 func readPolicyRequest(rw http.ResponseWriter, req *http.Request) []byte {
@@ -201,11 +209,11 @@ func (srv *Server) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		sendUpdate(rw, req, file, modified, filename)
 		return
 	}
-	upload := readUpload(rw, req)
-	if upload == nil {
+	upload, uploadStatus := readUpload(rw, req)
+	if upload == nil && uploadStatus == 0 {
 		upload = readPolicyRequest(rw, req)
 	}
-	srv.serve(rw, req, upload)
+	srv.serve(rw, req, upload, uploadStatus)
 }
 
 func requestToken(req *http.Request) (string, int) {
@@ -231,7 +239,7 @@ func (srv *Server) memberAccess(records map[string]authorization, token string, 
 	return grant{}, "", "", deviceAccess{}
 }
 
-func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byte) {
+func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byte, uploadStatus int) {
 	rw.Header().Set("Cache-Control", "no-store")
 	rw.Header().Set("X-Content-Type-Options", "nosniff")
 	now := srv.Now()
@@ -297,6 +305,10 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		permit = activeSlot.Permit
 		if req.URL.Path == "/v1/policy" && req.Method == http.MethodPost && accessID != "" {
 			srv.recordHelloDevice(rw, req, upload, token, records, accessID, deviceID, access, now)
+			return
+		}
+		if req.URL.Path == "/v1/usage" && req.Method == http.MethodPost && uploadStatus != 0 {
+			rw.WriteHeader(uploadStatus)
 			return
 		}
 		// Enforce client hash integrity policy on /v1/check and /v1/usage for member devices.
@@ -367,7 +379,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 				rw.Header().Set("X-Magpie-Family-Device-Count", strconv.Itoa(reportedCount))
 			}
 		}
-		writeChallengeHeaders(rw, srv.issueChallenge(accessID, deviceID, now, false), false)
+		writeChallengeHeaders(rw, srv.issueChallenge(accessID, deviceID, now, true), true)
 		rw.Header().Set("Content-Type", "application/vnd.magpie.family-report+json")
 		json.NewEncoder(rw).Encode(report)
 		return
@@ -379,7 +391,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 	}
 	switch {
 	case req.URL.Path == "/v1/check" && req.Method == http.MethodPost && access.writer != "" && req.ContentLength == 0:
-		writeChallengeHeaders(rw, srv.issueChallenge(accessID, deviceID, now, false), false)
+		writeChallengeHeaders(rw, srv.issueChallenge(accessID, deviceID, now, true), true)
 		rw.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(rw).Encode(permit)
 	case req.URL.Path == "/v1/usage" && req.Method == http.MethodPost && access.writer != "":
@@ -397,7 +409,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		writeChallengeHeaders(rw, srv.issueChallenge(accessID, deviceID, now, false), false)
+		writeChallengeHeaders(rw, srv.issueChallenge(accessID, deviceID, now, true), true)
 		rw.WriteHeader(http.StatusNoContent)
 	case req.URL.Path == "/v1/report" && req.Method == http.MethodGet && access.writer == "":
 		report, err := srv.report(access.group, now)

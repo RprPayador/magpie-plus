@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -632,31 +631,41 @@ func TestFamilyArtifact(t *testing.T) {
 	}
 	if node := os.Getenv("MAGPIE_FAMILY_TEST_NODE"); node != "" {
 		if os.Getenv("MAGPIE_FAMILY_DESK") != "" {
-			dir := t.TempDir()
-			manager, err := family.NewManaged(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			desk := httptest.NewServer(manager)
-			defer desk.Close()
-			secret, err := os.ReadFile(filepath.Join(dir, "admin.key"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Remove(filepath.Join(home, ".magpie-family.json")); err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
-			defer cancel()
-			cmd := proc.CommandContext(ctx, node, "testdata/family.cjs", web.URL, "desk")
-			payload, _ := json.Marshal(map[string]string{"cookie": signIn, "server": desk.URL, "invite": string(secret)})
-			cmd.Stdin = bytes.NewReader(payload)
-			output, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("desk: %v\n%s", err, output)
-			}
-			t.Logf("%s", output)
-			return
+			t.Run("desk", func(t *testing.T) {
+				cfgPath := filepath.Join(home, ".magpie-family.json")
+				savedCfg, readErr := os.ReadFile(cfgPath)
+				t.Cleanup(func() {
+					if readErr == nil {
+						_ = os.WriteFile(cfgPath, savedCfg, 0o600)
+					} else {
+						_ = os.Remove(cfgPath)
+					}
+				})
+				dir := t.TempDir()
+				manager, err := family.NewManaged(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				desk := httptest.NewServer(manager)
+				defer desk.Close()
+				secret, err := os.ReadFile(filepath.Join(dir, "admin.key"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(cfgPath); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+				defer cancel()
+				cmd := proc.CommandContext(ctx, node, "testdata/family.cjs", web.URL, "desk")
+				payload, _ := json.Marshal(map[string]string{"cookie": signIn, "server": desk.URL, "invite": string(secret)})
+				cmd.Stdin = bytes.NewReader(payload)
+				output, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("desk: %v\n%s", err, output)
+				}
+				t.Logf("%s", output)
+			})
 		}
 		for _, state := range []struct{ name, view string }{{"dashboard", viewer}, {"empty", empty}, {"denied", guest}, {"conflict", viewer}, {"recovered", viewer}, {"join", empty}} {
 			var invite string
@@ -735,6 +744,7 @@ func TestFamilyFrontendNodeSuites(t *testing.T) {
 	}{
 		{name: "syntax", file: filepath.Join("testdata", "family-syntax.test.cjs")},
 		{name: "family-logic", file: filepath.Join("testdata", "family-logic.test.cjs")},
+		{name: "artifacts-slots", file: filepath.Join("testdata", "artifacts-slots.test.cjs")},
 		{name: "plugin-logic", file: filepath.Join("..", "..", "community-plugins", "family-usage", "panel.logic.test.cjs")},
 	}
 	for _, suite := range suites {
@@ -897,300 +907,8 @@ func TestFamilyClipboardProxyAndCommandEscaping(t *testing.T) {
 	if !strings.Contains(artifactsSrc, `f.setAttribute("sandbox", "allow-scripts")`) {
 		t.Fatal("artifacts.js must keep #artFrame sandbox=\"allow-scripts\"")
 	}
-
-	// 4. Behavioral Node test: extract vpsLoginCmd, copyText/fallbackCopy/showCopyFeedback/copyViaParent,
-	//    and artifacts.js saveCapacity family:copy handler, and verify all runtime semantics.
-	harness := `
-const fs = require("fs");
-const assert = require("assert");
-const vm = require("vm");
-const cp = require("child_process");
-
-const familyJS = fs.readFileSync(process.argv[2], "utf8");
-const artifactsJS = fs.readFileSync(process.argv[3], "utf8");
-const isUnix = process.argv[4] === "unix";
-
-function extractSlice(src, startMarker, endMarker) {
-  const s = src.indexOf(startMarker);
-  assert.ok(s >= 0, "missing start marker: " + startMarker);
-  const e = src.indexOf(endMarker, s);
-  assert.ok(e > s, "missing end marker: " + endMarker);
-  return src.slice(s, e);
-}
-
-// --- Part A: vpsLoginCmd escaping & control-char stripping ---
-const vpsLoginSrc = extractSlice(familyJS, "function vpsLoginCmd(owner)", "function vpsRefreshBadge(report)");
-const vpsCtx = vm.createContext({});
-vm.runInContext(vpsLoginSrc, vpsCtx);
-const { vpsLoginCmd } = vpsCtx;
-
-assert.strictEqual(vpsLoginCmd("owner@example.com"), "family-owner-login -Email 'owner@example.com'");
-assert.strictEqual(vpsLoginCmd("  owner+tag@example.com  "), "family-owner-login -Email 'owner+tag@example.com'");
-assert.strictEqual(vpsLoginCmd("a\r\nb\x00@example.com"), "family-owner-login -Email 'ab@example.com'");
-assert.strictEqual(vpsLoginCmd(""), "");
-assert.strictEqual(vpsLoginCmd("\r\n\t\x00  "), "");
-
-const malicious = [
-  "a' ; touch /tmp/pwned ; echo '",
-  "owner@example.com; whoami",
-  "owner@example.com | cat /etc/passwd",
-  "$(id)",
-  "` + "`id`" + `",
-  "foo bar baz",
-  "a'b'c\nrm -rf /",
-];
-for (const payload of malicious) {
-  const cmd = vpsLoginCmd(payload);
-  assert.ok(cmd.startsWith("family-owner-login -Email '") && cmd.endsWith("'"), "must be single-quoted: " + cmd);
-  assert.ok(!/[\r\n\x00]/.test(cmd), "must not contain control chars: " + cmd);
-  if (isUnix) {
-    // Verify POSIX /bin/sh parses the command into exactly 2 args with zero command execution.
-    const binDir = fs.mkdtempSync(require("path").join(require("os").tmpdir(), "fam-cmd-"));
-    const stubPath = require("path").join(binDir, "family-owner-login");
-    fs.writeFileSync(stubPath, '#!/bin/sh\nprintf "ARGC=%d\\nARG1=%s\\nARG2=%s\\n" "$#" "$1" "$2"\n', { mode: 0o700 });
-    try {
-      const out = cp.execFileSync("/bin/sh", ["-c", cmd], {
-        encoding: "utf8",
-        env: { ...process.env, PATH: binDir + ":" + (process.env.PATH || "") },
-      });
-      assert.ok(out.startsWith("ARGC=2\nARG1=-Email\nARG2="), "unexpected sh tokenization for " + payload + ": " + out);
-    } finally {
-      fs.rmSync(binDir, { recursive: true, force: true });
-    }
-  }
-}
-
-// --- Part B: copyText, fallbackCopy, showCopyFeedback rapid-click & parent proxy ---
-const copySrc = extractSlice(familyJS, "const copyTimers = new WeakMap();", "/* ---- Capacity & Member Limit Editors + Parent Bridge ---- */");
-const msgHandlerStart = familyJS.indexOf('window.addEventListener("message", event => {');
-const msgHandlerEnd = familyJS.indexOf('if (event.data.type === "family:theme")', msgHandlerStart);
-assert.ok(msgHandlerStart >= 0 && msgHandlerEnd > msgHandlerStart, "missing family:copy-result handler");
-const msgCopyBlock = familyJS.slice(msgHandlerStart, msgHandlerEnd) + "});";
-
-async function testFamilyCopy() {
-  let execResult = false;
-  let clipboardImpl = null;
-  let messageListener = null;
-  let postedToParent = [];
-  let timers = [];
-  let nextTimerId = 1;
-
-  const fakeParent = {
-    postMessage(msg, target) {
-      postedToParent.push({ msg, target });
-    },
-  };
-  const ctxObj = {
-    Map, WeakMap, Promise, Boolean, String,
-    navigator: { get clipboard() { return clipboardImpl; } },
-    document: {
-      createElement() {
-        return {
-          value: "",
-          style: {},
-          setAttribute() {},
-          focus() {},
-          select() {},
-          setSelectionRange() {},
-          remove() {},
-        };
-      },
-      body: { append() {} },
-      execCommand(cmd) {
-        assert.strictEqual(cmd, "copy");
-        return execResult;
-      },
-    },
-    setTimeout(fn, ms) {
-      const id = nextTimerId++;
-      timers.push({ id, fn, ms, cleared: false });
-      return id;
-    },
-    clearTimeout(id) {
-      const t = timers.find(x => x.id === id);
-      if (t) t.cleared = true;
-    },
-    addEventListener(ev, fn) {
-      if (ev === "message") messageListener = fn;
-    },
-  };
-  ctxObj.window = ctxObj;
-  ctxObj.parent = ctxObj; // standalone initially
-  const ctx = vm.createContext(ctxObj);
-  vm.runInContext(copySrc + "\n" + msgCopyBlock, ctx);
-
-  function makeBtn(label) {
-    return { textContent: label, title: "", dataset: {} };
-  }
-
-  // 1. Standalone: execCommand returns false -> must NOT claim "已复制"
-  execResult = false;
-  let btn = makeBtn("复制");
-  let ok = await ctx.copyText("hello", btn);
-  assert.strictEqual(ok, false);
-  assert.strictEqual(btn.textContent, "复制失败，请手动选中复制");
-  assert.strictEqual(btn.dataset.origLabel, "复制");
-
-  // 2. Standalone: execCommand returns true + rapid double click within 1.4s restores origLabel
-  execResult = true;
-  btn = makeBtn("复制");
-  timers = [];
-  assert.strictEqual(await ctx.copyText("hello", btn), true);
-  assert.strictEqual(btn.textContent, "已复制");
-  assert.strictEqual(btn.dataset.origLabel, "复制");
-  const firstTimer = timers[timers.length - 1];
-  // Second click before first timer fires:
-  assert.strictEqual(await ctx.copyText("hello", btn), true);
-  assert.strictEqual(firstTimer.cleared, true, "rapid click must clear previous timer");
-  assert.strictEqual(btn.dataset.origLabel, "复制", "rapid click must not overwrite origLabel");
-  assert.strictEqual(btn.textContent, "已复制");
-  // Fire latest timer -> restores original label
-  timers[timers.length - 1].fn();
-  assert.strictEqual(btn.textContent, "复制");
-
-  // 3. Embedded iframe: routes via family:copy -> family:copy-result (ok: true)
-  ctxObj.parent = fakeParent;
-  postedToParent = [];
-  timers = [];
-  btn = makeBtn("复制");
-  const p1 = ctx.copyText("cmd-1", btn);
-  assert.strictEqual(postedToParent.length, 1);
-  assert.strictEqual(postedToParent[0].msg.type, "family:copy");
-  assert.strictEqual(postedToParent[0].msg.text, "cmd-1");
-  messageListener({ source: fakeParent, data: { type: "family:copy-result", id: postedToParent[0].msg.id, ok: true } });
-  assert.strictEqual(await p1, true);
-  assert.strictEqual(btn.textContent, "已复制");
-
-  // 4. Embedded iframe: parent returns ok: false and local fallback returns false -> failure hint
-  execResult = false;
-  postedToParent = [];
-  btn = makeBtn("复制");
-  const p2 = ctx.copyText("cmd-2", btn);
-  assert.strictEqual(postedToParent.length, 1);
-  messageListener({ source: fakeParent, data: { type: "family:copy-result", id: postedToParent[0].msg.id, ok: false } });
-  assert.strictEqual(await p2, false);
-  assert.strictEqual(btn.textContent, "复制失败，请手动选中复制");
-
-  // 5. Embedded iframe: parent timeout gracefully degrades without hanging
-  execResult = false;
-  postedToParent = [];
-  timers = [];
-  btn = makeBtn("复制");
-  const p3 = ctx.copyText("cmd-3", btn);
-  assert.strictEqual(postedToParent.length, 1);
-  // Trigger copyViaParent timeout timer
-  const timeoutTimer = timers.find(t => !t.cleared && t.ms === 800);
-  assert.ok(timeoutTimer, "expected 800ms timeout timer");
-  timeoutTimer.fn();
-  assert.strictEqual(await p3, false);
-  assert.strictEqual(btn.textContent, "复制失败，请手动选中复制");
-}
-
-// --- Part C: artifacts.js saveCapacity family:copy origin/source validation ---
-const hostCopySrc = extractSlice(artifactsJS, "  const MAX_FAMILY_COPY_LEN = 4096;", '    if (event.data?.type === "family:refresh")');
-
-async function testHostProxy() {
-  let replies = [];
-  let clipboardWrites = [];
-  let clipboardShouldFail = false;
-  let execCopyResult = true;
-  const familyObj = { id: "builtin:family" };
-  const frameWin = {
-    postMessage(msg, target) {
-      replies.push({ msg, target });
-    },
-  };
-  const fakeFrame = { isConnected: true, contentWindow: frameWin };
-  const hostCtxObj = {
-    Boolean, String,
-    main: {
-      isConnected: true,
-      hidden: false,
-      querySelector(sel) {
-        return sel === "#artStage > #artFrame[sandbox][srcdoc]" ? fakeFrame : null;
-      },
-    },
-    family: familyObj,
-    activeItem: () => familyObj,
-    navigator: {
-      clipboard: {
-        async writeText(t) {
-          if (clipboardShouldFail) throw new Error("denied");
-          clipboardWrites.push(t);
-        },
-      },
-    },
-    document: {
-      createElement() {
-        return {
-          value: "",
-          style: {},
-          setAttribute() {},
-          focus() {},
-          select() {},
-          setSelectionRange() {},
-          remove() {},
-        };
-      },
-      body: { append() {} },
-      execCommand() { return execCopyResult; },
-    },
-  };
-  const hostCtx = vm.createContext(hostCtxObj);
-  vm.runInContext(hostCopySrc + "\n  }\n  globalThis.saveCapacity = saveCapacity;", hostCtx);
-
-  // Wrong origin -> ignored
-  await hostCtx.saveCapacity({ origin: "https://evil.example", source: frameWin, data: { type: "family:copy", id: 1, text: "abc" } });
-  assert.strictEqual(replies.length, 0);
-  assert.strictEqual(clipboardWrites.length, 0);
-
-  // Wrong source -> ignored
-  await hostCtx.saveCapacity({ origin: "null", source: {}, data: { type: "family:copy", id: 2, text: "abc" } });
-  assert.strictEqual(replies.length, 0);
-  assert.strictEqual(clipboardWrites.length, 0);
-
-  // Overlong text -> rejected with ok: false
-  await hostCtx.saveCapacity({ origin: "null", source: frameWin, data: { type: "family:copy", id: 3, text: "x".repeat(5000) } });
-  assert.deepStrictEqual({ ...replies[0].msg }, { type: "family:copy-result", id: 3, ok: false });
-  assert.strictEqual(clipboardWrites.length, 0);
-
-  // Valid request with clipboard.writeText succeeding
-  replies = [];
-  await hostCtx.saveCapacity({ origin: "null", source: frameWin, data: { type: "family:copy", id: 4, text: "family-owner-login -Email 'a@b.com'" } });
-  assert.deepStrictEqual(clipboardWrites, ["family-owner-login -Email 'a@b.com'"]);
-  assert.deepStrictEqual({ ...replies[0].msg }, { type: "family:copy-result", id: 4, ok: true });
-
-  // Clipboard rejects, hostExecCopy falls back and returns real boolean (true then false)
-  clipboardShouldFail = true;
-  execCopyResult = true;
-  replies = [];
-  await hostCtx.saveCapacity({ origin: "null", source: frameWin, data: { type: "family:copy", id: 5, text: "fallback-ok" } });
-  assert.deepStrictEqual({ ...replies[0].msg }, { type: "family:copy-result", id: 5, ok: true });
-
-  execCopyResult = false;
-  replies = [];
-  await hostCtx.saveCapacity({ origin: "null", source: frameWin, data: { type: "family:copy", id: 6, text: "fallback-fail" } });
-  assert.deepStrictEqual({ ...replies[0].msg }, { type: "family:copy-result", id: 6, ok: false });
-}
-
-Promise.resolve()
-  .then(testFamilyCopy)
-  .then(testHostProxy)
-  .then(() => { console.log("OK"); })
-  .catch(err => { console.error(err); process.exit(1); });
-`
-	harnessPath := filepath.Join(tmpDir, "family_clipboard_test.cjs")
-	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	platformFlag := "unix"
-	if runtime.GOOS == "windows" {
-		platformFlag = "windows"
-	}
-	out, err := exec.Command(node, harnessPath, familyJSPath, artifactsPath, platformFlag).CombinedOutput()
-	if err != nil {
-		t.Fatalf("family clipboard/command regression harness failed: %v\n%s", err, out)
-	}
+	// Behavioral clipboard proxy, command escaping, and host validation run in
+	// TestFamilyFrontendNodeSuites (family-logic.test.cjs & artifacts-slots.test.cjs).
 }
 
 func TestFamilyMultiSlotManageAndStatus(t *testing.T) {
@@ -1363,5 +1081,495 @@ func TestFamilyMultiSlotManageAndStatus(t *testing.T) {
 	loaded, err := family.Load()
 	if err != nil || !loaded.CanAdmin() || !loaded.CanView() || len(loaded.Slots()) != 1 {
 		t.Fatalf("single-slot unbind damaged admin/view: %+v err=%v", loaded, err)
+	}
+}
+
+func TestFamilySlotsStylePollingDiffAndSync(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node executable not found in PATH")
+	}
+
+	// 1. Verify library.css uses host-defined --green and --red instead of undefined --good / --danger.
+	cssPath := filepath.Join("assets", "plugins", "library", "library.css")
+	cssBytes, err := os.ReadFile(cssPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	css := string(cssBytes)
+	slotStart := strings.Index(css, ".family-slot-dot {")
+	if slotStart < 0 {
+		t.Fatal("library.css missing .family-slot-dot rule")
+	}
+	slotBlock := css[slotStart:min(len(css), slotStart+900)]
+	for _, forbidden := range []string{"var(--good)", "var(--danger)"} {
+		if strings.Contains(slotBlock, forbidden) {
+			t.Fatalf("library.css family slot styles must not use undefined %q:\n%s", forbidden, slotBlock)
+		}
+	}
+	for _, want := range []string{
+		".family-slot-active .family-slot-dot { background: var(--green); }",
+		".family-slot-active { color: var(--green); }",
+		".family-slot-expired .family-slot-dot, .family-slot-revoked .family-slot-dot { background: var(--red); }",
+		".family-slot-expired, .family-slot-revoked { color: var(--red); }",
+		`.family-slot-unbind[data-armed="1"] { border-color: var(--red); color: var(--red); }`,
+	} {
+		if !strings.Contains(slotBlock, want) {
+			t.Fatalf("library.css missing expected slot rule %q", want)
+		}
+	}
+
+	// 2. Verify i18n.js syntax and zh translations for all new sync states.
+	i18nPath := filepath.Join("assets", "plugins", "library", "i18n.js")
+	if out, err := exec.Command(node, "--check", i18nPath).CombinedOutput(); err != nil {
+		t.Fatalf("library i18n.js syntax error: %v\n%s", err, out)
+	}
+	artifactsPath := filepath.Join("assets", "plugins", "library", "artifacts.js")
+	if out, err := exec.Command(node, "--check", artifactsPath).CombinedOutput(); err != nil {
+		t.Fatalf("artifacts.js syntax error: %v\n%s", err, out)
+	}
+
+	// 3. Verify family.html no longer leaks English 'identity' in local slots strip.
+	if strings.Contains(familyPage, "当前账号未绑定 identity") {
+		t.Fatal("family.html must not contain English word 'identity' in Chinese unbound notice")
+	}
+
+	// 4. Behavioral Node harness executing artifactsPage() mount/unmount logic for:
+	//    - family:local-status postMessage push on check() & perform()
+	//    - visibilitychange polling pause/resume & unmount cleanup
+	//    - keyed differential renderSlots preserving focus and data-armed="1"
+	//    - stop-slot result.state !== "stopped" and 409 error validation
+	//    - full sync state mappings (expired, rejected, proxy-env-blocked, integrity, quota:*)
+	harness := `
+const fs = require("fs");
+const assert = require("assert");
+const vm = require("vm");
+
+const artifactsSrc = fs.readFileSync(process.argv[2], "utf8");
+const i18nSrc = fs.readFileSync(process.argv[3], "utf8");
+
+// Load i18n translations
+const dicts = {};
+vm.runInNewContext(i18nSrc, {
+  magpie: {
+    strings(obj) {
+      for (const [lang, entries] of Object.entries(obj)) {
+        dicts[lang] = Object.assign(dicts[lang] || {}, entries);
+      }
+    }
+  }
+});
+const requiredKeys = [
+  "Authorization expired. Ask the family admin for a new invitation.",
+  "Server rejected the upload. Check authorization or client status.",
+  "Blocked by proxy environment variables. Check local proxy settings.",
+  "Client integrity check failed. Reinstall or update the plugin.",
+  "AGY CLI not found. Install or configure AGY CLI to read allowance.",
+  "Reading AGY allowance timed out. Magpie will retry.",
+  "Failed to run AGY CLI for allowance. Check AGY installation.",
+  "Could not parse AGY allowance output. Update AGY CLI and retry.",
+  "AGY allowance account does not match the bound account.",
+  "AGY allowance reset time unavailable. Refresh allowance and retry.",
+];
+for (const lang of ["zh", "zh-TW", "ja", "de", "ko"]) {
+  for (const k of requiredKeys) {
+    assert.ok(dicts[lang] && dicts[lang][k], "missing i18n key in " + lang + ": " + k);
+  }
+}
+
+class FakeClassList {
+  constructor(el) { this.el = el; }
+  _list() { return (this.el.className || "").split(/\s+/).filter(Boolean); }
+  contains(c) { return this._list().includes(c); }
+  add(...names) { const s = new Set(this._list()); for (const n of names) if (n) s.add(n); this.el.className = [...s].join(" "); }
+  remove(...names) { const s = new Set(this._list()); for (const n of names) s.delete(n); this.el.className = [...s].join(" "); }
+}
+
+class FakeEl {
+  constructor(tag, doc, cls = "", txt = "") {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.ownerDocument = doc;
+    this.className = cls;
+    this.classList = new FakeClassList(this);
+    this.children = [];
+    this.parentNode = null;
+    this.parentElement = null;
+    this.dataset = {};
+    this.attributes = new Map();
+    this.style = {};
+    this.hidden = false;
+    this.disabled = false;
+    this.open = false;
+    this.checked = false;
+    this.value = "";
+    this.type = "";
+    this.id = "";
+    this.name = "";
+    this._text = txt || "";
+    this.elements = {};
+  }
+  get isConnected() {
+    let cur = this;
+    while (cur) {
+      if (cur === this.ownerDocument?.root) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  get textContent() {
+    if (!this.children.length) return this._text;
+    return this.children.map(c => typeof c === "string" ? c : c.textContent).join("");
+  }
+  set textContent(v) {
+    this.children.length = 0;
+    this._text = v == null ? "" : String(v);
+  }
+  _norm(nodes) {
+    const out = [];
+    for (const n of nodes) {
+      if (n == null) continue;
+      if (typeof n === "string" || typeof n === "number") out.push(String(n));
+      else {
+        if (n.parentNode) n.remove();
+        n.parentNode = this;
+        n.parentElement = this;
+        out.push(n);
+      }
+    }
+    return out;
+  }
+  append(...nodes) { this.children.push(...this._norm(nodes)); }
+  prepend(...nodes) { this.children.unshift(...this._norm(nodes)); }
+  insertBefore(node, ref) {
+    const [n] = this._norm([node]);
+    const idx = this.children.indexOf(ref);
+    if (idx < 0) this.children.push(n);
+    else this.children.splice(idx, 0, n);
+    return n;
+  }
+  replaceChildren(...nodes) {
+    for (const c of this.children) {
+      if (c && typeof c === "object") { c.parentNode = null; c.parentElement = null; }
+    }
+    this.children.length = 0;
+    this._text = "";
+    this.children.push(...this._norm(nodes));
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx >= 0) this.parentNode.children.splice(idx, 1);
+    this.parentNode = null;
+    this.parentElement = null;
+  }
+  focus() { this.ownerDocument.activeElement = this; }
+  reset() {}
+  setAttribute(k, v) { this.attributes.set(k, String(v)); if (k === "id") this.id = String(v); if (k === "class") this.className = String(v); }
+  getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+  _match(sel) {
+    sel = sel.trim();
+    if (sel.startsWith("#")) return this.id === sel.slice(1);
+    if (sel.startsWith(".")) return sel.slice(1).split(".").every(c => this.classList.contains(c));
+    const attr = sel.match(/^\[([^=\]]+)(?:=["']?([^"'\]]*)["']?)?\]$/);
+    if (attr) {
+      const v = attr[1] === "name" ? this.name : attr[1] === "type" ? this.type : this.getAttribute(attr[1]);
+      return attr[2] === undefined ? v !== null && v !== "" : v === attr[2];
+    }
+    return this.tagName === sel.toUpperCase();
+  }
+  closest(sel) {
+    let cur = this;
+    while (cur) {
+      if (cur._match(sel)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const c of node.children) {
+        if (!(c instanceof FakeEl)) continue;
+        if (c._match(sel)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) {
+    if (sel === "#artStage > #artFrame[sandbox][srcdoc]") return this.ownerDocument.artFrame;
+    return this.querySelectorAll(sel)[0] || null;
+  }
+}
+
+async function run() {
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const timers = [];
+  let nextTimerId = 1;
+  const postedToFrame = [];
+  const doc = {
+    hidden: false,
+    activeElement: null,
+    documentElement: null,
+    head: null,
+    root: null,
+    artFrame: null,
+    createElement(tag) { return new FakeEl(tag, doc); },
+    createTextNode(txt) { return String(txt ?? ""); },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
+    dispatchVisibilityChange() {
+      for (const fn of [...(docListeners.get("visibilitychange") || [])]) fn();
+    },
+    querySelector() { return null; }
+  };
+  doc.root = new FakeEl("div", doc);
+  doc.documentElement = doc.root;
+  doc.artFrame = {
+    isConnected: true,
+    dataset: {},
+    contentWindow: {
+      postMessage(msg, target) { postedToFrame.push({ msg, target }); }
+    }
+  };
+
+  // Build minimal DOM inside main matching artifacts.js mount()
+  const main = new FakeEl("main", doc);
+  doc.root.append(main);
+  const join = new FakeEl("details", doc, "art-family"); join.id = "artFamily";
+  const form = new FakeEl("form", doc); form.id = "familyInvite";
+  const serverIn = new FakeEl("input", doc); serverIn.name = "server";
+  const inviteIn = new FakeEl("input", doc); inviteIn.name = "invite";
+  const consentIn = new FakeEl("input", doc); consentIn.name = "consent";
+  form.elements = { server: serverIn, invite: inviteIn, consent: consentIn };
+  const submitBtn = new FakeEl("button", doc); submitBtn.type = "submit";
+  const sources = new FakeEl("div", doc); sources.id = "familySources";
+  const desktopIn = new FakeEl("input", doc); desktopIn.name = "desktop";
+  const cliIn = new FakeEl("input", doc); cliIn.name = "cli";
+  const trayLabel = new FakeEl("label", doc);
+  const trayIn = new FakeEl("input", doc); trayIn.name = "tray";
+  trayLabel.append(trayIn);
+  const familyGateway = new FakeEl("p", doc); familyGateway.id = "familyGateway";
+  const familyOther = new FakeEl("p", doc); familyOther.id = "familyOther";
+  sources.append(desktopIn, cliIn, trayLabel, familyGateway, familyOther);
+  const familyConsent = new FakeEl("div", doc); familyConsent.id = "familyConsent";
+  familyConsent.append(submitBtn);
+  const familyCheck = new FakeEl("button", doc); familyCheck.id = "familyCheck";
+  const familyIdentity = new FakeEl("strong", doc); familyIdentity.id = "familyIdentity";
+  const manage = new FakeEl("div", doc); manage.id = "artFamilyManage";
+  const familyInactive = new FakeEl("div", doc); familyInactive.id = "familyInactive";
+  const familyProgress = new FakeEl("div", doc); familyProgress.id = "familyProgress";
+  const familySlots = new FakeEl("div", doc, "family-slots"); familySlots.id = "familySlots";
+  const stopDetails = new FakeEl("details", doc);
+  manage.append(familyInactive, familyProgress, familySlots, stopDetails);
+  const statusSpan = new FakeEl("span", doc); statusSpan.setAttribute("role", "status");
+  join.append(familyIdentity, familyCheck, form, sources, familyConsent, manage, statusSpan);
+  const artQ = new FakeEl("input", doc); artQ.id = "artQ";
+  const artStage = new FakeEl("div", doc); artStage.id = "artStage";
+  const artList = new FakeEl("div", doc); artList.id = "artList";
+  const artView = new FakeEl("section", doc); artView.id = "artView";
+  const artBar = new FakeEl("div", doc); artBar.id = "artBar";
+  const artHead = new FakeEl("div", doc, "art-head");
+  const familyDesk = new FakeEl("dialog", doc); familyDesk.id = "familyDesk";
+  main.append(familyDesk, join, artHead, artQ, artList, artView, artBar, artStage);
+
+  const apiCalls = [];
+  let statusResponse = null;
+  let stopHandler = async () => ({ state: "stopped" });
+
+  const sandbox = {
+    console, Math, Date, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error, URL, URLSearchParams,
+    document: doc,
+    location: { search: "", origin: "http://wails.localhost" },
+    web: false,
+    remotePage: false,
+    t(key, vars) {
+      let s = dicts.zh[key] || key;
+      if (vars) for (const [k, v] of Object.entries(vars)) s = s.replaceAll("{" + k + "}", String(v));
+      return s;
+    },
+    el(tag, cls, txt) { return new FakeEl(tag, doc, cls, txt); },
+    statusErr() {},
+    async api(endpoint, body) {
+      apiCalls.push({ endpoint, body });
+      if (endpoint === "artifacts/family/manage" && body?.action === "status") {
+        return JSON.parse(JSON.stringify(statusResponse));
+      }
+      if (endpoint === "artifacts/family/manage" && body?.action === "stop") {
+        return stopHandler(body);
+      }
+      if (endpoint === "artifacts") {
+        return { family: true, familyJoin: true, items: [] };
+      }
+      return {};
+    },
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      timers.push({ id, fn, delay, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const t = timers.find(x => x.id === id);
+      if (t) t.cleared = true;
+    },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { winListeners.get(type)?.delete(fn); },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  const ctx = vm.createContext(sandbox);
+  // Expose familyOffice no-op stub and allow activating family item
+  const wrapped = artifactsSrc.replace("familyOffice();", "") + "\n;globalThis.__page = artifactsPage();";
+  // Patch openPreview/activeItem by opening family via list
+  vm.runInContext(wrapped, ctx);
+  const page = sandbox.__page;
+  page.mount(main);
+
+  // Make activeItem() === family by loading artifacts list and clicking/opening family via load + openPreview:
+  // Inspect how activeItem works: we can test via a small hook or call load()
+  // Instead, re-run with a tiny test hook that activates family preview cleanly:
+  const hooked = artifactsSrc
+    .replace("familyOffice();", "")
+    .replace(/return \{\r?\n    key: "artifacts",/, 'globalThis.__activateFamily = () => { list = [family]; active = { id: family.id, version: 0 }; };\n  return {\n    key: "artifacts",');
+  page.unmount();
+  assert.equal(docListeners.get("visibilitychange")?.size || 0, 0, "unmount must remove visibilitychange listener");
+
+  vm.runInContext(hooked + "\n;globalThis.__page = artifactsPage();", ctx);
+  const page2 = sandbox.__page;
+  page2.mount(main);
+  sandbox.__activateFamily();
+
+  const bindingA = "a".repeat(64);
+  const bindingB = "b".repeat(64);
+  statusResponse = {
+    signedIn: true,
+    activeAccount: "al***@ex***.invalid",
+    uploading: true,
+    matched: true,
+    desktop: true,
+    cli: false,
+    tray: false,
+    available: true,
+    running: true,
+    sync: { state: "sent", sent: Date.UTC(2026, 11, 26, 8, 0, 0) },
+    slots: [
+      { binding: bindingA, code: "11223344", state: "active", active: true, matched: true, sync: { state: "sent" } },
+      { binding: bindingB, code: "99aabbcc", state: "standby", active: false, matched: false, sync: { state: "waiting" } },
+    ]
+  };
+
+  // 1. Open drawer -> check(true) runs, renders 2 slots, pushes family:local-status, schedules 5s timer.
+  join.open = true;
+  await join.ontoggle();
+  assert.ok(postedToFrame.some(m => m.msg?.type === "family:local-status" && m.msg.localStatus?.slots?.length === 2), "check() must push family:local-status to #artFrame");
+  const rows1 = familySlots.querySelectorAll(".family-slot-row");
+  assert.equal(rows1.length, 2);
+  const btnA = rows1[0].querySelector(".family-slot-unbind");
+  const btnB = rows1[1].querySelector(".family-slot-unbind");
+  assert.ok(btnA && btnB);
+
+  // 2. Focus btnA and click once to arm unbind -> data-armed="1", then run 5s poll -> focus & node identity & data-armed="1" preserved!
+  btnA.focus();
+  manage.onclick({ target: btnA });
+  assert.equal(btnA.dataset.armed, "1");
+  assert.equal(doc.activeElement, btnA);
+
+  const activeTimers1 = timers.filter(t => !t.cleared && t.delay === 5000);
+  assert.equal(activeTimers1.length, 1, "expected one 5s poll timer");
+  // Trigger 5s poll
+  timers.length = 0;
+  await activeTimers1[0].fn();
+  const rows2 = familySlots.querySelectorAll(".family-slot-row");
+  assert.equal(rows2[0], rows1[0], "differential render must reuse existing .family-slot-row node");
+  assert.equal(rows2[0].querySelector(".family-slot-unbind"), btnA, "differential render must reuse existing .family-slot-unbind button");
+  assert.equal(doc.activeElement, btnA, "focus must remain on armed unbind button after 5s poll");
+  assert.equal(btnA.dataset.armed, "1", "data-armed=1 must persist across 5s poll");
+
+  // 3. Hide document -> poll pauses (no API call); show document -> visibilitychange immediately queries status and resumes 5s timer.
+  const callsBeforeHide = apiCalls.length;
+  doc.hidden = true;
+  doc.dispatchVisibilityChange();
+  assert.equal(timers.filter(t => !t.cleared).length, 0, "hiding document must clear pending poll timer");
+  assert.equal(apiCalls.length, callsBeforeHide, "hiding document must not trigger API call");
+
+  doc.hidden = false;
+  timers.length = 0;
+  doc.dispatchVisibilityChange();
+  await new Promise(r => setTimeout(r, 0));
+  assert.ok(apiCalls.length > callsBeforeHide, "returning to foreground must immediately trigger status check");
+  assert.equal(timers.filter(t => !t.cleared && t.delay === 5000).length, 1, "returning to foreground must resume 5s poll timer");
+
+  // 4. Test all abnormal sync states map to Chinese messages (never fallback to "等待首次同步").
+  for (const [st, expectedSub] of [
+    ["proxy-env-blocked", "代理环境变量"],
+    ["integrity", "完整性校验"],
+    ["rejected", "服务端拒绝"],
+    ["expired", "授权已过期"],
+    ["quota:email_mismatch", "所属账号与当前绑定账号不一致"],
+    ["quota:no_exe", "AGY CLI"],
+    ["quota:timeout", "超时"],
+    ["quota:exec_err", "读取额度失败"],
+    ["quota:parse_err", "解析 AGY 额度"],
+    ["quota:no_reset", "重置时间"],
+  ]) {
+    statusResponse.sync = { state: st };
+    await familyCheck.onclick();
+    assert.ok(familyProgress.textContent.includes(expectedSub), "state " + st + " expected '" + expectedSub + "', got: " + familyProgress.textContent);
+    assert.ok(!familyProgress.textContent.includes("等待首次同步"), "state " + st + " must not fall back to waiting");
+  }
+
+  // 5. stop-slot failure validation: non-stopped state and 409 error both show failure message, not unbound message.
+  stopHandler = async () => ({ state: "unavailable" });
+  manage.onclick({ target: btnA }); // already armed -> triggers stop-slot
+  await new Promise(r => setTimeout(r, 0));
+  assert.ok(statusSpan.textContent.includes("操作失败"), "non-stopped stop-slot response must show failure, got: " + statusSpan.textContent);
+  assert.ok(!statusSpan.textContent.includes("已解绑"), "non-stopped stop-slot response must not claim unbound");
+
+  // Re-arm and simulate HTTP 409 rejection
+  manage.onclick({ target: btnA }); // arm
+  stopHandler = async () => { throw new Error("409 Conflict"); };
+  manage.onclick({ target: btnA }); // confirm -> rejects
+  await new Promise(r => setTimeout(r, 0));
+  assert.ok(statusSpan.textContent.includes("操作失败"), "409 stop-slot error must show failure");
+  assert.ok(!statusSpan.textContent.includes("已解绑"), "409 stop-slot error must not claim unbound");
+
+  // 6. Successful stop-slot removes row B, shows unbound message, and pushes updated localStatus.
+  postedToFrame.length = 0;
+  stopHandler = async () => {
+    statusResponse.slots = [statusResponse.slots[0]];
+    return { state: "stopped" };
+  };
+  manage.onclick({ target: btnB }); // arm B
+  manage.onclick({ target: btnB }); // confirm B
+  await new Promise(r => setTimeout(r, 0));
+  assert.ok(statusSpan.textContent.includes("已解绑"), "successful stop-slot should confirm unbind");
+  assert.equal(familySlots.querySelectorAll(".family-slot-row").length, 1, "unbound slot row must be removed");
+  assert.ok(postedToFrame.some(m => m.msg?.type === "family:local-status" && m.msg.localStatus?.slots?.length === 1), "stop-slot must push updated family:local-status");
+
+  // 7. Unmount cleans up visibilitychange listener and timers.
+  page2.unmount();
+  assert.equal(docListeners.get("visibilitychange")?.size || 0, 0, "unmount must remove visibilitychange listener");
+  assert.equal(timers.filter(t => !t.cleared).length, 0, "unmount must clear active poll timer");
+  console.log("OK");
+}
+
+run().catch(err => { console.error(err); process.exit(1); });
+`
+	tmpDir := t.TempDir()
+	harnessPath := filepath.Join(tmpDir, "family_slots_test.cjs")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(node, harnessPath, artifactsPath, i18nPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("family slots regression harness failed: %v\n%s", err, out)
 	}
 }

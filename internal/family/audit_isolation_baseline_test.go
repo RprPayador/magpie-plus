@@ -483,3 +483,178 @@ func TestUnifiedFRestBaselineArbitration(t *testing.T) {
 		t.Fatalf("expected earlyBaseline=$2400 during cold start in both layers, got metrics=%.2f audit=%.2f", coldMetricsBase, coldAuditBase)
 	}
 }
+
+func TestMemberJoinAtPropagationAlignsBaselineAndPrejoinFallback(t *testing.T) {
+	cycleStart := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC).UnixMilli()
+	cycleReset := cycleStart + weekMS
+	joinAt := cycleStart + 24*int64(time.Hour/time.Millisecond)
+	poolRead := joinAt + 2*int64(time.Hour/time.Millisecond)
+
+	t.Run("metrics and audit baselines align without fRest when high-spend late joiner exists", func(t *testing.T) {
+		usedNow := 20.0
+		// 4 valid early observations (~$2,000) before the high-spend late joiner joined,
+		// plus 3 polluted post-join observations (~$4,000).
+		// Without memberJoinAt, late joiner ($1,800) raises maxNonLateMemberUSD to $1,800
+		// (threshold $270), wrongly dropping all 4 early observations and shifting baseline to $4,000.
+		obs := []QuotaObservation{
+			{At: cycleStart + 4*int64(time.Hour/time.Millisecond), Used: 10.0, USD: new(200.0)},  // $2,000
+			{At: cycleStart + 8*int64(time.Hour/time.Millisecond), Used: 11.0, USD: new(220.0)},  // $2,000
+			{At: cycleStart + 12*int64(time.Hour/time.Millisecond), Used: 12.0, USD: new(240.0)}, // $2,000
+			{At: cycleStart + 16*int64(time.Hour/time.Millisecond), Used: 13.0, USD: new(260.0)}, // $2,000
+			{At: joinAt + 30*int64(time.Minute/time.Millisecond), Used: 18.0, USD: new(720.0)},   // $4,000
+			{At: joinAt + 60*int64(time.Minute/time.Millisecond), Used: 19.0, USD: new(760.0)},   // $4,000
+			{At: joinAt + 90*int64(time.Minute/time.Millisecond), Used: 20.0, USD: new(800.0)},   // $4,000
+		}
+		members := []Member{
+			{Name: "owner@example.invalid", Alias: "Owner", At: poolRead, AtRead: 150, Coverage: "complete", Amount: Amount{Input: 150}},
+			{Name: "late@example.invalid", Alias: "Late", At: poolRead, AtRead: 610, Coverage: "complete", Amount: Amount{Input: 1800}},
+		}
+		memberJoinAt := map[string]int64{
+			"late@example.invalid": joinAt,
+		}
+		// AtRead=760 at 20% => currentEst=$3,800 (+90% vs $2,000 baseline, but only -5% vs buggy $4,000 baseline).
+		pool := &Pool{
+			Name:         "Gemini",
+			Start:        cycleStart,
+			Reset:        cycleReset,
+			Read:         poolRead,
+			Used:         &usedNow,
+			AtRead:       760,
+			Coverage:     "complete",
+			Members:      members,
+			Total:        Amount{Input: 1950},
+			Observations: obs,
+			memberJoinAt: memberJoinAt,
+			ownerEmail:   "owner@example.invalid",
+		}
+
+		helperBaseline, helperCount := poolCycleBaselineEstimate(pool)
+		if helperBaseline != 2000.0 || helperCount != 7 {
+			t.Fatalf("poolCycleBaselineEstimate got baseline=%.2f count=%d, want 2000.00 count=7", helperBaseline, helperCount)
+		}
+
+		metricsRes := (*Server)(nil).resolvePoolEstimateLocal("g1", pool)
+		if math.Abs(metricsRes.Value-3800.0) > 1e-6 {
+			t.Fatalf("expected metrics estimate=$3800, got %.2f", metricsRes.Value)
+		}
+		if metricsRes.Bias != EstimateBiasHigh {
+			t.Fatalf("expected metrics Bias=%q under $2000 baseline, got %q (note=%q)", EstimateBiasHigh, metricsRes.Bias, metricsRes.Note)
+		}
+
+		qIn := QuotaInput{
+			Group:        "g1",
+			Pool:         "Gemini",
+			Start:        cycleStart,
+			Reset:        cycleReset,
+			Read:         poolRead,
+			Used:         &usedNow,
+			AtRead:       760,
+			Estimate:     metricsRes.Value,
+			Total:        pool.Total,
+			Owner:        "owner@example.invalid",
+			MemberJoinAt: memberJoinAt,
+			Members:      members,
+			Observations: obs,
+		}
+		auditBaseline, _, _, _ := resolveAuditBaselineAndEstimate(qIn)
+		if auditBaseline != helperBaseline {
+			t.Fatalf("audit baseline=%.2f diverged from poolCycleBaselineEstimate=%.2f", auditBaseline, helperBaseline)
+		}
+		audit := &QuotaAudit{Status: "ok", Signals: []QuotaSignal{}}
+		audit.applyStructuredAnomalies(qIn)
+		if !slices.ContainsFunc(audit.Signals, func(s QuotaSignal) bool { return s.Kind == "estimate_anomaly" }) {
+			t.Fatalf("expected audit estimate_anomaly signal matching metrics EstimateBiasHigh, got %+v", audit.Signals)
+		}
+	})
+
+	t.Run("poolHasPrejoinSuspect triggers Check B when pool.Audit is nil", func(t *testing.T) {
+		usedNow := 20.0
+		baselineEst := 2000.0
+		lateMember := Member{
+			Name:     "checkb@example.invalid",
+			Alias:    "CheckB",
+			At:       poolRead + 10*int64(time.Minute/time.Millisecond),
+			AtRead:   0, // QuotaBehindUsage=true + AtRead=0 skips Check A
+			Coverage: "complete",
+			Amount:   Amount{Input: 300},
+			buckets: []UsageBucket{
+				{At: (cycleStart + 2*int64(time.Hour/time.Millisecond)) / 1000, Input: 240},
+				{At: (joinAt + int64(time.Hour/time.Millisecond)) / 1000, Input: 60},
+			},
+		}
+		pool := &Pool{
+			Name:             "Gemini",
+			Start:            cycleStart,
+			Reset:            cycleReset,
+			Read:             poolRead,
+			Used:             &usedNow,
+			QuotaBehindUsage: true,
+			Members:          []Member{lateMember},
+			Total:            Amount{Input: 300},
+			memberJoinAt:     map[string]int64{"checkb@example.invalid": joinAt},
+			ownerEmail:       "owner@example.invalid",
+		}
+		if !poolHasPrejoinSuspect(pool, baselineEst, "") {
+			t.Fatal("expected poolHasPrejoinSuspect to detect Check B via pool.memberJoinAt when pool.Audit is nil")
+		}
+
+		// Owner exemption still applies even with identical buckets and joinAt.
+		ownerPool := *pool
+		ownerPool.ownerEmail = "checkb@example.invalid"
+		if poolHasPrejoinSuspect(&ownerPool, baselineEst, "") {
+			t.Fatal("expected poolHasPrejoinSuspect to exempt pool.ownerEmail on Check B")
+		}
+
+		// Nil memberJoinAt degrades safely without panic.
+		nilPool := *pool
+		nilPool.memberJoinAt = nil
+		if poolHasPrejoinSuspect(&nilPool, baselineEst, "") {
+			t.Fatal("expected Check B not to fire when pool.memberJoinAt is nil")
+		}
+	})
+
+	t.Run("poolHasPrejoinSuspect triggers Check C when pool.Audit is nil", func(t *testing.T) {
+		usedNow := 20.0
+		baselineEst := 2000.0
+		lateMember := Member{
+			Name:     "checkc@example.invalid",
+			Alias:    "CheckC",
+			At:       poolRead + 10*int64(time.Minute/time.Millisecond),
+			AtRead:   0, // QuotaBehindUsage=true + AtRead=0 skips Check A; no buckets skips Check B
+			Coverage: "complete",
+			Amount:   Amount{Input: 200}, // >30 USD, >30% of pool total ($300), impliedDelta=10% > 3*0.5%
+		}
+		ownerMember := Member{
+			Name:     "owner@example.invalid",
+			Alias:    "Owner",
+			At:       poolRead,
+			AtRead:   100,
+			Coverage: "complete",
+			Amount:   Amount{Input: 100},
+		}
+		pool := &Pool{
+			Name:             "Gemini",
+			Start:            cycleStart,
+			Reset:            cycleReset,
+			Read:             poolRead,
+			Used:             &usedNow,
+			QuotaBehindUsage: true,
+			Members:          []Member{ownerMember, lateMember},
+			Total:            Amount{Input: 300},
+			Observations: []QuotaObservation{
+				{At: joinAt - int64(time.Hour/time.Millisecond), Used: 19.5, USD: new(100.0)},
+			},
+			memberJoinAt: map[string]int64{"checkc@example.invalid": joinAt},
+			ownerEmail:   "owner@example.invalid",
+		}
+		if !poolHasPrejoinSuspect(pool, baselineEst, "") {
+			t.Fatal("expected poolHasPrejoinSuspect to detect Check C via pool.memberJoinAt when pool.Audit is nil")
+		}
+
+		nilPool := *pool
+		nilPool.memberJoinAt = nil
+		if poolHasPrejoinSuspect(&nilPool, baselineEst, "") {
+			t.Fatal("expected Check C not to fire when pool.memberJoinAt is nil")
+		}
+	})
+}

@@ -1,6 +1,8 @@
 // Zero-external-dependency logic & lightweight DOM regression suite for internal/gui/family.html.
 const assert = require("node:assert/strict");
+const cp = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
@@ -40,7 +42,7 @@ class FakeClassList {
 }
 
 class FakeElement {
-  constructor(tagName, ownerDocument, ns = null) {
+  constructor(tagName, ownerDocument, ns = null, opts = null) {
     this.tagName = String(tagName || "div").toUpperCase();
     this.nodeName = this.tagName;
     this.namespaceURI = ns;
@@ -61,22 +63,67 @@ class FakeElement {
     this._text = "";
     this.hidden = false;
     this.disabled = false;
+    this.required = false;
+    this.min = "";
+    this.max = "";
+    this.step = "";
     this.value = "";
     this.title = "";
     this.type = "";
     this.id = "";
     this.className = "";
-    this.clientWidth = 800;
+    this.clientWidth = opts?.defaultClientWidth ?? 800;
     this.clientHeight = 200;
-    this.offsetWidth = 800;
+    this.offsetWidth = opts?.defaultClientWidth ?? 800;
     this.offsetHeight = 200;
-    this.scrollWidth = 800;
+    this.scrollWidth = opts?.defaultClientWidth ?? 800;
+    this.scrollHeight = 200;
     this._listeners = new Map();
     this.onclick = null;
     this.onchange = null;
     this.oninput = null;
     this.selected = false;
     this.checked = false;
+    this.required = false;
+    this.min = "";
+    this.max = "";
+  }
+
+  get validity() {
+    if (this.tagName === "INPUT" && this.type === "number") {
+      const raw = String(this.value ?? "").trim();
+      if (raw === "") return { valid: !this.required };
+      const num = Number(raw);
+      if (!Number.isFinite(num)) return { valid: false };
+      if (this.min !== "" && num < Number(this.min)) return { valid: false };
+      if (this.max !== "" && num > Number(this.max)) return { valid: false };
+      return { valid: true };
+    }
+    return { valid: true };
+  }
+
+  get valueAsNumber() {
+    const raw = String(this.value ?? "").trim();
+    return raw === "" ? NaN : Number(raw);
+  }
+
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  closest(selector) {
+    const groups = String(selector || "").split(",").map(s => s.trim()).filter(Boolean);
+    let cur = this;
+    while (cur && cur instanceof FakeElement) {
+      if (groups.some(g => cur._matchesSimple(g))) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
   }
 
   get isConnected() {
@@ -216,9 +263,53 @@ class FakeElement {
     this.dispatchEvent(ev);
   }
 
+  get valueAsNumber() {
+    if (this.type !== "number") return NaN;
+    const raw = String(this.value ?? "").trim();
+    return raw === "" ? NaN : Number(raw);
+  }
+
+  get validity() {
+    if (this.type === "number") {
+      const raw = String(this.value ?? "").trim();
+      if (raw === "") return { valid: !this.required };
+      const num = Number(raw);
+      if (!Number.isFinite(num)) return { valid: false };
+      if (this.min !== "" && num < Number(this.min)) return { valid: false };
+      if (this.max !== "" && num > Number(this.max)) return { valid: false };
+    }
+    return { valid: true };
+  }
+
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
   select() { this.selected = true; }
-  focus() {}
+  setSelectionRange() {}
+  focus() {
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+  blur() {
+    if (this.ownerDocument && this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
+  }
   scrollIntoView() {}
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
   getBoundingClientRect() {
     return { left: 0, top: 0, right: this.clientWidth, bottom: this.clientHeight, width: this.clientWidth, height: this.clientHeight };
   }
@@ -226,6 +317,18 @@ class FakeElement {
   _matchesSimple(sel) {
     sel = sel.trim();
     if (!sel) return false;
+    let requireEnabled = false;
+    let requireDisabled = false;
+    if (sel.endsWith(":enabled")) {
+      requireEnabled = true;
+      sel = sel.slice(0, -":enabled".length);
+    } else if (sel.endsWith(":disabled")) {
+      requireDisabled = true;
+      sel = sel.slice(0, -":disabled".length);
+    }
+    if (requireEnabled && this.disabled) return false;
+    if (requireDisabled && !this.disabled) return false;
+    if (!sel) return true;
     if (sel.startsWith("#")) return this.id === sel.slice(1);
     if (sel.startsWith(".")) {
       const classes = sel.slice(1).split(".");
@@ -278,6 +381,7 @@ class FakeElement {
 function bootFamily(initialPayload, opts = {}) {
   const postedMessages = [];
   const windowListeners = new Map();
+  const docListeners = new Map();
   const timers = [];
   let nextTimerId = 1;
   let execCopyResult = opts.execCopyResult ?? false;
@@ -285,13 +389,17 @@ function bootFamily(initialPayload, opts = {}) {
 
   const doc = {
     hidden: false,
+    activeElement: null,
     documentElement: null,
     body: null,
     head: null,
-    addEventListener() {},
-    removeEventListener() {},
-    createElement(tag) { return new FakeElement(tag, doc); },
-    createElementNS(ns, tag) { return new FakeElement(tag, doc, ns); },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
+    createElement(tag) { return new FakeElement(tag, doc, null, opts); },
+    createElementNS(ns, tag) { return new FakeElement(tag, doc, ns, opts); },
     createTextNode(text) { return String(text ?? ""); },
     getElementById(id) { return doc.documentElement.querySelector(`#${id}`); },
     querySelector(sel) { return doc.documentElement.querySelector(sel); },
@@ -374,9 +482,29 @@ function bootFamily(initialPayload, opts = {}) {
   cycleBaselineEstimate,
   buildStackedMemberData,
   evalMemberTimelineAt,
+  renderInteractiveAreaChart,
+  renderAnalyticsRow,
   unpricedModelSummary,
   isValidReportPayload,
+  getActiveTipCtrl: () => activeTipCtrl,
+  positionChartTip,
+  hideChartTip,
+  setActiveTipCtrl,
+  bindTipHoverBridge,
+  drawColumnPlot,
+  draw,
+  parseAuditTag,
+  hasActiveInlineEdit,
+  flushPendingPollUpdate,
+  capacityEditor,
+  attachMemberLimitEditor,
+  collectMemberAuditSignals,
+  renderMemberAuditFold,
+  renderAuditDrawer,
+  renderColoredHeartbeat,
+  date,
   getState: () => ({ payload, hasValidData, admin, reports, refreshBanner, view }),
+  getInlineState: () => ({ pendingPollPayload, saving: !!saving, savingLimit: savingLimits.size > 0, savingLimitsSize: savingLimits.size }),
   setView: v => { view = v; draw(); }
 };`;
   new vm.Script(familyScriptSource + exportsHook, { filename: "internal/gui/family.html" }).runInContext(ctx);
@@ -387,10 +515,15 @@ function bootFamily(initialPayload, opts = {}) {
     mainEl,
     parentObj,
     postedMessages,
+    windowListeners,
+    docListeners,
     timers,
     exports: sandbox.__testExports,
     setExecCopyResult(v) { execCopyResult = v; },
     getExecCopyCalls() { return execCopyCalls; },
+    dispatchDocEvent(type, ev = {}) {
+      for (const fn of [...(docListeners.get(type) || [])]) fn({ type, ...ev });
+    },
     dispatchParentMessage(data) {
       for (const fn of [...(windowListeners.get("message") || [])]) {
         fn({ source: parentObj, data });
@@ -699,6 +832,45 @@ test("sandboxed clipboard copy proxies via parent and checks document.execComman
   assert.equal(ok4, true);
   assert.equal(envProxy.getExecCopyCalls(), 0);
   assert.equal(btn4.textContent, "已复制");
+
+  // Case 5: rapid double click clears previous feedback timer and preserves original label
+  const envRapid = bootFamily(baseReport([]), {
+    clipboard: undefined,
+    execCopyResult: true
+  });
+  const btn5 = envRapid.doc.createElement("button");
+  btn5.textContent = "复制";
+  const p5a = envRapid.exports.copyText("first-click", btn5);
+  const req5a = envRapid.postedMessages.at(-1)?.msg;
+  envRapid.dispatchParentMessage({ type: "family:copy-result", id: req5a.id, ok: false });
+  assert.equal(await p5a, true);
+  assert.equal(btn5.textContent, "已复制");
+  assert.equal(btn5.dataset.origLabel, "复制");
+  const firstFeedbackTimer = envRapid.timers.findLast(t => !t.cleared && t.delay > 800);
+  assert.ok(firstFeedbackTimer, "expected copy feedback reset timer");
+  const p5b = envRapid.exports.copyText("second-click", btn5);
+  const req5b = envRapid.postedMessages.at(-1)?.msg;
+  envRapid.dispatchParentMessage({ type: "family:copy-result", id: req5b.id, ok: false });
+  assert.equal(await p5b, true);
+  assert.equal(firstFeedbackTimer.cleared, true, "rapid click must clear previous feedback timer");
+  assert.equal(btn5.dataset.origLabel, "复制", "rapid click must not overwrite origLabel");
+  assert.equal(btn5.textContent, "已复制");
+  envRapid.flushTimers();
+  assert.equal(btn5.textContent, "复制");
+
+  // Case 6: embedded iframe 800ms parent proxy timeout degrades cleanly without hanging
+  const envTimeout = bootFamily(baseReport([]), {
+    clipboard: undefined,
+    execCopyResult: false
+  });
+  const btn6 = envTimeout.doc.createElement("button");
+  btn6.textContent = "复制";
+  const p6 = envTimeout.exports.copyText("timeout-cmd", btn6);
+  const timeoutTimer = envTimeout.timers.find(t => !t.cleared && t.delay === 800);
+  assert.ok(timeoutTimer, "expected 800ms copyViaParent timeout timer");
+  timeoutTimer.fn();
+  assert.equal(await p6, false);
+  assert.equal(btn6.textContent, "复制失败，请手动选中复制");
 });
 
 test("vpsLoginCmd escapes special characters, single-quotes emails, and strips control characters", () => {
@@ -707,21 +879,151 @@ test("vpsLoginCmd escapes special characters, single-quotes emails, and strips c
 
   assert.equal(vpsLoginCmd(""), "");
   assert.equal(vpsLoginCmd("   \r\n  "), "");
+  assert.equal(vpsLoginCmd("\r\n\t\x00  "), "");
   assert.equal(vpsLoginCmd("owner@example.com"), "family-owner-login -Email 'owner@example.com'");
   assert.equal(vpsLoginCmd("  owner+tag@sub.example.com  "), "family-owner-login -Email 'owner+tag@sub.example.com'");
+  assert.equal(vpsLoginCmd("a\r\nb\x00@example.com"), "family-owner-login -Email 'ab@example.com'");
   assert.equal(vpsLoginCmd("a b@example.com"), "family-owner-login -Email 'a b@example.com'");
   assert.equal(vpsLoginCmd("o'hara@example.com; whoami"), "family-owner-login -Email 'o''hara@example.com; whoami'");
   assert.equal(vpsLoginCmd("$(calc)@example.com\r\nwhoami"), "family-owner-login -Email '$(calc)@example.comwhoami'");
   assert.doesNotMatch(vpsLoginCmd("x@y.com\nrm -rf /"), /[\r\n]/);
+
+  const malicious = [
+    "a' ; touch /tmp/pwned ; echo '",
+    "owner@example.com; whoami",
+    "owner@example.com | cat /etc/passwd",
+    "$(id)",
+    "`id`",
+    "foo bar baz",
+    "a'b'c\nrm -rf /"
+  ];
+  for (const payload of malicious) {
+    const cmd = vpsLoginCmd(payload);
+    assert.ok(cmd.startsWith("family-owner-login -Email '") && cmd.endsWith("'"), `must be single-quoted: ${cmd}`);
+    assert.doesNotMatch(cmd, /[\r\n\x00]/, `must not contain control chars: ${cmd}`);
+    if (process.platform !== "win32") {
+      const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "fam-cmd-"));
+      const stubPath = path.join(binDir, "family-owner-login");
+      fs.writeFileSync(stubPath, '#!/bin/sh\nprintf "ARGC=%d\\nARG1=%s\\nARG2=%s\\n" "$#" "$1" "$2"\n', { mode: 0o700 });
+      try {
+        const out = cp.execFileSync("/bin/sh", ["-c", cmd], {
+          encoding: "utf8",
+          env: { ...process.env, PATH: `${binDir}:${process.env.PATH || ""}` }
+        });
+        assert.ok(out.startsWith("ARGC=2\nARG1=-Email\nARG2="), `unexpected sh tokenization for ${payload}: ${out}`);
+      } finally {
+        fs.rmSync(binDir, { recursive: true, force: true });
+      }
+    }
+  }
 });
 
-test("family.html renders local multi-slot upload strip for active/standby and unbound identity states", () => {
+test("family.html renders local multi-slot upload strip via both family:local-status and family:report-update", () => {
   const validPayload = dashboardFixture();
   const env = bootFamily(validPayload);
   assert.equal(env.doc.querySelector("#localUploadSlots"), null, "strip stays hidden when localStatus is null");
 
   const untilA = Date.UTC(2027, 0, 20, 0, 0, 0);
   const untilB = Date.UTC(2027, 0, 25, 0, 0, 0);
+  const activeStatus = {
+    signedIn: true,
+    activeAccount: "al***@ex***.invalid",
+    uploading: true,
+    matched: true,
+    slotCount: 2,
+    slots: [
+      { binding: "a".repeat(64), code: "1122334455667788", state: "active", active: true, matched: true, until: untilA, sync: { state: "sent", sent: Date.UTC(2026, 11, 26, 8, 30, 0) } },
+      { binding: "b".repeat(64), code: "99aabbccddeeff00", state: "standby", active: false, matched: false, until: untilB, sync: { state: "sent" } }
+    ]
+  };
+  const unboundStatus = {
+    signedIn: true,
+    activeAccount: "ga***@ex***.invalid",
+    uploading: true,
+    matched: false,
+    slotCount: 2,
+    slots: [
+      { binding: "a".repeat(64), code: "1122334455667788", state: "standby", active: false, matched: false, until: untilA },
+      { binding: "b".repeat(64), code: "99aabbccddeeff00", state: "standby", active: false, matched: false, until: untilB }
+    ]
+  };
+
+  // Path 1: real-time host push via family:local-status
+  env.dispatchParentMessage({
+    type: "family:local-status",
+    localStatus: activeStatus
+  });
+  const stripLocalActive = env.doc.querySelector("#localUploadSlots");
+  assert.ok(stripLocalActive, "expected #localUploadSlots to render via family:local-status");
+  assert.deepEqual(
+    stripLocalActive.querySelectorAll(".local-slot-chip").map(el => el.dataset.state),
+    ["active", "standby"]
+  );
+  assert.match(stripLocalActive.textContent, /本机多账号上报（活跃 · al\*\*\*@ex\*\*\*\.invalid）/);
+  assert.match(stripLocalActive.textContent, /上报中/);
+  assert.match(stripLocalActive.textContent, /待命中/);
+  assert.match(stripLocalActive.textContent, /#11223344/);
+  assert.match(stripLocalActive.textContent, /#99aabbcc/);
+
+  env.dispatchParentMessage({
+    type: "family:local-status",
+    localStatus: unboundStatus
+  });
+  const stripLocalUnbound = env.doc.querySelector("#localUploadSlots");
+  assert.ok(stripLocalUnbound);
+  assert.deepEqual(
+    stripLocalUnbound.querySelectorAll(".local-slot-chip").map(el => el.dataset.state),
+    ["standby", "standby"]
+  );
+  assert.match(stripLocalUnbound.textContent, /本机上报已停传（当前账号未绑定上报凭据 · ga\*\*\*@ex\*\*\*\.invalid）/);
+  assert.doesNotMatch(stripLocalUnbound.textContent, /identity/i);
+
+  // Path 2: report refresh carrying localStatus via family:report-update
+  env.dispatchParentMessage({
+    type: "family:report-update",
+    payload: validPayload,
+    localStatus: activeStatus
+  });
+  const stripReportActive = env.doc.querySelector("#localUploadSlots");
+  assert.ok(stripReportActive, "expected #localUploadSlots to render via family:report-update");
+  assert.deepEqual(
+    stripReportActive.querySelectorAll(".local-slot-chip").map(el => el.dataset.state),
+    ["active", "standby"]
+  );
+  assert.match(stripReportActive.textContent, /本机多账号上报（活跃 · al\*\*\*@ex\*\*\*\.invalid）/);
+
+  // Unbound account C via family:report-update -> shows localized paused notice while slots remain standby.
+  env.dispatchParentMessage({
+    type: "family:report-update",
+    payload: validPayload,
+    localStatus: unboundStatus
+  });
+  const stripUnbound = env.doc.querySelector("#localUploadSlots");
+  assert.ok(stripUnbound);
+  assert.deepEqual(
+    stripUnbound.querySelectorAll(".local-slot-chip").map(el => el.dataset.state),
+    ["standby", "standby"]
+  );
+  assert.match(stripUnbound.textContent, /本机上报已停传（当前账号未绑定上报凭据 · ga\*\*\*@ex\*\*\*\.invalid）/);
+  assert.doesNotMatch(stripUnbound.textContent, /identity/i);
+  assert.doesNotMatch(stripUnbound.textContent, /NaN|Infinity|今天|近 7 天|近 30 天|5 小时/);
+});
+
+test("family:local-status updates #localUploadSlots in-place without disrupting active inline edit and defers unmounted strip", async () => {
+  const validPayload = dashboardFixture();
+  const env = bootFamily(validPayload);
+  const untilA = Date.UTC(2027, 0, 20, 0, 0, 0);
+  const untilB = Date.UTC(2027, 0, 25, 0, 0, 0);
+
+  // Case 1: Strip is NOT yet mounted while an inline edit input is active -> defer mounting until edit finishes.
+  const editorWrap = env.doc.createElement("div");
+  editorWrap.className = "capacity-bar";
+  const editInput = env.doc.createElement("input");
+  editInput.value = "123.45";
+  editorWrap.append(editInput);
+  env.mainEl.append(editorWrap);
+  editInput.focus();
+
   env.dispatchParentMessage({
     type: "family:local-status",
     localStatus: {
@@ -729,39 +1031,1221 @@ test("family.html renders local multi-slot upload strip for active/standby and u
       activeAccount: "al***@ex***.invalid",
       uploading: true,
       matched: true,
-      slotCount: 2,
+      slotCount: 1,
       slots: [
-        { binding: "a".repeat(64), code: "1122334455667788", state: "active", active: true, matched: true, until: untilA, sync: { state: "sent", sent: Date.UTC(2026, 11, 26, 8, 30, 0) } },
-        { binding: "b".repeat(64), code: "99aabbccddeeff00", state: "standby", active: false, matched: false, until: untilB, sync: { state: "sent" } }
+        { binding: "a".repeat(64), code: "1122334455667788", state: "active", active: true, matched: true, until: untilA, sync: { state: "sent", sent: Date.UTC(2026, 11, 26, 8, 30, 0) } }
       ]
     }
   });
-  const strip = env.doc.querySelector("#localUploadSlots");
-  assert.ok(strip, "expected #localUploadSlots to render when slots are present");
-  assert.match(strip.textContent, /本机多账号上报/);
-  assert.match(strip.textContent, /上报中/);
-  assert.match(strip.textContent, /待命中/);
-  assert.match(strip.textContent, /#11223344/);
-  assert.match(strip.textContent, /#99aabbcc/);
+  assert.equal(env.doc.activeElement, editInput, "unmounted strip update must not steal focus during inline edit");
+  assert.equal(editInput.value, "123.45", "inline edit input value must remain intact");
+  assert.equal(env.doc.querySelector("#localUploadSlots"), null, "unmounted strip should wait until inline edit finishes");
 
-  // Unbound account C -> shows paused identity notice while slots remain standby.
+  // Finish inline edit -> focusout flushes deferred localStatus refresh.
+  editorWrap.remove();
+  env.doc.activeElement = null;
+  env.mainEl.dispatchEvent({ type: "focusout" });
+  await new Promise(resolve => queueMicrotask(resolve));
+  const mountedStrip = env.doc.querySelector("#localUploadSlots");
+  assert.ok(mountedStrip, "deferred #localUploadSlots should mount once inline edit ends");
+  assert.match(mountedStrip.textContent, /#11223344/);
+
+  // Case 2: Strip IS already mounted while an inline edit input is active -> update in-place immediately without redrawing page.
+  const editorWrap2 = env.doc.createElement("div");
+  editorWrap2.className = "limit-editor-bar";
+  const editInput2 = env.doc.createElement("input");
+  editInput2.value = "88.5";
+  editorWrap2.append(editInput2);
+  env.mainEl.append(editorWrap2);
+  editInput2.focus();
+
   env.dispatchParentMessage({
-    type: "family:report-update",
-    payload: validPayload,
+    type: "family:local-status",
     localStatus: {
       signedIn: true,
-      activeAccount: "ga***@ex***.invalid",
+      activeAccount: "be***@ex***.invalid",
       uploading: true,
-      matched: false,
+      matched: true,
       slotCount: 2,
       slots: [
-        { binding: "a".repeat(64), code: "1122334455667788", state: "standby", active: false, matched: false, until: untilA },
-        { binding: "b".repeat(64), code: "99aabbccddeeff00", state: "standby", active: false, matched: false, until: untilB }
+        { binding: "a".repeat(64), code: "1122334455667788", state: "standby", active: false, matched: false, until: untilA, sync: { state: "sent" } },
+        { binding: "b".repeat(64), code: "99aabbccddeeff00", state: "active", active: true, matched: true, until: untilB, sync: { state: "sent", sent: Date.UTC(2026, 11, 26, 9, 15, 0) } }
       ]
     }
   });
-  const stripUnbound = env.doc.querySelector("#localUploadSlots");
-  assert.ok(stripUnbound);
-  assert.match(stripUnbound.textContent, /已停传.*identity/);
-  assert.doesNotMatch(stripUnbound.textContent, /NaN|Infinity|今天|近 7 天|近 30 天|5 小时/);
+  assert.equal(env.doc.querySelector("#localUploadSlots"), mountedStrip, "#localUploadSlots node should be updated in-place");
+  assert.match(mountedStrip.textContent, /be\*\*\*@ex\*\*\*\.invalid/);
+  assert.match(mountedStrip.textContent, /#99aabbcc/);
+  assert.equal(env.doc.activeElement, editInput2, "in-place strip update must preserve inline edit focus");
+  assert.equal(editInput2.value, "88.5", "in-place strip update must preserve uncommitted input value");
+  assert.equal(editorWrap2.isConnected, true, "in-place strip update must not destroy inline editor DOM");
+
+  // Case 3: Unbinding all slots removes #localUploadSlots in-place without destroying inline edit.
+  env.dispatchParentMessage({
+    type: "family:local-status",
+    localStatus: { signedIn: true, uploading: false, matched: false, slotCount: 0, slots: [] }
+  });
+  assert.equal(env.doc.querySelector("#localUploadSlots"), null, "empty slots should remove #localUploadSlots");
+  assert.equal(env.doc.activeElement, editInput2);
+  assert.equal(editorWrap2.isConnected, true);
+});
+
+test("family.html maps all server sync states including abnormal and quota:* substates to Chinese labels", () => {
+  const validPayload = dashboardFixture();
+  const env = bootFamily(validPayload);
+  const cases = [
+    ["proxy-env-blocked", /代理环境拦截/],
+    ["integrity", /完整性校验失败/],
+    ["rejected", /服务端已拒绝/],
+    ["expired", /授权已过期/],
+    ["quota:email_mismatch", /额度账号不匹配/],
+    ["quota:no_exe", /未找到 AGY CLI/],
+    ["quota:timeout", /读额度超时/],
+    ["quota:exec_err", /读额度失败/],
+    ["quota:parse_err", /额度解析失败/],
+    ["quota:no_reset", /缺重置时间/],
+    ["quota:unknown_future", /待刷额度/],
+    ["evidence", /待核验记录/],
+    ["refresh", /额度刷新失败/],
+    ["update-failed", /插件升级失败/],
+    ["storage", /授权数据异常/],
+  ];
+  for (const [state, pattern] of cases) {
+    env.dispatchParentMessage({
+      type: "family:local-status",
+      localStatus: {
+        signedIn: true,
+        activeAccount: "al***@ex***.invalid",
+        uploading: true,
+        matched: true,
+        slotCount: 1,
+        slots: [
+          { binding: "a".repeat(64), code: "1122334455667788", state: "active", active: true, matched: true, sync: { state } }
+        ]
+      }
+    });
+    const strip = env.doc.querySelector("#localUploadSlots");
+    assert.ok(strip, `expected strip for sync state ${state}`);
+    assert.match(strip.textContent, pattern, `expected Chinese label for sync state ${state}, got: ${strip.textContent}`);
+    assert.doesNotMatch(strip.textContent, /等待首次同步/, `abnormal state ${state} must not fall back to waiting`);
+  }
+});
+
+test("inline editors defer background poll updates, flush on blur, and release save locks on failure", async () => {
+  const makeAdminPayload = (revision, used) => ({
+    revision,
+    reports: [{
+      group: "晴空家庭",
+      now: NOW,
+      pools: [{
+        name: "Gemini",
+        start: START,
+        reset: RESET,
+        read: NOW,
+        used,
+        estimate: 2000,
+        audit: { capacityX: 20 },
+        total: { input: 100, output: 150, cache: 50, unpriced: 0 },
+        members: [{ name: "alice@example.com", alias: "小林", input: 100, output: 150, cache: 50, quotaLimitX: 4 }]
+      }]
+    }]
+  });
+
+  const initial = makeAdminPayload(5, 25);
+  const env = bootFamily(initial);
+  const { hasActiveInlineEdit, capacityEditor, attachMemberLimitEditor, getState, getInlineState } = env.exports;
+  assert.equal(hasActiveInlineEdit(), false);
+
+  // 1. Capacity editor: active input protects editor from poll redraw, and capacity-result failure unlocks saving.
+  const capHost = env.doc.createElement("div");
+  const capSlot = env.doc.createElement("div");
+  const capTrigger = env.doc.createElement("button");
+  capHost.append(capTrigger, capSlot);
+  env.mainEl.append(capHost);
+  capacityEditor(capSlot, capTrigger, initial.reports[0], initial.reports[0].pools[0]);
+  capTrigger.click();
+
+  const capInput = capSlot.querySelector("input");
+  const capSave = capSlot.querySelector("button.primary");
+  const capStatus = capSlot.querySelector("[role=status]");
+  assert.ok(capInput && capSave && capStatus);
+  assert.equal(hasActiveInlineEdit(), true, "focused capacity input must mark inline edit active");
+
+  const pollV6 = makeAdminPayload(6, 40);
+  env.dispatchParentMessage({ type: "family:report-update", fromPoll: true, payload: pollV6 });
+  assert.equal(getState().payload.revision, 5, "background poll must not clobber active capacity editor");
+  assert.equal(getInlineState().pendingPollPayload.revision, 6, "background poll payload must be buffered");
+  assert.ok(capSlot.querySelector(".capacity-bar"), "capacity editor must remain mounted");
+
+  capInput.value = "10";
+  capInput.oninput();
+  capSave.click();
+  assert.equal(getInlineState().saving, true);
+  assert.equal(env.postedMessages.at(-1)?.msg?.type, "family:capacity");
+  assert.equal(capSave.disabled, true);
+
+  // Failure result must release saving lock and re-enable controls
+  env.dispatchParentMessage({ type: "family:capacity-result", ok: false });
+  assert.equal(getInlineState().saving, false, "family:capacity-result failure must release saving lock");
+  assert.equal(capSave.disabled, false);
+  assert.match(capStatus.textContent, /保存失败/);
+
+  // Blurring out after closing editor flushes buffered poll payload via focusout microtask
+  capSlot.replaceChildren();
+  env.doc.activeElement = null;
+  assert.equal(hasActiveInlineEdit(), false);
+  env.mainEl.dispatchEvent({ type: "focusout", target: capInput });
+  await Promise.resolve();
+  assert.equal(getInlineState().pendingPollPayload, null, "focusout must flush pendingPollPayload");
+  assert.equal(getState().payload.revision, 6, "flushed poll payload must update rendered revision");
+
+  // 2. Member limit editor: .limit-editor-bar defers poll updates, failure unlocks savingLimits, cancel flushes.
+  const limHost = env.doc.createElement("div");
+  const limSlot = env.doc.createElement("div");
+  const limTrigger = env.doc.createElement("button");
+  limHost.append(limTrigger, limSlot);
+  env.mainEl.append(limHost);
+  const currentPayload = getState().payload;
+  attachMemberLimitEditor(limSlot, limTrigger, currentPayload.reports[0].pools[0].members[0], currentPayload.reports[0].pools[0]);
+  limTrigger.click();
+
+  assert.ok(limSlot.querySelector(".limit-editor-bar"));
+  assert.equal(hasActiveInlineEdit(), true);
+
+  const pollV7 = makeAdminPayload(7, 55);
+  env.dispatchParentMessage({ type: "family:report-update", fromPoll: true, payload: pollV7 });
+  assert.equal(getState().payload.revision, 6, "background poll must not destroy open member limit editor");
+  assert.equal(getInlineState().pendingPollPayload.revision, 7);
+
+  const limSave = limSlot.querySelector("button.primary");
+  const limCancel = limSlot.querySelectorAll("button").find(b => b.textContent === "取消");
+  const limStatus = limSlot.querySelector("[role=status]");
+  limSave.click();
+  assert.equal(getInlineState().savingLimit, true);
+  assert.equal(env.postedMessages.at(-1)?.msg?.type, "family:member-limit");
+
+  env.dispatchParentMessage({ type: "family:member-limit-result", ok: false, email: "alice@example.com" });
+  assert.equal(getInlineState().savingLimit, false, "family:member-limit-result failure must release savingLimits lock");
+  assert.equal(limSave.disabled, false);
+  assert.match(limStatus.textContent, /保存失败/);
+
+  // Closing editor triggers flushPendingPollUpdate and applies revision 7
+  env.doc.activeElement = null;
+  limCancel.click();
+  assert.equal(getInlineState().pendingPollPayload, null);
+  assert.equal(getState().payload.revision, 7);
+});
+
+test("audit signals, audit drawer, and colored heartbeat strip render anomalies and sync time range", () => {
+  const earlyAt = NOW - 4 * HOUR;
+  const memberA = {
+    name: "alice@example.com",
+    alias: "小林",
+    input: 20,
+    output: 30,
+    cache: 5,
+    preResetTotal: { input: 10, output: 15, cache: 0 },
+    timelineSource: "buckets",
+    timeline: [
+      { at: earlyAt + 30 * 60_000, usd: 20, deltaUsd: 20 },
+      { at: NOW - 30 * 60_000, usd: 55, deltaUsd: 35 }
+    ],
+    cycleTimeline: [
+      { at: START + 2 * HOUR, usd: 25, deltaUsd: 25 },
+      { at: earlyAt + 30 * 60_000, usd: 45, deltaUsd: 20 },
+      { at: NOW - 30 * 60_000, usd: 80, deltaUsd: 35 }
+    ],
+    transportAudit: {
+      endpointVars: ["GOOGLE_API_BASE_URL"],
+      hostsHijacks: ["generativelanguage.googleapis.com"],
+      customCAVars: ["NODE_EXTRA_CA_CERTS"],
+      proxyVars: ["HTTPS_PROXY"],
+      winINetProxy: true,
+      winINetProxyHost: "127.0.0.1:7890",
+      envSignInVars: ["GEMINI_API_KEY"]
+    },
+    truncationAudit: {
+      count: 3,
+      files: ["evidence.jsonl"],
+      reason: "log rotated"
+    },
+    devices: [
+      {
+        label: "Work-PC",
+        transportAudit: { blocked: true, reasons: ["检测到代理篡改"] }
+      }
+    ]
+  };
+  const memberB = {
+    name: "bob@example.com",
+    alias: "子墨",
+    input: 10,
+    output: 10,
+    cache: 0,
+    timelineSource: "buckets",
+    timeline: [
+      { at: earlyAt + 30 * 60_000, usd: 20, deltaUsd: 20 }
+    ],
+    cycleTimeline: [
+      { at: START + 2 * HOUR, usd: 10, deltaUsd: 10 },
+      { at: earlyAt + 30 * 60_000, usd: 30, deltaUsd: 20 }
+    ]
+  };
+  const pool = {
+    name: "Gemini",
+    start: earlyAt,
+    cycleStart: START,
+    reset: RESET,
+    read: NOW,
+    used: 35,
+    earlyResetCount: 1,
+    earlyResetAt: earlyAt,
+    total: { input: 30, output: 40, cache: 5, unpriced: 0 },
+    members: [memberA, memberB],
+    audit: {
+      status: "review",
+      observedX: 8.5,
+      explainedX: 5.0,
+      unknownX: 3.5,
+      samples: 12,
+      signals: [
+        { kind: "leak_risk", member: "alice@example.com", model: "gemini-4-neon", detail: "存在未解释消耗差额" },
+        { kind: "prejoin_pollution", member: "bob@example.com", detail: "入组前旧账混入" }
+      ],
+      rates: [{ model: "gemini-4-neon", usdPerX: 12.5, samples: 10 }],
+      intervals: [
+        { start: START + HOUR, end: START + 2 * HOUR, observedX: 3.0, explainedX: 2.0, unknownX: 1.0, usd: 25, status: "review" }
+      ]
+    }
+  };
+
+  const env = bootFamily(baseReport([pool]));
+  const { collectMemberAuditSignals, renderMemberAuditFold, renderAuditDrawer, renderColoredHeartbeat, date } = env.exports;
+
+  // 1. collectMemberAuditSignals extracts member + device transport and truncation signals
+  const signals = collectMemberAuditSignals(memberA);
+  assert.ok(Array.isArray(signals) && signals.length === 8, `expected 8 audit signals, got ${signals?.length}`);
+  assert.deepEqual(
+    Array.from(signals, s => s.label),
+    ["传输审计拦截", "API 端点覆盖", "hosts 劫持信号", "自定义 CA 证书", "代理环境变量", "系统代理已启用", "环境变量凭据覆盖", "本地证据截断审计"]
+  );
+  assert.equal(signals[0].scope, "Work-PC");
+
+  // 2. renderMemberAuditFold renders danger summary and all signal rows
+  const foldHost = env.doc.createElement("div");
+  renderMemberAuditFold(foldHost, memberA);
+  const fold = foldHost.querySelector(".mem-audit-fold");
+  assert.ok(fold, "expected .mem-audit-fold");
+  assert.equal(fold.classList.contains("danger"), true);
+  assert.match(fold.textContent, /传输风险与截断审计 · 8 项信号/);
+  assert.match(fold.textContent, /Work-PC/);
+  assert.match(fold.textContent, /evidence\.jsonl/);
+
+  // 3. renderAuditDrawer renders high-severity alert, signals, rates, and intervals
+  const drawerHost = env.doc.createElement("div");
+  renderAuditDrawer(drawerHost, pool);
+  assert.match(drawerHost.textContent, /异常告警/);
+  assert.ok(drawerHost.querySelector(".audit-signals.danger"));
+  assert.match(drawerHost.textContent, /疑似漏报/);
+  assert.match(drawerHost.textContent, /疑似串账/);
+  assert.match(drawerHost.textContent, /gemini-4-neon/);
+  assert.ok(drawerHost.querySelector("table.audit-intervals"));
+
+  // 4. renderColoredHeartbeat syncs header time range with domain and renders colored ticks
+  const hbFullHost = env.doc.createElement("div");
+  const memberColors = new Map();
+  renderColoredHeartbeat(
+    hbFullHost,
+    pool,
+    [{ at: START + HOUR }, { at: NOW }],
+    [],
+    { first: START, last: NOW, padL: 8, padR: 8 },
+    memberColors,
+    "full"
+  );
+  const fullStrip = hbFullHost.querySelector(".heartbeat-strip");
+  assert.ok(fullStrip, "expected .heartbeat-strip for full scope");
+  assert.match(fullStrip.textContent, /成员采样心跳/);
+  assert.ok(fullStrip.textContent.includes(`${date(START)} → ${date(NOW)}`), "heartbeat header must sync with full domain range");
+  const fullRects = fullStrip.querySelectorAll("rect");
+  assert.ok(fullRects.length >= 4, `expected stacked member heartbeat rects, got ${fullRects.length}`);
+
+  const hbPostHost = env.doc.createElement("div");
+  renderColoredHeartbeat(
+    hbPostHost,
+    pool,
+    [{ at: earlyAt }, { at: NOW }],
+    [],
+    { first: earlyAt, last: NOW, padL: 8, padR: 8 },
+    memberColors,
+    "post"
+  );
+  const postStrip = hbPostHost.querySelector(".heartbeat-strip");
+  assert.ok(postStrip, "expected .heartbeat-strip for post scope");
+  assert.ok(postStrip.textContent.includes(`${date(earlyAt)} → ${date(NOW)}`), "heartbeat header must sync with post-reset domain range");
+  assert.ok(postStrip.querySelectorAll("rect").length < fullRects.length, "post scope should exclude pre-reset heartbeat ticks");
+});
+
+test("buildStackedMemberData and dual-axis fallback clear lastUsed across early reset markers in full scope", () => {
+  const earlyAt = START + 24 * HOUR;
+  const postGapAt = earlyAt + 2 * HOUR;
+  const postObsAt = earlyAt + 4 * HOUR;
+  const pool = {
+    name: "Claude",
+    cycleStart: START,
+    start: earlyAt,
+    reset: RESET,
+    read: NOW,
+    used: 12,
+    earlyResetCount: 1,
+    earlyResetAt: earlyAt,
+    earlyResets: [earlyAt],
+    members: [
+      {
+        name: "小林",
+        at: NOW,
+        coverage: "complete",
+        input: 10,
+        output: 20,
+        cache: 0,
+        preReset: { input: 40, output: 60, cache: 0 },
+        cycleTimeline: [
+          { at: START + HOUR, usd: 40, deltaUsd: 40 },
+          { at: earlyAt - HOUR, usd: 100, deltaUsd: 60 },
+          { at: postGapAt, usd: 115, deltaUsd: 15 },
+          { at: postObsAt, usd: 130, deltaUsd: 15 }
+        ]
+      }
+    ]
+  };
+  const rows = [
+    { at: START + HOUR, used: 30, usd: 40 },
+    { at: earlyAt - HOUR, used: 88, usd: 100 },
+    { at: postObsAt, used: 12, usd: 130 }
+  ];
+  const env = bootFamily(baseReport([pool]));
+  const { buildStackedMemberData, renderInteractiveAreaChart } = env.exports;
+
+  // 1. Stacked path: grid point after earlyAt and before next official obs must have used === null
+  const full = buildStackedMemberData(pool, rows, [], null, "full");
+  assert.ok(full);
+  const beforePt = full.grid.find(p => p.at === earlyAt - HOUR);
+  const gapPt = full.grid.find(p => p.at === postGapAt);
+  const afterPt = full.grid.find(p => p.at === postObsAt);
+  assert.equal(beforePt.used, 88);
+  assert.equal(gapPt.used, null, "full scope must clear carried-forward lastUsed after early reset before next official obs");
+  assert.equal(afterPt.used, 12);
+
+  // 2. Dual-axis fallback path (no active stacked members -> uses fallbackUsdPts + usedPts)
+  const fallbackPool = {
+    name: "FallbackPool",
+    cycleStart: START,
+    start: earlyAt,
+    reset: RESET,
+    read: NOW,
+    used: 12,
+    earlyResetCount: 1,
+    earlyResetAt: earlyAt,
+    earlyResets: [earlyAt],
+    members: []
+  };
+  const target = env.doc.createElement("div");
+  env.doc.body.append(target);
+  const buckets = [
+    { at: START + HOUR, usd: 40 },
+    { at: earlyAt - HOUR, usd: 100 },
+    { at: postGapAt, usd: 115 },
+    { at: postObsAt, usd: 130 }
+  ];
+  const domain = renderInteractiveAreaChart(target, fallbackPool, rows, buckets, "dual", null, "full", "g::FallbackPool");
+  assert.ok(domain);
+  // Hover at postGapAt: readout primary must show "—" instead of pre-reset 88%
+  domain.hoverAt(postGapAt);
+  const primary = target.querySelector(".tr-used");
+  assert.equal(primary.textContent, "—", "dual-axis fallback must not carry forward pre-reset used% past early reset");
+  // Hover at postObsAt: readout primary shows new official 12%
+  domain.hoverAt(postObsAt);
+  assert.match(primary.textContent, /12%/);
+});
+
+test("family.html skips renderColoredHeartbeat when renderInteractiveAreaChart returns null", () => {
+  const pool = {
+    name: "EmptyTrend",
+    start: START,
+    reset: RESET,
+    read: NOW,
+    used: 0,
+    observations: [{ at: START, usd: null, used: null }],
+    members: []
+  };
+  const env = bootFamily(baseReport([pool]));
+  const { renderInteractiveAreaChart, renderAnalyticsRow } = env.exports;
+
+  const directTarget = env.doc.createElement("div");
+  env.doc.body.append(directTarget);
+  const domain = renderInteractiveAreaChart(directTarget, pool, [], [], "used", null, "full", "g::EmptyTrend");
+  assert.equal(domain, null);
+
+  // Also verify via renderAnalyticsRow when a mode has no valid points (e.g. pool with history so trendCol renders, but empty readings for active mode)
+  const host = env.doc.createElement("div");
+  env.doc.body.append(host);
+  const poolWithEmptyUsed = {
+    name: "EmptyMode",
+    start: START,
+    reset: RESET,
+    read: NOW,
+    observations: [{ at: START, used: 10 }],
+    history: [{ start: START - 7 * 24 * HOUR, end: START, input: 1, output: 1, cache: 0 }],
+    members: [{ name: "小林", at: NOW, coverage: "complete", input: 0, output: 0, cache: 0 }]
+  };
+  // Force empty readings by passing a pool whose cycleObservations are invalid timestamps
+  poolWithEmptyUsed.earlyResetCount = 1;
+  poolWithEmptyUsed.cycleObservations = [{ at: 0, used: 10 }];
+  renderAnalyticsRow(host, { group: "晴空家庭" }, poolWithEmptyUsed, null);
+  assert.equal(host.querySelector(".heartbeat-strip"), null, "heartbeat strip must not render when domain is null");
+});
+
+test("family.html heartbeat enforces minW=180 alignment, syncs main crosshair on handoff, and supports touch & keyboard a11y", () => {
+  const t0 = START;
+  const t1 = START + 6 * HOUR;
+  const t2 = START + 12 * HOUR;
+  const t3 = START + 18 * HOUR;
+  const pool = {
+    name: "Claude",
+    start: t0,
+    reset: RESET,
+    read: t3,
+    used: 45,
+    observations: [
+      { at: t0, used: 5, usd: 10 },
+      { at: t1, used: 18, usd: 35 },
+      { at: t2, used: 30, usd: 60 },
+      { at: t3, used: 45, usd: 90 }
+    ],
+    members: [
+      {
+        name: "小林",
+        at: t3,
+        coverage: "complete",
+        input: 30,
+        output: 60,
+        cache: 0,
+        timeline: [
+          { at: t0, usd: 10, deltaUsd: 10 },
+          { at: t1, usd: 35, deltaUsd: 25 },
+          { at: t2, usd: 60, deltaUsd: 25 },
+          { at: t3, usd: 90, deltaUsd: 30 }
+        ]
+      }
+    ]
+  };
+
+  // Boot with 170px container width to verify minW=180 alignment
+  const env = bootFamily(baseReport([pool]), { defaultClientWidth: 170 });
+  const stage = env.mainEl.querySelector(".chart-stage");
+  const hbStage = env.mainEl.querySelector(".heartbeat-stage");
+  assert.ok(stage, "main chart stage must render");
+  assert.ok(hbStage, "heartbeat stage must render");
+
+  const mainSvg = stage.querySelector("svg");
+  const hbSvg = hbStage.querySelector("svg");
+  assert.equal(mainSvg.getAttribute("width"), "180", "main chart SVG width must clamp to 180px at 170px container");
+  assert.equal(hbSvg.getAttribute("width"), "180", "heartbeat SVG width must clamp to 180px at 170px container");
+
+  // Accessibility attributes on hbStage
+  assert.equal(hbStage.tabIndex, 0);
+  assert.equal(hbStage.getAttribute("role"), "slider");
+  assert.equal(hbStage.getAttribute("aria-valuemin"), "1");
+  const maxBins = Number(hbStage.getAttribute("aria-valuemax"));
+  assert.ok(maxBins >= 40, "aria-valuemax must reflect rendered bin count");
+
+  // 1. Desktop handoff: hover main chart first, then move into heartbeat strip -> main crosshair must stay highlighted (0.65)
+  stage.onpointermove({ pointerType: "mouse", clientX: 80, clientY: 50 });
+  const cross = stage.querySelector(".chart-crosshair");
+  assert.equal(cross.getAttribute("opacity"), "0.65");
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, stage);
+
+  hbStage.onpointermove({ pointerType: "mouse", clientX: 90, clientY: 6 });
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, hbStage, "heartbeat tip should become activeTipCtrl");
+  assert.equal(cross.getAttribute("opacity"), "0.65", "main chart crosshair must remain highlighted after handoff to heartbeat");
+  const hbTip = env.doc.querySelector(".heartbeat-tip");
+  assert.ok(hbTip && !hbTip.hidden, "heartbeat tip should be visible");
+
+  // Leave heartbeat via mouse -> hides tip and resets crosshair
+  hbStage.onpointerleave({ pointerType: "mouse" });
+  assert.equal(cross.getAttribute("opacity"), "0.22");
+  assert.equal(env.exports.getActiveTipCtrl(), null);
+
+  // 2. Touch vertical scroll disambiguation -> must NOT pop up tooltip
+  hbStage.onpointerdown({ pointerType: "touch", clientX: 90, clientY: 10 });
+  assert.equal(env.exports.getActiveTipCtrl(), null, "touch pointerdown must not immediately open tip before scroll disambiguation");
+  hbStage.onpointermove({ pointerType: "touch", clientX: 92, clientY: 32 }); // dy=22 > dx=2
+  assert.equal(env.exports.getActiveTipCtrl(), null, "vertical touch scroll must not open heartbeat tip");
+  hbStage.onpointerup({ pointerType: "touch", clientX: 92, clientY: 32 });
+  assert.equal(env.exports.getActiveTipCtrl(), null);
+
+  // 3. Touch single tap opens tip; second tap on same bin closes tip
+  hbStage.onpointerdown({ pointerType: "touch", clientX: 90, clientY: 10 });
+  hbStage.onpointerup({ pointerType: "touch", clientX: 90, clientY: 10 });
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, hbStage, "single touch tap should open heartbeat tip");
+  assert.equal(cross.getAttribute("opacity"), "0.65");
+
+  hbStage.onpointerdown({ pointerType: "touch", clientX: 90, clientY: 10 });
+  hbStage.onpointerup({ pointerType: "touch", clientX: 90, clientY: 10 });
+  assert.equal(env.exports.getActiveTipCtrl(), null, "second touch tap on same bin should dismiss heartbeat tip");
+  assert.equal(cross.getAttribute("opacity"), "0.22");
+
+  // Touch cancel resets pending state
+  hbStage.onpointerdown({ pointerType: "touch", clientX: 90, clientY: 10 });
+  hbStage.onpointercancel({ pointerType: "touch" });
+  hbStage.onpointerup({ pointerType: "touch", clientX: 90, clientY: 10 });
+  assert.equal(env.exports.getActiveTipCtrl(), null);
+
+  // 4. Keyboard navigation: ArrowRight, ArrowLeft, End, Home, Escape, and onblur
+  let prevented = 0;
+  const keyEv = key => ({ key, preventDefault() { prevented++; } });
+  hbStage.onkeydown(keyEv("ArrowRight"));
+  assert.equal(hbStage.getAttribute("aria-valuenow"), "1");
+  assert.equal(cross.getAttribute("opacity"), "0.65");
+  hbStage.onkeydown(keyEv("ArrowRight"));
+  assert.equal(hbStage.getAttribute("aria-valuenow"), "2");
+  hbStage.onkeydown(keyEv("End"));
+  assert.equal(hbStage.getAttribute("aria-valuenow"), String(maxBins));
+  hbStage.onkeydown(keyEv("Home"));
+  assert.equal(hbStage.getAttribute("aria-valuenow"), "1");
+  hbStage.onkeydown(keyEv("Escape"));
+  assert.equal(env.exports.getActiveTipCtrl(), null);
+  assert.equal(cross.getAttribute("opacity"), "0.22");
+  assert.ok(prevented >= 5);
+
+  // Keyboard open -> main chart takes over -> hbStage.onblur must NOT clear main chart tip/crosshair
+  hbStage.onkeydown(keyEv("ArrowRight"));
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, hbStage);
+  stage.onpointermove({ pointerType: "mouse", clientX: 80, clientY: 50 });
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, stage);
+  hbStage.onblur();
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, stage, "hbStage.onblur must not clear main chart activeTipCtrl");
+  assert.equal(cross.getAttribute("opacity"), "0.65");
+});
+
+test("family.html toggles .is-scrollable on overflowing .chart-tip, preserves internal pointerdown, and bridges pointerleave", () => {
+  const env = bootFamily(baseReport([]));
+  const { positionChartTip, hideChartTip, setActiveTipCtrl, bindTipHoverBridge } = env.exports;
+
+  const stage = env.doc.createElement("div");
+  env.mainEl.append(stage);
+  const tip = env.doc.createElement("div");
+  tip.className = "chart-tip";
+  const tipChild = env.doc.createElement("div");
+  tip.append(tipChild);
+
+  let dismissed = 0;
+  const dismiss = () => {
+    dismissed++;
+    hideChartTip(tip);
+  };
+  setActiveTipCtrl({ stage, tip, reposition: () => {}, dismiss });
+
+  // Non-overflowing tip stays non-scrollable (pointer-events: none via CSS)
+  tip.clientHeight = 120;
+  tip.scrollHeight = 120;
+  positionChartTip(stage, tip, 100, 40);
+  assert.equal(tip.classList.contains("is-scrollable"), false);
+  assert.equal(tip.parentNode.id, "chartTipLayer");
+
+  // Overflowing tip gains .is-scrollable
+  tip.clientHeight = 120;
+  tip.scrollHeight = 320;
+  positionChartTip(stage, tip, 100, 40);
+  assert.equal(tip.classList.contains("is-scrollable"), true);
+
+  // pointerdown inside tip (e.g. scrollbar drag / touch scroll) does NOT dismiss
+  env.dispatchDocEvent("pointerdown", { target: tipChild });
+  assert.equal(dismissed, 0);
+  assert.equal(tip.hidden, false);
+
+  // pointerleave from stage into tip does NOT dismiss; leaving across gap cancels if pointer enters tip
+  stage.onpointerleave = bindTipHoverBridge(stage, tip, dismiss);
+  stage.onpointerleave({ pointerType: "mouse", relatedTarget: tipChild });
+  assert.equal(dismissed, 0);
+  stage.onpointerleave({ pointerType: "mouse", relatedTarget: null });
+  assert.equal(dismissed, 0, "scrollable tip waits briefly while crossing gap");
+  tip.onpointerenter({});
+  env.flushTimers();
+  assert.equal(dismissed, 0, "entering tip cancels pending gap-dismiss timer");
+
+  // Leaving tip back into stage does NOT dismiss
+  tip.onpointerleave({ pointerType: "mouse", relatedTarget: stage });
+  assert.equal(dismissed, 0);
+
+  // Leaving tip to outside dismisses immediately and clears .is-scrollable
+  const outside = env.doc.createElement("div");
+  env.doc.body.append(outside);
+  tip.onpointerleave({ pointerType: "mouse", relatedTarget: outside });
+  assert.equal(dismissed, 1);
+  assert.equal(tip.hidden, true);
+  assert.equal(tip.classList.contains("is-scrollable"), false);
+
+  // Re-open and verify external pointerdown dismisses immediately
+  setActiveTipCtrl({ stage, tip, reposition: () => {}, dismiss });
+  positionChartTip(stage, tip, 100, 40);
+  assert.equal(tip.hidden, false);
+  env.dispatchDocEvent("pointerdown", { target: outside });
+  assert.equal(dismissed, 2);
+  assert.equal(tip.hidden, true);
+});
+
+test("family.html drawColumnPlot mounts .chart-tip into #chartTipLayer with touch toggle and outside-click dismiss", () => {
+  const env = bootFamily(baseReport([]));
+  const { drawColumnPlot } = env.exports;
+
+  const host = env.doc.createElement("div");
+  env.mainEl.append(host);
+  const rows = [
+    { start: START, end: START + 24 * HOUR, usd: 12.5 },
+    { start: START + 24 * HOUR, end: START + 48 * HOUR, usd: 25.0 }
+  ];
+  drawColumnPlot(host, rows, [["usd", "已计价", "tone-3"]], v => `$${v}`, true);
+
+  const buttons = host.querySelectorAll(".bar-cols button");
+  assert.equal(buttons.length, 2);
+  assert.equal(host.querySelector(".bar-tip"), null, "bar-tip must not be mounted locally inside .bar-plot");
+
+  // Touch tap opens tip in #chartTipLayer (ignoring synthetic mouseenter/focus before click)
+  buttons[0].onpointerdown({ pointerType: "touch" });
+  buttons[0].onmouseenter({});
+  buttons[0].onfocus({});
+  buttons[0].click();
+  const layer = env.doc.getElementById("chartTipLayer");
+  assert.ok(layer, "expected #chartTipLayer to exist");
+  const tip = layer.querySelector(".chart-tip.bar-tip");
+  assert.ok(tip, "expected drawColumnPlot tooltip in #chartTipLayer");
+  assert.equal(tip.hidden, false);
+  assert.match(tip.textContent, /\$12\.5/);
+
+  // Tapping same column again toggles closed
+  buttons[0].onpointerdown({ pointerType: "touch" });
+  buttons[0].onmouseenter({});
+  buttons[0].onfocus({});
+  buttons[0].click();
+  assert.equal(tip.hidden, true);
+
+  // Opening column 2 and clicking outside dismisses via global activeTipCtrl pointerdown
+  buttons[1].onmouseenter({});
+  assert.equal(tip.hidden, false);
+  assert.match(tip.textContent, /\$25/);
+  const outside = env.doc.createElement("div");
+  env.doc.body.append(outside);
+  env.dispatchDocEvent("pointerdown", { target: outside });
+  assert.equal(tip.hidden, true);
+});
+
+test("family.html draw({ preserveScroll: true }) cleans up previous window scroll-lock listeners across rapid redraws and non-preserveScroll draws", () => {
+  const env = bootFamily(dashboardFixture());
+  const { draw } = env.exports;
+  const countListeners = () => (
+    (env.windowListeners.get("wheel")?.size || 0) +
+    (env.windowListeners.get("touchstart")?.size || 0) +
+    (env.windowListeners.get("pointerdown")?.size || 0)
+  );
+
+  assert.equal(countListeners(), 0, "initial non-preserveScroll draw leaves no scroll-lock listeners");
+
+  // Rapid consecutive preserveScroll draws must keep at most 1 set of 3 listeners
+  draw({ preserveScroll: true });
+  assert.equal(countListeners(), 3);
+  draw({ preserveScroll: true });
+  assert.equal(countListeners(), 3);
+  draw({ preserveScroll: true });
+  assert.equal(countListeners(), 3);
+
+  // A subsequent draw({ preserveScroll: false }) immediately cancels pending RAF and removes all 3 listeners
+  draw({ preserveScroll: false });
+  assert.equal(countListeners(), 0, "non-preserveScroll draw must clean up pending scroll-lock listeners");
+
+  // Flushing cancelled timers must not re-add or leave any listeners
+  env.flushTimers();
+  assert.equal(countListeners(), 0);
+});
+
+test("artifacts.js mount/unmount prevents duplicate keydown bindings and stops handling Escape after unmount", () => {
+  const artifactsPath = path.join(__dirname, "../assets/plugins/library/artifacts.js");
+  const artifactsSource = fs.readFileSync(artifactsPath, "utf8");
+  const docListeners = new Map();
+  const winListeners = new Map();
+  let closeCalled = 0;
+
+  const makeEl = () => {
+    const fieldCache = new Map();
+    const elements = new Proxy({}, {
+      get(_, key) {
+        if (!fieldCache.has(key)) {
+          fieldCache.set(key, {
+            value: "",
+            checked: false,
+            disabled: false,
+            validity: { valid: true },
+            oninput: null,
+            onchange: null
+          });
+        }
+        return fieldCache.get(key);
+      }
+    });
+    return {
+      hidden: false,
+      disabled: false,
+      checked: false,
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      dataset: {},
+      isConnected: true,
+      elements,
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      querySelector() { return makeEl(); },
+      querySelectorAll() { return []; },
+      append() {},
+      replaceChildren() {},
+      addEventListener() {},
+      removeEventListener() {}
+    };
+  };
+
+  const doc = {
+    documentElement: makeEl(),
+    head: makeEl(),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
+    querySelector() { return null; }
+  };
+
+  const sandbox = {
+    console,
+    Math, Date, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error, URL, URLSearchParams,
+    document: doc,
+    location: { search: "", origin: "http://127.0.0.1", pathname: "/", hash: "" },
+    web: false,
+    remotePage: false,
+    t: s => s,
+    api: () => Promise.resolve({}),
+    statusErr: () => {},
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { winListeners.get(type)?.delete(fn); }
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  // Instrument closePreview and expose active setter inside artifactsPage to observe Escape handling
+  const instrumented = artifactsSource
+    .replace(
+      "function closePreview() {",
+      "globalThis.__setActive = v => { active = v; }; function closePreview() { globalThis.__onClosePreview(); return;"
+    );
+  sandbox.__onClosePreview = () => { closeCalled++; };
+
+  const ctx = vm.createContext(sandbox);
+  new vm.Script(instrumented + "\n;globalThis.__page = artifactsPage();", { filename: "artifacts.js" }).runInContext(ctx);
+
+  const page = sandbox.__page;
+  const main = makeEl();
+  page.mount(main);
+  page.mount(main); // Remounting without unmount must not duplicate keydown listener
+  assert.equal(docListeners.get("keydown")?.size || 0, 1);
+
+  // While mounted with an active preview, Escape triggers closePreview exactly once
+  sandbox.__setActive({ id: "art-1", version: 0 });
+  for (const fn of [...(docListeners.get("keydown") || [])]) fn({ key: "Escape" });
+  assert.equal(closeCalled, 1);
+
+  page.unmount();
+  assert.equal(docListeners.get("keydown")?.size || 0, 0, "unmount must remove document keydown listener");
+
+  // Dispatching Escape after unmount must not invoke closePreview
+  for (const fn of [...(docListeners.get("keydown") || [])]) fn({ key: "Escape" });
+  assert.equal(closeCalled, 1);
+
+  // Remounting after unmount re-binds cleanly and unmount cleans it up again
+  page.mount(main);
+  assert.equal(docListeners.get("keydown")?.size || 0, 1);
+  page.unmount();
+  assert.equal(docListeners.get("keydown")?.size || 0, 0);
+});
+
+test("parseAuditTag maps all 6 standard prefixes, bare wininet-proxy, multi-colon values, and unknown tags", () => {
+  const env = bootFamily(baseReport([]));
+  const { parseAuditTag } = env.exports;
+  const plain = v => JSON.parse(JSON.stringify(v));
+
+  assert.deepEqual(plain(parseAuditTag("endpoint-override:https://proxy.example.com:8443/v1")), {
+    tone: "danger",
+    label: "端点覆盖",
+    detail: "https://proxy.example.com:8443/v1"
+  });
+  assert.deepEqual(plain(parseAuditTag("hosts-hijack:api.openai.com")), {
+    tone: "danger",
+    label: "Hosts 劫持",
+    detail: "api.openai.com"
+  });
+  assert.deepEqual(plain(parseAuditTag("custom-ca:SSL_CERT_FILE")), {
+    tone: "warn",
+    label: "自定义 CA",
+    detail: "SSL_CERT_FILE"
+  });
+  assert.deepEqual(plain(parseAuditTag("env-signin:GOOGLE_API_KEY")), {
+    tone: "warn",
+    label: "环境变量登录",
+    detail: "GOOGLE_API_KEY"
+  });
+  assert.deepEqual(plain(parseAuditTag("proxy-env:HTTPS_PROXY")), {
+    tone: "accent",
+    label: "代理环境变量",
+    detail: "HTTPS_PROXY"
+  });
+  assert.deepEqual(plain(parseAuditTag("wininet-proxy")), {
+    tone: "accent",
+    label: "系统代理",
+    detail: "检测到 Windows 系统代理配置"
+  });
+  assert.deepEqual(plain(parseAuditTag("wininet-proxy:127.0.0.1:7890")), {
+    tone: "accent",
+    label: "系统代理",
+    detail: "127.0.0.1:7890"
+  });
+  assert.deepEqual(plain(parseAuditTag("future-audit:foo:bar")), {
+    tone: "warn",
+    label: "传输审计信号",
+    detail: "future-audit:foo:bar"
+  });
+  assert.equal(parseAuditTag(""), null);
+  assert.equal(parseAuditTag("   "), null);
+  assert.equal(parseAuditTag(null), null);
+  assert.equal(parseAuditTag(123), null);
+});
+
+test("collectMemberAuditSignals prioritizes device audit, deduplicates member audit, and preserves fallbacks", () => {
+  const env = bootFamily(baseReport([]));
+  const { collectMemberAuditSignals } = env.exports;
+  const plain = v => JSON.parse(JSON.stringify(v));
+
+  // Missing or empty audit returns null without throwing
+  assert.equal(collectMemberAuditSignals(null), null);
+  assert.equal(collectMemberAuditSignals({ name: "clean@example.com", audit: [], devices: [{ deviceId: "d1", audit: [] }] }), null);
+
+  // Coexistence of m.audit and d.audit: device-level tags take priority with scope;
+  // member-level only appends uncovered tags; multiple devices keep their own scoped entries.
+  const deduped = collectMemberAuditSignals({
+    name: "alice@example.com",
+    audit: [
+      "endpoint-override:https://relay.example.com:8443",
+      "wininet-proxy",
+      "custom-ca:NODE_EXTRA_CA_CERTS"
+    ],
+    devices: [
+      {
+        deviceId: "dev-mac",
+        label: "MacBook Pro",
+        audit: ["endpoint-override:https://relay.example.com:8443", "wininet-proxy", "wininet-proxy"]
+      },
+      {
+        deviceId: "dev-win",
+        label: "Win 台式机",
+        audit: ["wininet-proxy"]
+      }
+    ]
+  });
+  assert.deepEqual(plain(deduped), [
+    { scope: "MacBook Pro", tone: "danger", label: "端点覆盖", detail: "https://relay.example.com:8443" },
+    { scope: "MacBook Pro", tone: "accent", label: "系统代理", detail: "检测到 Windows 系统代理配置" },
+    { scope: "Win 台式机", tone: "accent", label: "系统代理", detail: "检测到 Windows 系统代理配置" },
+    { scope: "", tone: "warn", label: "自定义 CA", detail: "NODE_EXTRA_CA_CERTS" }
+  ]);
+
+  // Fallback when devices list is absent or empty
+  const memberOnly = collectMemberAuditSignals({
+    name: "bob@example.com",
+    audit: ["hosts-hijack:generativelanguage.googleapis.com", "proxy-env:HTTP_PROXY"]
+  });
+  assert.deepEqual(plain(memberOnly), [
+    { scope: "", tone: "danger", label: "Hosts 劫持", detail: "generativelanguage.googleapis.com" },
+    { scope: "", tone: "accent", label: "代理环境变量", detail: "HTTP_PROXY" }
+  ]);
+
+  // Legacy transportAudit and truncationAudit remain supported
+  const legacy = collectMemberAuditSignals({
+    name: "legacy@example.com",
+    transportAudit: { customCAVars: ["SSL_CERT_FILE"] },
+    truncationAudit: { count: 2, reason: "log rotated" }
+  });
+  assert.equal(legacy.length, 2);
+  assert.equal(legacy[0].label, "自定义 CA 证书");
+  assert.equal(legacy[1].label, "本地证据截断审计");
+});
+
+test("renderMemberAuditFold computes worstTone and renders at both active detail and exempt member call sites", () => {
+  const env = bootFamily(baseReport([]));
+  const { renderMemberAuditFold } = env.exports;
+
+  // Direct worstTone checks: accent, warn, danger
+  const hostAccent = env.doc.createElement("div");
+  renderMemberAuditFold(hostAccent, { audit: ["proxy-env:HTTPS_PROXY", "wininet-proxy"] });
+  const foldAccent = hostAccent.querySelector("details.mem-audit-fold");
+  assert.ok(foldAccent);
+  assert.ok(foldAccent.classList.contains("accent"));
+  assert.match(foldAccent.querySelector("summary").textContent, /传输风险与截断审计 · 2 项信号/);
+
+  const hostWarn = env.doc.createElement("div");
+  renderMemberAuditFold(hostWarn, { audit: ["proxy-env:HTTPS_PROXY", "env-signin:API_KEY"] });
+  const foldWarn = hostWarn.querySelector("details.mem-audit-fold");
+  assert.ok(foldWarn.classList.contains("warn"));
+
+  const hostDanger = env.doc.createElement("div");
+  renderMemberAuditFold(hostDanger, { audit: ["wininet-proxy", "custom-ca:CA", "hosts-hijack:api.example.com"] });
+  const foldDanger = hostDanger.querySelector("details.mem-audit-fold");
+  assert.ok(foldDanger.classList.contains("danger"));
+
+  // Full page render covering both family.html call sites:
+  // 1) Active member detail panel (mem-audit-fold)
+  // 2) Exempt/passive member row (mem-audit-fold mem-exempt-audit)
+  const payload = dashboardFixture();
+  const pool = payload.reports[0].pools[0];
+  const activeMember = pool.members.find(m => m.coverage !== "exempt" && m.coverage !== "waiting");
+  assert.ok(activeMember, "fixture must include an active member");
+  activeMember.audit = ["endpoint-override:https://proxy.example.com:8443", "wininet-proxy"];
+  activeMember.devices = [
+    {
+      deviceId: "dev-1",
+      label: "主力机",
+      usd: 12.5,
+      online: true,
+      audit: ["endpoint-override:https://proxy.example.com:8443", "wininet-proxy"]
+    }
+  ];
+  pool.members.push({
+    name: "exempt-audit@example.com",
+    alias: "免报测试",
+    coverage: "exempt",
+    codes: [],
+    audit: ["custom-ca:NODE_EXTRA_CA_CERTS", "wininet-proxy:127.0.0.1:7890"]
+  });
+
+  const rendered = bootFamily(payload);
+  const allFolds = rendered.doc.querySelectorAll("details.mem-audit-fold");
+  assert.ok(allFolds.length >= 2, `expected at least 2 audit folds (active + exempt), got ${allFolds.length}`);
+
+  const activeFold = allFolds.find(el => !el.classList.contains("mem-exempt-audit"));
+  assert.ok(activeFold, "expected active member detail panel audit fold");
+  assert.ok(activeFold.classList.contains("danger"));
+  assert.match(activeFold.textContent, /传输风险与截断审计 · 2 项信号/);
+  assert.match(activeFold.textContent, /端点覆盖/);
+  assert.match(activeFold.textContent, /\[主力机\]/);
+  assert.match(activeFold.textContent, /https:\/\/proxy\.example\.com:8443/);
+  assert.match(activeFold.textContent, /系统代理/);
+
+  const exemptFold = allFolds.find(el => el.classList.contains("mem-exempt-audit"));
+  assert.ok(exemptFold, "expected exempt member row audit fold");
+  assert.ok(exemptFold.classList.contains("warn"));
+  assert.match(exemptFold.textContent, /传输风险与截断审计 · 2 项信号/);
+  assert.match(exemptFold.textContent, /自定义 CA/);
+  assert.match(exemptFold.textContent, /NODE_EXTRA_CA_CERTS/);
+  assert.match(exemptFold.textContent, /系统代理/);
+  assert.match(exemptFold.textContent, /127\.0\.0\.1:7890/);
+});
+
+test("artifacts.js formats auditBadge tooltips and auditDetailText summaries with Chinese labels while preserving blocking logic", () => {
+  const artifactsPath = path.join(__dirname, "../assets/plugins/library/artifacts.js");
+  const src = fs.readFileSync(artifactsPath, "utf8");
+  const start = src.indexOf("const isBlockingAudit =");
+  const end = src.indexOf("if (devices.length > 0)", start);
+  assert.ok(start > 0 && end > start, "must locate audit helpers in artifacts.js");
+  const snippet = src.slice(start, end);
+
+  const badge = (text, cls) => ({ text, cls, title: "" });
+  const ctx = vm.createContext({ badge });
+  const exportsObj = vm.runInContext(`(() => { ${snippet}\n return { isBlockingAudit, formatAuditTag, auditBadge, auditDetailText }; })()`, ctx);
+
+  assert.equal(exportsObj.formatAuditTag("endpoint-override:https://proxy.example.com:8443"), "端点覆盖 https://proxy.example.com:8443");
+  assert.equal(exportsObj.formatAuditTag("hosts-hijack:api.openai.com"), "Hosts 劫持 api.openai.com");
+  assert.equal(exportsObj.formatAuditTag("custom-ca:SSL_CERT_FILE"), "自定义 CA SSL_CERT_FILE");
+  assert.equal(exportsObj.formatAuditTag("proxy-env:HTTPS_PROXY"), "代理环境变量 HTTPS_PROXY");
+  assert.equal(exportsObj.formatAuditTag("wininet-proxy"), "系统代理");
+  assert.equal(exportsObj.formatAuditTag("wininet-proxy:127.0.0.1:7890"), "系统代理 127.0.0.1:7890");
+  assert.equal(exportsObj.formatAuditTag("env-signin:GOOGLE_API_KEY"), "环境变量登录 GOOGLE_API_KEY");
+  assert.equal(exportsObj.formatAuditTag("unknown-tag:foo:bar"), "unknown-tag:foo:bar");
+
+  const blockingBadge = exportsObj.auditBadge({
+    audit: ["endpoint-override:https://proxy.example.com:8443", "wininet-proxy"]
+  });
+  assert.equal(blockingBadge.text, "传输阻断 (2)");
+  assert.equal(blockingBadge.cls, "fd-danger-badge");
+  assert.equal(blockingBadge.title, "传输风险摘要：\n端点覆盖 https://proxy.example.com:8443\n系统代理");
+
+  const warnBadge = exportsObj.auditBadge({
+    audit: ["custom-ca:SSL_CERT_FILE", "proxy-env:HTTPS_PROXY", "wininet-proxy", "env-signin:API_KEY"]
+  });
+  assert.equal(warnBadge.text, "传输风险 (4)");
+  assert.equal(warnBadge.cls, "fd-warn");
+  assert.equal(
+    exportsObj.auditDetailText({
+      audit: ["custom-ca:SSL_CERT_FILE", "proxy-env:HTTPS_PROXY", "wininet-proxy", "env-signin:API_KEY"]
+    }),
+    "传输风险: 自定义 CA SSL_CERT_FILE, 代理环境变量 HTTPS_PROXY, 系统代理 等 4 项"
+  );
+  assert.equal(exportsObj.auditBadge({ audit: [] }), null);
+  assert.equal(exportsObj.auditDetailText({ audit: [] }), "");
+});
+
+test("capacity editor survives background poll updates after input focusout until closed", async () => {
+  const initial = dashboardFixture();
+  const env = bootFamily(initial);
+
+  // Open the first capacity editor ("设置整窗倍数")
+  const capBtn = env.mainEl.querySelectorAll("button").find(b => /整窗倍数/.test(b.textContent) && !b.hidden);
+  assert.ok(capBtn, "expected an admin capacity editor trigger button");
+  capBtn.click();
+
+  const bar = env.mainEl.querySelector(".capacity-bar");
+  assert.ok(bar, "capacity editor (.capacity-bar) must open");
+  const input = bar.querySelector("input");
+  assert.ok(input);
+  assert.equal(env.doc.activeElement, input);
+  assert.equal(env.exports.hasActiveInlineEdit(), true);
+
+  // Blur input and fire focusout on mainEl; editor is still open so poll must be deferred
+  input.blur();
+  assert.equal(env.exports.hasActiveInlineEdit(), true, "hasActiveInlineEdit must detect open .capacity-bar even after blur");
+
+  const updated = dashboardFixture();
+  updated.revision = 18;
+  updated.reports[0].group = "晴空家庭-轮询更新";
+  env.dispatchParentMessage({ type: "family:report-update", payload: updated, fromPoll: true });
+
+  env.mainEl.dispatchEvent({ type: "focusout", target: input });
+  await Promise.resolve();
+
+  assert.ok(env.mainEl.querySelector(".capacity-bar"), "open capacity editor must not be destroyed by poll update after focusout");
+  assert.equal(env.exports.getState().payload.revision, 17, "poll payload must stay deferred while capacity editor is open");
+
+  // Cancelling the editor flushes the deferred poll payload
+  const cancelBtn = bar.querySelectorAll("button").find(b => b.textContent === "取消");
+  assert.ok(cancelBtn);
+  cancelBtn.click();
+  assert.equal(env.mainEl.querySelector(".capacity-bar"), null);
+  assert.equal(env.exports.getState().payload.revision, 18, "deferred poll payload should flush once capacity editor closes");
+  assert.match(env.mainEl.textContent, /晴空家庭-轮询更新/);
+});
+
+test("capacity save success restores previously enabled controls even when soft refresh returns report-update-error", () => {
+  const initial = dashboardFixture();
+  const env = bootFamily(initial);
+
+  // Add a pre-existing disabled button to verify it stays disabled after save completes
+  const preDisabled = env.doc.createElement("button");
+  preDisabled.textContent = "原本禁用";
+  preDisabled.disabled = true;
+  env.mainEl.append(preDisabled);
+
+  const capBtn = env.mainEl.querySelectorAll("button").find(b => /整窗倍数/.test(b.textContent) && !b.hidden);
+  assert.ok(capBtn);
+  const otherBtn = env.mainEl.querySelectorAll("button").find(b => b !== capBtn && !b.disabled && !b.hidden);
+  assert.ok(otherBtn, "expected another enabled button on the page");
+
+  capBtn.click();
+  const bar = env.mainEl.querySelector(".capacity-bar");
+  assert.ok(bar);
+  const input = bar.querySelector("input");
+  const saveBtn = bar.querySelectorAll("button").find(b => b.textContent === "保存");
+  input.value = "150";
+  input.oninput();
+  assert.equal(saveBtn.disabled, false);
+
+  // Submitting disables all previously enabled controls on the page
+  saveBtn.click();
+  assert.equal(otherBtn.disabled, true, "page controls should be disabled while capacity save is in flight");
+  assert.equal(preDisabled.disabled, true);
+  const capMsg = env.postedMessages.find(m => m.msg?.type === "family:capacity")?.msg;
+  assert.ok(capMsg);
+  assert.equal(capMsg.capacityX, 150);
+
+  // Host reports capacity save succeeded, then softUpdateFamilyReport fails with report-update-error
+  env.dispatchParentMessage({ type: "family:capacity-result", ok: true });
+  env.dispatchParentMessage({ type: "family:report-update-error", error: "unavailable", fromPoll: false });
+
+  assert.equal(env.mainEl.querySelector(".capacity-bar"), null, "capacity editor should be removed on save success");
+  assert.equal(capBtn.disabled, false, "capacity trigger should be re-enabled on save success");
+  assert.equal(otherBtn.disabled, false, "previously enabled page controls must be restored on save success");
+  assert.equal(preDisabled.disabled, true, "controls that were already disabled before save must remain disabled");
+  assert.equal(env.exports.getState().refreshBanner?.staleNotice, true);
+});
+
+test("member limit editors isolate saves by email, show busy feedback on concurrent submit, and ignore stale/mismatched receipts", () => {
+  const initial = dashboardFixture();
+  const env = bootFamily(initial);
+
+  const limitBtns = env.mainEl.querySelectorAll("button.mem-limit-btn").filter(b => !b.hidden);
+  assert.ok(limitBtns.length >= 2, "expected at least two admin member limit buttons");
+
+  // Open two member limit editors simultaneously
+  limitBtns[0].click();
+  limitBtns[1].click();
+  const bars = env.mainEl.querySelectorAll(".limit-editor-bar");
+  assert.equal(bars.length, 2, "both member limit editors should be open simultaneously");
+
+  const barA = bars[0];
+  const barB = bars[1];
+  const inputA = barA.querySelector("input");
+  const saveA = barA.querySelectorAll("button").find(b => b.textContent === "保存");
+  const inputB = barB.querySelector("input");
+  const saveB = barB.querySelectorAll("button").find(b => b.textContent === "保存");
+  const feedbackB = barB.querySelector('[role="status"]');
+
+  inputA.value = "10";
+  inputA.oninput();
+  saveA.click();
+
+  const limitMsgs1 = env.postedMessages.filter(m => m.msg?.type === "family:member-limit");
+  assert.equal(limitMsgs1.length, 1);
+  const emailA = limitMsgs1[0].msg.email;
+  assert.ok(emailA);
+
+  // Concurrent submit on editor B while editor A is saving must show busy feedback and not post
+  inputB.value = "20";
+  inputB.oninput();
+  saveB.click();
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:member-limit").length, 1, "concurrent submit must not post a second request");
+  assert.match(feedbackB.textContent, /进行中|稍候/);
+  assert.equal(saveB.disabled, false, "editor B controls must remain interactive after busy feedback");
+
+  // Missing email or mismatched email receipt must be ignored and keep editor A saving
+  env.dispatchParentMessage({ type: "family:member-limit-result", ok: true });
+  env.dispatchParentMessage({ type: "family:member-limit-result", ok: true, email: "other@example.com" });
+  assert.equal(barA.isConnected, true, "mismatched/missing email receipt must not close editor A");
+  assert.equal(env.exports.hasActiveInlineEdit(), true);
+
+  // Matching email closes only editor A, leaving editor B open and ready to submit
+  env.dispatchParentMessage({ type: "family:member-limit-result", ok: true, email: emailA });
+  assert.equal(barA.isConnected, false, "matching email receipt must close editor A");
+  assert.equal(barB.isConnected, true, "editor B must remain open after editor A finishes");
+
+  // Now editor B can submit cleanly
+  saveB.click();
+  const limitMsgs2 = env.postedMessages.filter(m => m.msg?.type === "family:member-limit");
+  assert.equal(limitMsgs2.length, 2);
+  const emailB = limitMsgs2[1].msg.email;
+  assert.notEqual(emailB, emailA);
+
+  // Timeout clears editor B's pending entry, restores controls, and late receipt is safely ignored
+  env.flushTimers();
+  assert.equal(barB.isConnected, true, "editor B stays open after timeout failure");
+  assert.equal(saveB.disabled, false, "editor B controls re-enabled after timeout");
+  assert.match(feedbackB.textContent, /失败/);
+
+  env.dispatchParentMessage({ type: "family:member-limit-result", ok: true, email: emailB });
+  assert.equal(barB.isConnected, true, "late receipt after timeout must be safely ignored");
 });
