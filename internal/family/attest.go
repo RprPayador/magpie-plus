@@ -35,7 +35,8 @@ const (
 	defaultAttestClockSkew = 120 * time.Second
 	maxAttestClockSkew     = 300 * time.Second
 	defaultMaxChallenges   = 4096
-	defaultMaxSessionSalts = 2048
+
+	sessionSaltDomain = "magpie-plus/session-salt/v1\n"
 )
 
 type challengeEntry struct {
@@ -63,25 +64,26 @@ const (
 )
 
 // challengeStore manages short-lived, single-use attestation nonces and
-// per-device session salts in memory. It holds its own mutex and never
-// performs file I/O or acquires Server/access locks while locked.
+// stateless deterministic per-device session salts in memory. It holds its own
+// mutex and never performs file I/O or acquires Server/access locks while locked.
 type challengeStore struct {
 	mu         sync.Mutex
 	entries    map[string]*challengeEntry
-	salts      map[string]string
+	saltSecret [32]byte
 	ttl        time.Duration
 	maxEntries int
-	maxSalts   int
 }
 
 func newChallengeStore() *challengeStore {
-	return &challengeStore{
+	cs := &challengeStore{
 		entries:    make(map[string]*challengeEntry),
-		salts:      make(map[string]string),
 		ttl:        defaultChallengeTTL,
 		maxEntries: defaultMaxChallenges,
-		maxSalts:   defaultMaxSessionSalts,
 	}
+	if _, err := rand.Read(cs.saltSecret[:]); err != nil {
+		panic(err)
+	}
+	return cs
 }
 
 func randomChallengeHex() string {
@@ -102,6 +104,19 @@ func normalizeChallengeDeviceID(deviceID string) string {
 
 func challengeSlotKey(accessID, deviceID string) string {
 	return accessID + "\x00" + normalizeChallengeDeviceID(deviceID)
+}
+
+// deriveSessionSalt deterministically derives a 64-char lowercase hex session
+// salt for (accessID, deviceID) from the process-level random saltSecret in
+// O(1) without storing per-slot state.
+func (cs *challengeStore) deriveSessionSalt(accessID, deviceID string) string {
+	if cs == nil || strings.TrimSpace(accessID) == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, cs.saltSecret[:])
+	mac.Write([]byte(sessionSaltDomain))
+	mac.Write([]byte(challengeSlotKey(accessID, deviceID)))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func (cs *challengeStore) effectiveTTL() time.Duration {
@@ -156,39 +171,20 @@ func (cs *challengeStore) sweepLocked(now time.Time) {
 }
 
 // issue generates and stores a new single-use challenge bound to
-// (accessID, deviceID). When ensureSalt is true, it also ensures a per-device
-// session salt is bound for key derivation.
-func (cs *challengeStore) issue(accessID, deviceID string, now time.Time, ensureSalt bool) issuedChallenge {
+// (accessID, deviceID) with its deterministic non-empty per-device session salt.
+func (cs *challengeStore) issue(accessID, deviceID string, now time.Time, _ bool) issuedChallenge {
 	if cs == nil || strings.TrimSpace(accessID) == "" {
 		return issuedChallenge{}
 	}
 	deviceID = normalizeChallengeDeviceID(deviceID)
 	nonce := randomChallengeHex()
-	var candidateSalt string
-	if ensureSalt {
-		candidateSalt = randomChallengeHex()
-	}
+	salt := cs.deriveSessionSalt(accessID, deviceID)
 	ttl := cs.effectiveTTL()
 	expiresAt := now.UTC().Add(ttl)
-	slotKey := challengeSlotKey(accessID, deviceID)
 
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	cs.sweepLocked(now)
-	salt := cs.salts[slotKey]
-	if ensureSalt && salt == "" {
-		if cs.maxSalts <= 0 {
-			cs.maxSalts = defaultMaxSessionSalts
-		}
-		if len(cs.salts) >= cs.maxSalts {
-			for k := range cs.salts {
-				delete(cs.salts, k)
-				break
-			}
-		}
-		salt = candidateSalt
-		cs.salts[slotKey] = salt
-	}
 	cs.entries[nonce] = &challengeEntry{
 		accessID:    accessID,
 		deviceID:    deviceID,
@@ -416,6 +412,15 @@ func (srv *Server) verifyAttestV1(req *http.Request, slot deviceAccess, base int
 		return integrityVerdict{
 			Allowed:         false,
 			Reason:          "一次性挑战 Nonce 已过期或已消费，请使用新挑战重试",
+			ChallengeStatus: integrityChallengeExpired,
+			NextChallenge:   srv.issueChallenge(input.accessID, input.deviceID, now, true),
+		}
+	}
+
+	if strings.TrimSpace(sessionSalt) == "" {
+		return integrityVerdict{
+			Allowed:         false,
+			Reason:          "一次性挑战缺少有效会话盐，请使用新挑战重试",
 			ChallengeStatus: integrityChallengeExpired,
 			NextChallenge:   srv.issueChallenge(input.accessID, input.deviceID, now, true),
 		}
