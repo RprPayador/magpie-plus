@@ -1,0 +1,787 @@
+// Zero-external-dependency unit regression suite for internal/gui/assets/plugins/library/artifacts.js.
+// Loads the complete artifacts.js into a controlled vm sandbox (no source slicing).
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { test } = require("node:test");
+const vm = require("node:vm");
+
+const artifactsPath = path.join(__dirname, "../assets/plugins/library/artifacts.js");
+const artifactsSource = fs.readFileSync(artifactsPath, "utf8");
+
+class FakeClassList {
+  constructor(el) { this.el = el; }
+  _list() { return (this.el.className || "").split(/\s+/).filter(Boolean); }
+  contains(cls) { return this._list().includes(cls); }
+  add(...names) {
+    const s = new Set(this._list());
+    for (const n of names) if (n) s.add(n);
+    this.el.className = [...s].join(" ");
+  }
+  remove(...names) {
+    const s = new Set(this._list());
+    for (const n of names) s.delete(n);
+    this.el.className = [...s].join(" ");
+  }
+  toggle(name, force) {
+    const has = this.contains(name);
+    const next = force === undefined ? !has : !!force;
+    if (next) this.add(name); else this.remove(name);
+    return next;
+  }
+}
+
+class FakeElement {
+  constructor(tagName, ownerDocument) {
+    this.tagName = String(tagName || "div").toUpperCase();
+    this.nodeName = this.tagName;
+    this.ownerDocument = ownerDocument;
+    this.children = [];
+    this.childNodes = this.children;
+    this.parentNode = null;
+    this.parentElement = null;
+    this.attributes = new Map();
+    this.dataset = {};
+    this.style = {};
+    this.classList = new FakeClassList(this);
+    this._text = "";
+    this.hidden = false;
+    this.disabled = false;
+    this.open = false;
+    this.checked = false;
+    this.value = "";
+    this.name = "";
+    this.type = "";
+    this.id = "";
+    this.className = "";
+    this.title = "";
+    this.tabIndex = 0;
+    this._srcdoc = "";
+    this._listeners = new Map();
+    this.onclick = null;
+    this.onchange = null;
+    this.oninput = null;
+    this.onsubmit = null;
+    this.ontoggle = null;
+    this.onkeydown = null;
+    this.onclose = null;
+    this.elements = {};
+    this.validity = { valid: true };
+    if (this.tagName === "IFRAME") {
+      this._posted = [];
+      this.contentWindow = {
+        postMessage: (msg, targetOrigin) => {
+          this._posted.push({ msg, targetOrigin });
+        }
+      };
+    }
+  }
+
+  get srcdoc() { return this._srcdoc; }
+  set srcdoc(val) {
+    this._srcdoc = String(val ?? "");
+    this.attributes.set("srcdoc", this._srcdoc);
+  }
+
+  get isConnected() {
+    let cur = this;
+    while (cur) {
+      if (cur === this.ownerDocument?.documentElement || cur === this.ownerDocument?.body) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  get textContent() {
+    if (!this.children.length) return this._text;
+    return this.children.map(c => (typeof c === "string" ? c : c.textContent)).join("");
+  }
+
+  set textContent(val) {
+    this.children.length = 0;
+    this._text = val === null || val === undefined ? "" : String(val);
+  }
+
+  _normalize(nodes) {
+    const out = [];
+    for (const n of nodes) {
+      if (n === null || n === undefined) continue;
+      if (typeof n === "string" || typeof n === "number") {
+        out.push(String(n));
+      } else {
+        if (n.parentNode) n.remove();
+        n.parentNode = this;
+        n.parentElement = this;
+        out.push(n);
+      }
+    }
+    return out;
+  }
+
+  append(...nodes) {
+    if (this._text && nodes.length) {
+      this.children.push(this._text);
+      this._text = "";
+    }
+    this.children.push(...this._normalize(nodes));
+  }
+
+  appendChild(node) {
+    this.append(node);
+    return node;
+  }
+
+  replaceChildren(...nodes) {
+    for (const c of this.children) {
+      if (c && typeof c === "object") { c.parentNode = null; c.parentElement = null; }
+    }
+    this.children.length = 0;
+    this._text = "";
+    this.children.push(...this._normalize(nodes));
+  }
+
+  remove() {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx >= 0) this.parentNode.children.splice(idx, 1);
+    this.parentNode = null;
+    this.parentElement = null;
+  }
+
+  setAttribute(k, v) {
+    const val = String(v);
+    this.attributes.set(k, val);
+    if (k === "id") this.id = val;
+    if (k === "class") this.className = val;
+    if (k === "name") this.name = val;
+    if (k === "type") this.type = val;
+    if (k === "title") this.title = val;
+    if (k.startsWith("data-")) {
+      const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+      this.dataset[camel] = val;
+    }
+  }
+
+  getAttribute(k) {
+    if (k === "id") return this.id || null;
+    if (k === "class") return this.className || null;
+    if (k === "name") return this.name || null;
+    if (k === "type") return this.type || null;
+    return this.attributes.has(k) ? this.attributes.get(k) : null;
+  }
+
+  addEventListener(type, fn) {
+    if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+    this._listeners.get(type).add(fn);
+  }
+
+  removeEventListener(type, fn) {
+    this._listeners.get(type)?.delete(fn);
+  }
+
+  reset() {}
+  focus() {}
+  select() {}
+  setSelectionRange() {}
+  showModal() { this.open = true; }
+  close() { this.open = false; if (typeof this.onclose === "function") this.onclose(); }
+  scrollIntoView() {}
+  reportValidity() { return true; }
+  getBoundingClientRect() { return { left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 }; }
+
+  _matchesCompound(sel) {
+    let s = sel.trim();
+    if (!s) return false;
+    // Extract [attr] or [attr=val] constraints
+    const attrs = [];
+    s = s.replace(/\[([^=\]]+)(?:=["']?([^"'\]]*)["']?)?\]/g, (_, k, v) => {
+      attrs.push([k.trim(), v]);
+      return "";
+    });
+    for (const [k, v] of attrs) {
+      const actual = this.getAttribute(k);
+      if (v === undefined) {
+        if (actual === null) return false;
+      } else if (actual !== v) {
+        return false;
+      }
+    }
+    // Extract #id
+    const idMatch = s.match(/#([a-zA-Z0-9_-]+)/);
+    if (idMatch) {
+      if (this.id !== idMatch[1]) return false;
+      s = s.replace(idMatch[0], "");
+    }
+    // Extract .classes
+    const classes = [];
+    s = s.replace(/\.([a-zA-Z0-9_-]+)/g, (_, cls) => {
+      classes.push(cls);
+      return "";
+    });
+    for (const cls of classes) {
+      if (!this.classList.contains(cls)) return false;
+    }
+    // Remaining tag name
+    s = s.trim();
+    if (s && this.tagName !== s.toUpperCase()) return false;
+    return true;
+  }
+
+  closest(selector) {
+    const groups = String(selector || "").split(",").map(s => s.trim()).filter(Boolean);
+    let cur = this;
+    while (cur && cur instanceof FakeElement) {
+      if (groups.some(g => cur._matchesCompound(g))) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  querySelectorAll(selector) {
+    const groups = selector.split(",").map(s => s.trim()).filter(Boolean);
+    const results = [];
+    const matchChain = (node, tokens) => {
+      if (!node._matchesCompound(tokens[tokens.length - 1])) return false;
+      if (tokens.length === 1) return true;
+      let cur = node;
+      for (let i = tokens.length - 2; i >= 0; i--) {
+        if (tokens[i] === ">") {
+          const parentTok = tokens[i - 1];
+          i--;
+          if (!cur.parentNode || !(cur.parentNode instanceof FakeElement) || !cur.parentNode._matchesCompound(parentTok)) {
+            return false;
+          }
+          cur = cur.parentNode;
+        } else {
+          let p = cur.parentNode;
+          let found = null;
+          while (p && p instanceof FakeElement) {
+            if (p._matchesCompound(tokens[i])) { found = p; break; }
+            p = p.parentNode;
+          }
+          if (!found) return false;
+          cur = found;
+        }
+      }
+      return true;
+    };
+    const walk = node => {
+      for (const child of node.children) {
+        if (!(child instanceof FakeElement)) continue;
+        for (const g of groups) {
+          const tokens = g.replace(/\s*>\s*/g, " > ").split(/\s+/).filter(Boolean);
+          if (matchChain(child, tokens)) {
+            results.push(child);
+            break;
+          }
+        }
+        walk(child);
+      }
+    };
+    walk(this);
+    return results;
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+
+  click() {
+    if (this.disabled) return;
+    const ev = { type: "click", target: this, currentTarget: this, preventDefault() {}, stopPropagation() {} };
+    let cur = this;
+    while (cur && cur instanceof FakeElement) {
+      if (typeof cur.onclick === "function") cur.onclick(ev);
+      cur = cur.parentNode;
+    }
+  }
+}
+
+function makeFamilyDeskStub(doc) {
+  const cache = new Map();
+  const dialog = new FakeElement("dialog", doc);
+  dialog.id = "familyDesk";
+  const makeStub = sel => {
+    if (!cache.has(sel)) {
+      const node = new FakeElement(sel.includes("form") || sel === ".fd-editor" || sel === ".fd-connect" || sel === ".fd-create" || sel === ".fd-owner-editor" || sel === ".fd-policy" ? "form" : "div", doc);
+      node.elements = new Proxy({}, {
+        get(target, prop) {
+          if (!(prop in target)) {
+            target[prop] = new FakeElement("input", doc);
+          }
+          return target[prop];
+        }
+      });
+      cache.set(sel, node);
+    }
+    return cache.get(sel);
+  };
+  dialog.querySelector = sel => makeStub(sel);
+  dialog.querySelectorAll = () => [];
+  return dialog;
+}
+
+function buildArtifactsMain(doc) {
+  const main = new FakeElement("section", doc);
+  main.id = "artMain";
+
+  const toolbar = new FakeElement("div", doc);
+  toolbar.className = "family-toolbar";
+  const officeBtn = new FakeElement("button", doc);
+  officeBtn.id = "familyOffice";
+  const memberSettingsBtn = new FakeElement("button", doc);
+  memberSettingsBtn.id = "familyMemberSettings";
+  const syncOrcaBtn = new FakeElement("button", doc);
+  syncOrcaBtn.id = "familySyncOrca";
+  toolbar.append(officeBtn, memberSettingsBtn, syncOrcaBtn);
+
+  const lockedDiv = new FakeElement("div", doc);
+  lockedDiv.id = "familyLocked";
+
+  const desk = makeFamilyDeskStub(doc);
+
+  const join = new FakeElement("details", doc);
+  join.id = "artFamily";
+  const identity = new FakeElement("strong", doc);
+  identity.id = "familyIdentity";
+  const checkBtn = new FakeElement("button", doc);
+  checkBtn.id = "familyCheck";
+
+  const form = new FakeElement("form", doc);
+  form.id = "familyInvite";
+  const serverInput = new FakeElement("input", doc);
+  serverInput.name = "server";
+  const inviteInput = new FakeElement("input", doc);
+  inviteInput.name = "invite";
+  const consentInput = new FakeElement("input", doc);
+  consentInput.name = "consent";
+  consentInput.type = "checkbox";
+  form.elements = { server: serverInput, invite: inviteInput, consent: consentInput };
+  form.append(serverInput, inviteInput);
+
+  const sources = new FakeElement("div", doc);
+  sources.id = "familySources";
+  const desktop = new FakeElement("input", doc);
+  desktop.name = "desktop";
+  desktop.type = "checkbox";
+  const cli = new FakeElement("input", doc);
+  cli.name = "cli";
+  cli.type = "checkbox";
+  const gateway = new FakeElement("p", doc);
+  gateway.id = "familyGateway";
+  const trayWrap = new FakeElement("label", doc);
+  const tray = new FakeElement("input", doc);
+  tray.name = "tray";
+  tray.type = "checkbox";
+  trayWrap.append(tray);
+  const other = new FakeElement("p", doc);
+  other.id = "familyOther";
+  sources.append(desktop, cli, gateway, trayWrap, other);
+
+  const consentWrap = new FakeElement("div", doc);
+  consentWrap.id = "familyConsent";
+  const submitBtn = new FakeElement("button", doc);
+  submitBtn.type = "submit";
+  submitBtn.disabled = true;
+  consentWrap.append(consentInput, submitBtn);
+
+  const manage = new FakeElement("div", doc);
+  manage.id = "artFamilyManage";
+  manage.hidden = true;
+  const inactive = new FakeElement("div", doc);
+  inactive.id = "familyInactive";
+  const progress = new FakeElement("div", doc);
+  progress.id = "familyProgress";
+  const slotsBox = new FakeElement("div", doc);
+  slotsBox.id = "familySlots";
+  slotsBox.hidden = true;
+  const stopDetails = new FakeElement("details", doc);
+  manage.append(inactive, progress, slotsBox, stopDetails);
+
+  const statusSpan = new FakeElement("span", doc);
+  statusSpan.setAttribute("role", "status");
+
+  join.append(identity, checkBtn, form, sources, consentWrap, manage, statusSpan);
+
+  const artHead = new FakeElement("div", doc);
+  artHead.className = "art-head";
+  const artQ = new FakeElement("input", doc);
+  artQ.id = "artQ";
+  artHead.append(artQ);
+
+  const artList = new FakeElement("div", doc);
+  artList.id = "artList";
+
+  const artView = new FakeElement("section", doc);
+  artView.id = "artView";
+  artView.hidden = true;
+  const artBar = new FakeElement("div", doc);
+  artBar.id = "artBar";
+  const artStage = new FakeElement("div", doc);
+  artStage.id = "artStage";
+  artView.append(artBar, artStage);
+
+  main.append(toolbar, lockedDiv, desk, join, artHead, artList, artView);
+  return { main, join, identity, progress, slotsBox, manage, statusSpan, checkBtn, artList, artStage };
+}
+
+function bootArtifacts(apiHandler, opts = {}) {
+  const windowListeners = new Map();
+  const timers = [];
+  let nextTimerId = 1;
+  let execCopyResult = opts.execCopyResult ?? true;
+  let clipboardImpl = opts.clipboard;
+
+  const doc = {
+    hidden: false,
+    documentElement: null,
+    head: null,
+    body: null,
+    createElement(tag) { return new FakeElement(tag, doc); },
+    createTextNode(text) { return String(text ?? ""); },
+    getElementById(id) { return doc.documentElement.querySelector(`#${id}`); },
+    querySelector(sel) { return doc.documentElement.querySelector(sel); },
+    querySelectorAll(sel) { return doc.documentElement.querySelectorAll(sel); },
+    addEventListener() {},
+    removeEventListener() {},
+    execCommand(cmd) {
+      assert.equal(cmd, "copy");
+      return execCopyResult;
+    }
+  };
+  doc.documentElement = new FakeElement("html", doc);
+  doc.head = new FakeElement("head", doc);
+  doc.body = new FakeElement("body", doc);
+  const refs = buildArtifactsMain(doc);
+  doc.body.append(refs.main);
+  doc.documentElement.append(doc.head, doc.body);
+
+  const sandbox = {
+    console,
+    Math, Date, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error, TypeError, URL, URLSearchParams,
+    web: false,
+    remotePage: false,
+    DOTS: "",
+    COPY_ICON: "",
+    location: { search: "", origin: "http://127.0.0.1:7863", href: "http://127.0.0.1:7863/" },
+    document: doc,
+    navigator: {
+      get clipboard() { return clipboardImpl; }
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    t(key, vars) {
+      let out = String(key);
+      if (vars && typeof vars === "object") {
+        for (const [k, v] of Object.entries(vars)) {
+          out = out.replaceAll(`{${k}}`, String(v));
+        }
+      }
+      return out;
+    },
+    el(tag, cls = "", text = "") {
+      const node = doc.createElement(tag);
+      if (cls) node.className = cls;
+      if (text !== "" && text !== null && text !== undefined) node.textContent = String(text);
+      return node;
+    },
+    svg() { return doc.createElement("svg"); },
+    ago() { return "just now"; },
+    menuOpener() {},
+    openRowMenu() {},
+    closeAgentMenu() {},
+    copy() {},
+    intlLang: () => "en-US",
+    status() {},
+    statusErr() {},
+    api(endpoint, body) {
+      return Promise.resolve(apiHandler(endpoint, body));
+    },
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn);
+    },
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      timers.push({ id, fn, delay, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const found = timers.find(x => x.id === id);
+      if (found) found.cleared = true;
+    }
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  const ctx = vm.createContext(sandbox);
+  new vm.Script(artifactsSource, { filename: "internal/gui/assets/plugins/library/artifacts.js" }).runInContext(ctx);
+  const page = sandbox.artifactsPage();
+  page.mount(refs.main);
+
+  return {
+    page,
+    doc,
+    timers,
+    ...refs,
+    setExecCopyResult(v) { execCopyResult = v; },
+    setClipboard(impl) { clipboardImpl = impl; },
+    async dispatchWindowMessage(event) {
+      for (const fn of [...(windowListeners.get("message") || [])]) {
+        await fn(event);
+      }
+    }
+  };
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+async function flushMicrotasks() {
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+}
+
+test("artifacts.js renderSlots renders active, standby, expired, and revoked slots and hides when empty", async () => {
+  const untilA = Date.UTC(2027, 0, 20, 0, 0, 0);
+  const untilB = Date.UTC(2027, 0, 25, 0, 0, 0);
+  const sentA = Date.UTC(2026, 11, 26, 8, 30, 0);
+  let statusResp = {
+    signedIn: true,
+    activeAccount: "al***@ex***.invalid",
+    uploading: true,
+    matched: true,
+    running: true,
+    desktop: true,
+    cli: false,
+    available: true,
+    tray: true,
+    sync: { state: "sent", sent: sentA },
+    slots: [
+      { binding: "a".repeat(64), code: "1122334455667788", state: "active", active: true, server: "https://family-a.example.org/v1", until: untilA, sync: { state: "sent", sent: sentA } },
+      { binding: "b".repeat(64), code: "99aabbccddeeff00", state: "standby", active: false, server: "https://family-b.example.org", until: untilB, sync: { state: "waiting" } },
+      { binding: "c".repeat(64), code: "deadbeef11223344", state: "expired", active: false, until: untilA, sync: { state: "denied" } },
+      { binding: "d".repeat(64), code: "cafebabe55667788", state: "revoked", active: false, until: untilB, sync: { state: "stopped" } }
+    ]
+  };
+
+  const env = bootArtifacts((endpoint, body) => {
+    if (endpoint === "artifacts/family/manage" && body?.action === "status") return statusResp;
+    return {};
+  });
+
+  env.join.open = true;
+  await env.join.ontoggle();
+
+  assert.equal(env.slotsBox.hidden, false);
+  const rows = env.slotsBox.querySelectorAll(".family-slot-row");
+  assert.equal(rows.length, 4);
+  assert.deepEqual(rows.map(r => r.dataset.state), ["active", "standby", "expired", "revoked"]);
+  assert.match(env.slotsBox.textContent, /Bound upload accounts \(4\)/);
+  assert.match(rows[0].textContent, /Uploading now/);
+  assert.match(rows[0].textContent, /#11223344/);
+  assert.match(rows[0].textContent, /al\*\*\*@ex\*\*\*\.invalid/);
+  assert.match(rows[0].textContent, /family-a\.example\.org/);
+  assert.match(rows[1].textContent, /Standby slot/);
+  assert.match(rows[1].textContent, /#99aabbcc/);
+  assert.match(rows[2].textContent, /Permit expired/);
+  assert.match(rows[3].textContent, /Permit invalid/);
+
+  // Empty slots list hides #familySlots
+  statusResp = { ...statusResp, uploading: false, matched: false, slots: [] };
+  await env.checkBtn.onclick();
+  assert.equal(env.slotsBox.hidden, true);
+  assert.equal(env.slotsBox.querySelectorAll(".family-slot-row").length, 0);
+
+  env.page.unmount();
+});
+
+test("artifacts.js check() increments revision to discard stale out-of-order status responses", async () => {
+  const req1 = deferred();
+  const req2 = deferred();
+  let callCount = 0;
+
+  const env = bootArtifacts((endpoint, body) => {
+    if (endpoint === "artifacts/family/manage" && body?.action === "status") {
+      callCount++;
+      return callCount === 1 ? req1.promise : req2.promise;
+    }
+    return {};
+  });
+
+  env.join.open = true;
+  const p1 = env.join.ontoggle();
+  const p2 = env.checkBtn.onclick();
+  assert.equal(callCount, 2);
+
+  // Newer response resolves first
+  req2.resolve({
+    signedIn: true,
+    activeAccount: "newer@example.invalid",
+    uploading: true,
+    matched: true,
+    running: true,
+    slots: [
+      { binding: "2".repeat(64), code: "22222222", state: "active", active: true }
+    ]
+  });
+  await p2;
+  assert.match(env.identity.textContent, /newer@example\.invalid/);
+  assert.match(env.slotsBox.textContent, /#22222222/);
+
+  // Older (stale) response resolves later and must be ignored
+  req1.resolve({
+    signedIn: true,
+    activeAccount: "stale@example.invalid",
+    uploading: true,
+    matched: false,
+    running: true,
+    slots: [
+      { binding: "1".repeat(64), code: "11111111", state: "standby", active: false }
+    ]
+  });
+  await p1;
+  assert.match(env.identity.textContent, /newer@example\.invalid/, "stale response must not overwrite newer identity");
+  assert.match(env.slotsBox.textContent, /#22222222/, "stale response must not overwrite newer slots");
+  assert.doesNotMatch(env.slotsBox.textContent, /#11111111/);
+
+  // Closing details clears the 5000ms polling timer
+  const pollTimer = env.timers.findLast(t => !t.cleared && t.delay === 5000);
+  assert.ok(pollTimer, "expected 5000ms status polling timer while panel is open");
+  env.join.open = false;
+  env.join.ontoggle();
+  assert.equal(pollTimer.cleared, true, "closing join details must clear active poll timer");
+
+  env.page.unmount();
+});
+
+test("artifacts.js perform('stop-slot') enforces two-step confirmation before unbinding a slot", async () => {
+  const bindingA = "a".repeat(64);
+  const bindingB = "b".repeat(64);
+  const calls = [];
+  let slots = [
+    { binding: bindingA, code: "11223344", state: "active", active: true },
+    { binding: bindingB, code: "99aabbcc", state: "standby", active: false }
+  ];
+
+  const env = bootArtifacts((endpoint, body) => {
+    calls.push({ endpoint, body });
+    if (endpoint === "artifacts/family/manage" && body?.action === "status") {
+      return {
+        signedIn: true,
+        activeAccount: "al***@ex***.invalid",
+        uploading: slots.length > 0,
+        matched: slots.some(s => s.active),
+        running: true,
+        slots: [...slots]
+      };
+    }
+    if (endpoint === "artifacts/family/manage" && body?.action === "stop") {
+      slots = slots.filter(s => s.binding !== body.binding);
+      return { state: "stopped" };
+    }
+    return {};
+  });
+
+  env.join.open = true;
+  await env.join.ontoggle();
+
+  // First click arms confirmation without issuing stop API call
+  const firstUnbindBtn = env.slotsBox.querySelectorAll("button.family-slot-unbind")[0];
+  assert.equal(firstUnbindBtn.textContent, "Unbind slot");
+  firstUnbindBtn.click();
+  await flushMicrotasks();
+
+  assert.equal(calls.filter(c => c.body?.action === "stop").length, 0, "first click must not unbind immediately");
+  const armedButtons = env.slotsBox.querySelectorAll("button.family-slot-unbind");
+  assert.equal(armedButtons[0].textContent, "Confirm unbind");
+  assert.equal(armedButtons[0].dataset.armed, "1");
+  assert.equal(armedButtons[1].textContent, "Unbind slot");
+
+  // Second click confirms unbind, calls stop with exact binding, and refreshes slots
+  armedButtons[0].click();
+  await flushMicrotasks();
+
+  const stopCalls = calls.filter(c => c.body?.action === "stop");
+  assert.equal(stopCalls.length, 1);
+  assert.equal(stopCalls[0].body.binding, bindingA);
+  assert.equal(env.statusSpan.textContent, "Account slot unbound.");
+  const remainingRows = env.slotsBox.querySelectorAll(".family-slot-row");
+  assert.equal(remainingRows.length, 1);
+  assert.match(remainingRows[0].textContent, /#99aabbcc/);
+
+  env.page.unmount();
+});
+
+test("artifacts.js saveCapacity validates family:copy origin, source, 4096 length cap, and clipboard fallbacks", async () => {
+  const clipboardWrites = [];
+  let clipboardShouldFail = false;
+
+  const env = bootArtifacts(endpoint => {
+    if (endpoint === "artifacts") {
+      return { family: true, familyAdmin: true, familyJoin: true, artifacts: [] };
+    }
+    if (endpoint === "artifacts/family") {
+      return {
+        html: '<html lang="zh-CN"><body>ok</body></html>',
+        report: { group: "晴空家庭", pools: [] }
+      };
+    }
+    return {};
+  }, {
+    execCopyResult: true,
+    clipboard: {
+      async writeText(text) {
+        if (clipboardShouldFail) throw new Error("denied");
+        clipboardWrites.push(text);
+      }
+    }
+  });
+
+  // Load artifacts list and open the built-in family preview so activeItem() === family and #artFrame is mounted
+  await env.page.open();
+  const familyRow = env.artList.querySelector(".art-row");
+  assert.ok(familyRow, "expected built-in family row");
+  familyRow.click();
+  await flushMicrotasks();
+
+  const frame = env.artStage.querySelector("#artFrame[sandbox][srcdoc]");
+  assert.ok(frame, "expected mounted sandboxed #artFrame with srcdoc");
+  const frameWin = frame.contentWindow;
+
+  // 1. Wrong origin -> ignored
+  await env.dispatchWindowMessage({ origin: "https://evil.example", source: frameWin, data: { type: "family:copy", id: 1, text: "abc" } });
+  assert.equal(frame._posted.length, 0);
+  assert.equal(clipboardWrites.length, 0);
+
+  // 2. Wrong source -> ignored
+  await env.dispatchWindowMessage({ origin: "null", source: {}, data: { type: "family:copy", id: 2, text: "abc" } });
+  assert.equal(frame._posted.length, 0);
+  assert.equal(clipboardWrites.length, 0);
+
+  // 3. Overlong text (> 4096) -> rejected with ok: false
+  await env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:copy", id: 3, text: "x".repeat(5000) } });
+  assert.deepEqual({ ...frame._posted.at(-1).msg }, { type: "family:copy-result", id: 3, ok: false });
+  assert.equal(clipboardWrites.length, 0);
+
+  // 4. Valid text -> succeeds via navigator.clipboard.writeText
+  await env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:copy", id: 4, text: "family-owner-login -Email 'a@b.com'" } });
+  assert.deepEqual(clipboardWrites, ["family-owner-login -Email 'a@b.com'"]);
+  assert.deepEqual({ ...frame._posted.at(-1).msg }, { type: "family:copy-result", id: 4, ok: true });
+
+  // 5. Clipboard API rejects -> falls back to document.execCommand("copy") returning real boolean (true then false)
+  clipboardShouldFail = true;
+  env.setExecCopyResult(true);
+  await env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:copy", id: 5, text: "fallback-ok" } });
+  assert.deepEqual({ ...frame._posted.at(-1).msg }, { type: "family:copy-result", id: 5, ok: true });
+
+  env.setExecCopyResult(false);
+  await env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:copy", id: 6, text: "fallback-fail" } });
+  assert.deepEqual({ ...frame._posted.at(-1).msg }, { type: "family:copy-result", id: 6, ok: false });
+
+  env.page.unmount();
+});
