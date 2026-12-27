@@ -698,14 +698,27 @@ func memberSinceMap(groupSpec *group) map[string]int64 {
 	return out
 }
 
-func cycleClosingEstimateWithGroup(cycle period, groupSpec *group) float64 {
-	if cycle.Used <= 0 || cycle.Used > 100 || math.IsNaN(cycle.Used) || math.IsInf(cycle.Used, 0) {
+func validArchivePrevUsed(used float64) bool {
+	return used > 0 && used <= 100 && !math.IsNaN(used) && !math.IsInf(used, 0)
+}
+
+func cycleArchivePrevUsed(cycle period) float64 {
+	if !validArchivePrevUsed(cycle.Used) {
 		return 0
 	}
 	if cycle.Recovered && cycle.Used < 1 {
 		return 0
 	}
+	return cycle.Used
+}
+
+func cycleClosingEstimateWithGroup(cycle period, groupSpec *group) float64 {
+	prevUsed := cycleArchivePrevUsed(cycle)
+	if prevUsed <= 0 {
+		return 0
+	}
 	var atReadSum, totalUSD float64
+	aligned := cycle.Read > 0
 	for _, entry := range cycle.clippedEntriesWithGroup(groupSpec) {
 		totalUSD += entry.USD()
 		switch {
@@ -713,15 +726,96 @@ func cycleClosingEstimateWithGroup(cycle period, groupSpec *group) float64 {
 			atReadSum += entry.AtRead
 		case cycle.Read > 0 && entry.Last <= cycle.Read:
 			atReadSum += entry.USD()
+		default:
+			aligned = false
 		}
 	}
-	if atReadSum > 0 {
-		return math.Round((atReadSum/(cycle.Used/100.0))*100) / 100
+	var est float64
+	switch {
+	case aligned && atReadSum > 0:
+		est = roundMoney2(atReadSum / (prevUsed / 100.0))
+	case totalUSD > 0:
+		est = roundMoney2(totalUSD / (prevUsed / 100.0))
+	default:
+		return 0
 	}
-	if totalUSD > 0 {
-		return math.Round((totalUSD/(cycle.Used/100.0))*100) / 100
+	if floorUSD := roundMoney2(totalUSD); est < floorUSD {
+		est = floorUSD
 	}
-	return 0
+	return est
+}
+
+func (past *archive) totalUSDWithGroup(groupSpec *group) float64 {
+	var totalUSD float64
+	if groupSpec != nil {
+		for _, m := range groupSpec.Members {
+			if m.ViewOnly {
+				continue
+			}
+			effSince := memberEffectiveUsageSince(groupSpec, m)
+			if effSince > 0 && past.End <= effSince {
+				continue
+			}
+			memberKey := digest(m.Name)
+			entry, ok := past.Entries[memberKey]
+			if !ok {
+				continue
+			}
+			if effSince > 0 && past.Start < effSince && effSince < past.End {
+				if devs := past.memberDevices(memberKey); len(devs) > 0 {
+					nextDevs := make(map[string]sample, len(devs))
+					clippedAny := false
+					for devID, s := range devs {
+						cs, clipped := clipSampleUsageSince(s, effSince)
+						if clipped {
+							clippedAny = true
+						}
+						nextDevs[devID] = cs
+					}
+					if clippedAny {
+						entry = mergeDeviceSamples(nextDevs)
+					}
+				} else if cs, clipped := clipSampleUsageSince(entry, effSince); clipped {
+					entry = cs
+				}
+			}
+			totalUSD += entry.USD()
+		}
+		return totalUSD
+	}
+	for _, entry := range past.Entries {
+		totalUSD += entry.USD()
+	}
+	return totalUSD
+}
+
+func (past *archive) refreshEstimateFloor(groupSpec *group) {
+	totalUSD := past.totalUSDWithGroup(groupSpec)
+	floorUSD := roundMoney2(totalUSD)
+	if floorUSD <= 0 {
+		return
+	}
+	if math.IsNaN(past.Estimate) || math.IsInf(past.Estimate, 0) || past.Estimate < 0 {
+		past.Estimate = 0
+	}
+	if past.Estimate >= floorUSD {
+		return
+	}
+	var updated float64
+	switch {
+	case validArchivePrevUsed(past.PrevUsed):
+		updated = max(roundMoney2(totalUSD/(past.PrevUsed/100.0)), floorUSD)
+	case past.Estimate > 0:
+		updated = floorUSD
+	default:
+		return
+	}
+	if updated != past.Estimate {
+		past.Estimate = updated
+		if len(past.Members) > 0 {
+			recomputeArchivedMemberPcts(past.Members, totalUSD, past.Estimate)
+		}
+	}
 }
 
 func (book *ledger) advance(next period) {
@@ -736,7 +830,14 @@ func (book *ledger) advanceWithGroup(next period, groupSpec *group) {
 	}
 	end := min(cycle.Reset, next.Reset-weekMS)
 	sinceByKey := memberSinceMap(groupSpec)
-	past := archive{Start: start, End: end, Reset: cycle.Reset, Entries: map[string]sample{}, Estimate: cycleClosingEstimateWithGroup(cycle, groupSpec)}
+	past := archive{
+		Start:    start,
+		End:      end,
+		Reset:    cycle.Reset,
+		PrevUsed: cycleArchivePrevUsed(cycle),
+		Entries:  map[string]sample{},
+		Estimate: cycleClosingEstimateWithGroup(cycle, groupSpec),
+	}
 	for member := range cycle.Entries {
 		effSince := sinceByKey[member]
 		for devID, entry := range cycle.memberDevices(member) {
@@ -759,6 +860,7 @@ func (book *ledger) advanceWithGroup(next period, groupSpec *group) {
 			}
 		}
 	}
+	past.refreshEstimateFloor(groupSpec)
 	book.History = append([]archive{past}, book.History...)
 	book.History = book.History[:min(len(book.History), historyLimit)]
 	book.Current = next
@@ -860,6 +962,7 @@ func (book *ledger) acceptDeviceWithGroup(member, deviceID string, at int64, win
 			past := &book.History[index]
 			if past.Start == start && window.Read < past.End && at < past.End {
 				past.recordDeviceWithSince(member, deviceID, sample{at, window}, usageSince)
+				past.refreshEstimateFloor(groupSpec)
 			}
 		}
 		return false
@@ -941,6 +1044,7 @@ func (book *ledger) acceptDeviceWithGroup(member, deviceID string, at int64, win
 			past := &book.History[index]
 			if past.Start == closed.Start && past.End == closed.End {
 				past.recordDeviceWithSince(member, deviceID, sample{At: at, Window: Window{Amount: closed.Amount}}, usageSince)
+				past.refreshEstimateFloor(groupSpec)
 			}
 		}
 	}
@@ -1241,6 +1345,23 @@ func (past archive) summary(group *group) Closed {
 			closed.Estimate = 0
 		}
 	}
+	if math.IsNaN(closed.Estimate) || math.IsInf(closed.Estimate, 0) || closed.Estimate < 0 {
+		closed.Estimate = 0
+	}
+	if closed.Estimate > 0 {
+		actualUSD := closed.USD()
+		floorUSD := roundMoney2(actualUSD)
+		if floorUSD > 0 && closed.Estimate < floorUSD {
+			if validArchivePrevUsed(past.PrevUsed) {
+				closed.Estimate = max(roundMoney2(actualUSD/(past.PrevUsed/100.0)), floorUSD)
+			} else {
+				closed.Estimate = floorUSD
+			}
+			if len(closed.Members) > 0 {
+				recomputeArchivedMemberPcts(closed.Members, actualUSD, closed.Estimate)
+			}
+		}
+	}
 	return closed
 }
 
@@ -1274,6 +1395,7 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 			Start:     pool.Start,
 			End:       cycle.Reset,
 			Reset:     cycle.Reset,
+			PrevUsed:  cycleArchivePrevUsed(cycle),
 			Entries:   cycle.clippedEntriesWithGroup(group),
 			Uncertain: book.Pending != nil,
 			Estimate:  cycleClosingEstimateWithGroup(cycle, group),

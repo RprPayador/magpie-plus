@@ -704,14 +704,67 @@ func (srv *Server) cycleHistoryEstimate(group string, pool *Pool) float64 {
 	return 0
 }
 
+func isValidArchiveEstimate(h Closed) bool {
+	if h.Estimate <= 0 || math.IsNaN(h.Estimate) || math.IsInf(h.Estimate, 0) {
+		return false
+	}
+	return roundMoney2(h.Estimate) >= roundMoney2(h.USD())-1e-6
+}
+
+func isUnclampedNonOverlapArchiveEstimate(h Closed) bool {
+	if !isValidArchiveEstimate(h) {
+		return false
+	}
+	if h.Overlap {
+		return false
+	}
+	return roundMoney2(h.Estimate) > roundMoney2(h.USD())+1e-6
+}
+
+func isReliableArchiveEstimate(h Closed) bool {
+	return !h.Incomplete && isUnclampedNonOverlapArchiveEstimate(h)
+}
+
+func selectReliableHistoryEstimate(history []Closed) (float64, int64, bool) {
+	// Pass 1: complete, non-overlapping, strictly above actual spend floor.
+	for _, h := range history {
+		if isReliableArchiveEstimate(h) {
+			return roundMoney2(h.Estimate), h.End, true
+		}
+	}
+	// Pass 2: valid, non-overlapping, strictly above actual spend floor (allowing
+	// Incomplete=true archives such as early_reset with a missing member). Prefer
+	// entries carrying a valid PrevUsed reading over ones without it.
+	var fallbackPass2 *Closed
+	for i := range history {
+		h := history[i]
+		if isUnclampedNonOverlapArchiveEstimate(h) {
+			if validArchivePrevUsed(h.PrevUsed) {
+				return roundMoney2(h.Estimate), h.End, true
+			}
+			if fallbackPass2 == nil {
+				fallbackPass2 = &history[i]
+			}
+		}
+	}
+	if fallbackPass2 != nil {
+		return roundMoney2(fallbackPass2.Estimate), fallbackPass2.End, true
+	}
+	// Pass 3: last-resort fallback to any valid non-inverted archive estimate.
+	for _, h := range history {
+		if isValidArchiveEstimate(h) {
+			return roundMoney2(h.Estimate), h.End, true
+		}
+	}
+	return 0, 0, false
+}
+
 func priorCycleEstimate(pool *Pool, allowLegacyTotal bool) float64 {
 	if pool == nil || len(pool.History) == 0 {
 		return 0
 	}
-	for _, h := range pool.History {
-		if h.Estimate > 0 {
-			return roundMoney2(h.Estimate)
-		}
+	if est, _, ok := selectReliableHistoryEstimate(pool.History); ok {
+		return est
 	}
 	if allowLegacyTotal {
 		for _, h := range pool.History {
@@ -950,14 +1003,7 @@ func applyCrossFamilyPlanEstimates(reports []Report, capacities map[string]map[s
 					rank:  rank,
 					read:  p.Read,
 				})
-			} else if prior := priorCycleEstimate(p, false); prior > 0 {
-				var endTS int64
-				for _, h := range p.History {
-					if h.Estimate > 0 {
-						endTS = h.End
-						break
-					}
-				}
+			} else if prior, endTS, ok := selectReliableHistoryEstimate(p.History); ok {
 				candidates = append(candidates, planEstimateCandidate{
 					group: rep.Group,
 					pool:  p.Name,
