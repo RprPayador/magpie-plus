@@ -19,6 +19,28 @@ function extractInlineScript(html) {
 
 const panelScriptSource = extractInlineScript(panelHtml);
 
+class FakeClassList {
+  constructor(el) { this.el = el; }
+  _list() { return (this.el.className || "").split(/\s+/).filter(Boolean); }
+  contains(cls) { return this._list().includes(cls); }
+  add(...names) {
+    const s = new Set(this._list());
+    for (const n of names) if (n) s.add(n);
+    this.el.className = [...s].join(" ");
+  }
+  remove(...names) {
+    const s = new Set(this._list());
+    for (const n of names) s.delete(n);
+    this.el.className = [...s].join(" ");
+  }
+  toggle(name, force) {
+    const has = this.contains(name);
+    const next = force === undefined ? !has : !!force;
+    if (next) this.add(name); else this.remove(name);
+    return next;
+  }
+}
+
 class FakeElement {
   constructor(tag, doc, ns = null, opts = null) {
     this.tagName = String(tag || "div").toUpperCase();
@@ -34,6 +56,7 @@ class FakeElement {
       setProperty(k, v) { this._props.set(k, String(v)); },
       getPropertyValue(k) { return this._props.get(k) || ""; }
     };
+    this.classList = new FakeClassList(this);
     this._text = "";
     this.id = "";
     this.className = "";
@@ -47,6 +70,7 @@ class FakeElement {
     this._clientHeight = 146;
     this.offsetWidth = opts?.defaultClientWidth ?? 160;
     this.offsetHeight = 146;
+    this.scrollHeight = 146;
     this.onclick = null;
     this.oninput = null;
     this.onload = null;
@@ -132,6 +156,15 @@ class FakeElement {
     this.parentNode = null;
   }
 
+  contains(target) {
+    let cur = target;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
   setAttribute(k, v) {
     const val = String(v);
     this.attributes.set(k, val);
@@ -149,15 +182,6 @@ class FakeElement {
   click() {
     if (this.disabled) return;
     if (typeof this.onclick === "function") this.onclick({ target: this });
-  }
-
-  contains(node) {
-    let cur = node;
-    while (cur) {
-      if (cur === this) return true;
-      cur = cur.parentNode;
-    }
-    return false;
   }
 
   getBoundingClientRect() {
@@ -199,6 +223,8 @@ function bootPanel(fetchHandler, opts = {}) {
   const docListeners = new Map();
   const rafQueue = [];
   const scrollCalls = [];
+  const timers = [];
+  let nextTimerId = 1;
   const doc = {
     hidden: false,
     _trackConnected: !!opts.trackConnected,
@@ -214,7 +240,7 @@ function bootPanel(fetchHandler, opts = {}) {
     },
     createElement(tag) { return new FakeElement(tag, doc, null, opts); },
     createElementNS(ns, tag) { return new FakeElement(tag, doc, ns, opts); },
-    getElementById(id) { return byId.get(id) || null; },
+    getElementById(id) { return byId.get(id) || doc.body?.querySelector(`#${id}`) || null; },
     querySelector(sel) {
       if (sel === "main") return mainEl;
       return doc.body.querySelector(sel);
@@ -273,8 +299,19 @@ function bootPanel(fetchHandler, opts = {}) {
     clearInterval(id) {
       if (intervals[id - 1]) intervals[id - 1].cleared = true;
     },
-    setTimeout(fn) { fn(); return 1; },
-    clearTimeout() {},
+    setTimeout(fn, ms) {
+      if (opts.manualTimers) {
+        const id = nextTimerId++;
+        timers.push({ id, fn, ms, cleared: false });
+        return id;
+      }
+      fn();
+      return 1;
+    },
+    clearTimeout(id) {
+      const t = timers.find(x => x.id === id);
+      if (t) t.cleared = true;
+    },
     requestAnimationFrame(fn) {
       const id = ++rafId;
       rafQueue.push({ id, fn, cancelled: false });
@@ -308,6 +345,10 @@ function bootPanel(fetchHandler, opts = {}) {
   renderFamilyReport,
   renderFamilyTrend,
   renderMemberTimeline,
+  positionChartTip,
+  hideChartTip,
+  setActiveTipCtrl,
+  bindTipHoverBridge,
   render,
   readFamily,
   act,
@@ -330,11 +371,18 @@ function bootPanel(fetchHandler, opts = {}) {
     emitDocument(type, ev = {}) {
       for (const fn of [...(docListeners.get(type) || [])]) fn(ev);
     },
+    dispatchDocEvent(type, ev = {}) {
+      for (const fn of [...(docListeners.get(type) || [])]) fn({ type, ...ev });
+    },
     flushRaf() {
       const pending = rafQueue.splice(0, rafQueue.length);
       for (const item of pending) {
         if (!item.cancelled) item.fn();
       }
+    },
+    flushTimers() {
+      const pending = timers.splice(0, timers.length);
+      for (const t of pending) if (!t.cleared) t.fn();
     }
   };
 }
@@ -795,6 +843,68 @@ test("panel.html heartbeat enforces minW=180 alignment, syncs main crosshair on 
   hbStage.onblur();
   assert.equal(env.exports.getActiveTipCtrl()?.stage, stage);
   assert.equal(cross.getAttribute("opacity"), "0.65");
+});
+
+test("panel.html toggles .is-scrollable on overflowing .chart-tip, preserves internal pointerdown, and bridges pointerleave", async () => {
+  const env = bootPanel(async () => okJson({ state: "off", server: "" }), { manualTimers: true });
+  await new Promise(r => setImmediate(r));
+  const { positionChartTip, hideChartTip, setActiveTipCtrl, bindTipHoverBridge } = env.exports;
+
+  const stage = env.doc.createElement("div");
+  env.doc.body.append(stage);
+  const tip = env.doc.createElement("div");
+  tip.className = "chart-tip";
+  const tipRow = env.doc.createElement("div");
+  tip.append(tipRow);
+
+  let dismissed = 0;
+  const dismiss = () => {
+    dismissed++;
+    hideChartTip(tip);
+  };
+  setActiveTipCtrl({ stage, tip, reposition: () => {}, dismiss });
+
+  // Non-overflowing tip stays non-scrollable
+  tip.clientHeight = 100;
+  tip.scrollHeight = 100;
+  positionChartTip(stage, tip, 80, 30);
+  assert.equal(tip.classList.contains("is-scrollable"), false);
+
+  // Overflowing tip enables .is-scrollable
+  tip.clientHeight = 100;
+  tip.scrollHeight = 260;
+  positionChartTip(stage, tip, 80, 30);
+  assert.equal(tip.classList.contains("is-scrollable"), true);
+
+  // pointerdown inside tip does not dismiss
+  env.dispatchDocEvent("pointerdown", { target: tipRow });
+  assert.equal(dismissed, 0);
+  assert.equal(tip.hidden, false);
+
+  // pointerleave from stage into tip or across gap into tip keeps tip open
+  stage.onpointerleave = bindTipHoverBridge(stage, tip, dismiss);
+  stage.onpointerleave({ pointerType: "mouse", relatedTarget: tipRow });
+  assert.equal(dismissed, 0);
+  stage.onpointerleave({ pointerType: "mouse", relatedTarget: null });
+  assert.equal(dismissed, 0);
+  tip.onpointerenter({});
+  env.flushTimers();
+  assert.equal(dismissed, 0);
+
+  // Leaving tip to outside dismisses and removes .is-scrollable
+  const outside = env.doc.createElement("div");
+  env.doc.body.append(outside);
+  tip.onpointerleave({ pointerType: "mouse", relatedTarget: outside });
+  assert.equal(dismissed, 1);
+  assert.equal(tip.hidden, true);
+  assert.equal(tip.classList.contains("is-scrollable"), false);
+
+  // Re-open and verify external pointerdown dismisses immediately
+  setActiveTipCtrl({ stage, tip, reposition: () => {}, dismiss });
+  positionChartTip(stage, tip, 80, 30);
+  env.dispatchDocEvent("pointerdown", { target: outside });
+  assert.equal(dismissed, 2);
+  assert.equal(tip.hidden, true);
 });
 
 test("panel.html marks all error states and quota:* prefixes as data-err and holds 10s lock across 1700ms polls", async () => {
