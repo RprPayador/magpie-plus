@@ -2432,6 +2432,10 @@ func TestMemberSideEarlyResetHighWatermarkAndEdgeCases(t *testing.T) {
 			book.Current.PendingHighRead != tHigh || math.Abs(book.Current.PendingHighUsed-47.954) > 1e-6 {
 			t.Fatalf("unexpected pending state after first low read: %+v", book.Current)
 		}
+		if math.Abs(book.Current.Used-47.954) > 1e-6 || book.Current.Read != tHigh || book.Current.Recovered {
+			t.Fatalf("first low read must preserve high watermark and Recovered=false: used=%.4f read=%d recovered=%v",
+				book.Current.Used, book.Current.Read, book.Current.Recovered)
+		}
 
 		// Second consecutive low reading: confirms early reset and archives pre-reset usage.
 		saveWin(owner, tLow2, Window{
@@ -2481,22 +2485,28 @@ func TestMemberSideEarlyResetHighWatermarkAndEdgeCases(t *testing.T) {
 
 	t.Run("rebound_reading_clears_pending_state", func(t *testing.T) {
 		book := &ledger{Current: newPeriod(resetMS)}
+		grp := &group{Members: []memberSpec{{Name: "m1"}}}
+		memberKey := digest("m1")
 		bPre := UsageBucket{At: bjtTime(2026, 12, 25, 7, 0, 0).Unix(), Input: 100}
-		book.acceptDeviceWithSince("m1", "dev1", tHigh, Window{
+		book.acceptDeviceWithSince(memberKey, "dev1", tHigh, Window{
 			Pool: "Gemini", Read: tHigh, Reset: resetMS, Used: testFloatPtr(40.0),
-			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+			Last: tHigh - 1000, AtRead: 100, Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
 		}, 0)
-		book.acceptDeviceWithSince("m1", "dev1", tLow1, Window{
+		book.acceptDeviceWithSince(memberKey, "dev1", tLow1, Window{
 			Pool: "Gemini", Read: tLow1, Reset: resetMS, Used: testFloatPtr(1.0),
-			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+			Last: tHigh - 1000, AtRead: 100, Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
 		}, 0)
 		if book.Current.PendingLowAt != tLow1 || book.Current.PendingHighRead != tHigh || book.Current.PendingHighUsed != 40.0 {
 			t.Fatalf("expected pending state set, got %+v", book.Current)
 		}
+		if book.Current.Used != 40.0 || book.Current.Read != tHigh || book.Current.Recovered {
+			t.Fatalf("first low read must preserve high watermark and Recovered=false: used=%.4f read=%d recovered=%v",
+				book.Current.Used, book.Current.Read, book.Current.Recovered)
+		}
 		// Rebound reading > 5% cancels false alarm.
-		book.acceptDeviceWithSince("m1", "dev1", tLow2, Window{
+		book.acceptDeviceWithSince(memberKey, "dev1", tLow2, Window{
 			Pool: "Gemini", Read: tLow2, Reset: resetMS, Used: testFloatPtr(42.0),
-			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
+			Last: tHigh - 1000, AtRead: 100, Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
 		}, 0)
 		if len(book.History) != 0 || book.Current.CycleFloorMS != 0 {
 			t.Fatalf("rebound reading falsely triggered reset: history=%d floor=%d", len(book.History), book.Current.CycleFloorMS)
@@ -2504,6 +2514,18 @@ func TestMemberSideEarlyResetHighWatermarkAndEdgeCases(t *testing.T) {
 		if book.Current.PendingLowAt != 0 || book.Current.PendingLowMin != 0 ||
 			book.Current.PendingHighRead != 0 || book.Current.PendingHighUsed != 0 {
 			t.Fatalf("rebound reading did not clear pending fields: %+v", book.Current)
+		}
+		if book.Current.Used != 42.0 || book.Current.Read != tLow2 || book.Current.Recovered {
+			t.Fatalf("rebound reading must update watermark and keep Recovered=false: used=%.4f read=%d recovered=%v",
+				book.Current.Used, book.Current.Read, book.Current.Recovered)
+		}
+		pool := book.reportWithFresh("Gemini", grp, tLow2, freshMS)
+		if pool.Reason == "recovered" || pool.Reason != "" {
+			t.Fatalf("rebound reportWithFresh unexpectedly skipped estimate: reason=%q estimate=%.2f", pool.Reason, pool.Estimate)
+		}
+		wantEst := 100.0 * 100.0 / 42.0
+		if math.Abs(pool.Estimate-wantEst) > 0.01 {
+			t.Fatalf("rebound reportWithFresh estimate=%.2f, want %.2f", pool.Estimate, wantEst)
 		}
 	})
 
@@ -2529,6 +2551,10 @@ func TestMemberSideEarlyResetHighWatermarkAndEdgeCases(t *testing.T) {
 			Pool: "Gemini", Read: tLow1 - 5000, Reset: resetMS, Used: testFloatPtr(35.0),
 			Buckets: []UsageBucket{bPre}, Amount: Amount{Input: 100},
 		}, 0)
+		if book.Current.Used != 40.0 || book.Current.Read != tHigh || book.Current.Recovered {
+			t.Fatalf("duplicate/out-of-order reads mutated watermark or Recovered: used=%.4f read=%d recovered=%v",
+				book.Current.Used, book.Current.Read, book.Current.Recovered)
+		}
 		// Conflicting low reading must not trigger.
 		book.acceptDeviceWithSince("m1", "dev1", tLow1+3000, Window{
 			Pool: "Gemini", Read: tLow1 + 3000, Reset: resetMS, Used: testFloatPtr(0.5), Conflict: true,
@@ -2546,6 +2572,10 @@ func TestMemberSideEarlyResetHighWatermarkAndEdgeCases(t *testing.T) {
 		if book.Current.PendingLowAt != tLow1 || book.Current.PendingHighRead != tHigh || book.Current.PendingHighUsed != 40.0 {
 			t.Fatalf("pending window unexpectedly mutated: %+v", book.Current)
 		}
+		if book.Current.Used != 40.0 || book.Current.Read != tHigh || book.Current.Recovered {
+			t.Fatalf("conflict reads during pending mutated watermark or Recovered: used=%.4f read=%d recovered=%v",
+				book.Current.Used, book.Current.Read, book.Current.Recovered)
+		}
 
 		// Subsequent valid low reading confirms early reset.
 		book.acceptDeviceWithSince("m1", "dev1", tLow2, Window{
@@ -2557,6 +2587,10 @@ func TestMemberSideEarlyResetHighWatermarkAndEdgeCases(t *testing.T) {
 		}
 		if book.Current.PendingLowAt != 0 || book.Current.PendingHighRead != 0 || book.Current.PendingHighUsed != 0 {
 			t.Fatalf("pending fields not cleared after confirmation: %+v", book.Current)
+		}
+		if book.Current.Used != 2.0 || book.Current.Read != tLow2 || book.Current.Recovered || book.Current.Conflict {
+			t.Fatalf("confirmed early reset left unexpected cycle state: used=%.4f read=%d recovered=%v conflict=%v",
+				book.Current.Used, book.Current.Read, book.Current.Recovered, book.Current.Conflict)
 		}
 	})
 
