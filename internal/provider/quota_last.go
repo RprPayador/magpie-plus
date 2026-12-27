@@ -6,6 +6,7 @@ package provider
 // A reading that comes back replaces it at once.
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -18,12 +19,18 @@ import (
 	"github.com/yetone/magpie/internal/lazyre"
 )
 
+const lastQuotasSettled = 2 * time.Second
+
 var lastQuotas lastQuotasT
 
 type lastQuotasT struct {
 	sync.Mutex
 	m      map[string]lastQuota // provider/user
 	loaded bool
+	path   string
+	mod    time.Time
+	size   int64
+	raw    []byte // kept while mod is within lastQuotasSettled for coarse FS clocks
 }
 
 type lastQuota struct {
@@ -109,8 +116,20 @@ func keepLast(q SubscriptionQuota, user string) SubscriptionQuota {
 		}
 		c.m[key] = e
 		if b, err := json.Marshal(c.m); err == nil {
-			os.MkdirAll(filepath.Dir(lastQuotasPath()), 0o700)
-			writeFileAtomic(lastQuotasPath(), b)
+			path := lastQuotasPath()
+			os.MkdirAll(filepath.Dir(path), 0o700)
+			if writeFileAtomic(path, b) == nil {
+				c.path = path
+				if info, err := os.Stat(path); err == nil {
+					c.mod = info.ModTime()
+					c.size = info.Size()
+					if time.Since(c.mod) < lastQuotasSettled {
+						c.raw = b
+					} else {
+						c.raw = nil
+					}
+				}
+			}
 		}
 		return q
 	}
@@ -169,13 +188,96 @@ func readDeferred(err string) bool {
 	return false
 }
 
-// load reads the last readings from disk, the first time. Called with c
-// held.
+// lastQuotaNewer reports whether cand represents a strictly newer reading than
+// cur, comparing write time (At) first and falling back to ReadAt on ties.
+func lastQuotaNewer(cand, cur lastQuota) bool {
+	if cand.At.After(cur.At) {
+		return true
+	}
+	if cur.At.After(cand.At) {
+		return false
+	}
+	if cand.Q.ReadAt != nil && (cur.Q.ReadAt == nil || cand.Q.ReadAt.After(*cur.Q.ReadAt)) {
+		return true
+	}
+	return false
+}
+
+// load reads the last readings from disk on first use and reloads whenever
+// quotas.json changes on disk (e.g. written by another magpie process),
+// merging strictly newer per-account entries without dropping newer in-memory
+// readings or wiping state on transient read/parse errors. Called with c held.
 func (c *lastQuotasT) load() {
+	path := lastQuotasPath()
+	info, statErr := os.Stat(path)
 	if !c.loaded {
 		c.loaded = true
-		if b, err := os.ReadFile(lastQuotasPath()); err == nil {
-			json.Unmarshal(b, &c.m)
+		c.path = path
+		c.mod = time.Time{}
+		c.size = 0
+		c.raw = nil
+		if statErr != nil {
+			return
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return
+		}
+		var disk map[string]lastQuota
+		if json.Unmarshal(b, &disk) != nil {
+			return
+		}
+		c.m = disk
+		c.mod = info.ModTime()
+		c.size = info.Size()
+		if time.Since(c.mod) < lastQuotasSettled {
+			c.raw = b
+		}
+		return
+	}
+	if statErr != nil {
+		return
+	}
+	var b []byte
+	if c.path == path && info.ModTime().Equal(c.mod) && info.Size() == c.size {
+		if c.raw == nil {
+			return
+		}
+		if time.Since(info.ModTime()) >= lastQuotasSettled {
+			c.raw = nil
+			return
+		}
+		var err error
+		b, err = os.ReadFile(path)
+		if err != nil || bytes.Equal(b, c.raw) {
+			return
+		}
+	} else {
+		var err error
+		b, err = os.ReadFile(path)
+		if err != nil {
+			return
+		}
+	}
+	var disk map[string]lastQuota
+	if json.Unmarshal(b, &disk) != nil {
+		return
+	}
+	c.path = path
+	c.mod = info.ModTime()
+	c.size = info.Size()
+	if time.Since(c.mod) < lastQuotasSettled {
+		c.raw = b
+	} else {
+		c.raw = nil
+	}
+	if c.m == nil {
+		c.m = disk
+		return
+	}
+	for k, de := range disk {
+		if me, ok := c.m[k]; !ok || lastQuotaNewer(de, me) {
+			c.m[k] = de
 		}
 	}
 }

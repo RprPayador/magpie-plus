@@ -295,7 +295,7 @@ func ForgetRemoteCardsForTest() {
 func ForgetKeptCardsForTest() {
 	c := &lastQuotas
 	c.Lock()
-	c.m, c.loaded = nil, false
+	c.m, c.loaded, c.path, c.mod, c.size, c.raw = nil, false, "", time.Time{}, 0, nil
 	c.Unlock()
 }
 

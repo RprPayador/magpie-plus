@@ -631,7 +631,7 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 				state = "sent"
 			case family.ErrDenied:
 				state = "denied"
-			case familylocal.ErrNoQuota:
+			case familylocal.ErrNoQuota, familylocal.ErrPartialQuota:
 				state = "quota"
 			default:
 				state = "unavailable"

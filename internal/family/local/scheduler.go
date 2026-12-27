@@ -13,9 +13,18 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/family"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
+	"github.com/yetone/magpie/internal/settings"
 )
+
+const (
+	autoRefreshMaxAge = 15 * time.Minute
+	autoRefreshMinGap = 5 * time.Minute
+)
+
+var semverRe = lazyre.New(`(?:^|[^0-9A-Za-z])v?([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})(?:$|[^0-9])`)
 
 type quotaSource func(string, time.Time) []provider.SubscriptionQuota
 
@@ -27,8 +36,9 @@ type SyncStatus struct {
 
 var latest struct {
 	sync.Mutex
-	byUpload map[string]SyncStatus
-	lastKey  string
+	byUpload      map[string]SyncStatus
+	lastRefreshAt map[string]time.Time
+	lastKey       string
 }
 
 var syncing = make(chan struct{}, 1)
@@ -142,19 +152,40 @@ func currentInterval() time.Duration {
 }
 
 func clientVersion() string {
-	var parts []string
-	for _, field := range strings.FieldsFunc(Version, func(r rune) bool { return r < '0' || r > '9' }) {
-		if field != "" && len(field) <= 6 {
-			parts = append(parts, field)
-		}
-		if len(parts) == 3 {
-			break
-		}
+	if m := semverRe.FindStringSubmatch(strings.TrimSpace(Version)); len(m) == 4 {
+		return m[1] + "." + m[2] + "." + m[3]
 	}
-	if len(parts) != 3 {
-		return "0.0.0"
+	return "0.0.0"
+}
+
+func canAutoRefresh(upload string, now time.Time) bool {
+	if upload == "" {
+		return false
 	}
-	return strings.Join(parts, ".")
+	latest.Lock()
+	defer latest.Unlock()
+	if last, ok := latest.lastRefreshAt[upload]; ok && !last.After(now) && now.Sub(last) < autoRefreshMinGap {
+		return false
+	}
+	return true
+}
+
+func noteAutoRefresh(upload string, now time.Time) {
+	if upload == "" {
+		return
+	}
+	latest.Lock()
+	defer latest.Unlock()
+	if latest.lastRefreshAt == nil {
+		latest.lastRefreshAt = map[string]time.Time{}
+	}
+	latest.lastRefreshAt[upload] = now
+}
+
+func resetAutoRefreshForTest() {
+	latest.Lock()
+	latest.lastRefreshAt = nil
+	latest.Unlock()
 }
 
 func pollPolicy(ctx context.Context, client family.Client, login, upload, state string) {
@@ -169,16 +200,22 @@ func pollPolicy(ctx context.Context, client family.Client, login, upload, state 
 }
 
 func Sync(ctx context.Context) error {
-	return syncUsage(ctx, provider.ActiveAgyLogin, provider.CachedAgyCards, nil)
-}
-
-func RefreshAndSync(ctx context.Context) error {
-	return syncUsage(ctx, provider.ActiveAgyLogin, provider.CachedAgyCards, func(login string) {
+	return syncUsageWith(ctx, provider.ActiveAgyLogin, provider.CachedAgyCards, nil, func(login string) {
 		provider.RefreshUsage(ctx, "antigravity", login)
 	})
 }
 
+func RefreshAndSync(ctx context.Context) error {
+	return syncUsageWith(ctx, provider.ActiveAgyLogin, provider.CachedAgyCards, func(login string) {
+		provider.RefreshUsage(ctx, "antigravity", login)
+	}, nil)
+}
+
 func syncUsage(ctx context.Context, identity func() string, cards quotaSource, refresh func(string)) error {
+	return syncUsageWith(ctx, identity, cards, refresh, nil)
+}
+
+func syncUsageWith(ctx context.Context, identity func() string, cards quotaSource, forceRefresh, autoRefresh func(string)) error {
 	select {
 	case syncing <- struct{}{}:
 		defer func() { <-syncing }()
@@ -198,7 +235,22 @@ func syncUsage(ctx context.Context, identity func() string, cards quotaSource, r
 	if slotUpload != "" {
 		recordSlot(slotUpload, "syncing")
 	}
-	if refresh != nil {
+	refreshFn := forceRefresh
+	isAuto := false
+	if refreshFn == nil && autoRefresh != nil && !settings.AccountDiscoveryOff() && settings.Shared().QuotaReads != "asked" {
+		now := time.Now()
+		if client.LocalPermit(login, now) && canAutoRefresh(slotUpload, now) {
+			var since time.Time
+			if from := slot.Permit.UsageFrom(); from > 0 {
+				since = time.UnixMilli(from)
+			}
+			if cardsNeedAutoRefresh(cards(login, now), login, since, now, autoRefreshMaxAge) {
+				refreshFn = autoRefresh
+				isAuto = true
+			}
+		}
+	}
+	if refreshFn != nil {
 		if !client.LocalPermit(login, time.Now()) {
 			err = family.ErrDenied
 		} else if _, err = client.Check(ctx, login, time.Now()); err == nil {
@@ -210,7 +262,10 @@ func syncUsage(ctx context.Context, identity func() string, cards quotaSource, r
 				client = current
 				slot = curSlot
 				slotUpload = curSlot.Upload
-				refresh(login)
+				if isAuto {
+					noteAutoRefresh(slotUpload, time.Now())
+				}
+				refreshFn(login)
 			}
 		}
 	}
@@ -229,7 +284,7 @@ func syncUsage(ctx context.Context, identity func() string, cards quotaSource, r
 		state = "sent"
 	case family.ErrDenied:
 		state = "identity"
-	case ErrNoQuota:
+	case ErrNoQuota, ErrPartialQuota:
 		state = "quota"
 	}
 	if slotUpload != "" {
@@ -242,17 +297,23 @@ func syncUsage(ctx context.Context, identity func() string, cards quotaSource, r
 func Run(ctx context.Context) {
 	running.Add(1)
 	defer running.Add(-1)
-	run(ctx, provider.ActiveAgyLogin, provider.CachedAgyCards)
+	runWith(ctx, provider.ActiveAgyLogin, provider.CachedAgyCards, func(login string) {
+		provider.RefreshUsage(ctx, "antigravity", login)
+	})
 }
 
 func run(ctx context.Context, identity func() string, cards quotaSource) {
+	runWith(ctx, identity, cards, nil)
+}
+
+func runWith(ctx context.Context, identity func() string, cards quotaSource, autoRefresh func(string)) {
 	wake := make(chan struct{}, 1)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		watchDesktop(ctx, identity, wake)
 	}()
-	scheduleWith(ctx, wake, func() error { return syncUsage(ctx, identity, cards, nil) }, currentInterval)
+	scheduleWith(ctx, wake, func() error { return syncUsageWith(ctx, identity, cards, nil, autoRefresh) }, currentInterval)
 	<-done
 }
 
@@ -275,7 +336,7 @@ func scheduleWith(ctx context.Context, wake <-chan struct{}, syncNow func() erro
 		}
 		delay := 15 * time.Minute
 		switch syncNow() {
-		case ErrNoQuota:
+		case ErrNoQuota, ErrPartialQuota:
 			retry, delay = 0, time.Minute
 		case nil:
 			retry = 0

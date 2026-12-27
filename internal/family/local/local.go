@@ -16,7 +16,10 @@ import (
 	"github.com/yetone/magpie/internal/usage"
 )
 
-var ErrNoQuota = errors.New("family: no eligible weekly allowance")
+var (
+	ErrNoQuota      = errors.New("family: no eligible weekly allowance")
+	ErrPartialQuota = errors.New("family: one or more weekly allowances expired")
+)
 
 func send(ctx context.Context, client family.Client, now time.Time, identity func() string, cards func(string, time.Time) []provider.SubscriptionQuota) error {
 	login := identity()
@@ -27,7 +30,7 @@ func send(ctx context.Context, client family.Client, now time.Time, identity fun
 	if err != nil {
 		return err
 	}
-	snap := Collect(permit, login, now, cards(login, now))
+	snap, hasExpiredPool := collectDetailed(permit, login, now, cards(login, now))
 	if len(snap.Windows) == 0 {
 		return ErrNoQuota
 	}
@@ -38,7 +41,66 @@ func send(ctx context.Context, client family.Client, now time.Time, identity fun
 	if fresh != permit || !permit.Matches(identity(), now) {
 		return family.ErrDenied
 	}
-	return client.UploadIfEnrolled(ctx, snap)
+	if err := client.UploadIfEnrolled(ctx, snap); err != nil {
+		return err
+	}
+	if hasExpiredPool {
+		return ErrPartialQuota
+	}
+	return nil
+}
+
+// cardsNeedAutoRefresh reports whether the cached AGY cards for login are
+// missing, older than maxAge, or contain any weekly pool window whose reset
+// boundary has already passed (!now.Before(reset)).
+func cardsNeedAutoRefresh(cards []provider.SubscriptionQuota, login string, since, now time.Time, maxAge time.Duration) bool {
+	if login == "" {
+		return false
+	}
+	var best *provider.SubscriptionQuota
+	var bestRead time.Time
+	for i := range cards {
+		card := cards[i]
+		if card.Error != "" || card.From != "" || card.GatewayKey != nil || !strings.EqualFold(card.User, login) {
+			continue
+		}
+		readAt := card.ReadAt
+		if card.AsOf != nil {
+			readAt = card.AsOf
+		}
+		if readAt == nil || readAt.IsZero() || readAt.After(now) || readAt.Before(since) {
+			continue
+		}
+		if best == nil || readAt.After(bestRead) {
+			c := card
+			c.Windows = slices.Clone(card.Windows)
+			best = &c
+			bestRead = *readAt
+		} else if readAt.Equal(bestRead) {
+			best.Windows = append(best.Windows, card.Windows...)
+		}
+	}
+	if best == nil {
+		return true
+	}
+	if maxAge > 0 && now.Sub(bestRead) > maxAge {
+		return true
+	}
+	hasEligible := false
+	for _, quota := range best.Windows {
+		if !quota.PoolWindow() || provider.WindowSpan(quota) != family.Week || !quota.HasMeasuredShare() {
+			continue
+		}
+		start, reset, ok := quota.Bounds(bestRead)
+		if !ok || start.After(bestRead) {
+			continue
+		}
+		if !now.Before(reset) {
+			return true
+		}
+		hasEligible = true
+	}
+	return !hasEligible
 }
 
 func poolID(name string) string {
@@ -217,9 +279,14 @@ func recovered(histories []provider.QuotaHistory, card provider.SubscriptionQuot
 }
 
 func Collect(permit family.Permit, login string, now time.Time, cards []provider.SubscriptionQuota) family.Snapshot {
+	snap, _ := collectDetailed(permit, login, now, cards)
+	return snap
+}
+
+func collectDetailed(permit family.Permit, login string, now time.Time, cards []provider.SubscriptionQuota) (family.Snapshot, bool) {
 	snap := family.NewSnapshot(now)
 	if len(cards) == 0 || !permit.Matches(login, now) {
-		return snap
+		return snap, false
 	}
 	snap.Binding = family.LoginBinding(login)
 	snap.PermitBinding = permit.Binding()
@@ -227,6 +294,7 @@ func Collect(permit family.Permit, login string, now time.Time, cards []provider
 	costs, local := usage.OwnAgyUsage(since, now, cards, login)
 	histories := provider.QuotaHistories(since, "", login)
 	windows := map[string]family.Window{}
+	expiredPools := map[string]bool{}
 	for _, card := range local {
 		if card.Error != "" || card.ReadAt == nil || card.ReadAt.Before(since) {
 			continue
@@ -238,7 +306,11 @@ func Collect(permit family.Permit, login string, now time.Time, cards []provider
 				continue
 			}
 			start, reset, ok := quota.Bounds(*card.ReadAt)
-			if !ok || start.After(*card.ReadAt) || !now.Before(reset) {
+			if !ok || start.After(*card.ReadAt) {
+				continue
+			}
+			if !now.Before(reset) {
+				expiredPools[quota.Pool] = true
 				continue
 			}
 			name := quota.Pool
@@ -272,5 +344,12 @@ func Collect(permit family.Permit, login string, now time.Time, cards []provider
 	for _, name := range slices.Sorted(maps.Keys(windows)) {
 		snap.Windows = append(snap.Windows, windows[name])
 	}
-	return snap
+	hasExpiredPool := false
+	for name := range expiredPools {
+		if _, covered := windows[name]; !covered {
+			hasExpiredPool = true
+			break
+		}
+	}
+	return snap, hasExpiredPool
 }

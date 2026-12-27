@@ -1,6 +1,9 @@
 package provider
 
 import (
+	"encoding/json"
+	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -95,5 +98,182 @@ func TestKeepLastClinePluginErrorPreservesWindows(t *testing.T) {
 	}
 	if used, _ := allowanceOf(q.Windows, reset.Add(time.Minute)).For("cline-pass/mythomax-l2-13b", reset.Add(time.Minute)); used != 0 {
 		t.Fatalf("kept ClinePass window didn't reset after ResetsAt: %v", used)
+	}
+}
+
+func TestLastQuotasReloadsExternalDiskUpdates(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ForgetKeptCardsForTest()
+	t.Cleanup(ForgetKeptCardsForTest)
+
+	now := time.Now().Truncate(time.Second)
+	oldAt := now.Add(-24 * time.Hour)
+	oldReset := now.Add(-time.Hour)
+	newAt := now.Add(-10 * time.Second)
+	newReset := now.Add(7 * 24 * time.Hour)
+
+	const login = "member@example.invalid"
+	const key = "antigravity/" + login
+
+	// 1. Seed an old reading (simulating a long-running tray process started yesterday).
+	oldCard := SubscriptionQuota{
+		Provider: "antigravity",
+		Name:     "Antigravity",
+		User:     login,
+		ReadAt:   &oldAt,
+		Windows: []QuotaWindow{
+			{Name: "7 days", Pool: "Gemini", Used: 66.27, ResetsAt: &oldReset, Span: 7 * 24 * time.Hour, Aside: true},
+		},
+	}
+	disk := map[string]lastQuota{
+		key: {
+			At:    oldAt,
+			Q:     oldCard,
+			Spans: []lastWindow{{Span: 7 * 24 * time.Hour, Aside: true}},
+		},
+	}
+	raw, err := json.Marshal(disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(lastQuotasPath()[:len(lastQuotasPath())-len("quotas.json")], 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(lastQuotasPath(), raw); err != nil {
+		t.Fatal(err)
+	}
+
+	// First read loads quotas.json into memory (lastQuotas.loaded = true).
+	cards := CachedAgyCards(login, now)
+	if len(cards) != 1 || cards[0].Windows[0].Used != 66.27 || !cards[0].AsOf.Equal(oldAt) {
+		t.Fatalf("unexpected initial card: %+v", cards)
+	}
+
+	// 2. Simulate an external process (`magpie quota antigravity`) updating quotas.json on disk.
+	freshCard := SubscriptionQuota{
+		Provider: "antigravity",
+		Name:     "Antigravity",
+		User:     login,
+		ReadAt:   &newAt,
+		Windows: []QuotaWindow{
+			{Name: "7 days", Pool: "Gemini", Used: 4.9, ResetsAt: &newReset, Span: 7 * 24 * time.Hour, Aside: true},
+		},
+	}
+	disk[key] = lastQuota{
+		At:    newAt,
+		Q:     freshCard,
+		Spans: []lastWindow{{Span: 7 * 24 * time.Hour, Aside: true}},
+	}
+	raw2, err := json.Marshal(disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(lastQuotasPath(), raw2); err != nil {
+		t.Fatal(err)
+	}
+
+	// CachedAgyCards must reload quotas.json and surface the fresh reading.
+	cards = CachedAgyCards(login, now)
+	if len(cards) != 1 || cards[0].Windows[0].Used != 4.9 || !cards[0].AsOf.Equal(newAt) {
+		t.Fatalf("did not reload external disk update: %+v", cards)
+	}
+
+	// 3. Same-tick / same-size external overwrite (change 4.9 -> 5.1 with identical length).
+	newerAt := now.Add(-5 * time.Second)
+	freshCard2 := freshCard
+	freshCard2.ReadAt = &newerAt
+	freshCard2.Windows = []QuotaWindow{
+		{Name: "7 days", Pool: "Gemini", Used: 5.1, ResetsAt: &newReset, Span: 7 * 24 * time.Hour, Aside: true},
+	}
+	disk[key] = lastQuota{
+		At:    newerAt,
+		Q:     freshCard2,
+		Spans: []lastWindow{{Span: 7 * 24 * time.Hour, Aside: true}},
+	}
+	raw3, err := json.Marshal(disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(lastQuotasPath(), raw3); err != nil {
+		t.Fatal(err)
+	}
+	cards = CachedAgyCards(login, now)
+	if len(cards) != 1 || cards[0].Windows[0].Used != 5.1 || !cards[0].AsOf.Equal(newerAt) {
+		t.Fatalf("did not reload same-tick/same-size disk update: %+v", cards)
+	}
+
+	// 4. Stale disk snapshot must NOT clobber a newer in-memory reading.
+	staleAt := now.Add(-2 * time.Hour)
+	staleCard := oldCard
+	staleCard.ReadAt = &staleAt
+	staleDisk := map[string]lastQuota{
+		key: {
+			At:    staleAt,
+			Q:     staleCard,
+			Spans: []lastWindow{{Span: 7 * 24 * time.Hour, Aside: true}},
+		},
+	}
+	rawStale, _ := json.Marshal(staleDisk)
+	if err := writeFileAtomic(lastQuotasPath(), rawStale); err != nil {
+		t.Fatal(err)
+	}
+	cards = CachedAgyCards(login, now)
+	if len(cards) != 1 || cards[0].Windows[0].Used != 5.1 || !cards[0].AsOf.Equal(newerAt) {
+		t.Fatalf("stale disk snapshot overwrote newer in-memory reading: %+v", cards)
+	}
+
+	// 5. Corrupt disk file must NOT wipe existing in-memory readings.
+	if err := os.WriteFile(lastQuotasPath(), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cards = CachedAgyCards(login, now)
+	if len(cards) != 1 || cards[0].Windows[0].Used != 5.1 {
+		t.Fatalf("corrupt quotas.json wiped in-memory reading: %+v", cards)
+	}
+}
+
+func TestLastQuotasConcurrentReloadAndKeepLast(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ForgetKeptCardsForTest()
+	t.Cleanup(ForgetKeptCardsForTest)
+
+	const login = "race@example.invalid"
+	now := time.Now()
+	reset := now.Add(7 * 24 * time.Hour)
+	seed := SubscriptionQuota{
+		Provider: "antigravity",
+		Name:     "Antigravity",
+		User:     login,
+		ReadAt:   &now,
+		Windows:  []QuotaWindow{{Name: "7 days", Pool: "Gemini", Used: 1, ResetsAt: &reset, Span: 7 * 24 * time.Hour, Aside: true}},
+	}
+	keepLast(seed, login)
+
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range 25 {
+				at := time.Now()
+				q := SubscriptionQuota{
+					Provider: "antigravity",
+					Name:     "Antigravity",
+					User:     login,
+					ReadAt:   &at,
+					Windows:  []QuotaWindow{{Name: "7 days", Pool: "Gemini", Used: float64(id*25 + j + 1), ResetsAt: &reset, Span: 7 * 24 * time.Hour, Aside: true}},
+				}
+				if j%2 == 0 {
+					keepLast(q, login)
+				} else {
+					_ = CachedAgyCards(login, time.Now().Add(time.Minute))
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	cards := CachedAgyCards(login, time.Now().Add(time.Minute))
+	if len(cards) != 1 || len(cards[0].Windows) != 1 {
+		t.Fatalf("unexpected final card after concurrent access: %+v", cards)
 	}
 }
