@@ -3952,6 +3952,7 @@ const cycleScopeByGroup = new Map();
 const memberMetricByKey = new Map();
 const chartHoverByKey = new Map();
 let pendingPollPayload = null;
+let pendingLocalStatusRefresh = false;
 
 const shownPools = report => (report.pools || []).filter(p => !poolKey || p.name === poolKey);
 const reported = member => member.at > 0 && member.coverage !== "waiting" && member.coverage !== "exempt";
@@ -4540,12 +4541,20 @@ function applyReportPayload(next) {
   }
 }
 function flushPendingPollUpdate() {
-  if (!pendingPollPayload || hasActiveInlineEdit()) return;
-  const next = pendingPollPayload;
-  pendingPollPayload = null;
-  applyReportPayload(next);
-  draw({ preserveScroll: true });
-  scheduleRefreshPoll(false);
+  if (hasActiveInlineEdit()) return;
+  if (pendingPollPayload) {
+    const next = pendingPollPayload;
+    pendingPollPayload = null;
+    pendingLocalStatusRefresh = false;
+    applyReportPayload(next);
+    draw({ preserveScroll: true });
+    scheduleRefreshPoll(false);
+    return;
+  }
+  if (pendingLocalStatusRefresh) {
+    pendingLocalStatusRefresh = false;
+    updateLocalSlotsStrip();
+  }
 }
 mainEl.addEventListener("focusout", () => {
   queueMicrotask(flushPendingPollUpdate);
@@ -4631,7 +4640,7 @@ window.addEventListener("message", event => {
   }
   if (event.data.type === "family:local-status") {
     localStatus = event.data.localStatus || null;
-    if (hasValidData) draw({ preserveScroll: true });
+    updateLocalSlotsStrip();
     return;
   }
   if (!admin && event.data.type !== "family:report-update") return;
@@ -4674,11 +4683,13 @@ window.addEventListener("message", event => {
     }
     if (event.data.fromPoll && hasActiveInlineEdit()) {
       pendingPollPayload = next;
+      if ("localStatus" in event.data) updateLocalSlotsStrip();
       updateRefreshControls();
       scheduleRefreshPoll(false);
       return;
     }
     pendingPollPayload = null;
+    pendingLocalStatusRefresh = false;
     applyReportPayload(next);
     draw({ preserveScroll: true });
     scheduleRefreshPoll(false);
@@ -4760,12 +4771,41 @@ function formatSlotShortTime(ms) {
   return `${hh}:${mi}`;
 }
 
-function renderLocalSlotsStrip(container) {
-  if (!localStatus || typeof localStatus !== "object") return;
-  const slots = Array.isArray(localStatus.slots) ? localStatus.slots : [];
+const localSyncText = {
+  sent: "已同步",
+  syncing: "同步中",
+  waiting: "待首次同步",
+  quota: "待刷额度",
+  "quota:no_exe": "未找到 AGY CLI",
+  "quota:timeout": "读额度超时",
+  "quota:exec_err": "读额度失败",
+  "quota:parse_err": "额度解析失败",
+  "quota:email_mismatch": "额度账号不匹配",
+  "quota:no_reset": "缺重置时间",
+  evidence: "待核验记录",
+  refresh: "额度刷新失败",
+  "update-failed": "插件升级失败",
+  storage: "授权数据异常",
+  identity: "账号未匹配",
+  integrity: "完整性校验失败",
+  "proxy-env-blocked": "代理环境拦截",
+  rejected: "服务端已拒绝",
+  expired: "授权已过期",
+  offline: "离线",
+  "view-only": "免报",
+};
+
+function resolveLocalSyncText(state) {
+  if (!state) return "";
+  if (localSyncText[state]) return localSyncText[state];
+  if (String(state).startsWith("quota:")) return localSyncText.quota;
+  return "";
+}
+
+function populateLocalSlotsStrip(strip) {
+  strip.replaceChildren();
+  const slots = Array.isArray(localStatus?.slots) ? localStatus.slots : [];
   if (!slots.length) return;
-  const strip = add(container, "div", "", "local-slots-strip");
-  strip.id = "localUploadSlots";
   const title = add(strip, "span", "", "local-slots-title");
   const headDot = add(title, "span", "", "local-slot-dot " + (localStatus.matched ? "good" : "warn"));
   headDot.setAttribute("aria-hidden", "true");
@@ -4779,7 +4819,6 @@ function renderLocalSlotsStrip(container) {
 
   const stateText = { active: "上报中", standby: "待命中", expired: "已过期", revoked: "已失效" };
   const stateTone = { active: "good", standby: "standby", expired: "danger", revoked: "danger" };
-  const syncText = { sent: "已同步", syncing: "同步中", quota: "待刷额度", identity: "未匹配", offline: "离线", "view-only": "免报" };
 
   for (const slot of slots) {
     const chip = add(strip, "span", "", "local-slot-chip");
@@ -4791,13 +4830,48 @@ function renderLocalSlotsStrip(container) {
     const extras = [];
     const exp = formatSlotShortDate(slot.until);
     if (exp) extras.push("到期 " + exp);
+    const syncLabel = resolveLocalSyncText(slot.sync?.state);
     if (slot.sync && numeric(slot.sync.sent) && slot.sync.sent > 0) {
       extras.push("同步 " + formatSlotShortTime(slot.sync.sent));
-    } else if (slot.sync && slot.sync.state && syncText[slot.sync.state]) {
-      extras.push(syncText[slot.sync.state]);
+      if (slot.sync.state && slot.sync.state !== "sent" && syncLabel) {
+        extras.push(syncLabel);
+      }
+    } else if (syncLabel) {
+      extras.push(syncLabel);
     }
     if (extras.length) add(chip, "span", extras.join(" · "), "local-slot-dim");
   }
+}
+
+function renderLocalSlotsStrip(container) {
+  if (!localStatus || typeof localStatus !== "object") return;
+  const slots = Array.isArray(localStatus.slots) ? localStatus.slots : [];
+  if (!slots.length) return;
+  const strip = add(container, "div", "", "local-slots-strip");
+  strip.id = "localUploadSlots";
+  populateLocalSlotsStrip(strip);
+}
+
+function updateLocalSlotsStrip() {
+  if (!hasValidData) return;
+  const existing = root.querySelector("#localUploadSlots");
+  const hasSlots = !!(localStatus && typeof localStatus === "object" && Array.isArray(localStatus.slots) && localStatus.slots.length > 0);
+  if (existing) {
+    pendingLocalStatusRefresh = false;
+    if (hasSlots) populateLocalSlotsStrip(existing);
+    else existing.remove();
+    return;
+  }
+  if (!hasSlots) {
+    pendingLocalStatusRefresh = false;
+    return;
+  }
+  if (hasActiveInlineEdit()) {
+    pendingLocalStatusRefresh = true;
+    return;
+  }
+  pendingLocalStatusRefresh = false;
+  draw({ preserveScroll: true });
 }
 
 /* ---- Top Bar + Compact 4-Column Summary Strip ---- */

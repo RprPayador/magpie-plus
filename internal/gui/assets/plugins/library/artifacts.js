@@ -17,7 +17,7 @@ function artifactsPage() {
   const family = { id: "builtin:family", versions: [] };
   let canJoin = false, canAdmin = false, locked = false;
   let savingCapacity = false;
-  let capacityBound = false, keydownBound = false, themeObserver = null, headObserver = null;
+  let capacityBound = false, keydownBound = false, themeObserver = null, headObserver = null, familyPollCleanup = null;
   const onKeydown = (e) => {
     if (e.key !== "Escape" || !active || !main || main.hidden) return;
     if (document.querySelector("dialog[open], .row-menu, .proto-menu")) return;
@@ -1828,9 +1828,19 @@ function artifactsPage() {
         syncing: t("Syncing usage…"),
         waiting: t("Waiting for the first sync."),
         quota: t("Refresh the AGY allowance in Usage, then sync again."),
+        "quota:no_exe": t("AGY CLI not found. Install or configure AGY CLI to read allowance."),
+        "quota:timeout": t("Reading AGY allowance timed out. Magpie will retry."),
+        "quota:exec_err": t("Failed to run AGY CLI for allowance. Check AGY installation."),
+        "quota:parse_err": t("Could not parse AGY allowance output. Update AGY CLI and retry."),
+        "quota:email_mismatch": t("AGY allowance account does not match the bound account."),
+        "quota:no_reset": t("AGY allowance reset time unavailable. Refresh allowance and retry."),
         evidence: t("Waiting for verifiable usage records."),
         identity: t("Check the current AGY account and invitation validity."),
         denied: t("Check the current AGY account and invitation validity."),
+        expired: t("Authorization expired. Ask the family admin for a new invitation."),
+        rejected: t("Server rejected the upload. Check authorization or client status."),
+        "proxy-env-blocked": t("Blocked by proxy environment variables. Check local proxy settings."),
+        integrity: t("Client integrity check failed. Reinstall or update the plugin."),
         refresh: t("Could not refresh the AGY allowance. Try again in Usage."),
         storage: t("Local authorization data is invalid. Join the family again."),
         "view-only": t("This member does not need to report usage."),
@@ -1841,58 +1851,178 @@ function artifactsPage() {
         configured: t("Permissions saved."),
         unavailable: t("Sync failed. Magpie will retry while running."),
       };
+      function resolveSyncState(state) {
+        if (!state) return "";
+        if (states[state]) return states[state];
+        if (String(state).startsWith("quota:")) return states.quota;
+        return "";
+      }
       const slotStateLabels = {
         active: () => t("Uploading now"),
         standby: () => t("Standby slot"),
         expired: () => t("Permit expired"),
         revoked: () => t("Permit invalid"),
       };
-      let status, timer, revision = 0, busy = false, renewing = false, armedUnbind = "";
+      let status, timer, revision = 0, busy = false, renewing = false, armedUnbind = "", pollWanted = false;
+      function pushLocalStatus(info) {
+        if (!main?.isConnected || activeItem() !== family) return;
+        const frame = main.querySelector("#artStage > #artFrame[sandbox][srcdoc]");
+        frame?.contentWindow?.postMessage({ type: "family:local-status", localStatus: info || null }, "*");
+      }
+      function stopPoll() {
+        pollWanted = false;
+        if (timer != null) clearTimeout(timer);
+        timer = null;
+      }
+      function schedulePoll() {
+        if (timer != null) clearTimeout(timer);
+        timer = null;
+        if (!pollWanted || !main?.isConnected || main.hidden || !join.open || manage.hidden) return;
+        if (document.hidden) return;
+        timer = setTimeout(() => {
+          timer = null;
+          if (!pollWanted || !main?.isConnected || main.hidden || !join.open || manage.hidden) return;
+          if (document.hidden) return;
+          check(false);
+        }, 5000);
+      }
+      if (familyPollCleanup) {
+        familyPollCleanup();
+        familyPollCleanup = null;
+      }
+      const onFamilyVisibilityChange = () => {
+        if (document.hidden) {
+          if (timer != null) clearTimeout(timer);
+          timer = null;
+          return;
+        }
+        if (pollWanted && main?.isConnected && !main.hidden && join.open && !manage.hidden && !busy) {
+          check(false);
+        }
+      };
+      document.addEventListener("visibilitychange", onFamilyVisibilityChange);
+      familyPollCleanup = () => {
+        stopPoll();
+        ++revision;
+        document.removeEventListener("visibilitychange", onFamilyVisibilityChange);
+      };
       function renderSlots(info) {
         const list = Array.isArray(info?.slots) ? info.slots : [];
         slotsBox.hidden = list.length === 0;
-        slotsBox.replaceChildren();
-        if (!list.length) return;
-        const head = el("div", "family-slots-head", t("Bound upload accounts ({n})", { n: list.length }));
-        slotsBox.append(head);
-        for (const slot of list) {
-          const row = el("div", "family-slot-row");
-          row.dataset.state = slot.state || "standby";
-          const mainCol = el("div", "family-slot-main");
-          const top = el("div", "family-slot-top");
-          const badge = el("span", "family-slot-badge family-slot-" + (slot.state || "standby"));
-          const dot = el("span", "family-slot-dot");
-          badge.append(dot, document.createTextNode((slotStateLabels[slot.state] || slotStateLabels.standby)()));
-          const tag = el("code", "family-slot-code", "#" + String(slot.code || slot.binding || "").slice(0, 8));
-          top.append(badge, tag);
-          if (slot.active && info.activeAccount) {
-            top.append(el("span", "family-slot-who", info.activeAccount));
+        if (!list.length) {
+          armedUnbind = "";
+          slotsBox.replaceChildren();
+          return;
+        }
+        if (armedUnbind && !list.some((s) => s.binding === armedUnbind)) {
+          armedUnbind = "";
+        }
+        let head = slotsBox.querySelector(".family-slots-head");
+        const headText = t("Bound upload accounts ({n})", { n: list.length });
+        if (!head) {
+          head = el("div", "family-slots-head", headText);
+          slotsBox.prepend(head);
+        } else if (head.textContent !== headText) {
+          head.textContent = headText;
+        }
+        const existingRows = new Map();
+        for (const child of [...slotsBox.children]) {
+          if (child.classList?.contains("family-slot-row") && child.dataset?.binding) {
+            existingRows.set(child.dataset.binding, child);
           }
+        }
+        const seen = new Set();
+        const orderedRows = [];
+        for (let i = 0; i < list.length; i++) {
+          const slot = list[i];
+          const binding = String(slot.binding || slot.code || i);
+          seen.add(binding);
+          let row = existingRows.get(binding);
+          let badge, badgeLabel, tag, who, srv, meta, btn;
+          if (!row) {
+            row = el("div", "family-slot-row");
+            row.dataset.binding = binding;
+            const mainCol = el("div", "family-slot-main");
+            const top = el("div", "family-slot-top");
+            badge = el("span", "family-slot-badge");
+            const dot = el("span", "family-slot-dot");
+            badgeLabel = el("span", "family-slot-label");
+            badge.append(dot, badgeLabel);
+            tag = el("code", "family-slot-code");
+            who = el("span", "family-slot-who");
+            srv = el("span", "family-slot-server");
+            top.append(badge, tag, who, srv);
+            meta = el("div", "family-slot-meta");
+            mainCol.append(top, meta);
+            btn = el("button", "art-ask family-slot-unbind");
+            btn.type = "button";
+            btn.dataset.action = "stop-slot";
+            btn.dataset.binding = slot.binding || "";
+            row.append(mainCol, btn);
+          } else {
+            badge = row.querySelector(".family-slot-badge");
+            badgeLabel = row.querySelector(".family-slot-label");
+            tag = row.querySelector(".family-slot-code");
+            who = row.querySelector(".family-slot-who");
+            srv = row.querySelector(".family-slot-server");
+            meta = row.querySelector(".family-slot-meta");
+            btn = row.querySelector(".family-slot-unbind");
+          }
+          const slotState = slot.state || "standby";
+          if (row.dataset.state !== slotState) row.dataset.state = slotState;
+          const badgeClass = "family-slot-badge family-slot-" + slotState;
+          if (badge.className !== badgeClass) badge.className = badgeClass;
+          const labelText = (slotStateLabels[slotState] || slotStateLabels.standby)();
+          if (badgeLabel.textContent !== labelText) badgeLabel.textContent = labelText;
+          const tagText = "#" + String(slot.code || slot.binding || "").slice(0, 8);
+          if (tag.textContent !== tagText) tag.textContent = tagText;
+          const whoText = slot.active && info.activeAccount ? info.activeAccount : "";
+          who.hidden = !whoText;
+          if (who.textContent !== whoText) who.textContent = whoText;
+          let host = "";
           if (slot.server) {
-            let host = slot.server;
+            host = slot.server;
             try { host = new URL(slot.server).host || slot.server; } catch {}
-            top.append(el("span", "family-slot-server", host));
           }
-          mainCol.append(top);
+          srv.hidden = !host;
+          if (srv.textContent !== host) srv.textContent = host;
           const metaParts = [];
           if (slot.until > 0) {
             metaParts.push(t("Expires {date}", { date: new Date(slot.until).toLocaleDateString() }));
           }
+          const syncLabel = resolveSyncState(slot.sync?.state);
           if (slot.sync?.sent) {
             metaParts.push(t("Last sent") + " " + new Date(slot.sync.sent).toLocaleString());
-          } else if (slot.sync?.state && states[slot.sync.state]) {
-            metaParts.push(states[slot.sync.state]);
+            if (slot.sync?.state && slot.sync.state !== "sent" && syncLabel) {
+              metaParts.push(syncLabel);
+            }
+          } else if (syncLabel) {
+            metaParts.push(syncLabel);
           }
-          if (metaParts.length) {
-            mainCol.append(el("div", "family-slot-meta", metaParts.join(" · ")));
+          const metaText = metaParts.join(" · ");
+          meta.hidden = !metaText;
+          if (meta.textContent !== metaText) meta.textContent = metaText;
+          if (btn.dataset.binding !== (slot.binding || "")) btn.dataset.binding = slot.binding || "";
+          const armed = !!slot.binding && armedUnbind === slot.binding;
+          const btnText = armed ? t("Confirm unbind") : t("Unbind slot");
+          if (btn.textContent !== btnText) btn.textContent = btnText;
+          if (armed) {
+            if (btn.dataset.armed !== "1") btn.dataset.armed = "1";
+          } else if (btn.dataset.armed) {
+            delete btn.dataset.armed;
           }
-          const btn = el("button", "art-ask family-slot-unbind", armedUnbind === slot.binding ? t("Confirm unbind") : t("Unbind slot"));
-          btn.type = "button";
-          btn.dataset.action = "stop-slot";
-          btn.dataset.binding = slot.binding;
-          if (armedUnbind === slot.binding) btn.dataset.armed = "1";
-          row.append(mainCol, btn);
-          slotsBox.append(row);
+          orderedRows.push(row);
+        }
+        for (const [b, oldRow] of existingRows) {
+          if (!seen.has(b)) oldRow.remove();
+        }
+        for (let i = 0; i < orderedRows.length; i++) {
+          const row = orderedRows[i];
+          const currentAtSlot = slotsBox.children[i + 1];
+          if (currentAtSlot !== row) {
+            if (currentAtSlot) slotsBox.insertBefore(row, currentAtSlot);
+            else slotsBox.append(row);
+          }
         }
       }
       function showInvite(show) {
@@ -1907,6 +2037,7 @@ function artifactsPage() {
       async function check(reset) {
         const current = ++revision;
         clearTimeout(timer);
+        timer = null;
         if (!join.open || busy) return;
         try {
           const info = await api("artifacts/family/manage", {action:"status"});
@@ -1929,11 +2060,12 @@ function artifactsPage() {
           }
           status = info;
           renderSlots(info);
+          pushLocalStatus(info);
           join.querySelector("#familyInactive").hidden = info.running !== false;
           submit.disabled = !info.signedIn;
           manage.hidden = !info.uploading;
           const last = info.sync?.sent ? " · " + t("Last sent") + " " + new Date(info.sync.sent).toLocaleString() : "";
-          const text = states[info.sync?.state] || t("Waiting for the first sync.");
+          const text = resolveSyncState(info.sync?.state) || t("Waiting for the first sync.");
           progress.textContent = text + last;
           progress.hidden = !info.matched && !(info.uploading && info.sync?.state === "identity");
           if (message.textContent === text || message.textContent === identity.textContent) message.textContent = "";
@@ -1944,9 +2076,10 @@ function artifactsPage() {
           }
         } finally {
           if (current === revision && join.open && !manage.hidden) {
-            timer = setTimeout(() => {
-              if (main.isConnected && !main.hidden && !document.hidden) check(false);
-            }, 5000);
+            pollWanted = true;
+            schedulePoll();
+          } else if (current === revision) {
+            stopPoll();
           }
         }
       }
@@ -1954,7 +2087,7 @@ function artifactsPage() {
       join.ontoggle = () => {
         if (join.open) return check(true);
         ++revision;
-        clearTimeout(timer);
+        stopPoll();
         armedUnbind = "";
         form.reset();
         manage.querySelector("details").open = false;
@@ -1980,6 +2113,7 @@ function artifactsPage() {
         busy = true;
         ++revision;
         clearTimeout(timer);
+        timer = null;
         join.querySelectorAll("button").forEach(button => { button.disabled = true; });
         message.textContent = "";
         let reset = false;
@@ -1994,7 +2128,8 @@ function artifactsPage() {
             message.textContent = result.configured ? t("Uploads enabled for the verified AGY account.") :
               t("Invitation redeemed. Check account and permissions, then save again.");
           } else if (action === "stop-slot") {
-            await api("artifacts/family/manage", {action: "stop", binding: targetBinding});
+            const result = await api("artifacts/family/manage", {action: "stop", binding: targetBinding});
+            if (result?.state !== "stopped") throw new Error("stop-slot failed");
             reset = true;
             message.textContent = t("Account slot unbound.");
           } else {
@@ -2050,6 +2185,10 @@ function artifactsPage() {
       if (capacityBound) {
         window.removeEventListener("message", saveCapacity);
         capacityBound = false;
+      }
+      if (familyPollCleanup) {
+        familyPollCleanup();
+        familyPollCleanup = null;
       }
       if (keydownBound) {
         document.removeEventListener("keydown", onKeydown);

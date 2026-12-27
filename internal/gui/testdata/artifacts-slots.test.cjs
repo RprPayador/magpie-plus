@@ -131,6 +131,31 @@ class FakeElement {
     return node;
   }
 
+  prepend(...nodes) {
+    if (this._text && nodes.length) {
+      this.children.push(this._text);
+      this._text = "";
+    }
+    this.children.unshift(...this._normalize(nodes));
+  }
+
+  insertBefore(node, refNode) {
+    if (this._text) {
+      this.children.push(this._text);
+      this._text = "";
+    }
+    const [norm] = this._normalize([node]);
+    if (norm === undefined) return node;
+    if (!refNode) {
+      this.children.push(norm);
+      return node;
+    }
+    const idx = this.children.indexOf(refNode);
+    if (idx < 0) this.children.push(norm);
+    else this.children.splice(idx, 0, norm);
+    return node;
+  }
+
   replaceChildren(...nodes) {
     for (const c of this.children) {
       if (c && typeof c === "object") { c.parentNode = null; c.parentElement = null; }
