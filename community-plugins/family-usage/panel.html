@@ -336,7 +336,8 @@ button:disabled { opacity: .52; cursor: default }
 .chart-tip-sep { height: 1px; background: var(--line-2); margin: 3px 0 }
 .heartbeat-strip { padding-top: 6px; border-top: 1px solid var(--line-2); display: grid; gap: 4px }
 .heartbeat-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; font-size: 11px; color: var(--muted) }
-.heartbeat-stage { position: relative; width: 100%; height: 14px; cursor: crosshair; user-select: none; touch-action: pan-y }
+.heartbeat-stage { position: relative; width: 100%; height: 14px; outline: none; cursor: crosshair; user-select: none; touch-action: pan-y }
+.heartbeat-stage:focus-visible { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); border-radius: 6px }
 .heartbeat-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block }
 .heartbeat-tip { min-width: 148px }
 .heartbeat-tip-list { display: flex; flex-wrap: wrap; gap: 3px 8px; margin-top: 2px }
@@ -1420,11 +1421,17 @@ function renderFamilyTrend(host, report, pool, colorMap) {
       hbH.append(mk("span", members.length > 1 ? "成员采样心跳（留白 = 休眠无新采样）" : "采样心跳（留白 = 休眠无新采样）"), mk("span", `${shortDate(first)} → ${shortDate(last)}`));
       hb.append(hbH);
       const hbStage = mk("div", "", "heartbeat-stage");
+      hbStage.tabIndex = 0;
+      hbStage.setAttribute("role", "slider");
+      hbStage.setAttribute("aria-label", members.length > 1 ? "查看成员采样心跳" : "查看采样心跳");
+      hbStage.setAttribute("aria-valuemin", 1);
       const hbTip = mk("div", "", "chart-tip heartbeat-tip"); hbTip.hidden = true;
       hb.append(hbStage);
       body.append(hb);
 
       let hbState = null;
+      let activeBin = -1;
+      let hbTipVisible = false;
       let hbAnchor = { x: 0, y: 0 };
       const formatRange = (sMs, eMs) => {
         const s = shortDate(sMs), e = shortDate(eMs);
@@ -1475,62 +1482,130 @@ function renderFamilyTrend(host, report, pool, colorMap) {
           }
         });
         hbState = { BW, BH, plotL, plotW, BINS, slotW, bins, hoverRect };
+        hbStage.setAttribute("aria-valuemax", BINS);
+        if (activeBin >= BINS) activeBin = BINS - 1;
+        if (hbTipVisible && activeBin >= 0) {
+          hoverRect.setAttribute("x", (plotL + activeBin * slotW).toFixed(1));
+          hoverRect.setAttribute("opacity", "0.1");
+        }
       };
       onPadChange = () => { if (hbStage.isConnected && hbState) drawHb(hbState.BW, hbState.BH); };
-      watchChartBox(hbStage, drawHb, 300, 14, 160, 14);
+      watchChartBox(hbStage, drawHb, 300, 14, 180, 14);
 
       const hideHbTip = () => {
+        hbTipVisible = false;
         hideChartTip(hbTip);
         if (hbState) hbState.hoverRect.setAttribute("opacity", "0");
         if (!tipVisible) show(grid.length - 1, false, false, false);
       };
 
-      hbStage.onpointermove = hbStage.onpointerdown = ev => {
-        if (!hbState) return;
-        const { BW, plotL, plotW, BINS, slotW, bins, hoverRect } = hbState;
+      const binIdxFromClientX = clientX => {
+        const { BW, plotL, plotW, BINS } = hbState;
         const rect = hbStage.getBoundingClientRect();
-        const relX = (ev.clientX - rect.left) * (BW / Math.max(1, rect.width));
+        const relX = (clientX - rect.left) * (BW / Math.max(1, rect.width));
         const frac = Math.max(0, Math.min(1, (relX - plotL) / plotW));
-        const binIdx = Math.min(BINS - 1, Math.floor(frac * BINS));
+        return Math.min(BINS - 1, Math.floor(frac * BINS));
+      };
+
+      const showHbBin = rawIdx => {
+        if (!hbState) return;
+        const { BW, plotL, BINS, slotW, bins, hoverRect } = hbState;
+        const binIdx = Math.max(0, Math.min(BINS - 1, rawIdx));
+        activeBin = binIdx;
+        hbTipVisible = true;
         const bin = bins[binIdx];
         const binStart = first + (binIdx / BINS) * span;
         const binEnd = first + ((binIdx + 1) / BINS) * span;
         const binMid = (binStart + binEnd) / 2;
+        const rangeText = formatRange(binStart, binEnd);
 
         hoverRect.setAttribute("x", (plotL + binIdx * slotW).toFixed(1));
         hoverRect.setAttribute("opacity", "0.1");
 
-        hbTip.replaceChildren(mk("b", formatRange(binStart, binEnd)));
+        hbTip.replaceChildren(mk("b", rangeText));
+        let summaryText = "";
         if (bin.members.size) {
           const wrap = mk("div", "", "heartbeat-tip-list");
+          const names = [];
           for (const it of bin.members.values()) {
             const chip = mk("span", "", "heartbeat-tip-item"), d = mk("i");
             d.style.background = it.color;
             chip.append(d, it.label);
             wrap.append(chip);
+            names.push(it.label);
           }
           hbTip.append(wrap);
+          summaryText = names.join("、");
         } else if (bin.hasObs) {
-          hbTip.append(mk("div", "系统观测采样（无成员新增）", "heartbeat-tip-empty"));
+          summaryText = "系统观测采样（无成员新增）";
+          hbTip.append(mk("div", summaryText, "heartbeat-tip-empty"));
         } else {
-          hbTip.append(mk("div", "休眠时段（无新采样）", "heartbeat-tip-empty"));
+          summaryText = "休眠时段（无新采样）";
+          hbTip.append(mk("div", summaryText, "heartbeat-tip-empty"));
         }
+        hbStage.setAttribute("aria-valuenow", binIdx + 1);
+        hbStage.setAttribute("aria-valuetext", `${rangeText}，${summaryText}`);
+
         const stageW = hbStage.clientWidth || BW;
         const anchorPx = ((plotL + (binIdx + 0.5) * slotW) / BW) * stageW;
         hbAnchor = { x: anchorPx, y: 0 };
 
-        show(findClosestIdx(binMid), false, false, true);
         setActiveTipCtrl({
           stage: hbStage,
           tip: hbTip,
           reposition: () => positionChartTip(hbStage, hbTip, hbAnchor.x, hbAnchor.y),
           dismiss: hideHbTip
         });
+        show(findClosestIdx(binMid), false, false, true);
         positionChartTip(hbStage, hbTip, hbAnchor.x, hbAnchor.y);
+      };
+
+      let hbTouchPendingToggle = false, hbTouchPendingTap = false, hbTouchDownX = 0, hbTouchDownY = 0, hbTouchDragged = false, hbTouchDownBin = -1;
+      hbStage.onpointerdown = ev => {
+        if (!hbState) return;
+        const binIdx = binIdxFromClientX(ev.clientX);
+        if (ev.pointerType === "touch") {
+          hbTouchDownX = ev.clientX; hbTouchDownY = ev.clientY; hbTouchDragged = false; hbTouchDownBin = binIdx;
+          if (hbTipVisible && binIdx === activeBin) { hbTouchPendingToggle = true; hbTouchPendingTap = false; }
+          else { hbTouchPendingToggle = false; hbTouchPendingTap = true; }
+        } else {
+          showHbBin(binIdx);
+        }
+      };
+      hbStage.onpointermove = ev => {
+        if (!hbState) return;
+        if (ev.pointerType === "touch") {
+          const dx = Math.abs(ev.clientX - hbTouchDownX), dy = Math.abs(ev.clientY - hbTouchDownY);
+          if (dx > 6 || dy > 6) { hbTouchDragged = true; hbTouchPendingToggle = false; hbTouchPendingTap = false; }
+          if (hbTouchDragged && dx >= dy) showHbBin(binIdxFromClientX(ev.clientX));
+          return;
+        }
+        showHbBin(binIdxFromClientX(ev.clientX));
+      };
+      hbStage.onpointerup = ev => {
+        if (ev.pointerType === "touch" && !hbTouchDragged) {
+          if (hbTouchPendingToggle) hideHbTip();
+          else if (hbTouchPendingTap && hbTouchDownBin >= 0) showHbBin(hbTouchDownBin);
+        }
+        hbTouchPendingToggle = false; hbTouchPendingTap = false; hbTouchDragged = false; hbTouchDownBin = -1;
+      };
+      hbStage.onpointercancel = () => {
+        hbTouchPendingToggle = false; hbTouchPendingTap = false; hbTouchDragged = false; hbTouchDownBin = -1;
       };
       hbStage.onpointerleave = ev => {
         if (ev.pointerType !== "touch") hideHbTip();
       };
+      hbStage.onkeydown = ev => {
+        if (!hbState) return;
+        if (ev.key === "Escape") { ev.preventDefault(); hideHbTip(); return; }
+        const maxBin = hbState.BINS - 1;
+        const curBin = activeBin >= 0 && hbTipVisible ? activeBin : -1;
+        const next = { ArrowRight: curBin < 0 ? 0 : curBin + 1, ArrowLeft: curBin < 0 ? maxBin : curBin - 1, Home: 0, End: maxBin }[ev.key];
+        if (!numeric(next)) return;
+        ev.preventDefault();
+        showHbBin(Math.max(0, Math.min(maxBin, next)));
+      };
+      hbStage.onblur = () => { if (hbTipVisible) hideHbTip(); };
     }
   };
   const modeBtns = [];
