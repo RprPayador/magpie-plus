@@ -17,7 +17,12 @@ function artifactsPage() {
   const family = { id: "builtin:family", versions: [] };
   let canJoin = false, canAdmin = false, locked = false;
   let savingCapacity = false;
-  let capacityBound = false, themeObserver = null, headObserver = null;
+  let capacityBound = false, keydownBound = false, themeObserver = null, headObserver = null;
+  const onKeydown = (e) => {
+    if (e.key !== "Escape" || !active || !main || main.hidden) return;
+    if (document.querySelector("dialog[open], .row-menu, .proto-menu")) return;
+    closePreview();
+  };
   let setup = new URLSearchParams(location.search).get("family") === "setup";
   const DOC = "M4.5 2.5h5l3 3v8h-8zM9.5 2.5v3h3M6.5 8.5h4M6.5 11h3";
   const BIN = "M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5M7 7v4M9 7v4";
@@ -2013,11 +2018,10 @@ function artifactsPage() {
         if (consent.checked && !submit.disabled) perform("join");
       };
       main.querySelector("#artQ").oninput = (e) => { q = e.target.value; draw(); };
-      document.addEventListener("keydown", (e) => {
-        if (e.key !== "Escape" || !active || !main || main.hidden) return;
-        if (document.querySelector("dialog[open], .row-menu, .proto-menu")) return;
-        closePreview();
-      });
+      if (!keydownBound) {
+        document.addEventListener("keydown", onKeydown);
+        keydownBound = true;
+      }
     },
     unmount() {
       if (themeObserver) {
@@ -2031,6 +2035,10 @@ function artifactsPage() {
       if (capacityBound) {
         window.removeEventListener("message", saveCapacity);
         capacityBound = false;
+      }
+      if (keydownBound) {
+        document.removeEventListener("keydown", onKeydown);
+        keydownBound = false;
       }
     },
     open() { return load(); },
