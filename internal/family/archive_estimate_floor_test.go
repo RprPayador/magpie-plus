@@ -462,6 +462,69 @@ func TestTwoPassReliableArchiveBaselineSelectors(t *testing.T) {
 		}
 	})
 
+	t.Run("prefers_incomplete_non_overlap_early_reset_history1_over_clamped_history0", func(t *testing.T) {
+		// Reproduces production Ultra-095 data where history[0] is floor-clamped
+		// and overlapping, while history[1] is an early_reset archive that also
+		// carries Incomplete=true due to a missing group member.
+		clampedH0 := Closed{
+			Start:    1000,
+			End:      2000,
+			Estimate: 1351.46,
+			Amount:   Amount{Input: 1351.46, Incomplete: true, Overlap: true},
+		}
+		earlyResetH1 := Closed{
+			Start:    100,
+			End:      1000,
+			Reason:   "early_reset",
+			PrevUsed: 47.954,
+			Estimate: 2218.54,
+			Amount:   Amount{Input: 1063.88, Incomplete: true, Overlap: false},
+		}
+		history := []Closed{clampedH0, earlyResetH1}
+
+		// 1. priorCycleEstimate
+		pool := &Pool{Name: "Gemini", Used: fPtr(0), History: history}
+		if got := priorCycleEstimate(pool, false); math.Abs(got-2218.54) > 1e-6 {
+			t.Fatalf("priorCycleEstimate = %.2f, want 2218.54", got)
+		}
+
+		// 2. poolCycleBaselineEstimateFromData
+		if got, _ := poolCycleBaselineEstimateFromData(nil, history, nil, nil, 2000, 3000, fPtr(0), nil, ""); math.Abs(got-2218.54) > 1e-6 {
+			t.Fatalf("poolCycleBaselineEstimateFromData = %.2f, want 2218.54", got)
+		}
+
+		// 3. applyCrossFamilyPlanEstimates
+		caps := map[string]map[string]float64{
+			"Ultra-095": {"Gemini": 20},
+			"Ultra-096": {"Gemini": 20},
+		}
+		reports := []Report{
+			{
+				Group: "Ultra-095",
+				Pools: []Pool{{Name: "Gemini", Used: fPtr(0), History: history}},
+			},
+			{
+				Group: "Ultra-096",
+				Pools: []Pool{{Name: "Gemini", Used: fPtr(0)}},
+			},
+		}
+		applyCrossFamilyPlanEstimates(reports, caps)
+		if got := reports[1].Pools[0].Estimate; math.Abs(got-2218.54) > 1e-6 {
+			t.Fatalf("applyCrossFamilyPlanEstimates = %.2f, want 2218.54", got)
+		}
+
+		// 4. Pass 2 prefers PrevUsed > 0 over an incomplete non-overlapping entry without PrevUsed.
+		noPrevUsedH0 := Closed{
+			Start:    1000,
+			End:      2000,
+			Estimate: 1600.00,
+			Amount:   Amount{Input: 1200.00, Incomplete: true, Overlap: false},
+		}
+		if est, endTS, ok := selectReliableHistoryEstimate([]Closed{noPrevUsedH0, earlyResetH1}); !ok || math.Abs(est-2218.54) > 1e-6 || endTS != earlyResetH1.End {
+			t.Fatalf("selectReliableHistoryEstimate = (%.2f, %d, %v), want (2218.54, %d, true)", est, endTS, ok, earlyResetH1.End)
+		}
+	})
+
 	t.Run("falls_back_to_single_floor_clamped_archive_instead_of_zero", func(t *testing.T) {
 		onlyHistory := []Closed{
 			{

@@ -711,22 +711,46 @@ func isValidArchiveEstimate(h Closed) bool {
 	return roundMoney2(h.Estimate) >= roundMoney2(h.USD())-1e-6
 }
 
-func isReliableArchiveEstimate(h Closed) bool {
+func isUnclampedNonOverlapArchiveEstimate(h Closed) bool {
 	if !isValidArchiveEstimate(h) {
 		return false
 	}
-	if h.Incomplete || h.Overlap {
+	if h.Overlap {
 		return false
 	}
 	return roundMoney2(h.Estimate) > roundMoney2(h.USD())+1e-6
 }
 
+func isReliableArchiveEstimate(h Closed) bool {
+	return !h.Incomplete && isUnclampedNonOverlapArchiveEstimate(h)
+}
+
 func selectReliableHistoryEstimate(history []Closed) (float64, int64, bool) {
+	// Pass 1: complete, non-overlapping, strictly above actual spend floor.
 	for _, h := range history {
 		if isReliableArchiveEstimate(h) {
 			return roundMoney2(h.Estimate), h.End, true
 		}
 	}
+	// Pass 2: valid, non-overlapping, strictly above actual spend floor (allowing
+	// Incomplete=true archives such as early_reset with a missing member). Prefer
+	// entries carrying a valid PrevUsed reading over ones without it.
+	var fallbackPass2 *Closed
+	for i := range history {
+		h := history[i]
+		if isUnclampedNonOverlapArchiveEstimate(h) {
+			if validArchivePrevUsed(h.PrevUsed) {
+				return roundMoney2(h.Estimate), h.End, true
+			}
+			if fallbackPass2 == nil {
+				fallbackPass2 = &history[i]
+			}
+		}
+	}
+	if fallbackPass2 != nil {
+		return roundMoney2(fallbackPass2.Estimate), fallbackPass2.End, true
+	}
+	// Pass 3: last-resort fallback to any valid non-inverted archive estimate.
 	for _, h := range history {
 		if isValidArchiveEstimate(h) {
 			return roundMoney2(h.Estimate), h.End, true
