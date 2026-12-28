@@ -993,7 +993,7 @@ const formatCountdown = (reset, now) => {
 };
 const useUsd = u => u && parts.every(k => numeric(u[k])) ? u.input + u.output + u.cache : 0;
 
-let busy = false, polling = false, writing = false, actionSeq = 0, pendingJoin = false, readingFamily = false, reportLoaded = false, hasRenderedReport = false, reportAllowed = true, pollTimer = null, sessionExpired = false, lastSeenSent = 0, lastReportFetchAt = 0;
+let busy = false, polling = false, writing = false, actionSeq = 0, pendingJoin = false, readingFamily = false, reportSeq = 0, activeServer = "", reportLoaded = false, hasRenderedReport = false, reportAllowed = true, pollTimer = null, sessionExpired = false, lastSeenSent = 0, lastReportFetchAt = 0;
 const trendModeByPool = new Map();
 const cycleScopeByPool = new Map();
 const memberMetricByKey = new Map();
@@ -2463,6 +2463,31 @@ function renderFamilyReport(report) {
   renderSelectedPoolView(report, pools, members, now);
 }
 
+function resetFamilyReportState() {
+  reportSeq += 1;
+  if (reportLoaded || hasRenderedReport) {
+    get("familyName").textContent = "家庭组用量";
+    get("familyState").textContent = "";
+    get("familyPools").replaceChildren();
+    get("familyPoolPick").replaceChildren();
+    get("familyPoolPick").hidden = true;
+    get("familyTrend").replaceChildren();
+    get("familyMembers").replaceChildren();
+    queueMicrotask(sweepChartObservers);
+  }
+  readingFamily = false;
+  const btn = get("readFamily");
+  btn.disabled = false;
+  btn.textContent = "刷新报表";
+  activeServer = "";
+  reportLoaded = false;
+  hasRenderedReport = false;
+  reportAllowed = true;
+  selectedPoolName = "";
+  lastSeenSent = 0;
+  lastReportFetchAt = 0;
+}
+
 function render(data, fromPoll = false) {
   busy = data.busy;
   const st = get("state");
@@ -2493,28 +2518,21 @@ function render(data, fromPoll = false) {
   preview();
   if (!data.server) {
     renderLocalDiagnostics(null);
-    if (reportLoaded) {
-      get("familyPools").replaceChildren();
-      get("familyPoolPick").replaceChildren();
-      get("familyPoolPick").hidden = true;
-      get("familyTrend").replaceChildren();
-      get("familyMembers").replaceChildren();
-      queueMicrotask(sweepChartObservers);
-    }
-    reportLoaded = false;
-    hasRenderedReport = false;
-    reportAllowed = true;
-    selectedPoolName = "";
-    lastSeenSent = 0;
-    lastReportFetchAt = 0;
+    resetFamilyReportState();
     return;
   }
+  if (activeServer && activeServer !== data.server) {
+    resetFamilyReportState();
+  }
+  activeServer = data.server;
   const nextSent = numeric(data.sent) && data.sent > 0 ? data.sent : 0;
   if (!reportLoaded) {
-    reportLoaded = true;
-    lastSeenSent = nextSent;
-    readFamily();
-  } else if (nextSent > lastSeenSent && !writing && !sessionExpired) {
+    if (!sessionExpired) {
+      reportLoaded = true;
+      lastSeenSent = nextSent;
+      readFamily();
+    }
+  } else if (nextSent > lastSeenSent && !writing && !sessionExpired && !readingFamily) {
     lastSeenSent = nextSent;
     readFamily();
   }
@@ -2615,8 +2633,10 @@ function renderFamilyReportWithScroll(report, preserveScroll) {
 }
 
 async function readFamily() {
-  if (readingFamily) return;
+  if (readingFamily || !activeServer) return;
   readingFamily = true;
+  reportSeq += 1;
+  const reqReportSeq = reportSeq;
   lastReportFetchAt = Date.now();
   const btn = get("readFamily");
   btn.disabled = true;
@@ -2624,6 +2644,7 @@ async function readFamily() {
   get("familyState").textContent = "正在读取…";
   try {
     const response = await fetch("/member", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: '{"op":"report"}', credentials: "omit", redirect: "error" });
+    if (reqReportSeq !== reportSeq || !activeServer) return;
     if (response.status === 403) {
       markSessionExpired();
       return;
@@ -2636,6 +2657,7 @@ async function readFamily() {
     }
     if (!response.ok) throw Error();
     const report = await response.json();
+    if (reqReportSeq !== reportSeq || !activeServer) return;
     if (!report || report.state) {
       const msg = resolveStateMessage(report?.state, "暂时无法读取家庭报表。");
       if (hasRenderedReport && report?.state !== "denied") {
@@ -2654,11 +2676,14 @@ async function readFamily() {
     }
     renderFamilyReportWithScroll(report, hasRenderedReport);
   } catch {
+    if (reqReportSeq !== reportSeq || !activeServer) return;
     get("familyState").textContent = hasRenderedReport ? "更新失败（暂保留上次数据），请稍后重试。" : "暂时无法读取家庭报表。";
   } finally {
-    readingFamily = false;
-    btn.disabled = false;
-    btn.textContent = "刷新报表";
+    if (reqReportSeq === reportSeq) {
+      readingFamily = false;
+      btn.disabled = false;
+      btn.textContent = "刷新报表";
+    }
   }
 }
 
@@ -2704,7 +2729,10 @@ async function act(op, extra = {}, fromPoll = false) {
     const data = await response.json();
     if (isStatus && reqSeq !== actionSeq) return null;
     sessionExpired = false;
-    if (op === "join") pendingJoin = true;
+    if (op === "join") {
+      pendingJoin = true;
+      if (data.server) resetFamilyReportState();
+    }
     render(data, fromPoll);
     if (op === "join") {
       if (!data.server && data.state !== "syncing" && data.busy !== true && isErrorState(data.state)) {
@@ -2740,7 +2768,7 @@ const isPanelVisible = () => !document.hidden && hostVisible;
 const ALLOWED_HOST_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|wails\.localhost)(?::\d+)?$/;
 
 function maybeRefreshFamilyReport(minIntervalMs) {
-  if (!isPanelVisible() || sessionExpired || !reportLoaded || writing || readingFamily) return false;
+  if (!isPanelVisible() || sessionExpired || !reportLoaded || !activeServer || writing || readingFamily) return false;
   if (lastReportFetchAt > 0 && Date.now() - lastReportFetchAt < minIntervalMs) return false;
   readFamily();
   return true;

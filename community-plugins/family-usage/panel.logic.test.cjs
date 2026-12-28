@@ -366,7 +366,7 @@ function bootPanel(fetchHandler, opts = {}) {
   maybeRefreshFamilyReport,
   act,
   getActiveTipCtrl: () => activeTipCtrl,
-  getFlags: () => ({ reportLoaded, hasRenderedReport, reportAllowed, polling, writing, readingFamily, sessionExpired, pendingJoin, pinnedErrorUntil, actionSeq, lastSeenSent, lastReportFetchAt })
+  getFlags: () => ({ reportLoaded, hasRenderedReport, reportAllowed, polling, writing, readingFamily, reportSeq, activeServer, sessionExpired, pendingJoin, pinnedErrorUntil, actionSeq, lastSeenSent, lastReportFetchAt })
 };`;
   new vm.Script(panelScriptSource + hook, { filename: "community-plugins/family-usage/panel.html" }).runInContext(ctx);
   return {
@@ -1865,5 +1865,193 @@ test("panel.html coordinates auto-refresh with PR #44 writing/polling/actionSeq 
   reportDeferred.resolve(okJson(makeFamilyReport(55, 220)));
   await manualRead;
   assert.equal(env.exports.getFlags().readingFamily, false);
+  assert.equal(env.exports.getFlags().lastSeenSent, NOW + 10_000, "lastSeenSent must not advance while report fetch was in-flight");
+
+  // Once the in-flight report finishes, the next status poll picks up the newer data.sent
+  reportDeferred = null;
+  await env.exports.act("status", {}, true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 4, "post-sync report refresh must fire after prior in-flight readFamily completes");
+  assert.equal(env.exports.getFlags().lastSeenSent, NOW + 20_000);
+});
+
+test("panel.html guards readFamily with reportSeq so stale group A responses cannot overwrite group B or block group B initial load", async () => {
+  let nowMs = NOW;
+  let statusResp = { busy: false, state: "sent", server: "https://family-a.test", sent: NOW, until: RESET, scope: { cli: true } };
+  const pendingReports = [];
+  const env = bootPanel(async body => {
+    if (body.op === "status") return okJson(statusResp);
+    if (body.op === "stop") return okJson({ busy: false, state: "off", server: "" });
+    if (body.op === "join") return okJson({ busy: false, state: "sent", server: body.server, sent: NOW + 1000, until: RESET, scope: { cli: true } });
+    if (body.op === "report") {
+      const d = deferred();
+      pendingReports.push(d);
+      return d.promise;
+    }
+    return okJson({});
+  }, { now: () => nowMs });
+  await new Promise(r => setImmediate(r));
+
+  const reportCalls = () => env.fetchCalls.filter(c => c.body.op === "report");
+  assert.equal(reportCalls().length, 1, "group A initial report fetch started");
+  assert.equal(env.exports.getFlags().readingFamily, true);
+  assert.equal(env.exports.getFlags().activeServer, "https://family-a.test");
+  const reportA = pendingReports[0];
+
+  // 1. Stop group A and immediately join group B while group A's report is still in-flight
+  nowMs += 1000;
+  env.byId.get("stop").onclick();
+  await env.byId.get("remove").onclick();
+  assert.equal(env.exports.getFlags().activeServer, "");
+  assert.equal(env.exports.getFlags().readingFamily, false, "stop must release readingFamily so new group is not blocked");
+  assert.equal(env.exports.getFlags().hasRenderedReport, false);
+  assert.equal(env.exports.getFlags().lastReportFetchAt, 0);
+
+  nowMs += 1000;
+  statusResp = { busy: false, state: "sent", server: "https://family-b.test", sent: NOW + 1000, until: RESET, scope: { cli: true } };
+  await env.exports.act("join", { invite: "B-INVITE", server: "https://family-b.test" });
+  assert.equal(reportCalls().length, 2, "group B initial readFamily must fire immediately without being dropped by stale group A request");
+  assert.equal(env.exports.getFlags().readingFamily, true);
+  assert.equal(env.exports.getFlags().activeServer, "https://family-b.test");
+  const groupBFetchAt = env.exports.getFlags().lastReportFetchAt;
+  assert.equal(groupBFetchAt, nowMs);
+  const reportB = pendingReports[1];
+
+  // 2. Stale group A response arrives while group B request is still in-flight -> MUST be ignored completely
+  reportA.resolve(okJson({ ...makeFamilyReport(88, 350), group: "家庭 A" }));
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(env.exports.getFlags().hasRenderedReport, false, "stale group A response must not mark hasRenderedReport=true");
+  assert.notEqual(env.byId.get("familyName").textContent, "家庭 A", "stale group A response must not overwrite group B DOM");
+  assert.equal(env.exports.getFlags().readingFamily, true, "stale group A finally must not clear group B readingFamily lock");
+  assert.equal(env.exports.getFlags().lastReportFetchAt, groupBFetchAt);
+
+  // 3. Group B response arrives -> renders group B cleanly
+  reportB.resolve(okJson({ ...makeFamilyReport(22, 90), group: "家庭 B" }));
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(env.exports.getFlags().hasRenderedReport, true);
+  assert.equal(env.exports.getFlags().readingFamily, false);
+  assert.equal(env.byId.get("familyName").textContent, "家庭 B");
+
+  // 4. Direct server switch (B -> C) without intermediate !data.server while B refresh is in-flight
+  nowMs += 1000;
+  const inflightB = env.exports.readFamily();
+  assert.equal(reportCalls().length, 3);
+  const staleB = pendingReports[2];
+
+  nowMs += 1000;
+  env.exports.render({ busy: false, state: "sent", server: "https://family-c.test", sent: NOW + 2000, until: RESET, scope: { cli: true } }, true);
+  assert.equal(reportCalls().length, 4, "direct server switch must start group C initial readFamily");
+  const reportC = pendingReports[3];
+
+  staleB.resolve(okJson({ ...makeFamilyReport(77, 300), group: "家庭 B 旧数据" }));
+  await inflightB;
+  assert.equal(env.exports.getFlags().hasRenderedReport, false);
+  assert.equal(env.exports.getFlags().readingFamily, true);
+
+  reportC.resolve(okJson({ ...makeFamilyReport(11, 44), group: "家庭 C" }));
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(env.byId.get("familyName").textContent, "家庭 C");
+  assert.equal(env.exports.getFlags().hasRenderedReport, true);
+  assert.equal(env.exports.getFlags().readingFamily, false);
+
+  // 5. Exit (!data.server) while report is in-flight, and stale response returns while logged out (no rejoin)
+  nowMs += 1000;
+  const inflightC = env.exports.readFamily();
+  assert.equal(reportCalls().length, 5);
+  const staleC = pendingReports[4];
+
+  env.exports.render({ busy: false, state: "off", server: "" }, true);
+  assert.equal(env.exports.getFlags().activeServer, "");
+  assert.equal(env.exports.getFlags().lastReportFetchAt, 0);
+
+  staleC.resolve({ ok: false, status: 403, async json() { return {}; } });
+  await inflightC;
+  assert.equal(env.exports.getFlags().hasRenderedReport, false);
+  assert.equal(env.exports.getFlags().lastReportFetchAt, 0);
+  assert.equal(env.exports.getFlags().sessionExpired, false, "stale 403 after logout must not mark sessionExpired");
+
+  // 6. !reportLoaded branch must not call readFamily when sessionExpired is true
+  env.exports.markSessionExpired();
+  assert.equal(env.exports.getFlags().sessionExpired, true);
+  env.exports.render({ busy: false, state: "sent", server: "https://family-c.test", sent: NOW + 3000, until: RESET }, false);
+  assert.equal(reportCalls().length, 5, "initial !reportLoaded render must respect sessionExpired");
+  assert.equal(env.exports.getFlags().reportLoaded, false);
+});
+
+test("panel.html throttles auto-refresh retries to 30s (visibility) and 90s (poll) after transient report failures", async () => {
+  let nowMs = NOW;
+  let reportMode = "ok";
+  const parentWin = { postMessage() {} };
+  const statusResp = { busy: false, state: "sent", server: "https://family.test", sent: NOW, until: RESET, scope: { cli: true } };
+  const env = bootPanel(async body => {
+    if (body.op === "status") return okJson(statusResp);
+    if (body.op === "report") {
+      if (reportMode === "503") return { ok: false, status: 503, async json() { return {}; } };
+      if (reportMode === "offline") return okJson({ state: "offline" });
+      if (reportMode === "throw") throw new Error("network down");
+      return okJson(makeFamilyReport(30, 120));
+    }
+    return okJson({});
+  }, { now: () => nowMs, parentWindow: parentWin });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  const reportCalls = () => env.fetchCalls.filter(c => c.body.op === "report");
+  const sendHostVisibility = visible => env.emitWindow("message", {
+    source: parentWin,
+    origin: "http://127.0.0.1:4321",
+    data: { familyBridge: 1, type: "visibility", visible }
+  });
+  assert.equal(reportCalls().length, 1);
+  assert.equal(env.exports.getFlags().hasRenderedReport, true);
+
+  // 1. 503 failure still sets lastReportFetchAt and enforces 30s visibility throttle
+  reportMode = "503";
+  nowMs += 90_000;
+  env.intervals[0].fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 2);
+  assert.equal(env.exports.getFlags().hasRenderedReport, true, "503 must preserve prior rendered report");
+  assert.equal(env.exports.getFlags().lastReportFetchAt, nowMs);
+
+  sendHostVisibility(false);
+  nowMs += 29_999;
+  sendHostVisibility(true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 2, "visibility retry <30s after 503 failure must be throttled");
+
+  reportMode = "offline";
+  sendHostVisibility(false);
+  nowMs += 1;
+  sendHostVisibility(true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 3, "visibility retry at 30s after 503 failure must fire");
+  assert.equal(env.exports.getFlags().hasRenderedReport, true, "offline must preserve prior rendered report");
+
+  // 2. Network/offline failure enforces 90s periodic poll throttle boundary
+  nowMs += 89_999;
+  env.intervals[0].fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 3, "poll retry <90s after offline failure must be throttled");
+
+  reportMode = "throw";
+  nowMs += 1;
+  env.intervals[0].fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 4, "poll retry at 90s after offline failure must fire");
+  assert.equal(env.exports.getFlags().hasRenderedReport, true, "network error must preserve prior rendered report");
+
+  // Immediately after network throw, <30s visibility and <90s poll remain throttled
+  env.doc.hidden = true;
+  env.emitDocument("visibilitychange");
+  nowMs += 29_999;
+  env.doc.hidden = false;
+  env.emitDocument("visibilitychange");
+  env.intervals[0].fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 4, "retries <30s/<90s after network error must stay throttled");
 });
 
