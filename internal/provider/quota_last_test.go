@@ -334,3 +334,266 @@ func TestKeepLastReadAtMonotonicScopedToAgyProviders(t *testing.T) {
 		t.Fatalf("claude: keepLast unexpectedly blocked older ReadAt replacement: got %+v", got)
 	}
 }
+
+func TestKeepLastAgyCooldownReuseDoesNotBumpAtOrRewriteDisk(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ForgetKeptCardsForTest()
+	t.Cleanup(ForgetKeptCardsForTest)
+
+	readAt := time.Now().Add(-5 * time.Minute).Truncate(time.Second)
+	newerAt := readAt.Add(2 * time.Minute)
+	reset := time.Now().Add(5 * time.Hour).Truncate(time.Second)
+
+	for _, prov := range []string{"antigravity", "agy-cli", "agy-cli-plugin"} {
+		user := prov + "-cooldown@example.invalid"
+		key := prov + "/" + user
+
+		first := SubscriptionQuota{
+			Provider: prov,
+			Name:     prov,
+			User:     user,
+			ReadAt:   &readAt,
+			Windows:  []QuotaWindow{{Name: "7 days", Pool: "Gemini", Used: 42, ResetsAt: &reset, Span: 7 * 24 * time.Hour, Aside: true}},
+		}
+		keepLast(first, user)
+
+		// Verify persisted At equals *q.ReadAt, not time.Now().
+		lastQuotas.Lock()
+		entry := lastQuotas.m[key]
+		lastQuotas.Unlock()
+		if !entry.At.Equal(readAt) {
+			t.Fatalf("%s: persisted At = %v, want %v", prov, entry.At, readAt)
+		}
+
+		// Pin file mtime into the past so any rewrite is detectable.
+		pastMod := time.Now().Add(-time.Hour).Truncate(time.Second)
+		if err := os.Chtimes(lastQuotasPath(), pastMod, pastMod); err != nil {
+			t.Fatal(err)
+		}
+		beforeBytes, err := os.ReadFile(lastQuotasPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate cooldown reuse passing the exact same ReadAt (even with different Used).
+		reused := SubscriptionQuota{
+			Provider: prov,
+			Name:     prov,
+			User:     user,
+			ReadAt:   &readAt,
+			Windows:  []QuotaWindow{{Name: "7 days", Pool: "Gemini", Used: 99, ResetsAt: &reset, Span: 7 * 24 * time.Hour, Aside: true}},
+		}
+		got := keepLast(reused, user)
+		if got.ReadAt == nil || !got.ReadAt.Equal(readAt) || len(got.Windows) != 1 || got.Windows[0].Used != 42 {
+			t.Fatalf("%s: cooldown reuse did not return existing reading: %+v", prov, got)
+		}
+
+		info, err := os.Stat(lastQuotasPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.ModTime().Equal(pastMod) {
+			t.Fatalf("%s: cooldown reuse unexpectedly rewrote quotas.json (mtime %v != %v)", prov, info.ModTime(), pastMod)
+		}
+		afterBytes, err := os.ReadFile(lastQuotasPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(afterBytes) != string(beforeBytes) {
+			t.Fatalf("%s: quotas.json changed on equal ReadAt", prov)
+		}
+		lastQuotas.Lock()
+		entryAfter := lastQuotas.m[key]
+		lastQuotas.Unlock()
+		if !entryAfter.At.Equal(readAt) {
+			t.Fatalf("%s: At bumped on cooldown reuse: got %v, want %v", prov, entryAfter.At, readAt)
+		}
+
+		// A strictly newer ReadAt must persist with At = newerAt (not time.Now()).
+		newer := SubscriptionQuota{
+			Provider: prov,
+			Name:     prov,
+			User:     user,
+			ReadAt:   &newerAt,
+			Windows:  []QuotaWindow{{Name: "7 days", Pool: "Gemini", Used: 55, ResetsAt: &reset, Span: 7 * 24 * time.Hour, Aside: true}},
+		}
+		keepLast(newer, user)
+		lastQuotas.Lock()
+		entryNew := lastQuotas.m[key]
+		lastQuotas.Unlock()
+		if !entryNew.At.Equal(newerAt) || entryNew.Q.Windows[0].Used != 55 {
+			t.Fatalf("%s: newer ReadAt not persisted with At=ReadAt: %+v", prov, entryNew)
+		}
+	}
+}
+
+func TestRecordAgyLiveQuotaHealsInflatedDiskAt(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ForgetKeptCardsForTest()
+	ResetAgyRefreshCoordinatorForTest()
+	t.Cleanup(func() {
+		ForgetKeptCardsForTest()
+		ResetAgyRefreshCoordinatorForTest()
+	})
+
+	now := time.Now().Truncate(time.Second)
+	oldReadAt := now.Add(-10 * time.Minute)
+	inflatedAt := now.Add(-1 * time.Minute)  // older reading whose At was bumped by cooldown reuse
+	freshReadAt := now.Add(-5 * time.Minute) // strictly newer than oldReadAt, but earlier than inflatedAt
+	reset := now.Add(7 * 24 * time.Hour)
+
+	const user = "heal@example.invalid"
+	const key = "antigravity/" + user
+
+	// Seed a dirty disk entry with inflated At > Q.ReadAt.
+	dirty := map[string]lastQuota{
+		key: {
+			At: inflatedAt,
+			Q: SubscriptionQuota{
+				Provider: "antigravity",
+				Name:     "Antigravity",
+				User:     user,
+				ReadAt:   &oldReadAt,
+				Windows:  []QuotaWindow{{Pool: "Gemini", Name: "7 days", Used: 20, ResetsAt: &reset, Span: 7 * 24 * time.Hour, Aside: true}},
+			},
+			Spans: []lastWindow{{Span: 7 * 24 * time.Hour, Aside: true}},
+		},
+	}
+	raw, err := json.Marshal(dirty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(lastQuotasPath()[:len(lastQuotasPath())-len("quotas.json")], 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(lastQuotasPath(), raw); err != nil {
+		t.Fatal(err)
+	}
+
+	// RecordAgyLiveQuota with freshReadAt (oldReadAt < freshReadAt < inflatedAt) must succeed.
+	ok := RecordAgyLiveQuota(user, []QuotaWindow{
+		{Pool: "Gemini", Name: "7 days", Span: 7 * 24 * time.Hour, Used: 45, ResetsAt: &reset, Aside: true},
+	}, freshReadAt)
+	if !ok {
+		t.Fatal("RecordAgyLiveQuota was wrongly rejected due to inflated existing.At")
+	}
+
+	lastQuotas.Lock()
+	got := lastQuotas.m[key]
+	reported, repOK := lastQuotas.reported(key)
+	lastQuotas.Unlock()
+	if !got.At.Equal(freshReadAt) || got.Q.ReadAt == nil || !got.Q.ReadAt.Equal(freshReadAt) || got.Q.Windows[0].Used != 45 {
+		t.Fatalf("persisted entry after healing = %+v, want At/ReadAt=%v Used=45", got, freshReadAt)
+	}
+	if !repOK || reported.AsOf == nil || !reported.AsOf.Equal(freshReadAt) {
+		t.Fatalf("reported AsOf = %+v, want %v", reported.AsOf, freshReadAt)
+	}
+
+	// Legacy entry without ReadAt must still fall back to At.
+	const legacyUser = "legacy@example.invalid"
+	const legacyKey = "antigravity/" + legacyUser
+	lastQuotas.Lock()
+	lastQuotas.m[legacyKey] = lastQuota{
+		At: freshReadAt,
+		Q: SubscriptionQuota{
+			Provider: "antigravity",
+			Name:     "Antigravity",
+			User:     legacyUser,
+			Windows:  []QuotaWindow{{Pool: "Gemini", Name: "7 days", Used: 30, ResetsAt: &reset, Span: 7 * 24 * time.Hour, Aside: true}},
+		},
+		Spans: []lastWindow{{Span: 7 * 24 * time.Hour, Aside: true}},
+	}
+	lastQuotas.Unlock()
+
+	if RecordAgyLiveQuota(legacyUser, []QuotaWindow{
+		{Pool: "Gemini", Name: "7 days", Span: 7 * 24 * time.Hour, Used: 10, ResetsAt: &reset, Aside: true},
+	}, oldReadAt) {
+		t.Fatal("legacy entry without ReadAt unexpectedly accepted older readAt than At")
+	}
+	if !RecordAgyLiveQuota(legacyUser, []QuotaWindow{
+		{Pool: "Gemini", Name: "7 days", Span: 7 * 24 * time.Hour, Used: 60, ResetsAt: &reset, Aside: true},
+	}, inflatedAt) {
+		t.Fatal("legacy entry without ReadAt failed to accept newer readAt than At")
+	}
+}
+
+func TestLastQuotasCrossProcessMergePrefersNewerReadAt(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ForgetKeptCardsForTest()
+	t.Cleanup(ForgetKeptCardsForTest)
+
+	now := time.Now().Truncate(time.Second)
+	oldReadAt := now.Add(-15 * time.Minute)
+	newReadAt := now.Add(-5 * time.Minute)
+	inflatedAt := now.Add(-1 * time.Minute)
+	reset := now.Add(7 * 24 * time.Hour)
+
+	const user = "merge@example.invalid"
+	const key = "antigravity/" + user
+
+	makeEntry := func(at, readAt time.Time, used float64) lastQuota {
+		r := readAt
+		return lastQuota{
+			At: at,
+			Q: SubscriptionQuota{
+				Provider: "antigravity",
+				Name:     "Antigravity",
+				User:     user,
+				ReadAt:   &r,
+				Windows:  []QuotaWindow{{Pool: "Gemini", Name: "7 days", Used: used, ResetsAt: &reset, Span: 7 * 24 * time.Hour, Aside: true}},
+			},
+			Spans: []lastWindow{{Span: 7 * 24 * time.Hour, Aside: true}},
+		}
+	}
+
+	writeDisk := func(e lastQuota) {
+		t.Helper()
+		raw, err := json.Marshal(map[string]lastQuota{key: e})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(lastQuotasPath()[:len(lastQuotasPath())-len("quotas.json")], 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeFileAtomic(lastQuotasPath(), raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Direction 1: In-memory has high ReadAt + low At; disk has low ReadAt + high inflated At.
+	// Reloading disk must keep the in-memory entry with newer ReadAt.
+	writeDisk(makeEntry(newReadAt, newReadAt, 75))
+	cards := CachedAgyCards(user, now)
+	if len(cards) != 1 || cards[0].Windows[0].Used != 75 || !cards[0].AsOf.Equal(newReadAt) {
+		t.Fatalf("initial load unexpected: %+v", cards)
+	}
+
+	writeDisk(makeEntry(inflatedAt, oldReadAt, 15))
+	cards = CachedAgyCards(user, now)
+	if len(cards) != 1 || cards[0].Windows[0].Used != 75 || !cards[0].AsOf.Equal(newReadAt) {
+		t.Fatalf("high-At low-ReadAt disk entry clobbered low-At high-ReadAt memory entry: %+v", cards)
+	}
+
+	// Direction 2: In-memory has low ReadAt + high inflated At; disk has high ReadAt + low At.
+	// Reloading disk must adopt the disk entry with newer ReadAt.
+	ForgetKeptCardsForTest()
+	writeDisk(makeEntry(inflatedAt, oldReadAt, 15))
+	cards = CachedAgyCards(user, now)
+	if len(cards) != 1 || cards[0].Windows[0].Used != 15 || !cards[0].AsOf.Equal(oldReadAt) {
+		t.Fatalf("dirty initial load unexpected (AsOf should self-heal to oldReadAt): %+v", cards)
+	}
+
+	writeDisk(makeEntry(newReadAt, newReadAt, 88))
+	cards = CachedAgyCards(user, now)
+	if len(cards) != 1 || cards[0].Windows[0].Used != 88 || !cards[0].AsOf.Equal(newReadAt) {
+		t.Fatalf("low-At high-ReadAt disk entry did not replace high-At low-ReadAt memory entry: %+v", cards)
+	}
+
+	// Tie-breaker: equal effective ReadAt falls back to At.
+	if !lastQuotaNewer(makeEntry(inflatedAt, newReadAt, 90), makeEntry(newReadAt, newReadAt, 88)) {
+		t.Fatal("expected equal ReadAt tie to break by newer At")
+	}
+	if lastQuotaNewer(makeEntry(newReadAt, newReadAt, 88), makeEntry(inflatedAt, newReadAt, 90)) {
+		t.Fatal("expected equal ReadAt tie to reject older At")
+	}
+}

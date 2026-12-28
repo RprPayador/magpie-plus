@@ -38,6 +38,10 @@ func agyAutoAge(d time.Duration) {
 	lastQuotas.Lock()
 	for k, e := range lastQuotas.m {
 		e.At = e.At.Add(-d)
+		if e.Q.ReadAt != nil && !e.Q.ReadAt.IsZero() {
+			t := e.Q.ReadAt.Add(-d)
+			e.Q.ReadAt = &t
+		}
 		lastQuotas.m[k] = e
 	}
 	lastQuotas.Unlock()
@@ -46,6 +50,11 @@ func agyAutoAge(d time.Duration) {
 		agyAuto.tried[k] = at.Add(-d)
 	}
 	agyAuto.Unlock()
+	agyRefreshCoord.mu.Lock()
+	for k, at := range agyRefreshCoord.lastRun {
+		agyRefreshCoord.lastRun[k] = at.Add(-d)
+	}
+	agyRefreshCoord.mu.Unlock()
 	subscriptionUsageCache.Lock()
 	subscriptionUsageCache.data = nil
 	subscriptionUsageCache.Unlock()
@@ -549,5 +558,117 @@ func TestAgySwitchAndManualRefreshOmitUsageCmdOnly(t *testing.T) {
 	RefreshReport(ctx, PluginID(agyCLIID), "", time.Now())
 	if len(reads()) != 4 || !slices.Equal(asked()[2:], []string{on, on}) || !slices.Equal(usageCmdOnly()[2:], []string{"", ""}) {
 		t.Fatalf("manual refresh options: printOnly=%q asked=%q usageCmdOnly=%q", reads(), asked(), usageCmdOnly())
+	}
+}
+
+// Repeated cooldown reuses within the 3-minute localAgyUsageTTL window must
+// leave reported().AsOf anchored at the original ReadAt so agyAutoReading
+// still triggers once agyAutoReadEvery (10m) has elapsed.
+func TestAgyCooldownReuseDoesNotStarveAutoRead(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ForgetKeptCardsForTest()
+	ResetAgyRefreshCoordinatorForTest()
+	t.Cleanup(func() {
+		ForgetKeptCardsForTest()
+		ResetAgyRefreshCoordinatorForTest()
+	})
+
+	const user = "auto-read@example.invalid"
+	now := time.Now().Truncate(time.Second)
+	origReadAt := now.Add(-(agyAutoReadEvery + time.Minute)) // 11m ago
+	reset := now.Add(5 * time.Hour)
+
+	// 1. Seed initial reading at origReadAt for both antigravity and agy-cli-plugin.
+	if !RecordAgyLiveQuota(user, []QuotaWindow{
+		{Pool: "Gemini", Name: "5 hours", Span: 5 * time.Hour, Used: 25, ResetsAt: &reset, Aside: true},
+	}, origReadAt) {
+		t.Fatal("RecordAgyLiveQuota failed")
+	}
+	cliCard := SubscriptionQuota{
+		Provider: PluginID(agyCLIID),
+		Name:     "Antigravity",
+		User:     user,
+		ReadAt:   &origReadAt,
+		Windows:  []QuotaWindow{{Pool: "Gemini", Name: "5 hours", Span: 5 * time.Hour, Used: 25, ResetsAt: &reset, Aside: true}},
+	}
+	keepLast(cliCard, user)
+
+	// 2. Simulate multiple cooldown reuses within 3 minutes of origReadAt:
+	// localAgyUsageQuota reuses FreshAgyQuotaCard and feeds the same ReadAt into keepLast.
+	curNow := origReadAt.Add(time.Minute)
+	stubLocalAgyUsage(t, "/fake/agy", func(ctx context.Context, bin string) ([]byte, error) {
+		t.Fatalf("unexpected agy usage exec during 3m cooldown")
+		return nil, nil
+	}, func() time.Time { return curNow })
+
+	app, _ := googleAppOf("antigravity")
+	g := googleAccount{app: app, user: user, localAgy: true}
+	for _, offset := range []time.Duration{30 * time.Second, 90 * time.Second, 150 * time.Second} {
+		curNow = origReadAt.Add(offset)
+		reused := g.quota(t.Context(), "")
+		if reused.Error != "" || reused.ReadAt == nil || !reused.ReadAt.Equal(origReadAt) {
+			t.Fatalf("cooldown reuse at +%s returned unexpected quota: %+v", offset, reused)
+		}
+		keepLast(reused, user)
+		keepLast(cliCard, user)
+	}
+
+	// reported().AsOf must remain anchored at origReadAt, never bumped to wall-clock now.
+	lastQuotas.Lock()
+	agyRep, ok1 := lastQuotas.reported("antigravity/" + user)
+	cliRep, ok2 := lastQuotas.reported(PluginID(agyCLIID) + "/" + user)
+	lastQuotas.Unlock()
+	if !ok1 || agyRep.AsOf == nil || !agyRep.AsOf.Equal(origReadAt) {
+		t.Fatalf("antigravity reported AsOf = %v (ok=%v), want %v", agyRep.AsOf, ok1, origReadAt)
+	}
+	if !ok2 || cliRep.AsOf == nil || !cliRep.AsOf.Equal(origReadAt) {
+		t.Fatalf("agy-cli-plugin reported AsOf = %v (ok=%v), want %v", cliRep.AsOf, ok2, origReadAt)
+	}
+
+	// 3. Configure agyAutoReading hooks and verify background refresh triggers past 10m.
+	oldPluginVer := agyPluginVersion
+	agyPluginVersion = func(plugin.Provider) string { return agyCLIUsageCmdMin }
+	t.Cleanup(func() { agyPluginVersion = oldPluginVer })
+
+	oldGW := agyAppGatewayOn
+	triggered := 0
+	agyAppGatewayOn = func() bool {
+		triggered++
+		return true // short-circuit before spawning plugin subprocess
+	}
+	t.Cleanup(func() { agyAppGatewayOn = oldGW })
+
+	on := Login{Agent: "plugin:" + agyCLIID, User: user}
+	pp := plugin.Provider{ID: agyCLIID, UsageCmdOnly: true}
+
+	// Since origReadAt is 11m old (> agyAutoReadEvery), agyAutoReading must trigger.
+	agyAutoReading(t.Context(), pp, on)
+	if triggered != 1 {
+		t.Fatalf("agyAutoReading did not trigger after 10m despite origReadAt=%v (triggered=%d)", origReadAt, triggered)
+	}
+
+	// 4. Verify pre-existing dirty disk record (At=now-1m, ReadAt=now-11m) also self-heals and triggers.
+	lastQuotas.Lock()
+	dirtyEntry := lastQuotas.m[PluginID(agyCLIID)+"/"+user]
+	dirtyEntry.At = now.Add(-time.Minute)
+	lastQuotas.m[PluginID(agyCLIID)+"/"+user] = dirtyEntry
+	repDirty, okDirty := lastQuotas.reported(PluginID(agyCLIID) + "/" + user)
+	lastQuotas.Unlock()
+	if !okDirty || repDirty.AsOf == nil || !repDirty.AsOf.Equal(origReadAt) {
+		t.Fatalf("dirty entry reported AsOf = %v, want self-healed %v", repDirty.AsOf, origReadAt)
+	}
+	agyAutoReading(t.Context(), pp, on)
+	if triggered != 2 {
+		t.Fatalf("agyAutoReading did not trigger on self-healed dirty entry (triggered=%d)", triggered)
+	}
+
+	// 5. Conversely, a genuinely fresh reading (< 10m old) must NOT trigger agyAutoReading.
+	freshAt := now.Add(-5 * time.Minute)
+	freshCard := cliCard
+	freshCard.ReadAt = &freshAt
+	keepLast(freshCard, user)
+	agyAutoReading(t.Context(), pp, on)
+	if triggered != 2 {
+		t.Fatalf("agyAutoReading unexpectedly triggered for fresh reading at %v (triggered=%d)", freshAt, triggered)
 	}
 }
