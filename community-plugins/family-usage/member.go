@@ -104,7 +104,7 @@ func (dirs paths) sync(ctx context.Context, member membership, history localHist
 	plan, policyErr := member.policy(ctx, clientKind, version, state)
 	if policyErr == nil {
 		out.interval = time.Duration(plan.IntervalSeconds) * time.Second
-		if plan.Update != nil && releasePublicKey != "" {
+		if plan.autoUpgradeAllowed() && plan.Update != nil && releasePublicKey != "" {
 			out.update = "failed"
 			if err := member.installUpdate(ctx, dirs.engine(), *plan.Update); err == nil {
 				out.update = plan.Update.Version

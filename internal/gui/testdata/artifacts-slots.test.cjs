@@ -921,3 +921,98 @@ test("artifacts.js #familyDesk invite dialog defaults allowNativeRemote unchecke
 
   env.page.unmount();
 });
+
+test("artifacts.js #familyDesk per-member silent auto-upgrade toggle defaults ON, shows badge when OFF, and updates via set-member-auto-upgrade", async () => {
+  const adminRequests = [];
+  let revision = 10;
+  const mockBook = {
+    revision,
+    families: ["Family-A"],
+    owners: { "Family-A": "owner@example.invalid" },
+    policy: { intervalSeconds: 300, autoUpgrade: true, releases: {}, selected: {}, latest: {} },
+    customers: [
+      { email: "alice@example.invalid", family: "Family-A", alias: "Alice", terms: [{ start: "2026-12-01", end: "2027-01-01", fen: 3000, product: "AGY 家庭组" }] },
+      { email: "bob@example.invalid", family: "Family-A", alias: "Bob", terms: [{ start: "2026-12-01", end: "2027-01-01", fen: 3000, product: "AGY 家庭组" }] }
+    ],
+    effectiveAutoUpgrade: {
+      "alice@example.invalid": true,
+      "bob@example.invalid": true
+    },
+    access: {},
+    until: {},
+    devices: {}
+  };
+
+  const env = bootArtifacts((endpoint, body) => {
+    if (endpoint === "artifacts") {
+      return { family: true, familyAdmin: true, familyJoin: true, artifacts: [] };
+    }
+    if (endpoint === "artifacts/family/admin") {
+      const req = body?.request;
+      adminRequests.push(req);
+      if (req?.action === "set-member-auto-upgrade") {
+        const cust = mockBook.customers.find(c => c.email === req.email);
+        if (cust) {
+          if (req.clearAutoUpgrade) {
+            delete cust.autoUpgrade;
+            mockBook.effectiveAutoUpgrade[req.email] = mockBook.policy.autoUpgrade !== false;
+          } else {
+            cust.autoUpgrade = req.autoUpgrade;
+            mockBook.effectiveAutoUpgrade[req.email] = Boolean(req.autoUpgrade);
+          }
+          mockBook.revision = ++revision;
+        }
+      }
+      return JSON.parse(JSON.stringify(mockBook));
+    }
+    return {};
+  });
+
+  await env.page.open();
+  env.memberSettingsBtn.click();
+  await flushMicrotasks();
+
+  const tbody = env.desk.querySelector("tbody");
+  const getToggles = () => tbody.querySelectorAll(".fd-member-auto-upgrade");
+  const getBadges = () => tbody.querySelectorAll(".fd-badge").map(b => b.textContent);
+
+  // 1. Both members default checked (ON) with no disabled badge.
+  const initialToggles = getToggles();
+  assert.equal(initialToggles.length, 2, "expected per-member auto-upgrade toggle for both members");
+  assert.equal(initialToggles[0].checked, true);
+  assert.equal(initialToggles[1].checked, true);
+  assert.equal(getBadges().includes("已关闭静默升级"), false);
+
+  // 2. Uncheck Alice -> sends set-member-auto-upgrade with autoUpgrade: false and renders badge only for Alice.
+  initialToggles[0].checked = false;
+  initialToggles[0].onchange();
+  await flushMicrotasks();
+
+  const offReq = adminRequests.find(r => r?.action === "set-member-auto-upgrade");
+  assert.ok(offReq, "expected set-member-auto-upgrade request");
+  assert.equal(offReq.email, "alice@example.invalid");
+  assert.equal(offReq.autoUpgrade, false);
+  assert.equal("clearAutoUpgrade" in offReq, false);
+
+  const afterOffToggles = getToggles();
+  assert.equal(afterOffToggles[0].checked, false, "Alice toggle must stay unchecked after save");
+  assert.equal(afterOffToggles[1].checked, true, "Bob toggle must remain checked");
+  assert.equal(getBadges().filter(t => t === "已关闭静默升级").length, 1, "expected exactly one disabled badge");
+
+  // 3. Re-check Alice when global autoUpgrade is ON -> clears override via clearAutoUpgrade: true and removes badge.
+  afterOffToggles[0].checked = true;
+  afterOffToggles[0].onchange();
+  await flushMicrotasks();
+
+  const onReq = adminRequests.filter(r => r?.action === "set-member-auto-upgrade")[1];
+  assert.ok(onReq, "expected second set-member-auto-upgrade request");
+  assert.equal(onReq.email, "alice@example.invalid");
+  assert.equal(onReq.clearAutoUpgrade, true);
+  assert.equal("autoUpgrade" in onReq, false);
+
+  const afterOnToggles = getToggles();
+  assert.equal(afterOnToggles[0].checked, true);
+  assert.equal(getBadges().includes("已关闭静默升级"), false);
+
+  env.page.unmount();
+});

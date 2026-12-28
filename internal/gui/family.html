@@ -7010,6 +7010,10 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
     const iTag = add(meta, "span", "旧版待升级", "usage-source warn");
     iTag.title = m.integrityReason || "旧版未启用哈希校验，建议升级到官方 0.4.6+";
   }
+  if (m.autoUpgrade === false) {
+    const aTag = add(meta, "span", "已关闭静默升级", "usage-source warn");
+    aTag.title = "已为该成员关闭插件静默自动升级（仅手动下发升级时生效）";
+  }
   const limBtn = add(meta, "button", softLimit ? "改上限" : "设上限", "text mem-limit-btn");
   limBtn.type = "button";
   const limSlot = add(panel, "div");

@@ -390,6 +390,29 @@ func TestStrictRejectsUnknownFields(test *testing.T) {
 	}
 }
 
+func TestPolicyAutoUpgradeDecode(test *testing.T) {
+	// Default (omitted autoUpgrade) -> allowed (true).
+	var defPolicy clientPolicy
+	if !decodeResponse([]byte(`{"intervalSeconds":300,"uploadAllowed":true}`), &defPolicy) {
+		test.Fatal("decodeResponse failed on legacy policy")
+	}
+	if !defPolicy.autoUpgradeAllowed() {
+		test.Fatal("omitted autoUpgrade must default to allowed")
+	}
+
+	// Explicit autoUpgrade:false + targetVersion -> disallowed, forward-compatible.
+	var offPolicy clientPolicy
+	if !decodeResponse([]byte(`{"intervalSeconds":300,"uploadAllowed":true,"autoUpgrade":false,"targetVersion":"1.2.7","futureField":1}`), &offPolicy) {
+		test.Fatal("decodeResponse failed on extended policy")
+	}
+	if offPolicy.autoUpgradeAllowed() {
+		test.Fatal("autoUpgrade:false must disable autoUpgradeAllowed()")
+	}
+	if offPolicy.TargetVersion != "1.2.7" {
+		test.Fatalf("TargetVersion = %q, want 1.2.7", offPolicy.TargetVersion)
+	}
+}
+
 func mustJSON(test *testing.T, value any) []byte {
 	test.Helper()
 	data, err := json.Marshal(value)

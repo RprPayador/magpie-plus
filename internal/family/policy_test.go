@@ -539,3 +539,386 @@ func TestPolicyContentTypeParsing(t *testing.T) {
 		})
 	}
 }
+
+func TestPerMemberAutoUpgradePolicy(t *testing.T) {
+	dir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.SetReleasePublicKey(hex.EncodeToString(pub))
+
+	// Publish signed official agy 0.4.21 (current) and 0.4.22 (newer) + magpie 1.2.6 / 1.2.7 fixtures.
+	writeRelease := func(client, ver string, body []byte) (string, string, string) {
+		t.Helper()
+		binHash := digest(string(body))
+		sig := hex.EncodeToString(ed25519.Sign(priv, releaseSignMessage(client, ver, int64(len(body)), binHash)))
+		rel := updateRelease{Client: client, Version: ver, Size: int64(len(body)), SHA256: binHash, Signature: sig}
+		raw, _ := json.Marshal(rel)
+		updDir := filepath.Join(dir, "updates", client)
+		if os.MkdirAll(updDir, 0700) != nil ||
+			os.WriteFile(filepath.Join(updDir, ver+".exe"), body, 0600) != nil ||
+			os.WriteFile(filepath.Join(updDir, ver+".json"), raw, 0600) != nil {
+			t.Fatalf("write release %s %s", client, ver)
+		}
+		mHash := digest("manifest-" + client + "-" + ver)
+		mSig := hex.EncodeToString(ed25519.Sign(priv, manifestSignMessage(client, ver, binHash, mHash)))
+		return binHash, mHash, mSig
+	}
+	agy21Hash, agy21MHash, agy21MSig := writeRelease("agy", "0.4.21", []byte("signed agy 0.4.21 fixture"))
+	writeRelease("agy", "0.4.22", []byte("signed agy 0.4.22 fixture"))
+	writeRelease("magpie", "1.2.6", []byte("signed magpie 1.2.6 fixture"))
+	writeRelease("magpie", "1.2.7", []byte("signed magpie 1.2.7 fixture"))
+
+	adminReq := func(input AdminRequest, wantCode int) AdminResult {
+		t.Helper()
+		data, _ := json.Marshal(input)
+		req := httptest.NewRequest("POST", "/v1/admin", bytes.NewReader(data))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Authorization", "Bearer "+manager.key)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", adminMediaType)
+		out := httptest.NewRecorder()
+		manager.ServeHTTP(out, req)
+		if out.Code != wantCode {
+			t.Fatalf("admin %s returned %d (want %d): %s", input.Action, out.Code, wantCode, out.Body.String())
+		}
+		var res AdminResult
+		if wantCode == 200 && decode(out.Body.Bytes(), &res) != nil {
+			t.Fatalf("decode admin %s failed: %s", input.Action, out.Body.String())
+		}
+		return res
+	}
+
+	const (
+		memberOff = "member-off@example.invalid"
+		memberDef = "member-default@example.invalid"
+		memberOn  = "member-explicit-on@example.invalid"
+	)
+	fam := "Home"
+	viewOnly := false
+	term := Term{Start: "2026-12-01", End: "2027-01-01", Fen: 9900, Product: "AGY 家庭组"}
+	sal := "测试称呼"
+	contact := "wx_test"
+	alias := "测试昵称"
+	limX := 2.5
+
+	admin := adminReq(AdminRequest{Action: "list"}, 200)
+	admin = adminReq(AdminRequest{Action: "create", Revision: admin.Revision, Name: fam}, 200)
+	// Add three customers: all omit autoUpgrade initially -> default nil -> effective ON.
+	admin = adminReq(AdminRequest{
+		Action: "add", Revision: admin.Revision, Email: memberOff,
+		Salutation: &sal, Contact: &contact, Alias: &alias, Source: "微信", Intent: "愿意续费", Note: "保留备注",
+		Family: &fam, ViewOnly: &viewOnly, QuotaLimitX: &limX, Term: term,
+	}, 200)
+	admin = adminReq(AdminRequest{
+		Action: "add", Revision: admin.Revision, Email: memberDef,
+		Source: "微信", Intent: "待跟进", Family: &fam, ViewOnly: &viewOnly, Term: term,
+	}, 200)
+	explicitTrue := true
+	admin = adminReq(AdminRequest{
+		Action: "add", Revision: admin.Revision, Email: memberOn,
+		Source: "闲鱼", Intent: "待跟进", Family: &fam, ViewOnly: &viewOnly, AutoUpgrade: &explicitTrue, Term: term,
+	}, 200)
+
+	// Default nil inherits global ON (true).
+	if !admin.EffectiveAutoUpgrade[memberOff] || !admin.EffectiveAutoUpgrade[memberDef] || !admin.EffectiveAutoUpgrade[memberOn] {
+		t.Fatalf("expected all members effectiveAutoUpgrade=true initially: %+v", admin.EffectiveAutoUpgrade)
+	}
+	if admin.Customers[0].AutoUpgrade != nil || admin.Customers[1].AutoUpgrade != nil {
+		t.Fatalf("expected omitted autoUpgrade to stay nil: %+v %+v", admin.Customers[0].AutoUpgrade, admin.Customers[1].AutoUpgrade)
+	}
+	if admin.Customers[2].AutoUpgrade == nil || !*admin.Customers[2].AutoUpgrade {
+		t.Fatalf("expected explicit true to persist: %+v", admin.Customers[2].AutoUpgrade)
+	}
+
+	// Enroll memberOff on TWO devices (multi-device) and memberDef + memberOn on one device each.
+	enroll := func(email, label string, allowNative bool) string {
+		t.Helper()
+		admin = adminReq(AdminRequest{
+			Action: "invite", Revision: admin.Revision, Email: email,
+			Mode: "add_device", DeviceLabel: label, AllowNativeRemote: allowNative,
+		}, 200)
+		secret := admin.Invite[:64]
+		req := httptest.NewRequest("POST", "/v1/redeem", nil)
+		req.Header.Set("Authorization", "Bearer "+identityTag(secret, email))
+		out := httptest.NewRecorder()
+		manager.ServeHTTP(out, req)
+		var res redemption
+		if out.Code != 200 || decode(out.Body.Bytes(), &res) != nil {
+			t.Fatalf("redeem %s/%s failed: %d", email, label, out.Code)
+		}
+		return res.Upload
+	}
+	offDev1 := enroll(memberOff, "PC-1", false)
+	offDev2 := enroll(memberOff, "PC-2", true)
+	defDev := enroll(memberDef, "PC-Def", false)
+	onDev := enroll(memberOn, "PC-On", false)
+
+	pollAgy21 := func(token string) (int, []byte, clientPolicy) {
+		t.Helper()
+		okVal := true
+		data, _ := json.Marshal(clientHello{
+			Client: "agy", Version: "0.4.21", State: "sent", BinaryHash: agy21Hash, ManifestOK: &okVal,
+		})
+		req := httptest.NewRequest("POST", "/v1/policy", bytes.NewReader(data))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(hdrClientVersion, "0.4.21")
+		req.Header.Set(hdrClientHash, agy21Hash)
+		req.Header.Set(hdrClientManifestHash, agy21MHash)
+		req.Header.Set(hdrClientManifestSig, agy21MSig)
+		out := httptest.NewRecorder()
+		manager.ServeHTTP(out, req)
+		var pol clientPolicy
+		if out.Code == 200 {
+			if err := decode(out.Body.Bytes(), &pol); err != nil {
+				t.Fatalf("strict decode of /v1/policy failed: %v body=%s", err, out.Body.String())
+			}
+		}
+		return out.Code, out.Body.Bytes(), pol
+	}
+
+	pollMagpie126 := func(token string) (int, clientPolicy) {
+		t.Helper()
+		data, _ := json.Marshal(clientHello{Client: "magpie", Version: "1.2.6", State: "sent"})
+		req := httptest.NewRequest("POST", "/v1/policy", bytes.NewReader(data))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		out := httptest.NewRecorder()
+		manager.ServeHTTP(out, req)
+		var pol clientPolicy
+		if out.Code == 200 {
+			if err := decode(out.Body.Bytes(), &pol); err != nil {
+				t.Fatalf("strict decode of magpie /v1/policy failed: %v", err)
+			}
+		}
+		return out.Code, pol
+	}
+
+	getUpdate := func(token string) int {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/v1/update", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Authorization", "Bearer "+token)
+		out := httptest.NewRecorder()
+		manager.ServeHTTP(out, req)
+		return out.Code
+	}
+
+	// Initially, ALL members (including both devices of memberOff) receive silent auto-upgrade offers.
+	if code, _, pol := pollAgy21(offDev1); code != 200 || pol.Update == nil || pol.Update.Version != "0.4.22" {
+		t.Fatalf("memberOff dev1 initial poll expected 0.4.22 offer, got code=%d pol=%+v", code, pol)
+	}
+	if code, pol := pollMagpie126(offDev2); code != 200 || pol.Update == nil || pol.Update.Version != "1.2.7" {
+		t.Fatalf("memberOff dev2 initial poll expected 1.2.7 offer, got code=%d pol=%+v", code, pol)
+	}
+	if code, _, pol := pollAgy21(defDev); code != 200 || pol.Update == nil || pol.Update.Version != "0.4.22" {
+		t.Fatalf("memberDef initial poll expected 0.4.22 offer, got code=%d pol=%+v", code, pol)
+	}
+	if code, _, pol := pollAgy21(onDev); code != 200 || pol.Update == nil || pol.Update.Version != "0.4.22" {
+		t.Fatalf("memberOn initial poll expected 0.4.22 offer, got code=%d pol=%+v", code, pol)
+	}
+
+	// Turn OFF silent auto-upgrade specifically for memberOff using set-member-auto-upgrade.
+	falseVal := false
+	admin = adminReq(AdminRequest{
+		Action: "set-member-auto-upgrade", Revision: admin.Revision, Email: memberOff, AutoUpgrade: &falseVal,
+	}, 200)
+	if admin.EffectiveAutoUpgrade[memberOff] || !admin.EffectiveAutoUpgrade[memberDef] || !admin.EffectiveAutoUpgrade[memberOn] {
+		t.Fatalf("unexpected effectiveAutoUpgrade after disabling memberOff: %+v", admin.EffectiveAutoUpgrade)
+	}
+	// Verify zero other fields were lost on memberOff.
+	c0 := admin.Customers[0]
+	if c0.Salutation != sal || c0.Contact != contact || c0.Alias != alias || c0.Source != "微信" ||
+		c0.Intent != "愿意续费" || c0.Note != "保留备注" || c0.QuotaLimitX != limX || len(c0.Terms) != 1 {
+		t.Fatalf("set-member-auto-upgrade lost other customer fields: %+v", c0)
+	}
+	if c0.AutoUpgrade == nil || *c0.AutoUpgrade {
+		t.Fatalf("expected memberOff AutoUpgrade=false, got %+v", c0.AutoUpgrade)
+	}
+
+	// Reload from disk to confirm persistence and legacy compatibility.
+	reloaded, err := NewManaged(dir)
+	if err != nil {
+		t.Fatalf("reload NewManaged failed: %v", err)
+	}
+	reloaded.SetReleasePublicKey(hex.EncodeToString(pub))
+	manager = reloaded
+
+	// Both devices of memberOff must have Update suppressed in /v1/policy AND /v1/update returns 404.
+	code1, raw1, pol1 := pollAgy21(offDev1)
+	if code1 != 200 || pol1.Update != nil || pol1.IntervalSeconds != 300 || !pol1.UploadAllowed {
+		t.Fatalf("memberOff dev1 expected suppressed Update, got code=%d pol=%+v body=%s", code1, pol1, string(raw1))
+	}
+	// Strict legacy decoder (no unknown fields) must still accept the non-attest response.
+	type legacyPolicy struct {
+		IntervalSeconds int            `json:"intervalSeconds"`
+		UploadAllowed   bool           `json:"uploadAllowed"`
+		Update          *updateRelease `json:"update,omitempty"`
+	}
+	var strictPol legacyPolicy
+	if err := decode(raw1, &strictPol); err != nil || strictPol.Update != nil {
+		t.Fatalf("strict legacy decode failed or had update: err=%v pol=%+v body=%s", err, strictPol, string(raw1))
+	}
+	if updCode := getUpdate(offDev1); updCode != 404 {
+		t.Fatalf("memberOff dev1 GET /v1/update expected 404, got %d", updCode)
+	}
+	// Extended client (X-Magpie-Manual-Upgrade: 1, matching agy-usage 4598cee) receives
+	// autoUpgrade=false + targetVersion="0.4.22" while update stays omitted (nil).
+	okValTrue := true
+	manBody, _ := json.Marshal(clientHello{
+		Client: "agy", Version: "0.4.21", State: "sent", BinaryHash: agy21Hash, ManifestOK: &okValTrue,
+	})
+	manReq := httptest.NewRequest("POST", "/v1/policy", bytes.NewReader(manBody))
+	manReq.RemoteAddr = "127.0.0.1:12345"
+	manReq.Header.Set("Authorization", "Bearer "+offDev1)
+	manReq.Header.Set("Content-Type", "application/json")
+	manReq.Header.Set(hdrClientVersion, "0.4.21")
+	manReq.Header.Set(hdrClientHash, agy21Hash)
+	manReq.Header.Set(hdrClientManifestHash, agy21MHash)
+	manReq.Header.Set(hdrClientManifestSig, agy21MSig)
+	manReq.Header.Set(hdrManualUpgrade, "1")
+	manOut := httptest.NewRecorder()
+	manager.ServeHTTP(manOut, manReq)
+	var manPol clientPolicy
+	if manOut.Code != 200 || decode(manOut.Body.Bytes(), &manPol) != nil {
+		t.Fatalf("manual-upgrade header /v1/policy failed: %d %s", manOut.Code, manOut.Body.String())
+	}
+	if manPol.Update != nil || manPol.AutoUpgrade == nil || *manPol.AutoUpgrade || manPol.TargetVersion != "0.4.22" {
+		t.Fatalf("expected autoUpgrade=false, targetVersion=0.4.22, update=nil for memberOff, got %+v", manPol)
+	}
+	// Same header for memberDef (autoUpgrade inherited ON) receives autoUpgrade=true, targetVersion=0.4.22, update!=nil.
+	manReqDef := httptest.NewRequest("POST", "/v1/policy", bytes.NewReader(manBody))
+	manReqDef.RemoteAddr = "127.0.0.1:12345"
+	manReqDef.Header.Set("Authorization", "Bearer "+defDev)
+	manReqDef.Header.Set("Content-Type", "application/json")
+	manReqDef.Header.Set(hdrClientVersion, "0.4.21")
+	manReqDef.Header.Set(hdrClientHash, agy21Hash)
+	manReqDef.Header.Set(hdrClientManifestHash, agy21MHash)
+	manReqDef.Header.Set(hdrClientManifestSig, agy21MSig)
+	manReqDef.Header.Set(hdrManualUpgrade, "1")
+	manOutDef := httptest.NewRecorder()
+	manager.ServeHTTP(manOutDef, manReqDef)
+	var manPolDef clientPolicy
+	if manOutDef.Code != 200 || decode(manOutDef.Body.Bytes(), &manPolDef) != nil {
+		t.Fatalf("manual-upgrade header /v1/policy for memberDef failed: %d %s", manOutDef.Code, manOutDef.Body.String())
+	}
+	if manPolDef.Update == nil || manPolDef.Update.Version != "0.4.22" || manPolDef.AutoUpgrade == nil || !*manPolDef.AutoUpgrade || manPolDef.TargetVersion != "0.4.22" {
+		t.Fatalf("expected autoUpgrade=true, targetVersion=0.4.22, update=0.4.22 for memberDef, got %+v", manPolDef)
+	}
+	if code2, pol2 := pollMagpie126(offDev2); code2 != 200 || pol2.Update != nil {
+		t.Fatalf("memberOff dev2 expected suppressed Update, got code=%d pol=%+v", code2, pol2)
+	}
+	if updCode := getUpdate(offDev2); updCode != 404 {
+		t.Fatalf("memberOff dev2 GET /v1/update expected 404, got %d", updCode)
+	}
+
+	// Other members MUST continue receiving silent auto-upgrade offers normally.
+	if code, _, pol := pollAgy21(defDev); code != 200 || pol.Update == nil || pol.Update.Version != "0.4.22" {
+		t.Fatalf("memberDef should still receive 0.4.22 offer, got code=%d pol=%+v", code, pol)
+	}
+	if updCode := getUpdate(defDev); updCode != 200 {
+		t.Fatalf("memberDef GET /v1/update expected 200, got %d", updCode)
+	}
+
+	// Integrity invariant check: tampered hash on memberOff still hard-rejected with 403.
+	badHash := strings.Repeat("f", 64)
+	badPayload, _ := json.Marshal(clientHello{Client: "agy", Version: "0.4.21", State: "sent", BinaryHash: badHash})
+	badReq := httptest.NewRequest("POST", "/v1/policy", bytes.NewReader(badPayload))
+	badReq.RemoteAddr = "127.0.0.1:12345"
+	badReq.Header.Set("Authorization", "Bearer "+offDev1)
+	badReq.Header.Set("Content-Type", "application/json")
+	badReq.Header.Set(hdrClientVersion, "0.4.21")
+	badReq.Header.Set(hdrClientHash, badHash)
+	badOut := httptest.NewRecorder()
+	manager.ServeHTTP(badOut, badReq)
+	if badOut.Code != 403 || badOut.Header().Get(hdrIntegrityResult) != "rejected" {
+		t.Fatalf("tampered hash on memberOff expected 403 rejected, got %d hdr=%q", badOut.Code, badOut.Header().Get(hdrIntegrityResult))
+	}
+	// Restore verified status with valid official 0.4.21 hello.
+	if code, _, pol := pollAgy21(offDev1); code != 200 || pol.Update != nil {
+		t.Fatalf("verified recovery on memberOff failed: code=%d pol=%+v", code, pol)
+	}
+
+	// Admin status shows Available (0.4.22) but TargetVersion="" and UpgradePending=false for memberOff.
+	admin = adminReq(AdminRequest{Action: "list"}, 200)
+	if cl := admin.Clients[memberOff]; cl.Available != "0.4.22" || cl.TargetVersion != "" || cl.UpgradePending {
+		t.Fatalf("unexpected admin client status for memberOff: %+v", cl)
+	}
+	for _, dev := range admin.Devices[memberOff] {
+		if dev.TargetVersion != "" || dev.UpgradePending {
+			t.Fatalf("unexpected device upgrade pending for memberOff: %+v", dev)
+		}
+	}
+	if cl := admin.Clients[memberDef]; cl.TargetVersion != "0.4.22" || !cl.UpgradePending {
+		t.Fatalf("expected memberDef to remain UpgradePending=true, got %+v", cl)
+	}
+
+	// Explicit manual upgrade STILL works even when silent auto-upgrade is disabled for memberOff.
+	admin = adminReq(AdminRequest{
+		Action: "upgrade", Revision: admin.Revision, Email: memberOff, Client: "agy", Version: "0.4.22",
+	}, 200)
+	if cl := admin.Clients[memberOff]; !cl.ManualTarget || !cl.UpgradePending || cl.TargetVersion != "0.4.22" {
+		t.Fatalf("manual upgrade not queued for memberOff: %+v", cl)
+	}
+	if code, _, pol := pollAgy21(offDev1); code != 200 || pol.Update == nil || pol.Update.Version != "0.4.22" {
+		t.Fatalf("manual upgrade not delivered to memberOff dev1: code=%d pol=%+v", code, pol)
+	}
+	if updCode := getUpdate(offDev1); updCode != 200 {
+		t.Fatalf("manual upgrade GET /v1/update expected 200, got %d", updCode)
+	}
+	// Cancel manual upgrade -> suppressed again.
+	admin = adminReq(AdminRequest{Action: "cancel-upgrade", Revision: admin.Revision, Email: memberOff}, 200)
+	if code, _, pol := pollAgy21(offDev1); code != 200 || pol.Update != nil {
+		t.Fatalf("cancelled manual upgrade still offered: code=%d pol=%+v", code, pol)
+	}
+
+	// Profile edit without autoUpgrade preserves memberOff's AutoUpgrade=false.
+	newNote := "更新后的备注"
+	admin = adminReq(AdminRequest{
+		Action: "profile", Revision: admin.Revision, Email: memberOff,
+		Source: "微信", Intent: "愿意续费", Note: newNote,
+	}, 200)
+	if admin.Customers[0].AutoUpgrade == nil || *admin.Customers[0].AutoUpgrade || admin.Customers[0].Note != newNote {
+		t.Fatalf("profile save without autoUpgrade lost memberOff setting: %+v", admin.Customers[0])
+	}
+
+	// Turning global autoUpgrade OFF disables nil-default memberDef, while explicit-true memberOn stays ON.
+	globalOff := false
+	admin = adminReq(AdminRequest{Action: "policy", Revision: admin.Revision, AutoUpgrade: &globalOff}, 200)
+	if admin.EffectiveAutoUpgrade[memberDef] || admin.EffectiveAutoUpgrade[memberOff] || !admin.EffectiveAutoUpgrade[memberOn] {
+		t.Fatalf("unexpected effectiveAutoUpgrade with global OFF: %+v", admin.EffectiveAutoUpgrade)
+	}
+	if code, _, pol := pollAgy21(defDev); code != 200 || pol.Update != nil {
+		t.Fatalf("memberDef (nil) should inherit global OFF, got code=%d pol=%+v", code, pol)
+	}
+	if code, _, pol := pollAgy21(onDev); code != 200 || pol.Update == nil || pol.Update.Version != "0.4.22" {
+		t.Fatalf("memberOn (explicit true) should stay enabled when global OFF, got code=%d pol=%+v", code, pol)
+	}
+
+	// Turn global back ON and clear memberOff override -> inherits global ON again.
+	globalOn := true
+	admin = adminReq(AdminRequest{Action: "policy", Revision: admin.Revision, AutoUpgrade: &globalOn}, 200)
+	admin = adminReq(AdminRequest{
+		Action: "set-member-auto-upgrade", Revision: admin.Revision, Email: memberOff, ClearAutoUpgrade: true,
+	}, 200)
+	if admin.Customers[0].AutoUpgrade != nil || !admin.EffectiveAutoUpgrade[memberOff] {
+		t.Fatalf("clearAutoUpgrade did not reset memberOff to inherit ON: cust=%+v eff=%+v", admin.Customers[0].AutoUpgrade, admin.EffectiveAutoUpgrade)
+	}
+	if code, _, pol := pollAgy21(offDev1); code != 200 || pol.Update == nil || pol.Update.Version != "0.4.22" {
+		t.Fatalf("memberOff after clearing override should receive 0.4.22 offer, got code=%d pol=%+v", code, pol)
+	}
+
+	// Conflicting AutoUpgrade + ClearAutoUpgrade must be rejected.
+	adminReq(AdminRequest{
+		Action: "set-member-auto-upgrade", Revision: admin.Revision, Email: memberOff,
+		AutoUpgrade: &falseVal, ClearAutoUpgrade: true,
+	}, 409)
+}

@@ -646,6 +646,8 @@ type agentCustomerView struct {
 	Family               string                `json:"family,omitempty"`
 	Assigned             bool                  `json:"assigned"`
 	Exempt               bool                  `json:"exempt"`
+	AutoUpgrade          *bool                 `json:"autoUpgrade,omitempty"`
+	EffectiveAutoUpgrade bool                  `json:"effectiveAutoUpgrade"`
 	Source               string                `json:"source"`
 	Intent               string                `json:"intent"`
 	Note                 string                `json:"note,omitempty"`
@@ -732,6 +734,8 @@ type agentFamilyMemberRow struct {
 	Alias                string                `json:"alias,omitempty"`
 	DisplayName          string                `json:"displayName"`
 	Exempt               bool                  `json:"exempt"`
+	AutoUpgrade          *bool                 `json:"autoUpgrade,omitempty"`
+	EffectiveAutoUpgrade bool                  `json:"effectiveAutoUpgrade"`
 	Product              string                `json:"product,omitempty"`
 	TermStart            string                `json:"termStart,omitempty"`
 	TermEnd              string                `json:"termEnd,omitempty"`
@@ -954,8 +958,8 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 						primary.Permit.active(snap.now) && compareUpdateVersions(target, primary.Version) > 0 {
 						cv.Available = target
 					}
-					cv.TargetVersion = snap.policy.targetSlot(pid, *primary)
-					cv.UpgradePending = snap.policy.offerSlot(pid, *primary) != nil && primary.Permit.active(snap.now)
+					cv.TargetVersion = snap.policy.targetSlotFor(pid, *primary, c.AutoUpgrade)
+					cv.UpgradePending = snap.policy.offerSlotFor(pid, *primary, c.AutoUpgrade) != nil && primary.Permit.active(snap.now)
 					cv.ManualTarget = snap.policy.manualSlot(pid, *primary) && cv.UpgradePending
 				}
 				clientView = cv
@@ -1116,6 +1120,13 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 		}
 	}
 
+	effAuto := true
+	if snap.hasPolicy {
+		effAuto = snap.policy.autoUpgradeFor(c.AutoUpgrade)
+	} else if c.AutoUpgrade != nil {
+		effAuto = *c.AutoUpgrade
+	}
+
 	return agentCustomerView{
 		ID:                   idStr,
 		StableID:             stableID,
@@ -1127,6 +1138,8 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 		Family:               c.Family,
 		Assigned:             c.Family != "",
 		Exempt:               c.ViewOnly,
+		AutoUpgrade:          cloneBoolPtr(c.AutoUpgrade),
+		EffectiveAutoUpgrade: effAuto,
 		Source:               c.Source,
 		Intent:               c.Intent,
 		Note:                 c.Note,
@@ -1351,6 +1364,8 @@ func (snap agentSnapshot) buildFamilyDetail(name string, expiringDays int, mask 
 			Alias:                cv.Alias,
 			DisplayName:          cv.DisplayName,
 			Exempt:               cv.Exempt,
+			AutoUpgrade:          cloneBoolPtr(cv.AutoUpgrade),
+			EffectiveAutoUpgrade: cv.EffectiveAutoUpgrade,
 			Product:              cv.Product,
 			TermStart:            cv.TermStart,
 			TermEnd:              cv.TermEnd,
@@ -2110,6 +2125,36 @@ type agentWriteMeta struct {
 	DryRun           bool   `json:"dryRun,omitempty"`
 }
 
+type nullableBool struct {
+	Set   bool
+	Value *bool
+}
+
+func (nb *nullableBool) UnmarshalJSON(data []byte) error {
+	nb.Set = true
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		nb.Value = nil
+		return nil
+	}
+	var v bool
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return err
+	}
+	nb.Value = &v
+	return nil
+}
+
+func (manager *Managed) effectiveAutoUpgradeLocked(memberOverride *bool) bool {
+	if memberOverride != nil {
+		return *memberOverride
+	}
+	if policy, err := (&Server{dir: manager.dir}).readPolicy(); err == nil {
+		return policy.AutoUpgrade
+	}
+	return true
+}
+
 func readAgentBody(rw http.ResponseWriter, req *http.Request, allowEmpty bool) ([]byte, error) {
 	if req.ContentLength == 0 && allowEmpty {
 		return nil, nil
@@ -2486,7 +2531,8 @@ func (manager *Managed) handleAgentOverview(rw http.ResponseWriter, req *http.Re
 		}
 	}
 
-	var paidCustomers, unassignedCustomers, expiringCount, expiredCount, overLimitCount int
+	var paidCustomers, unassignedCustomers, expiringCount, expiredCount, overLimitCount, autoUpgradeDisabledCount int
+	memberAutoOverrides := []map[string]any{}
 	for idx, c := range snap.book.Customers {
 		cv := snap.buildCustomerView(idx, expiringDays, mask, false)
 		if c.Family == "" {
@@ -2504,14 +2550,29 @@ func (manager *Managed) handleAgentOverview(rw http.ResponseWriter, req *http.Re
 		if cv.OverQuotaLimit {
 			overLimitCount++
 		}
+		if !cv.EffectiveAutoUpgrade {
+			autoUpgradeDisabledCount++
+		}
+		if c.AutoUpgrade != nil {
+			memberAutoOverrides = append(memberAutoOverrides, map[string]any{
+				"id":                   cv.ID,
+				"stableId":             cv.StableID,
+				"displayName":          cv.DisplayName,
+				"family":               cv.Family,
+				"autoUpgrade":          *c.AutoUpgrade,
+				"effectiveAutoUpgrade": cv.EffectiveAutoUpgrade,
+			})
+		}
 	}
 
 	financeFull := snap.buildFinance("", "", "", "", expiringDays, mask)
 	updates := map[string]any{
-		"intervalSeconds": defaultSyncSeconds,
-		"autoUpgrade":     true,
-		"agy":             map[string]any{"latest": "", "selected": "", "releases": []string{}},
-		"magpie":          map[string]any{"latest": "", "selected": "", "releases": []string{}},
+		"intervalSeconds":                defaultSyncSeconds,
+		"autoUpgrade":                    true,
+		"memberAutoUpgradeDisabledCount": autoUpgradeDisabledCount,
+		"memberOverrides":                memberAutoOverrides,
+		"agy":                            map[string]any{"latest": "", "selected": "", "releases": []string{}},
+		"magpie":                         map[string]any{"latest": "", "selected": "", "releases": []string{}},
 	}
 	if snap.hasPolicy {
 		ps := snap.policy.status()
@@ -2535,21 +2596,22 @@ func (manager *Managed) handleAgentOverview(rw http.ResponseWriter, req *http.Re
 
 	writeAgentOK(rw, snap.book.Revision, snap.now, map[string]any{
 		"summary": map[string]any{
-			"familyCount":           len(families),
-			"totalSeats":            totalSeats,
-			"usedSeats":             usedSeats,
-			"paidCustomers":         paidCustomers,
-			"totalCustomers":        len(snap.book.Customers),
-			"unassignedCustomers":   unassignedCustomers,
-			"emptySeats":            emptySeats,
-			"weeklyTotalUSD":        roundFloat4(weeklyUSD),
-			"weeklyTotalTokens":     weeklyTokens,
-			"expiringDays":          expiringDays,
-			"expiringSoonCount":     expiringCount,
-			"expiredCount":          expiredCount,
-			"overLimitCount":        overLimitCount,
-			"behindUsageFamilies":   behindUsageFamilies,
-			"unauthenticatedOwners": unauthOwners,
+			"familyCount":              len(families),
+			"totalSeats":               totalSeats,
+			"usedSeats":                usedSeats,
+			"paidCustomers":            paidCustomers,
+			"totalCustomers":           len(snap.book.Customers),
+			"unassignedCustomers":      unassignedCustomers,
+			"emptySeats":               emptySeats,
+			"weeklyTotalUSD":           roundFloat4(weeklyUSD),
+			"weeklyTotalTokens":        weeklyTokens,
+			"expiringDays":             expiringDays,
+			"expiringSoonCount":        expiringCount,
+			"expiredCount":             expiredCount,
+			"overLimitCount":           overLimitCount,
+			"autoUpgradeDisabledCount": autoUpgradeDisabledCount,
+			"behindUsageFamilies":      behindUsageFamilies,
+			"unauthenticatedOwners":    unauthOwners,
 		},
 		"autoRefresh": autoRefresh,
 		"families":    families,
@@ -2575,6 +2637,11 @@ func (manager *Managed) handleAgentCustomersList(rw http.ResponseWriter, req *ht
 		return
 	}
 	overLimitPtr, err := parseBoolParam(q, "overLimit")
+	if err != nil {
+		writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", err.Error(), nil)
+		return
+	}
+	autoUpgradePtr, err := parseBoolParam(q, "autoUpgrade")
 	if err != nil {
 		writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", err.Error(), nil)
 		return
@@ -2672,6 +2739,9 @@ func (manager *Managed) handleAgentCustomersList(rw http.ResponseWriter, req *ht
 			continue
 		}
 		if overLimitPtr != nil && cv.OverQuotaLimit != *overLimitPtr {
+			continue
+		}
+		if autoUpgradePtr != nil && cv.EffectiveAutoUpgrade != *autoUpgradePtr {
 			continue
 		}
 		if statusFilter != "" {
@@ -3301,6 +3371,7 @@ func (manager *Managed) handleAgentCreateCustomer(rw http.ResponseWriter, req *h
 		DisplayName   *string          `json:"displayName,omitempty"`
 		Exempt        *bool            `json:"exempt,omitempty"`
 		ViewOnly      *bool            `json:"viewOnly,omitempty"`
+		AutoUpgrade   *bool            `json:"autoUpgrade,omitempty"`
 		QuotaLimitX   *float64         `json:"quotaLimitX,omitempty"`
 		QuotaLimitPct *float64         `json:"quotaLimitPct,omitempty"`
 		UsageSince    *int64           `json:"usageSince,omitempty"`
@@ -3421,7 +3492,7 @@ func (manager *Managed) handleAgentCreateCustomer(rw http.ResponseWriter, req *h
 	payloadHash := hashAgentPayload(map[string]any{
 		"email": email, "salutation": salutation, "contact": contact, "source": source,
 		"intent": intent, "note": input.Note, "family": familyName, "alias": alias,
-		"exempt": exempt, "quotaLimitX": limitX, "quotaLimitPct": limitPct, "usageSince": usageSince, "order": firstTerm,
+		"exempt": exempt, "autoUpgrade": input.AutoUpgrade, "quotaLimitX": limitX, "quotaLimitPct": limitPct, "usageSince": usageSince, "order": firstTerm,
 		"expectedRevision": expectedRev,
 	})
 
@@ -3480,6 +3551,7 @@ func (manager *Managed) handleAgentCreateCustomer(rw http.ResponseWriter, req *h
 		Family:        familyName,
 		Alias:         alias,
 		ViewOnly:      exempt,
+		AutoUpgrade:   cloneBoolPtr(input.AutoUpgrade),
 		QuotaLimitX:   limitX,
 		QuotaLimitPct: limitPct,
 		UsageSince:    usageSince,
@@ -3489,20 +3561,25 @@ func (manager *Managed) handleAgentCreateCustomer(rw http.ResponseWriter, req *h
 	nextRev := book.Revision + 1
 
 	effSince := customerEffectiveUsageSince(book, newCust)
+	effAuto := manager.effectiveAutoUpgradeLocked(newCust.AutoUpgrade)
 	preview := map[string]any{
-		"id":                  newID,
-		"stableId":            agentCustomerStableID(email),
-		"email":               email,
-		"salutation":          salutation,
-		"family":              familyName,
-		"alias":               alias,
-		"exempt":              exempt,
-		"quotaLimitX":         limitX,
-		"quotaLimitPct":       limitPct,
-		"usageSince":          usageSince,
-		"effectiveUsageSince": effSince,
-		"orderId":             agentOrderID(email, firstTerm.Start),
-		"order":               firstTerm,
+		"id":                   newID,
+		"stableId":             agentCustomerStableID(email),
+		"email":                email,
+		"salutation":           salutation,
+		"family":               familyName,
+		"alias":                alias,
+		"exempt":               exempt,
+		"effectiveAutoUpgrade": effAuto,
+		"quotaLimitX":          limitX,
+		"quotaLimitPct":        limitPct,
+		"usageSince":           usageSince,
+		"effectiveUsageSince":  effSince,
+		"orderId":              agentOrderID(email, firstTerm.Start),
+		"order":                firstTerm,
+	}
+	if newCust.AutoUpgrade != nil {
+		preview["autoUpgrade"] = *newCust.AutoUpgrade
 	}
 	diff := map[string]any{
 		"created": true,
@@ -3546,19 +3623,20 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 	}
 	var input struct {
 		agentWriteMeta
-		Salutation    *string  `json:"salutation,omitempty"`
-		Contact       *string  `json:"contact,omitempty"`
-		Source        *string  `json:"source,omitempty"`
-		Intent        *string  `json:"intent,omitempty"`
-		Note          *string  `json:"note,omitempty"`
-		Family        *string  `json:"family,omitempty"`
-		Alias         *string  `json:"alias,omitempty"`
-		DisplayName   *string  `json:"displayName,omitempty"`
-		Exempt        *bool    `json:"exempt,omitempty"`
-		ViewOnly      *bool    `json:"viewOnly,omitempty"`
-		QuotaLimitX   *float64 `json:"quotaLimitX,omitempty"`
-		QuotaLimitPct *float64 `json:"quotaLimitPct,omitempty"`
-		UsageSince    *int64   `json:"usageSince,omitempty"`
+		Salutation    *string      `json:"salutation,omitempty"`
+		Contact       *string      `json:"contact,omitempty"`
+		Source        *string      `json:"source,omitempty"`
+		Intent        *string      `json:"intent,omitempty"`
+		Note          *string      `json:"note,omitempty"`
+		Family        *string      `json:"family,omitempty"`
+		Alias         *string      `json:"alias,omitempty"`
+		DisplayName   *string      `json:"displayName,omitempty"`
+		Exempt        *bool        `json:"exempt,omitempty"`
+		ViewOnly      *bool        `json:"viewOnly,omitempty"`
+		AutoUpgrade   nullableBool `json:"autoUpgrade"`
+		QuotaLimitX   *float64     `json:"quotaLimitX,omitempty"`
+		QuotaLimitPct *float64     `json:"quotaLimitPct,omitempty"`
+		UsageSince    *int64       `json:"usageSince,omitempty"`
 	}
 	if decode(raw, &input) != nil {
 		writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "invalid JSON payload or unknown field", nil)
@@ -3588,7 +3666,7 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 	}
 
 	if input.Salutation == nil && input.Contact == nil && input.Source == nil && input.Intent == nil &&
-		input.Note == nil && input.Family == nil && aliasPtr == nil && exemptPtr == nil &&
+		input.Note == nil && input.Family == nil && aliasPtr == nil && exemptPtr == nil && !input.AutoUpgrade.Set &&
 		input.QuotaLimitX == nil && input.QuotaLimitPct == nil && input.UsageSince == nil {
 		writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "at least one updatable field must be provided", nil)
 		return
@@ -3639,6 +3717,7 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 		"id": idParam, "salutation": input.Salutation, "contact": input.Contact,
 		"source": input.Source, "intent": input.Intent, "note": input.Note,
 		"family": input.Family, "alias": aliasPtr, "exempt": exemptPtr,
+		"autoUpgradeSet": input.AutoUpgrade.Set, "autoUpgrade": input.AutoUpgrade.Value,
 		"quotaLimitX": input.QuotaLimitX, "quotaLimitPct": input.QuotaLimitPct,
 		"usageSince":       input.UsageSince,
 		"expectedRevision": expectedRev,
@@ -3755,6 +3834,16 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 		c.ViewOnly = *exemptPtr
 		wouldChange = true
 	}
+	effAutoBefore := manager.effectiveAutoUpgradeLocked(c.AutoUpgrade)
+	if input.AutoUpgrade.Set && !boolPtrEqual(c.AutoUpgrade, input.AutoUpgrade.Value) {
+		diff["autoUpgrade"] = map[string]any{"before": cloneBoolPtr(c.AutoUpgrade), "after": cloneBoolPtr(input.AutoUpgrade.Value)}
+		c.AutoUpgrade = cloneBoolPtr(input.AutoUpgrade.Value)
+		wouldChange = true
+	}
+	effAutoAfter := manager.effectiveAutoUpgradeLocked(c.AutoUpgrade)
+	if effAutoAfter != effAutoBefore {
+		diff["effectiveAutoUpgrade"] = map[string]bool{"before": effAutoBefore, "after": effAutoAfter}
+	}
 	if input.QuotaLimitX != nil {
 		next := math.Round(*input.QuotaLimitX*1000) / 1000
 		if math.Abs(next-c.QuotaLimitX) > 1e-9 {
@@ -3796,21 +3885,25 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 		nextRev++
 	}
 	summary := map[string]any{
-		"id":                  strconv.Itoa(idx + 1),
-		"stableId":            agentCustomerStableID(c.Email),
-		"email":               c.Email,
-		"salutation":          c.Salutation,
-		"contact":             c.Contact,
-		"source":              c.Source,
-		"intent":              c.Intent,
-		"note":                c.Note,
-		"family":              c.Family,
-		"alias":               c.Alias,
-		"exempt":              c.ViewOnly,
-		"quotaLimitX":         c.QuotaLimitX,
-		"quotaLimitPct":       c.QuotaLimitPct,
-		"usageSince":          c.UsageSince,
-		"effectiveUsageSince": effAfter,
+		"id":                   strconv.Itoa(idx + 1),
+		"stableId":             agentCustomerStableID(c.Email),
+		"email":                c.Email,
+		"salutation":           c.Salutation,
+		"contact":              c.Contact,
+		"source":               c.Source,
+		"intent":               c.Intent,
+		"note":                 c.Note,
+		"family":               c.Family,
+		"alias":                c.Alias,
+		"exempt":               c.ViewOnly,
+		"effectiveAutoUpgrade": effAutoAfter,
+		"quotaLimitX":          c.QuotaLimitX,
+		"quotaLimitPct":        c.QuotaLimitPct,
+		"usageSince":           c.UsageSince,
+		"effectiveUsageSince":  effAfter,
+	}
+	if c.AutoUpgrade != nil {
+		summary["autoUpgrade"] = *c.AutoUpgrade
 	}
 
 	if dryRun {
@@ -5029,7 +5122,7 @@ func agentSchemaDocument() map[string]any {
 				"method":      "GET",
 				"path":        "/v1/agent/customers",
 				"summary":     "Filterable, sortable customer list joined with orders, active status, multi-device slots (deviceCount, devices[]), family pool usage, soft limits, and client heartbeat",
-				"queryParams": []string{"q", "family", "product", "status (active|expiring|expired|unassigned|upcoming)", "exempt (bool)", "overLimit (bool)", "expiringDays (int)", "sort (expiry|spend|name|updated)", "order (asc|desc)", "limit (int)", "offset (int)", "mask (bool)"},
+				"queryParams": []string{"q", "family", "product", "status (active|expiring|expired|unassigned|upcoming)", "exempt (bool)", "overLimit (bool)", "autoUpgrade (bool, filters by effectiveAutoUpgrade)", "expiringDays (int)", "sort (expiry|spend|name|updated)", "order (asc|desc)", "limit (int)", "offset (int)", "mask (bool)"},
 			},
 			{
 				"method":      "GET",
@@ -5082,13 +5175,13 @@ func agentSchemaDocument() map[string]any {
 				"method":      "POST",
 				"path":        "/v1/agent/customers",
 				"summary":     "Create a customer with initial order; supports unassigned family, displayName/alias, exempt, soft quota limits, and exact order.startAt cutoff",
-				"requestBody": map[string]string{"email": "string (required)", "salutation": "string?", "contact": "string?", "source": "string?", "intent": "string?", "note": "string?", "family": "string? (empty=unassigned)", "displayName": "string?", "exempt": "bool?", "quotaLimitX": "float64?", "quotaLimitPct": "float64?", "usageSince": "int64? (Unix ms cutoff; effective cutoff is max(usageSince, earliestValidOrderStart))", "order": "{start, startAt?, end, fen|yuan, product, costFen|costYuan?, currency?, paidAt?, status?, note?}", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
+				"requestBody": map[string]string{"email": "string (required)", "salutation": "string?", "contact": "string?", "source": "string?", "intent": "string?", "note": "string?", "family": "string? (empty=unassigned)", "displayName": "string?", "exempt": "bool?", "autoUpgrade": "bool? (per-member silent auto-upgrade override; omit/null inherits global default ON, false disables silent auto-upgrade for this member, true explicitly enables)", "quotaLimitX": "float64?", "quotaLimitPct": "float64?", "usageSince": "int64? (Unix ms cutoff; effective cutoff is max(usageSince, earliestValidOrderStart))", "order": "{start, startAt?, end, fen|yuan, product, costFen|costYuan?, currency?, paidAt?, status?, note?}", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
 			},
 			{
 				"method":      "PATCH",
 				"path":        "/v1/agent/customers/{id}",
 				"summary":     "Incrementally update only provided customer profile fields (changing family rotates membership and invalidates old invite/upload grant; advancing effectiveUsageSince immediately scrubs pre-cutoff ledger buckets and quota history)",
-				"requestBody": map[string]string{"salutation": "string?", "contact": "string?", "source": "string?", "intent": "string?", "note": "string?", "family": "string?", "displayName": "string?", "exempt": "bool?", "quotaLimitX": "float64?", "quotaLimitPct": "float64?", "usageSince": "int64? (Unix ms cutoff; 0 clears explicit cutoff while order start cutoff still applies for non-owners)", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
+				"requestBody": map[string]string{"salutation": "string?", "contact": "string?", "source": "string?", "intent": "string?", "note": "string?", "family": "string?", "displayName": "string?", "exempt": "bool?", "autoUpgrade": "bool|null? (false disables silent auto-upgrade for this member, true explicitly enables, null clears override to inherit global policy)", "quotaLimitX": "float64?", "quotaLimitPct": "float64?", "usageSince": "int64? (Unix ms cutoff; 0 clears explicit cutoff while order start cutoff still applies for non-owners)", "expectedRevision": "int?", "idempotencyKey": "string?", "dryRun": "bool?"},
 			},
 			{
 				"method":      "POST",

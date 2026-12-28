@@ -752,7 +752,7 @@ func familyAdminError(err error, action string, connecting bool) map[string]any 
 			msg = "授权操作失败，可能存在版本冲突、成员未分组或设备数量已达上限，请刷新后重试。"
 		case "capacity", "set-member-limit":
 			msg = "保存上限设置失败，可能存在版本冲突或参数超出范围，请刷新后重试。"
-		case "policy", "upgrade", "cancel-upgrade":
+		case "policy", "upgrade", "cancel-upgrade", "set-member-auto-upgrade":
 			msg = "更新同步或升级策略失败，请刷新后重试。"
 		default:
 			if connecting {

@@ -444,6 +444,11 @@ func enrichAdminReport(report *Report, book directory, records map[string]author
 				member.BaseQuotaLimitPct = customer.QuotaLimitPct
 			}
 			member.EffectiveUsageSince = customerEffectiveUsageSince(book, customer)
+			member.AutoUpgrade = cloneBoolPtr(customer.AutoUpgrade)
+			if hasPolicy {
+				effAuto := policy.autoUpgradeFor(customer.AutoUpgrade)
+				member.EffectiveAutoUpgrade = &effAuto
+			}
 			if len(customer.Terms) > 0 {
 				latest := customer.Terms[len(customer.Terms)-1]
 				member.Product = latest.Product

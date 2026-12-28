@@ -24,6 +24,7 @@ const (
 	defaultUpdatePlatform  = "windows-amd64"
 	maxClientAuditEntries  = 16
 	maxClientAuditEntryLen = 96
+	hdrManualUpgrade       = "X-Magpie-Manual-Upgrade"
 )
 
 var validUpdatePlatforms = []string{
@@ -280,6 +281,8 @@ func (hello clientHello) valid() bool {
 type clientPolicy struct {
 	IntervalSeconds    int            `json:"intervalSeconds"`
 	UploadAllowed      bool           `json:"uploadAllowed"`
+	AutoUpgrade        *bool          `json:"autoUpgrade,omitempty"`
+	TargetVersion      string         `json:"targetVersion,omitempty"`
 	Update             *updateRelease `json:"update,omitempty"`
 	Challenge          string         `json:"challenge,omitempty"`
 	ChallengeExpiresAt int64          `json:"challengeExpiresAt,omitempty"`
@@ -504,29 +507,73 @@ func (policy storedPolicy) selected(client string) string {
 	return policy.latest(client)
 }
 
+func cloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	copied := *v
+	return &copied
+}
+
+func boolPtrEqual(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func (policy storedPolicy) autoUpgradeFor(memberOverride *bool) bool {
+	if memberOverride != nil {
+		return *memberOverride
+	}
+	return policy.AutoUpgrade
+}
+
 func (policy storedPolicy) manualSlot(id string, slot deviceAccess) bool {
 	target := policy.Targets[id]
 	return target.Client == slot.Client && compareUpdateVersions(target.Version, slot.Version) > 0 &&
 		policy.releaseFor(target.Client, slot.effectivePlatform(), target.Version) != nil
 }
 
-func (policy storedPolicy) targetSlot(id string, slot deviceAccess) string {
+func (policy storedPolicy) targetSlotFor(id string, slot deviceAccess, memberOverride *bool) string {
 	if policy.manualSlot(id, slot) {
 		target := policy.Targets[id]
 		return target.Version
 	}
-	if policy.AutoUpgrade {
+	if policy.autoUpgradeFor(memberOverride) {
 		return policy.selected(slot.Client)
 	}
 	return ""
 }
 
-func (policy storedPolicy) offerSlot(id string, slot deviceAccess) *updateRelease {
-	target := policy.targetSlot(id, slot)
+func (policy storedPolicy) offerSlotFor(id string, slot deviceAccess, memberOverride *bool) *updateRelease {
+	target := policy.targetSlotFor(id, slot, memberOverride)
 	if !validUpdateVersion(slot.Version) || compareUpdateVersions(target, slot.Version) <= 0 {
 		return nil
 	}
 	return policy.releaseFor(slot.Client, slot.effectivePlatform(), target)
+}
+
+func (policy storedPolicy) availableSlot(slot deviceAccess) string {
+	if !validUpdateVersion(slot.Version) {
+		return ""
+	}
+	target := policy.selected(slot.Client)
+	if compareUpdateVersions(target, slot.Version) <= 0 {
+		return ""
+	}
+	if policy.releaseFor(slot.Client, slot.effectivePlatform(), target) == nil {
+		return ""
+	}
+	return target
+}
+
+func (policy storedPolicy) targetSlot(id string, slot deviceAccess) string {
+	return policy.targetSlotFor(id, slot, nil)
+}
+
+func (policy storedPolicy) offerSlot(id string, slot deviceAccess) *updateRelease {
+	return policy.offerSlotFor(id, slot, nil)
 }
 
 func (policy storedPolicy) manual(id string, record authorization) bool {
@@ -663,7 +710,19 @@ func (srv *Server) recordHelloDevice(rw http.ResponseWriter, req *http.Request, 
 	writeChallengeHeaders(rw, issued, true)
 	result := clientPolicy{IntervalSeconds: policy.IntervalSeconds, UploadAllowed: !access.viewOnly}
 	if !plus {
-		result.Update = policy.offerSlot(id, slots[targetIdx])
+		result.Update = policy.offerSlotFor(id, slots[targetIdx], access.autoUpgrade)
+	}
+	manualUpgradeReq := req != nil && strings.TrimSpace(req.Header.Get(hdrManualUpgrade)) == "1"
+	if isAttestV1Request(req) || manualUpgradeReq {
+		effAuto := policy.autoUpgradeFor(access.autoUpgrade)
+		result.AutoUpgrade = &effAuto
+		if !plus {
+			if result.Update != nil {
+				result.TargetVersion = result.Update.Version
+			} else if avail := policy.availableSlot(slots[targetIdx]); avail != "" {
+				result.TargetVersion = avail
+			}
+		}
 	}
 	if isAttestV1Request(req) && issued.nonce != "" {
 		result.Challenge = issued.nonce
@@ -718,7 +777,7 @@ func (srv *Server) openUpdate(rw http.ResponseWriter, req *http.Request) (*os.Fi
 		rw.WriteHeader(http.StatusServiceUnavailable)
 		return nil, time.Time{}, ""
 	}
-	if offer := policy.offerSlot(id, slot); offer != nil {
+	if offer := policy.offerSlotFor(id, slot, access.autoUpgrade); offer != nil {
 		if strings.Contains(req.Header.Get("Accept"), "application/zip") {
 			bundlePath := filepath.Join(srv.dir, "updates", offer.Client, updateBundleFile(offer.Version, platform))
 			if file, err := os.Open(bundlePath); err == nil {

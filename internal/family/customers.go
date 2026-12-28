@@ -48,6 +48,7 @@ type Customer struct {
 	Family               string  `json:"family,omitempty"`
 	Alias                string  `json:"alias,omitempty"`
 	ViewOnly             bool    `json:"viewOnly,omitempty"`
+	AutoUpgrade          *bool   `json:"autoUpgrade,omitempty"`
 	Membership           string  `json:"membership,omitempty"`
 	QuotaLimitX          float64 `json:"quotaLimitX,omitempty"`
 	QuotaLimitPct        float64 `json:"quotaLimitPct,omitempty"`
@@ -63,6 +64,7 @@ func (customer Customer) person() memberSpec {
 		Name:                 customer.Email,
 		Alias:                customer.Alias,
 		ViewOnly:             customer.ViewOnly,
+		AutoUpgrade:          cloneBoolPtr(customer.AutoUpgrade),
 		Membership:           customer.Membership,
 		QuotaLimitX:          customer.QuotaLimitX,
 		QuotaLimitPct:        customer.QuotaLimitPct,
@@ -101,6 +103,7 @@ type AdminRequest struct {
 	AllowNativeRemote    bool                           `json:"allowNativeRemote,omitempty"`
 	IntervalSeconds      int                            `json:"intervalSeconds,omitempty"`
 	AutoUpgrade          *bool                          `json:"autoUpgrade,omitempty"`
+	ClearAutoUpgrade     bool                           `json:"clearAutoUpgrade,omitempty"`
 	Client               string                         `json:"client,omitempty"`
 	Version              string                         `json:"version,omitempty"`
 	Selections           map[string]string              `json:"selections,omitempty"`
@@ -147,6 +150,7 @@ func cloneDirectory(book directory) directory {
 		copied.Customers = make([]Customer, len(book.Customers))
 		for i, c := range book.Customers {
 			c.Terms = slices.Clone(c.Terms)
+			c.AutoUpgrade = cloneBoolPtr(c.AutoUpgrade)
 			copied.Customers[i] = c
 		}
 	}
@@ -186,24 +190,25 @@ type AdminDeviceStatus struct {
 
 type AdminResult struct {
 	directory
-	Invite              string                         `json:"invite,omitempty"`
-	ExpiresAt           int64                          `json:"expiresAt,omitempty"`
-	TTLMinutes          int                            `json:"ttlMinutes,omitempty"`
-	DeviceID            string                         `json:"deviceId,omitempty"`
-	DeviceLabel         string                         `json:"deviceLabel,omitempty"`
-	Mode                string                         `json:"mode,omitempty"`
-	ActiveDeviceCount   int                            `json:"activeDeviceCount,omitempty"`
-	AllowNativeRemote   bool                           `json:"allowNativeRemote,omitempty"`
-	Access              map[string]string              `json:"access"`
-	Until               map[string]int64               `json:"until"`
-	EffectiveUsageSince map[string]int64               `json:"effectiveUsageSince,omitempty"`
-	Policy              PolicyStatus                   `json:"policy"`
-	Clients             map[string]ClientStatus        `json:"clients"`
-	Devices             map[string][]AdminDeviceStatus `json:"devices,omitempty"`
-	RefreshRequestedAt  int64                          `json:"refreshRequestedAt,omitempty"`
-	RefreshCompletedAt  int64                          `json:"refreshCompletedAt,omitempty"`
-	RefreshStatuses     map[string]FamilyRefreshStatus `json:"refreshStatuses,omitempty"`
-	ServerTimeMs        int64                          `json:"serverTimeMs,omitempty"`
+	Invite               string                         `json:"invite,omitempty"`
+	ExpiresAt            int64                          `json:"expiresAt,omitempty"`
+	TTLMinutes           int                            `json:"ttlMinutes,omitempty"`
+	DeviceID             string                         `json:"deviceId,omitempty"`
+	DeviceLabel          string                         `json:"deviceLabel,omitempty"`
+	Mode                 string                         `json:"mode,omitempty"`
+	ActiveDeviceCount    int                            `json:"activeDeviceCount,omitempty"`
+	AllowNativeRemote    bool                           `json:"allowNativeRemote,omitempty"`
+	Access               map[string]string              `json:"access"`
+	Until                map[string]int64               `json:"until"`
+	EffectiveUsageSince  map[string]int64               `json:"effectiveUsageSince,omitempty"`
+	EffectiveAutoUpgrade map[string]bool                `json:"effectiveAutoUpgrade,omitempty"`
+	Policy               PolicyStatus                   `json:"policy"`
+	Clients              map[string]ClientStatus        `json:"clients"`
+	Devices              map[string][]AdminDeviceStatus `json:"devices,omitempty"`
+	RefreshRequestedAt   int64                          `json:"refreshRequestedAt,omitempty"`
+	RefreshCompletedAt   int64                          `json:"refreshCompletedAt,omitempty"`
+	RefreshStatuses      map[string]FamilyRefreshStatus `json:"refreshStatuses,omitempty"`
+	ServerTimeMs         int64                          `json:"serverTimeMs,omitempty"`
 }
 
 type AdminReports struct {
@@ -1042,7 +1047,7 @@ func (manager *Managed) legacyRequest(input *AdminRequest) bool {
 	}
 	if input.Family != nil || input.Alias != nil || input.ViewOnly != nil || input.History || input.TTL != "" || input.TTLMinutes != 0 ||
 		input.Mode != "" || input.ReplaceExisting || input.DeviceID != "" || input.DeviceLabel != "" || input.AllowNativeRemote || input.Term.Product != "" ||
-		input.IntervalSeconds != 0 || input.AutoUpgrade != nil || input.Client != "" || input.Version != "" || len(input.Selections) != 0 ||
+		input.IntervalSeconds != 0 || input.AutoUpgrade != nil || input.ClearAutoUpgrade || input.Client != "" || input.Version != "" || len(input.Selections) != 0 ||
 		input.OwnerEmail != nil || len(input.QuotaSnapshots) != 0 || len(input.RefreshStatuses) != 0 ||
 		input.QuotaLimitX != nil || input.QuotaLimitPct != nil || input.UsageSince != nil ||
 		input.StartAt != nil || input.Term.StartAt != 0 {
@@ -1385,7 +1390,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 		if manager.service.writePolicy(policy) != nil {
 			return result, errUnavailable
 		}
-	case "create", "add", "edit", "renew", "profile", "capacity", "delete-family", "family-owner", "set-member-limit":
+	case "create", "add", "edit", "renew", "profile", "capacity", "delete-family", "family-owner", "set-member-limit", "set-member-auto-upgrade":
 		type scrubTarget struct {
 			family     string
 			email      string
@@ -1394,7 +1399,18 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 		var deletedFamily string
 		var revokedOldPersonID string
 		var scrubTargets []scrubTarget
-		if input.Action == "set-member-limit" {
+		if input.Action == "set-member-auto-upgrade" {
+			if index < 0 || (input.AutoUpgrade == nil && !input.ClearAutoUpgrade) || (input.AutoUpgrade != nil && input.ClearAutoUpgrade) {
+				return result, ErrDenied
+			}
+			book.Customers = append([]Customer(nil), book.Customers...)
+			customer := &book.Customers[index]
+			if input.ClearAutoUpgrade {
+				customer.AutoUpgrade = nil
+			} else {
+				customer.AutoUpgrade = cloneBoolPtr(input.AutoUpgrade)
+			}
+		} else if input.Action == "set-member-limit" {
 			if index < 0 || (input.QuotaLimitX == nil && input.QuotaLimitPct == nil) {
 				return result, ErrDenied
 			}
@@ -1589,6 +1605,14 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			}
 			if input.ViewOnly != nil {
 				customer.ViewOnly = *input.ViewOnly
+			}
+			if input.AutoUpgrade != nil && input.ClearAutoUpgrade {
+				return result, ErrDenied
+			}
+			if input.ClearAutoUpgrade {
+				customer.AutoUpgrade = nil
+			} else if input.AutoUpgrade != nil {
+				customer.AutoUpgrade = cloneBoolPtr(input.AutoUpgrade)
 			}
 			if input.QuotaLimitX != nil {
 				if math.IsNaN(*input.QuotaLimitX) || math.IsInf(*input.QuotaLimitX, 0) || *input.QuotaLimitX < 0 || *input.QuotaLimitX > 10000 {
@@ -1793,6 +1817,13 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 		return result, err
 	}
 	result.Policy = policy.status()
+	if len(book.Customers) > 0 {
+		effAutoMap := make(map[string]bool, len(book.Customers))
+		for _, customer := range book.Customers {
+			effAutoMap[customer.Email] = policy.autoUpgradeFor(customer.AutoUpgrade)
+		}
+		result.EffectiveAutoUpgrade = effAutoMap
+	}
 	if manager.service == nil {
 		return result, nil
 	}
@@ -1837,8 +1868,8 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 						primary.Permit.active(now) && compareUpdateVersions(target, primary.Version) > 0 {
 						client.Available = target
 					}
-					client.TargetVersion = policy.targetSlot(id, *primary)
-					client.UpgradePending = policy.offerSlot(id, *primary) != nil && primary.Permit.active(now)
+					client.TargetVersion = policy.targetSlotFor(id, *primary, customer.AutoUpgrade)
+					client.UpgradePending = policy.offerSlotFor(id, *primary, customer.AutoUpgrade) != nil && primary.Permit.active(now)
 					client.ManualTarget = policy.manualSlot(id, *primary) && client.UpgradePending
 				}
 				result.Clients[customer.Email] = client
@@ -1892,8 +1923,8 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 						compareUpdateVersions(target, slot.Version) > 0 {
 						ds.Available = target
 					}
-					ds.TargetVersion = policy.targetSlot(id, slot)
-					ds.UpgradePending = policy.offerSlot(id, slot) != nil
+					ds.TargetVersion = policy.targetSlotFor(id, slot, customer.AutoUpgrade)
+					ds.UpgradePending = policy.offerSlotFor(id, slot, customer.AutoUpgrade) != nil
 					ds.ManualTarget = policy.manualSlot(id, slot) && ds.UpgradePending
 				}
 			}

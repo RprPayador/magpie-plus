@@ -35,6 +35,7 @@ type memberSpec struct {
 	Name                 string  `json:"name"`
 	Alias                string  `json:"alias,omitempty"`
 	ViewOnly             bool    `json:"viewOnly,omitempty"`
+	AutoUpgrade          *bool   `json:"autoUpgrade,omitempty"`
 	Membership           string  `json:"membership,omitempty"`
 	QuotaLimitX          float64 `json:"quotaLimitX,omitempty"`
 	QuotaLimitPct        float64 `json:"quotaLimitPct,omitempty"`
@@ -66,9 +67,10 @@ func (person memberSpec) id(family string) string {
 }
 
 type grant struct {
-	group    *group
-	writer   string
-	viewOnly bool
+	group       *group
+	writer      string
+	viewOnly    bool
+	autoUpgrade *bool
 }
 
 // Lock hierarchy across internal/family:
@@ -148,7 +150,12 @@ func NewServer(config []byte, dir string) (*Server, error) {
 			if !validName(member.Name) || members[member.Name] {
 				return nil, bad
 			}
-			srv.people[member.id(current.Name)] = grant{group: current, writer: member.Name, viewOnly: member.ViewOnly}
+			srv.people[member.id(current.Name)] = grant{
+				group:       current,
+				writer:      member.Name,
+				viewOnly:    member.ViewOnly,
+				autoUpgrade: cloneBoolPtr(member.AutoUpgrade),
+			}
 			members[member.Name] = true
 		}
 	}

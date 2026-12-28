@@ -405,6 +405,8 @@ type Member struct {
 	BaseQuotaLimitX         float64             `json:"baseQuotaLimitX,omitempty"`
 	BaseQuotaLimitPct       float64             `json:"baseQuotaLimitPct,omitempty"`
 	EffectiveUsageSince     int64               `json:"effectiveUsageSince,omitempty"`
+	AutoUpgrade             *bool               `json:"autoUpgrade,omitempty"`
+	EffectiveAutoUpgrade    *bool               `json:"effectiveAutoUpgrade,omitempty"`
 	DeviceCount             int                 `json:"deviceCount,omitempty"`
 	Devices                 []MemberDeviceUsage `json:"devices,omitempty"`
 	PreReset                *Amount             `json:"preReset,omitempty"`

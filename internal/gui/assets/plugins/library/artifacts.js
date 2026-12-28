@@ -845,6 +845,8 @@ function artifactsPage() {
       editor.querySelectorAll(".fd-profile-field").forEach(label => { label.hidden = !(profile || action === "add"); });
       editor.querySelectorAll(".fd-private-field").forEach(label => { label.hidden ||= mode === "plugins"; });
       find(".fd-waive").hidden = mode !== "plugins";
+      const memberAutoField = find(".fd-member-auto-field");
+      if (memberAutoField) memberAutoField.hidden = !(profile || action === "add");
       fields.email.readOnly = !!customer;
       fields.email.value = customer?.email || "";
       familyPicker(editorFamily, [["","未分组"], ...book.families.map(name => [name,name])],
@@ -856,6 +858,12 @@ function artifactsPage() {
       fields.contact.value = customer?.contact || "";
       fields.alias.value = customer?.alias || "";
       fields.viewOnly.checked = customer?.viewOnly ?? false;
+      if (fields.autoUpgrade) {
+        const globalAuto = book?.policy?.autoUpgrade !== false;
+        const effectiveAuto = typeof customer?.autoUpgrade === "boolean" ? customer.autoUpgrade : globalAuto;
+        fields.autoUpgrade.checked = effectiveAuto;
+        editor.dataset.initialAutoUpgrade = effectiveAuto ? "1" : "0";
+      }
       if (fields.quotaLimitVal && fields.quotaLimitUnit) {
         if (customer?.quotaLimitX > 0) {
           fields.quotaLimitUnit.value = "x";
@@ -1118,6 +1126,19 @@ function artifactsPage() {
           ({active:["已授权", "fd-ok"], pending:["待兑换", "fd-info"], expired:["已失效", "fd-warn"]})[book.access?.[email]] || ["未授权", "fd-muted"];
         const accessHead = el("div", "fd-cell-head");
         accessHead.append(badge(accessState[0], accessState[1]));
+        const globalAuto = book.policy?.autoUpgrade !== false;
+        const memberEffectiveAuto = typeof book.effectiveAutoUpgrade?.[email] === "boolean"
+          ? book.effectiveAutoUpgrade[email]
+          : (typeof customer.autoUpgrade === "boolean" ? customer.autoUpgrade : globalAuto);
+        if (customer.autoUpgrade === false) {
+          const b = badge("已关闭静默升级", "fd-warn");
+          b.title = "已为该成员关闭插件静默自动升级（仅手动下发升级时生效）";
+          accessHead.append(b);
+        } else if (!globalAuto && customer.autoUpgrade === true) {
+          const b = badge("单独开启静默升级", "fd-info");
+          b.title = "全局自动升级已关闭，但已为该成员单独开启静默自动升级";
+          accessHead.append(b);
+        }
         const activeDevN = devices.filter(d => d.state === "active").length;
         const pendingDevN = devices.filter(d => d.state === "pending").length;
         if (activeDevN > 0) accessHead.append(badge(`${activeDevN} 台活跃`, activeDevN > 1 ? "fd-info" : "fd-muted"));
@@ -1239,6 +1260,28 @@ function artifactsPage() {
         }
         const controls = cell("");
         const actions = el("div", "fd-action-wrap");
+        const autoLabel = el("label", "fd-member-auto-toggle");
+        const autoInput = document.createElement("input");
+        autoInput.type = "checkbox";
+        autoInput.className = "fd-member-auto-upgrade";
+        autoInput.checked = memberEffectiveAuto;
+        autoInput.title = memberEffectiveAuto
+          ? "已开启插件静默自动升级；取消勾选可仅对该成员关闭"
+          : "已关闭插件静默自动升级；勾选可为该成员重新开启";
+        autoInput.onchange = () => {
+          const nextChecked = autoInput.checked;
+          const payload = { action: "set-member-auto-upgrade", email };
+          if (nextChecked) {
+            if (globalAuto) payload.clearAutoUpgrade = true;
+            else payload.autoUpgrade = true;
+          } else {
+            if (!globalAuto) payload.clearAutoUpgrade = true;
+            else payload.autoUpgrade = false;
+          }
+          send(payload);
+        };
+        autoLabel.append(autoInput, el("span", "", "静默升级"));
+        actions.append(autoLabel);
         actions.append(button("上报权限",()=>edit(customer,"profile")));
         if (customer.family) actions.append(button(customer.viewOnly ? "查看邀请" : "邀请",()=>confirmAction(customer,"invite")));
         if (book.access?.[email]) actions.append(button("撤销",()=>confirmAction(customer,"revoke")));
@@ -1332,7 +1375,7 @@ function artifactsPage() {
         } else find(".fd-code").value = "";
         render();
         if (auth.key) load();
-        if (activeItem() === family && ["create","add","delete-family","family-owner","profile","set-member-limit"].includes(request.action)) mountFrame(family, true);
+        if (activeItem() === family && ["create","add","delete-family","family-owner","profile","set-member-limit","set-member-auto-upgrade"].includes(request.action)) mountFrame(family, true);
       } catch (err) {
         if (!book && canJoin) connection.hidden = false;
         const fallback = book
@@ -1555,6 +1598,15 @@ function artifactsPage() {
         quotaLimitX, quotaLimitPct,
         salutation:fields.salutation.value.trim(),contact:fields.contact.value.trim(),orderStart:editor.dataset.orderStart,
         note:fields.note.value.trim(),term:termPayload};
+      if (fields.autoUpgrade && !find(".fd-member-auto-field")?.hidden) {
+        const nextAuto = fields.autoUpgrade.checked;
+        const initAuto = editor.dataset.initialAutoUpgrade === "1";
+        const globalAuto = book?.policy?.autoUpgrade !== false;
+        if (nextAuto !== initAuto || (action === "add" && nextAuto !== globalAuto)) {
+          if (nextAuto === globalAuto) reqPayload.clearAutoUpgrade = true;
+          else reqPayload.autoUpgrade = nextAuto;
+        }
+      }
       if (action !== "profile") reqPayload.startAt = startAtVal;
       send(reqPayload);
     };
@@ -1646,6 +1698,7 @@ function artifactsPage() {
           <label class="fd-term-field">购买产品<input name="product" maxlength="26" required list="fdProducts" placeholder="例如：AGY 家庭组"></label>
           <datalist id="fdProducts"><option>AGY 独享</option><option>AGY 家庭组</option><option>仅网页</option><option>自用</option></datalist>
           <label class="fd-waive fd-profile-field" hidden><input type="checkbox" name="viewOnly"><span>无需上报用量</span></label>
+          <label class="fd-waive fd-member-auto-field fd-profile-field" hidden><input type="checkbox" name="autoUpgrade" checked><span>允许插件静默自动升级<small>默认开启；关闭后该成员不会自动静默升级插件，仍可随时手动下发升级。</small></span></label>
           <label class="fd-profile-field fd-private-field">客户来源<input name="source" list="fdSources" required maxlength="24"></label>
           <datalist id="fdSources"><option>闲鱼</option><option>小红书</option><option>微信</option><option>朋友推荐</option></datalist>
           <label class="fd-term-field">本期价格（元）<input type="number" name="price" min="0" max="1000000" step="0.01" required></label>

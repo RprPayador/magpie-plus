@@ -775,3 +775,292 @@ func TestAgentAPIAuditAndProxyEnvBlockedAlert(t *testing.T) {
 		t.Fatalf("expected client_proxy_env_blocked alert, got %v", alertItems)
 	}
 }
+
+func TestAgentAPIPerMemberAutoUpgrade(t *testing.T) {
+	env := newAgentTestEnv(t)
+
+	// Seed a family and two customers: c1 (default nil -> ON), c2 (explicit autoUpgrade=false).
+	rw, _ := env.do(http.MethodPost, "/v1/agent/families", map[string]any{
+		"name": "Family-Auto",
+	}, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("create family failed: %d %s", rw.Code, rw.Body.String())
+	}
+
+	rw, create1 := env.do(http.MethodPost, "/v1/agent/customers", map[string]any{
+		"email":      "default-on@example.invalid",
+		"salutation": "默认开启",
+		"family":     "Family-Auto",
+		"order":      map[string]any{"start": "2026-12-01", "end": "2027-01-01", "fen": 9900, "product": "AGY 家庭组"},
+	}, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("create c1 failed: %d %s", rw.Code, rw.Body.String())
+	}
+	c1Data := create1["data"].(map[string]any)["customer"].(map[string]any)
+	if c1Data["effectiveAutoUpgrade"] != true {
+		t.Fatalf("expected c1 effectiveAutoUpgrade=true, got %v", c1Data)
+	}
+	if _, exists := c1Data["autoUpgrade"]; exists {
+		t.Fatalf("expected omitted autoUpgrade on c1 when unset, got %v", c1Data["autoUpgrade"])
+	}
+
+	// Dry-run create with autoUpgrade=false must not mutate state.
+	revBefore := int(create1["revision"].(float64))
+	rw, dryCreate := env.do(http.MethodPost, "/v1/agent/customers", map[string]any{
+		"email":       "auto-off-member@example.invalid",
+		"salutation":  "关闭升级成员",
+		"family":      "Family-Auto",
+		"autoUpgrade": false,
+		"dryRun":      true,
+		"order":       map[string]any{"start": "2026-12-01", "end": "2027-01-01", "fen": 9900, "product": "AGY 家庭组"},
+	}, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("dryRun create c2 failed: %d %s", rw.Code, rw.Body.String())
+	}
+	dryPrev := dryCreate["data"].(map[string]any)["preview"].(map[string]any)
+	if dryPrev["autoUpgrade"] != false || dryPrev["effectiveAutoUpgrade"] != false {
+		t.Fatalf("unexpected dryRun create preview: %v", dryPrev)
+	}
+	if env.manager.currentRevision() != revBefore {
+		t.Fatalf("dryRun mutated revision: %d != %d", env.manager.currentRevision(), revBefore)
+	}
+
+	// Real create c2 with autoUpgrade=false.
+	rw, create2 := env.do(http.MethodPost, "/v1/agent/customers", map[string]any{
+		"email":            "auto-off-member@example.invalid",
+		"salutation":       "关闭升级成员",
+		"family":           "Family-Auto",
+		"autoUpgrade":      false,
+		"expectedRevision": revBefore,
+		"idempotencyKey":   "create-auto-off-member",
+		"order":            map[string]any{"start": "2026-12-01", "end": "2027-01-01", "fen": 9900, "product": "AGY 家庭组"},
+	}, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("create c2 failed: %d %s", rw.Code, rw.Body.String())
+	}
+	revAfterCreate := int(create2["revision"].(float64))
+
+	// GET /v1/agent/customers, filter ?autoUpgrade=false and ?autoUpgrade=true.
+	rw, listOff := env.do(http.MethodGet, "/v1/agent/customers?autoUpgrade=false", nil, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("list autoUpgrade=false failed: %d %s", rw.Code, rw.Body.String())
+	}
+	offItems := listOff["data"].(map[string]any)["items"].([]any)
+	if len(offItems) != 1 || offItems[0].(map[string]any)["email"] != "auto-off-member@example.invalid" ||
+		offItems[0].(map[string]any)["autoUpgrade"] != false || offItems[0].(map[string]any)["effectiveAutoUpgrade"] != false {
+		t.Fatalf("unexpected autoUpgrade=false list: %v", offItems)
+	}
+
+	rw, listOn := env.do(http.MethodGet, "/v1/agent/customers?autoUpgrade=true", nil, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("list autoUpgrade=true failed: %d %s", rw.Code, rw.Body.String())
+	}
+	onItems := listOn["data"].(map[string]any)["items"].([]any)
+	if len(onItems) != 1 || onItems[0].(map[string]any)["email"] != "default-on@example.invalid" ||
+		onItems[0].(map[string]any)["effectiveAutoUpgrade"] != true {
+		t.Fatalf("unexpected autoUpgrade=true list: %v", onItems)
+	}
+
+	// GET /v1/agent/customers/{id}
+	rw, getC2 := env.do(http.MethodGet, "/v1/agent/customers/2", nil, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("get customer 2 failed: %d", rw.Code)
+	}
+	c2View := getC2["data"].(map[string]any)["customer"].(map[string]any)
+	if c2View["autoUpgrade"] != false || c2View["effectiveAutoUpgrade"] != false {
+		t.Fatalf("unexpected GET /customers/2 autoUpgrade: %v", c2View)
+	}
+
+	// GET /v1/agent/overview
+	rw, overview := env.do(http.MethodGet, "/v1/agent/overview?mask=true", nil, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("overview failed: %d", rw.Code)
+	}
+	ovData := overview["data"].(map[string]any)
+	ovSum := ovData["summary"].(map[string]any)
+	if int(ovSum["autoUpgradeDisabledCount"].(float64)) != 1 {
+		t.Fatalf("expected summary.autoUpgradeDisabledCount=1, got %v", ovSum)
+	}
+	ovUpd := ovData["updates"].(map[string]any)
+	overrides := ovUpd["memberOverrides"].([]any)
+	if len(overrides) != 1 {
+		t.Fatalf("expected 1 memberOverride in overview.updates, got %v", overrides)
+	}
+	ov0 := overrides[0].(map[string]any)
+	if ov0["id"] != "2" || ov0["autoUpgrade"] != false || ov0["effectiveAutoUpgrade"] != false {
+		t.Fatalf("unexpected overview memberOverride: %v", ov0)
+	}
+
+	// GET /v1/agent/families and /v1/agent/families/{name}
+	rw, famDetail := env.do(http.MethodGet, "/v1/agent/families/Family-Auto", nil, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("get family failed: %d", rw.Code)
+	}
+	famMembers := famDetail["data"].(map[string]any)["family"].(map[string]any)["members"].([]any)
+	if len(famMembers) != 2 {
+		t.Fatalf("expected 2 family members, got %d", len(famMembers))
+	}
+	if famMembers[0].(map[string]any)["effectiveAutoUpgrade"] != true ||
+		famMembers[1].(map[string]any)["autoUpgrade"] != false ||
+		famMembers[1].(map[string]any)["effectiveAutoUpgrade"] != false {
+		t.Fatalf("unexpected family member autoUpgrade fields: %v", famMembers)
+	}
+
+	// GET /v1/agent/schema documents autoUpgrade
+	rw, _ = env.do(http.MethodGet, "/v1/agent/schema", nil, nil, true)
+	if rw.Code != http.StatusOK || !strings.Contains(rw.Body.String(), `"autoUpgrade"`) {
+		t.Fatalf("schema missing autoUpgrade documentation: %d %s", rw.Code, rw.Body.String())
+	}
+
+	// PATCH dryRun preview on customer 1 -> autoUpgrade=false
+	rw, dryPatch := env.do(http.MethodPatch, "/v1/agent/customers/1", map[string]any{
+		"autoUpgrade":      false,
+		"expectedRevision": revAfterCreate,
+		"dryRun":           true,
+	}, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("dryRun patch failed: %d %s", rw.Code, rw.Body.String())
+	}
+	dpData := dryPatch["data"].(map[string]any)
+	if dpData["wouldChange"] != true || dpData["preview"].(map[string]any)["effectiveAutoUpgrade"] != false {
+		t.Fatalf("unexpected dryRun patch response: %v", dpData)
+	}
+	if env.manager.currentRevision() != revAfterCreate {
+		t.Fatalf("dryRun patch mutated revision")
+	}
+
+	// Optimistic lock conflict on wrong expectedRevision
+	rw, conflictResp := env.do(http.MethodPatch, "/v1/agent/customers/1", map[string]any{
+		"autoUpgrade":      false,
+		"expectedRevision": revAfterCreate - 1,
+	}, nil, true)
+	if rw.Code != http.StatusConflict || conflictResp["error"].(map[string]any)["code"] != "revision_conflict" {
+		t.Fatalf("expected 409 revision_conflict, got %d %v", rw.Code, conflictResp)
+	}
+
+	// Invalid type for autoUpgrade -> 400 validation_error
+	rw, badType := env.do(http.MethodPatch, "/v1/agent/customers/1", map[string]any{
+		"autoUpgrade": "false",
+	}, nil, true)
+	if rw.Code != http.StatusBadRequest || badType["error"].(map[string]any)["code"] != "validation_error" {
+		t.Fatalf("expected 400 validation_error for string autoUpgrade, got %d %v", rw.Code, badType)
+	}
+
+	// Real PATCH with expectedRevision + idempotencyKey
+	rw, patch1 := env.do(http.MethodPatch, "/v1/agent/customers/1", map[string]any{
+		"autoUpgrade":      false,
+		"expectedRevision": revAfterCreate,
+		"idempotencyKey":   "patch-c1-auto-off",
+	}, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("patch c1 failed: %d %s", rw.Code, rw.Body.String())
+	}
+	revAfterPatch1 := int(patch1["revision"].(float64))
+	if revAfterPatch1 != revAfterCreate+1 {
+		t.Fatalf("expected revision %d, got %d", revAfterCreate+1, revAfterPatch1)
+	}
+
+	// Idempotent replay with same key + payload succeeds with X-Idempotency-Replayed: true
+	rw, _ = env.do(http.MethodPatch, "/v1/agent/customers/1", map[string]any{
+		"autoUpgrade":      false,
+		"expectedRevision": revAfterCreate,
+		"idempotencyKey":   "patch-c1-auto-off",
+	}, nil, true)
+	if rw.Code != http.StatusOK || rw.Header().Get("X-Idempotency-Replayed") != "true" {
+		t.Fatalf("expected idempotent replay, got %d hdr=%q", rw.Code, rw.Header().Get("X-Idempotency-Replayed"))
+	}
+
+	// Same idempotencyKey with different autoUpgrade payload -> 409 idempotency_conflict
+	rw, idempConflict := env.do(http.MethodPatch, "/v1/agent/customers/1", map[string]any{
+		"autoUpgrade":      true,
+		"expectedRevision": revAfterCreate,
+		"idempotencyKey":   "patch-c1-auto-off",
+	}, nil, true)
+	if rw.Code != http.StatusConflict || idempConflict["error"].(map[string]any)["code"] != "idempotency_conflict" {
+		t.Fatalf("expected 409 idempotency_conflict, got %d %v", rw.Code, idempConflict)
+	}
+
+	// Patching another field without autoUpgrade preserves autoUpgrade=false
+	rw, patchNote := env.do(http.MethodPatch, "/v1/agent/customers/1", map[string]any{
+		"note": "仅改备注",
+	}, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("patch note failed: %d", rw.Code)
+	}
+	pnCust := patchNote["data"].(map[string]any)["customer"].(map[string]any)
+	if pnCust["autoUpgrade"] != false || pnCust["effectiveAutoUpgrade"] != false {
+		t.Fatalf("patching note lost autoUpgrade=false: %v", pnCust)
+	}
+
+	// Clearing autoUpgrade via explicit null restores inherit-global (nil -> effectiveAutoUpgrade=true)
+	rw, patchClear := env.do(http.MethodPatch, "/v1/agent/customers/1", map[string]any{
+		"autoUpgrade": nil,
+	}, nil, true)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("patch autoUpgrade=null failed: %d %s", rw.Code, rw.Body.String())
+	}
+	pcCust := patchClear["data"].(map[string]any)["customer"].(map[string]any)
+	if _, exists := pcCust["autoUpgrade"]; exists {
+		t.Fatalf("expected autoUpgrade omitted after clearing with null, got %v", pcCust["autoUpgrade"])
+	}
+	if pcCust["effectiveAutoUpgrade"] != true {
+		t.Fatalf("expected effectiveAutoUpgrade=true after clearing with null, got %v", pcCust)
+	}
+
+	// Verify /v1/admin/reports with auditMediaType exposes per-member autoUpgrade=false while /v1/report does not.
+	// Seed a quota snapshot so Family-Auto has a pool with members in reports.
+	nowMS := env.now().UnixMilli()
+	used := 10.0
+	adminSnap := AdminRequest{
+		Action: "quota-snapshot",
+		QuotaSnapshots: []QuotaSnapshot{{
+			Family: "Family-Auto",
+			Pool:   "Gemini",
+			Used:   &used,
+			Read:   nowMS,
+			Reset:  nowMS + weekMS,
+			Source: "agy-live",
+		}},
+	}
+	snapBytes, _ := json.Marshal(adminSnap)
+	snapReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/admin", bytes.NewReader(snapBytes))
+	snapReq.RemoteAddr = "127.0.0.1:12345"
+	snapReq.Header.Set("Authorization", "Bearer "+env.manager.key)
+	snapReq.Header.Set("Content-Type", "application/json")
+	snapReq.Header.Set("Accept", adminMediaType)
+	snapRec := httptest.NewRecorder()
+	env.manager.ServeHTTP(snapRec, snapReq)
+	if snapRec.Code != http.StatusOK {
+		t.Fatalf("quota-snapshot failed: %d", snapRec.Code)
+	}
+
+	repReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3496/v1/admin/reports", nil)
+	repReq.RemoteAddr = "127.0.0.1:12345"
+	repReq.Header.Set("Authorization", "Bearer "+env.manager.key)
+	repReq.Header.Set("Accept", auditMediaType)
+	repRec := httptest.NewRecorder()
+	env.manager.ServeHTTP(repRec, repReq)
+	if repRec.Code != http.StatusOK {
+		t.Fatalf("admin reports failed: %d", repRec.Code)
+	}
+	var adminReports AdminReports
+	if err := json.Unmarshal(repRec.Body.Bytes(), &adminReports); err != nil {
+		t.Fatal(err)
+	}
+	foundAutoOff := false
+	for _, r := range adminReports.Reports {
+		for _, p := range r.Pools {
+			for _, m := range p.Members {
+				if m.Name == "auto-off-member@example.invalid" {
+					foundAutoOff = true
+					if m.AutoUpgrade == nil || *m.AutoUpgrade || m.EffectiveAutoUpgrade == nil || *m.EffectiveAutoUpgrade {
+						t.Fatalf("admin report member missing autoUpgrade=false: %+v", m)
+					}
+				}
+			}
+		}
+	}
+	if !foundAutoOff {
+		t.Fatalf("auto-off member not found in admin reports: %+v", adminReports.Reports)
+	}
+}
