@@ -240,3 +240,161 @@ func TestJoinAndExpiry(test *testing.T) {
 		test.Fatal("incomplete plugin list allowed collection")
 	}
 }
+
+func TestReportRetainedModelsAndAddModel(test *testing.T) {
+	upload := strings.Repeat("c", 64)
+	now := time.Now().UnixMilli()
+	payload := `{"group":"family","now":` + string(mustJSON(test, now)) + `,"uploadAllowed":true,"pools":[],"members":[{"name":"alice","you":true,"usage":[{"pool":"Gemini","at":` + string(mustJSON(test, now)) + `,"input":1.5,"output":2.5,"cache":0.5,"unpriced":0,"incomplete":false,"retained":true,"models":[{"model":"gemini-2.5-pro","input":1.5,"output":2.5,"cache":0.5,"unpriced":0,"incomplete":false,"retained":true},{"model":"gemini-2.5-flash","input":0.2,"output":0.3,"cache":0,"unpriced":0,"incomplete":false}]}]}]}`
+	remote := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/v1/check" {
+			test.Errorf("unexpected route %q", request.URL.Path)
+			writer.WriteHeader(http.StatusNotFound)
+			return
+		}
+		writer.Header().Set("Content-Type", reportMediaType)
+		writer.Write([]byte(payload))
+	}))
+	defer remote.Close()
+
+	member := membership{Server: remote.URL, redemption: redemption{Upload: upload}}
+	report, err := member.report(test.Context())
+	if err != nil {
+		test.Fatalf("report() failed with model-level retained: %v", err)
+	}
+	if len(report.Members) != 1 || len(report.Members[0].Usage) != 1 {
+		test.Fatalf("unexpected report shape: %+v", report)
+	}
+	use := report.Members[0].Usage[0]
+	if !use.Retained {
+		test.Fatal("outer usage retained flag was lost")
+	}
+	if len(use.Models) != 2 || !use.Models[0].Retained || use.Models[1].Retained {
+		test.Fatalf("unexpected model retained flags: %+v", use.Models)
+	}
+
+	encoded := mustJSON(test, report)
+	if !bytes.Contains(encoded, []byte(`"model":"gemini-2.5-pro"`)) || bytes.Count(encoded, []byte(`"retained":true`)) != 2 {
+		test.Fatalf("re-encoded report did not preserve both outer and model retained flags: %s", encoded)
+	}
+
+	uploadPayload := mustJSON(test, snapshot{
+		Basis:   "family",
+		At:      now,
+		Windows: []window{{Pool: "Gemini", amount: amount{Input: 1, Models: []modelAmount{{Model: "gemini-2.5-pro", amount: amount{Input: 1}}}}}},
+	})
+	if bytes.Contains(uploadPayload, []byte(`"retained"`)) {
+		test.Fatalf("upload snapshot unexpectedly emitted retained field: %s", uploadPayload)
+	}
+
+	var bill amount
+	bill.addModel("gemini-2.5-pro", amount{Input: 1.0})
+	bill.addModel("gemini-2.5-pro", amount{Output: 2.0, Retained: true})
+	bill.addModel("gemini-2.5-pro", amount{Cache: 0.5, Retained: false})
+	if len(bill.Models) != 1 || !bill.Models[0].Retained {
+		test.Fatalf("addModel did not preserve Retained across merges: %+v", bill.Models)
+	}
+}
+
+func TestServerResponseForwardCompatibleDecode(test *testing.T) {
+	grant := testPermit(time.Now())
+	secret := strings.Repeat("a", 64)
+	invite := secret + grant.Code
+	upload := strings.Repeat("d", 64)
+	now := time.Now().UnixMilli()
+
+	var mode atomic.Value
+	mode.Store("unknown-fields")
+
+	remote := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		currentMode := mode.Load().(string)
+		if request.URL.Path == "/v1/check" && request.Header.Get("Accept") == reportMediaType {
+			writer.Header().Set("Content-Type", reportMediaType)
+		}
+		switch currentMode {
+		case "unknown-fields":
+			switch request.URL.Path {
+			case "/v1/redeem":
+				writer.Write([]byte(`{"permit":{"salt":` + string(mustJSON(test, grant.Salt)) + `,"code":` + string(mustJSON(test, grant.Code)) + `,"from":` + string(mustJSON(test, grant.From)) + `,"until":` + string(mustJSON(test, grant.Until)) + `,"fullLedger":false,"futurePermitFlag":true},"upload":` + string(mustJSON(test, upload)) + `,"deviceCount":3,"futureFlag":true}`))
+			case "/v1/policy":
+				writer.Write([]byte(`{"intervalSeconds":120,"uploadAllowed":true,"deviceCount":3,"futureFlag":true}`))
+			case "/v1/check":
+				if request.Header.Get("Accept") == reportMediaType {
+					writer.Write([]byte(`{"group":"family","now":` + string(mustJSON(test, now)) + `,"uploadAllowed":true,"deviceCount":3,"futureFlag":true,"pools":[],"members":[{"name":"alice","you":true,"futureMemberField":"x","usage":[{"pool":"Gemini","at":` + string(mustJSON(test, now)) + `,"input":1,"output":0,"cache":0,"unpriced":0,"incomplete":false,"futureUsageField":1}]}]}`))
+				} else {
+					writer.Write([]byte(`{"salt":` + string(mustJSON(test, grant.Salt)) + `,"code":` + string(mustJSON(test, grant.Code)) + `,"from":` + string(mustJSON(test, grant.From)) + `,"until":` + string(mustJSON(test, grant.Until)) + `,"fullLedger":false,"futureFlag":true}`))
+				}
+			default:
+				writer.WriteHeader(http.StatusNotFound)
+			}
+		case "trailing-json":
+			switch request.URL.Path {
+			case "/v1/redeem":
+				writer.Write([]byte(`{"permit":{"salt":` + string(mustJSON(test, grant.Salt)) + `,"code":` + string(mustJSON(test, grant.Code)) + `,"from":` + string(mustJSON(test, grant.From)) + `,"until":` + string(mustJSON(test, grant.Until)) + `,"fullLedger":false},"upload":` + string(mustJSON(test, upload)) + `}{"extra":1}`))
+			case "/v1/policy":
+				writer.Write([]byte(`{"intervalSeconds":120,"uploadAllowed":true}{"extra":1}`))
+			case "/v1/check":
+				writer.Write([]byte(`{"group":"family","now":` + string(mustJSON(test, now)) + `,"uploadAllowed":true,"pools":[],"members":[{"name":"alice","usage":[]}]}{"extra":1}`))
+			default:
+				writer.WriteHeader(http.StatusNotFound)
+			}
+		case "malformed-json":
+			writer.Write([]byte(`{"broken":`))
+		}
+	}))
+	defer remote.Close()
+
+	member, code, err := parseInvite(remote.URL+"#"+invite, scope{CLI: true})
+	if err != nil {
+		test.Fatal(err)
+	}
+	if err := member.redeem(test.Context(), code, account); err != nil {
+		test.Fatalf("redeem() failed with unknown fields: %v", err)
+	}
+	if err := member.check(test.Context()); err != nil {
+		test.Fatalf("check() failed with unknown fields: %v", err)
+	}
+	report, err := member.report(test.Context())
+	if err != nil || report.Group != "family" {
+		test.Fatalf("report() failed with unknown fields: report=%+v err=%v", report, err)
+	}
+	policy, err := member.policy(test.Context(), "family-usage", "1.0.0", "ok")
+	if err != nil || policy.IntervalSeconds != 120 || !policy.UploadAllowed {
+		test.Fatalf("policy() failed with unknown fields: policy=%+v err=%v", policy, err)
+	}
+
+	for _, badMode := range []string{"trailing-json", "malformed-json"} {
+		mode.Store(badMode)
+		if _, err := member.report(test.Context()); err != offline {
+			test.Fatalf("report() with %s = %v, want offline", badMode, err)
+		}
+		if _, err := member.policy(test.Context(), "family-usage", "1.0.0", "ok"); err != offline {
+			test.Fatalf("policy() with %s = %v, want offline", badMode, err)
+		}
+		fresh := membership{Server: remote.URL}
+		if err := fresh.redeem(test.Context(), code, account); err != offline {
+			test.Fatalf("redeem() with %s = %v, want offline", badMode, err)
+		}
+	}
+}
+
+func TestStrictRejectsUnknownFields(test *testing.T) {
+	var policy clientPolicy
+	if strict([]byte(`{"intervalSeconds":120,"uploadAllowed":true,"futureFlag":true}`), &policy) {
+		test.Fatal("strict() accepted unknown field")
+	}
+	if strict([]byte(`{"intervalSeconds":120,"uploadAllowed":true}{"extra":1}`), &policy) {
+		test.Fatal("strict() accepted trailing JSON value")
+	}
+	if !strict([]byte(`{"intervalSeconds":120,"uploadAllowed":true}`), &policy) {
+		test.Fatal("strict() rejected valid known-fields payload")
+	}
+}
+
+func mustJSON(test *testing.T, value any) []byte {
+	test.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		test.Fatal(err)
+	}
+	return data
+}
