@@ -243,17 +243,52 @@ func clampPercent(value float64) float64 {
 	return math.Round(value*100) / 100
 }
 
+func (srv *Server) freshWindowMS() int64 {
+	if srv != nil && srv.dir != "" {
+		if policy, err := srv.readPolicy(); err == nil {
+			return freshWindow(policy.IntervalSeconds)
+		}
+	}
+	return freshMS
+}
+
 func (srv *Server) alignedMemberUSDAtRead(group string, pool *Pool, member Member, readMS int64) (float64, bool) {
+	usd, ok, _ := srv.alignedMemberUSDAtReadWithGrace(group, pool, member, readMS, srv.freshWindowMS())
+	return usd, ok
+}
+
+func (srv *Server) alignedMemberUSDAtReadWithGrace(group string, pool *Pool, member Member, readMS int64, fresh int64) (float64, bool, bool) {
 	if member.Coverage == "exempt" {
-		return 0, true
+		return 0, true, false
 	}
-	if member.USD() == 0 && member.At == 0 {
-		return 0, true
+	if member.At <= 0 || member.Coverage == "waiting" || member.atReadUnaligned {
+		return 0, false, false
 	}
-	// If the member's latest upload itself is at or before readMS, its full
-	// cumulative USD is already aligned to readMS.
-	if member.At > 0 && member.At <= readMS {
-		return member.USD(), true
+	if fresh <= 0 {
+		fresh = freshMS
+	}
+	// When the member's latest upload is strictly before readMS, only allow
+	// fresh-sync grace if the member is not stale/waiting and the gap is within
+	// the policy freshness window.
+	if readMS > 0 && member.At < readMS {
+		if member.Coverage == "stale" {
+			return 0, false, false
+		}
+		if readMS-member.At > fresh {
+			return 0, false, false
+		}
+		return member.USD(), true, true
+	}
+	// member.At >= readMS: the member reported at or after readMS, so historical
+	// alignment at readMS remains valid even if the member later became stale at now.
+	if readMS > 0 && member.At == readMS {
+		return member.USD(), true, member.atReadGrace
+	}
+	if readMS > 0 && member.read == readMS && member.AtRead >= 0 && member.AtRead <= member.USD()+1e-6 {
+		return math.Round(member.AtRead*10000) / 10000, true, member.atReadGrace
+	}
+	if member.USD() == 0 {
+		return 0, true, false
 	}
 	// If the member uploaded 30-min buckets, sum exact buckets up to readMS.
 	if len(member.buckets) > 0 && readMS > 0 {
@@ -266,7 +301,7 @@ func (srv *Server) alignedMemberUSDAtRead(group string, pool *Pool, member Membe
 		if sum > member.USD() {
 			sum = member.USD()
 		}
-		return math.Round(sum*10000) / 10000, true
+		return math.Round(sum*10000) / 10000, true, false
 	}
 	cycleStart := pool.Start
 	if cycleStart == 0 && pool.Reset > 0 {
@@ -321,7 +356,7 @@ func (srv *Server) alignedMemberUSDAtRead(group string, pool *Pool, member Membe
 			}
 		}
 	}
-	return bestUSD, found
+	return bestUSD, found, false
 }
 
 func (srv *Server) populatePoolAlignment(group string, pool *Pool) {
@@ -359,9 +394,11 @@ func (srv *Server) populatePoolAlignment(group string, pool *Pool) {
 		pool.QuotaLagSeconds = 0
 	}
 	if pool.QuotaBehindUsage && pool.Read > 0 {
+		fresh := srv.freshWindowMS()
 		var alignedSum float64
 		allAligned := true
 		hasActive := false
+		usedGrace := false
 		for i := range pool.Members {
 			m := pool.Members[i]
 			if m.Coverage == "exempt" {
@@ -370,18 +407,22 @@ func (srv *Server) populatePoolAlignment(group string, pool *Pool) {
 			if m.USD() > 0 || m.At > 0 {
 				hasActive = true
 			}
-			v, ok := srv.alignedMemberUSDAtRead(group, pool, m, pool.Read)
+			v, ok, grace := srv.alignedMemberUSDAtReadWithGrace(group, pool, m, pool.Read, fresh)
 			if !ok {
 				allAligned = false
 				continue
 			}
-			if pool.Members[i].AtRead <= 0 || m.At > pool.Read {
+			if grace {
+				usedGrace = true
+			}
+			if pool.Members[i].AtRead <= 0 || m.At > pool.Read || (m.read > 0 && m.read != pool.Read) {
 				pool.Members[i].AtRead = v
 			}
 			alignedSum += v
 		}
 		if pool.AtRead <= 0 && pool.Used != nil && *pool.Used > 0 && hasActive && allAligned && alignedSum > 0 && alignedSum <= pool.Total.USD()+1e-6 {
 			pool.AtRead = math.Round(alignedSum*10000) / 10000
+			pool.atReadGrace = usedGrace
 		}
 	}
 }
@@ -546,6 +587,9 @@ func classifyEstimateBiasWithBaseline(pool *Pool, basis string, currentEst, base
 	}
 	if basis == EstimateBasisLiveAtRead {
 		return EstimateBiasUncertain, "按上次读数折算 · 待对齐"
+	}
+	if pool != nil && pool.Reason == "cutoff" {
+		return EstimateBiasUncertain, "偏差待校 · 成员上报时间未对齐"
 	}
 	return EstimateBiasNormal, ""
 }
@@ -850,6 +894,7 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 	atRead := pool.AtRead
 	totalUSD := pool.Total.USD()
 	isRecovered := pool.Reason == "recovered"
+	isCutoff := pool.Reason == "cutoff"
 	incomplete := poolHasIncompleteOrMissing(pool)
 	behind := pool.QuotaBehindUsage
 	ownerEmail := pool.ownerEmail
@@ -871,8 +916,8 @@ func (srv *Server) resolvePoolEstimateLocal(group string, pool *Pool) estimateRe
 	)
 	hasPrejoin := poolHasPrejoinSuspect(pool, baselineEst, ownerEmail)
 
-	// Tier 1: aligned (exact real-time aligned reading, complete coverage, no recovery/lag).
-	if used > 0 && used <= 100 && atRead > 0 && !behind && !isRecovered && !incomplete {
+	// Tier 1: aligned (exact real-time aligned reading, complete coverage, no recovery/lag/cutoff/grace).
+	if used > 0 && used <= 100 && atRead > 0 && !behind && !isRecovered && !incomplete && !isCutoff && !pool.atReadGrace {
 		val := pool.Estimate
 		if val <= 0 || pool.EstimateBasis != "" || reserve > 0 || resMeta.leakSuspect {
 			val = roundMoney2(atRead / (used / 100.0))

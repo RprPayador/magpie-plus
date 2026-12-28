@@ -24,6 +24,8 @@ func freshWindow(intervalSeconds int) int64 {
 type sample struct {
 	At int64
 	Window
+	atReadGrace     bool
+	atReadUnaligned bool
 }
 
 type period struct {
@@ -118,6 +120,13 @@ func (past *archive) memberDevices(member string) map[string]sample {
 }
 
 func mergeDeviceSamples(devices map[string]sample) sample {
+	return mergeDeviceSamplesWithFresh(devices, freshMS)
+}
+
+func mergeDeviceSamplesWithFresh(devices map[string]sample, fresh int64) sample {
+	if fresh <= 0 {
+		fresh = freshMS
+	}
 	if len(devices) == 0 {
 		return sample{}
 	}
@@ -198,15 +207,28 @@ func mergeDeviceSamples(devices map[string]sample) sample {
 	}
 
 	// Compute aligned AtRead across all contributing devices at merged.Read.
+	// Every device must cover merged.Read (or be within the fresh sync window)
+	// so an offline secondary device cannot pollute merged.AtRead.
 	var sumAtRead float64
+	allDevicesAligned := true
+	usedGrace := false
 	for _, devID := range devIDs {
 		s := devices[devID]
-		switch {
-		case merged.Read > 0 && s.Read == merged.Read:
+		if merged.Read <= 0 {
 			sumAtRead += s.AtRead
-		case merged.Read > 0 && s.Last <= merged.Read:
+			continue
+		}
+		switch {
+		case s.Read == merged.Read:
+			sumAtRead += s.AtRead
+		case s.At <= 0 || (s.At < merged.Read && merged.Read-s.At > fresh):
+			allDevicesAligned = false
+		case s.Last <= merged.Read:
 			sumAtRead += s.USD()
-		case merged.Read > 0 && len(s.Buckets) > 0:
+			if s.At < merged.Read {
+				usedGrace = true
+			}
+		case len(s.Buckets) > 0:
 			var bSum float64
 			for _, b := range s.Buckets {
 				if b.At*1000 <= merged.Read {
@@ -218,13 +240,20 @@ func mergeDeviceSamples(devices map[string]sample) sample {
 			}
 			sumAtRead += bSum
 		default:
-			sumAtRead += s.AtRead
+			allDevicesAligned = false
 		}
+	}
+	if merged.Read > 0 && !allDevicesAligned {
+		merged.AtRead = 0
+		merged.atReadUnaligned = true
+		merged.atReadGrace = false
+		return merged
 	}
 	if sumAtRead > merged.USD() {
 		sumAtRead = merged.USD()
 	}
 	merged.AtRead = sumAtRead
+	merged.atReadGrace = usedGrace
 	return merged
 }
 
@@ -622,7 +651,7 @@ func (cycle *period) putDeviceWithSinceHoldWatermark(member, deviceID string, at
 		}
 	}
 	window.retain(before.Window)
-	devs[deviceID] = sample{at, window}
+	devs[deviceID] = sample{At: at, Window: window}
 	cycle.Entries[member] = mergeDeviceSamplesWithSince(devs, usageSince)
 	if holdWatermark && !window.Conflict {
 		return true
@@ -961,7 +990,7 @@ func (book *ledger) acceptDeviceWithGroup(member, deviceID string, at int64, win
 		for index := range book.History {
 			past := &book.History[index]
 			if past.Start == start && window.Read < past.End && at < past.End {
-				past.recordDeviceWithSince(member, deviceID, sample{at, window}, usageSince)
+				past.recordDeviceWithSince(member, deviceID, sample{At: at, Window: window}, usageSince)
 				past.refreshEstimateFloor(groupSpec)
 			}
 		}
@@ -1420,7 +1449,12 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		pool.Total.Incomplete = true
 		return pool
 	}
+	type trackedEntry struct {
+		entry    sample
+		coverage string
+	}
 	var entries []sample
+	var tracked []trackedEntry
 	var maxLastMS int64
 	var cycleTotal Amount
 	hasCycleTotal := false
@@ -1448,7 +1482,9 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 					cs, _ := clipSampleUsageSince(devSample, effSince)
 					fullDevs[devID] = cs
 				}
-				fullEntry = mergeDeviceSamples(fullDevs)
+				fullEntry = mergeDeviceSamplesWithFresh(fullDevs, fresh)
+			} else if len(rawDevs) > 1 {
+				fullEntry = mergeDeviceSamplesWithFresh(rawDevs, fresh)
 			} else if effSince > 0 {
 				fullEntry, _ = clipSampleUsageSince(entry, effSince)
 			} else {
@@ -1526,6 +1562,9 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 
 		member.At, member.Codes, member.Amount = entry.At, slices.Clone(entry.Codes), cloneAmount(entry.Amount)
 		member.AtRead = entry.AtRead
+		member.read = entry.Read
+		member.atReadGrace = entry.atReadGrace
+		member.atReadUnaligned = entry.atReadUnaligned
 		if len(entry.Buckets) > 0 {
 			member.buckets = slices.Clone(entry.Buckets)
 		}
@@ -1559,6 +1598,7 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		pool.Total.add(member.Amount)
 		pool.Members = append(pool.Members, member)
 		entries = append(entries, entry)
+		tracked = append(tracked, trackedEntry{entry: entry, coverage: member.Coverage})
 		if entry.Last > maxLastMS {
 			maxLastMS = entry.Last
 		}
@@ -1605,18 +1645,29 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		if pool.AtRead == 0 && pool.Read > 0 {
 			var atRead float64
 			aligned := true
-			for _, entry := range entries {
+			usedGrace := false
+			for _, item := range tracked {
+				entry := item.entry
 				switch {
+				case entry.atReadUnaligned:
+					aligned = false
 				case entry.Read == pool.Read:
 					atRead += entry.AtRead
-				case entry.Last <= pool.Read:
+					if entry.atReadGrace {
+						usedGrace = true
+					}
+				case entry.Last <= pool.Read && entry.At >= pool.Read:
 					atRead += entry.USD()
+				case entry.At > 0 && entry.Last <= pool.Read && pool.Read-entry.At <= fresh && item.coverage != "stale" && item.coverage != "waiting":
+					atRead += entry.USD()
+					usedGrace = true
 				default:
 					aligned = false
 				}
 			}
 			if aligned && atRead > 0 {
 				pool.AtRead = atRead
+				pool.atReadGrace = usedGrace
 			}
 		}
 	}
@@ -1691,6 +1742,8 @@ func (pool *Pool) estimate(entries []sample, now int64, fresh int64) {
 		aligned := true
 		for _, entry := range entries {
 			switch {
+			case entry.atReadUnaligned || entry.atReadGrace:
+				aligned = false
 			case entry.Read == candidate.Read:
 				if *entry.Used != *candidate.Used {
 					aligned = false

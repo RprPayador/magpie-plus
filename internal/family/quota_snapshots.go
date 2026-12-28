@@ -285,6 +285,7 @@ func fuseQuotaSnapshots(report *Report, book directory, snaps map[string]QuotaSn
 					// Official snapshot replaced the previous aligned estimate;
 					// clear stale AtRead/Estimate so alignment recalculates at snap.Read.
 					pool.AtRead = 0
+					pool.atReadGrace = false
 					pool.Estimate = 0
 				}
 				pool.Used = cloneFloat(snap.Used)
