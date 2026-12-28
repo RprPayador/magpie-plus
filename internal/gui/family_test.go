@@ -1594,3 +1594,149 @@ run().catch(err => { console.error(err); process.exit(1); });
 		t.Fatalf("family slots regression harness failed: %v\n%s", err, out)
 	}
 }
+
+func TestRenderFamilyPageHTMLSinglePassInjection(t *testing.T) {
+	const (
+		localPlaceholder  = "/*__LOCAL_STATUS__*/null"
+		reportPlaceholder = "__REPORT__"
+	)
+
+	extractAssignments := func(t *testing.T, html string) (string, string, string) {
+		t.Helper()
+		scriptTag := "<script>"
+		sIdx := strings.Index(html, scriptTag)
+		eIdx := strings.LastIndex(html, "</script>")
+		if sIdx < 0 || eIdx <= sIdx {
+			t.Fatal("could not locate inline <script> in rendered HTML")
+		}
+		inlineJS := html[sIdx+len(scriptTag) : eIdx]
+		if strings.Contains(strings.ToLower(inlineJS), "</script") {
+			t.Fatal("rendered inline <script> contains unescaped closing script tag")
+		}
+		var payloadExpr, localExpr string
+		for _, line := range strings.Split(inlineJS, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "let payload = ") && strings.HasSuffix(trimmed, ";") {
+				payloadExpr = strings.TrimSuffix(strings.TrimPrefix(trimmed, "let payload = "), ";")
+			}
+			if strings.HasPrefix(trimmed, "let localStatus = ") && strings.HasSuffix(trimmed, ";") {
+				localExpr = strings.TrimSuffix(strings.TrimPrefix(trimmed, "let localStatus = "), ";")
+			}
+		}
+		if payloadExpr == "" || localExpr == "" {
+			t.Fatalf("missing payload or localStatus assignment (payload=%q, localStatus=%q)", payloadExpr, localExpr)
+		}
+		return inlineJS, payloadExpr, localExpr
+	}
+
+	encodeRawJSON := func(t *testing.T, v any) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(v); err != nil {
+			t.Fatal(err)
+		}
+		return bytes.TrimSpace(buf.Bytes())
+	}
+
+	reportObj := map[string]any{
+		"group": localPlaceholder,
+		"members": []map[string]any{
+			{
+				"alias":       localPlaceholder,
+				"deviceLabel": localPlaceholder + "</script><script>alert(1)</script>",
+				"note":        reportPlaceholder,
+			},
+		},
+	}
+	localObj := map[string]any{
+		"matched": true,
+		"state":   "active",
+		"note":    reportPlaceholder + "|" + localPlaceholder + "|</script>",
+	}
+
+	t.Run("local status present preserves placeholders in payload", func(t *testing.T) {
+		reportData := encodeRawJSON(t, reportObj)
+		localData := encodeRawJSON(t, localObj)
+
+		html := renderFamilyPageHTML(reportData, localData)
+		inlineJS, payloadExpr, localExpr := extractAssignments(t, html)
+
+		var gotPayload struct {
+			Group   string `json:"group"`
+			Members []struct {
+				Alias       string `json:"alias"`
+				DeviceLabel string `json:"deviceLabel"`
+				Note        string `json:"note"`
+			} `json:"members"`
+		}
+		if err := json.Unmarshal([]byte(payloadExpr), &gotPayload); err != nil {
+			t.Fatalf("failed to parse payload JSON: %v\npayload=%s", err, payloadExpr)
+		}
+		if gotPayload.Group != localPlaceholder {
+			t.Fatalf("payload.group = %q, want %q", gotPayload.Group, localPlaceholder)
+		}
+		if len(gotPayload.Members) != 1 {
+			t.Fatalf("len(payload.members) = %d, want 1", len(gotPayload.Members))
+		}
+		if gotPayload.Members[0].Alias != localPlaceholder {
+			t.Fatalf("payload.members[0].alias = %q, want %q", gotPayload.Members[0].Alias, localPlaceholder)
+		}
+		wantLabel := localPlaceholder + "</script><script>alert(1)</script>"
+		if gotPayload.Members[0].DeviceLabel != wantLabel {
+			t.Fatalf("payload.members[0].deviceLabel = %q, want %q", gotPayload.Members[0].DeviceLabel, wantLabel)
+		}
+		if gotPayload.Members[0].Note != reportPlaceholder {
+			t.Fatalf("payload.members[0].note = %q, want %q", gotPayload.Members[0].Note, reportPlaceholder)
+		}
+
+		var gotLocal struct {
+			Matched bool   `json:"matched"`
+			State   string `json:"state"`
+			Note    string `json:"note"`
+		}
+		if err := json.Unmarshal([]byte(localExpr), &gotLocal); err != nil {
+			t.Fatalf("failed to parse localStatus JSON: %v\nlocalStatus=%s", err, localExpr)
+		}
+		if !gotLocal.Matched || gotLocal.State != "active" {
+			t.Fatalf("unexpected localStatus: %+v", gotLocal)
+		}
+		wantLocalNote := reportPlaceholder + "|" + localPlaceholder + "|</script>"
+		if gotLocal.Note != wantLocalNote {
+			t.Fatalf("localStatus.note = %q, want %q", gotLocal.Note, wantLocalNote)
+		}
+
+		if node, err := exec.LookPath("node"); err == nil {
+			tmpPath := filepath.Join(t.TempDir(), "family_rendered.js")
+			if err := os.WriteFile(tmpPath, []byte(inlineJS), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := exec.Command(node, "--check", tmpPath).CombinedOutput(); err != nil {
+				t.Fatalf("rendered inline script failed node --check: %v\n%s", err, out)
+			}
+		}
+	})
+
+	t.Run("nil local status falls back to null", func(t *testing.T) {
+		reportData, err := json.Marshal(reportObj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		html := renderFamilyPageHTML(reportData, nil)
+		_, payloadExpr, localExpr := extractAssignments(t, html)
+
+		if localExpr != "null" {
+			t.Fatalf("localStatus = %q, want %q", localExpr, "null")
+		}
+		var gotPayload struct {
+			Group string `json:"group"`
+		}
+		if err := json.Unmarshal([]byte(payloadExpr), &gotPayload); err != nil {
+			t.Fatalf("failed to parse payload JSON: %v\npayload=%s", err, payloadExpr)
+		}
+		if gotPayload.Group != localPlaceholder {
+			t.Fatalf("payload.group = %q, want %q", gotPayload.Group, localPlaceholder)
+		}
+	})
+}
