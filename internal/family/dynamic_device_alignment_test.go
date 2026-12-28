@@ -1,0 +1,493 @@
+package family
+
+import (
+	"encoding/json"
+	"math"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestMultiDeviceNoQuotaReadingOfflineSecondaryBlocked(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	reset := now.Add(3 * 24 * time.Hour).UnixMilli()
+	poolReadMS := now.Add(-5 * time.Minute).UnixMilli()
+	alicePrimaryAt := now.Add(-1 * time.Minute).UnixMilli()
+	aliceOfflineAt := poolReadMS - freshMS - int64(30*time.Minute/time.Millisecond)
+	used25 := 25.0
+
+	// Alice only reports local consumption (Read == 0, Used == nil) across two devices;
+	// her secondary laptop has been offline longer than freshMS.
+	aliceDesktop := sample{
+		At: alicePrimaryAt,
+		Window: Window{
+			Pool:   "Gemini",
+			Reset:  reset,
+			Last:   poolReadMS - int64(2*time.Minute/time.Millisecond),
+			Amount: Amount{Input: 100},
+		},
+	}
+	aliceLaptopOffline := sample{
+		At: aliceOfflineAt,
+		Window: Window{
+			Pool:   "Gemini",
+			Reset:  reset,
+			Last:   aliceOfflineAt,
+			Amount: Amount{Input: 20},
+		},
+	}
+
+	merged := mergeDeviceSamplesWithFresh(map[string]sample{
+		"desktop": aliceDesktop,
+		"laptop":  aliceLaptopOffline,
+	}, freshMS)
+	if merged.Read != 0 {
+		t.Fatalf("expected merged.Read == 0, got %d", merged.Read)
+	}
+	if !merged.atReadUnaligned || merged.AtRead != 0 {
+		t.Fatalf("mergeDeviceSamplesWithFresh(Read==0, offline secondary) = (AtRead=%v, unaligned=%v), want (0, true)",
+			merged.AtRead, merged.atReadUnaligned)
+	}
+
+	bob := sample{
+		At: poolReadMS,
+		Window: Window{
+			Pool:   "Gemini",
+			Read:   poolReadMS,
+			Reset:  reset,
+			Used:   &used25,
+			Last:   poolReadMS,
+			AtRead: 80,
+			Amount: Amount{Input: 80},
+		},
+	}
+
+	grp := &group{
+		Name: "Ultra-NoReadMultiDev",
+		Members: []memberSpec{
+			{Name: "alice@example.invalid"},
+			{Name: "bob@example.invalid"},
+		},
+	}
+	book := &ledger{
+		Current: period{
+			Reset: reset,
+			Read:  poolReadMS,
+			Used:  used25,
+			Entries: map[string]sample{
+				digest("alice@example.invalid"): merged,
+				digest("bob@example.invalid"):   bob,
+			},
+			DeviceEntries: map[string]map[string]sample{
+				digest("alice@example.invalid"): {
+					"desktop": aliceDesktop,
+					"laptop":  aliceLaptopOffline,
+				},
+				digest("bob@example.invalid"): {
+					"default": bob,
+				},
+			},
+		},
+	}
+
+	pool := book.reportWithFresh("Gemini", grp, now.UnixMilli(), freshMS)
+	if len(pool.Members) != 2 {
+		t.Fatalf("expected 2 members, got %d", len(pool.Members))
+	}
+	aliceMember := pool.Members[0]
+	if aliceMember.Coverage == "complete" {
+		t.Fatalf("alice with offline secondary device must not have coverage=complete, got %q (reasons=%v)",
+			aliceMember.Coverage, aliceMember.Reasons)
+	}
+	if !slices.Contains(aliceMember.Reasons, "stale") {
+		t.Fatalf("expected alice.Reasons to contain %q, got %v", "stale", aliceMember.Reasons)
+	}
+	if pool.Coverage == "complete" || !slices.Contains(pool.Issues, "stale") {
+		t.Fatalf("expected pool coverage to reflect stale device: coverage=%q issues=%v", pool.Coverage, pool.Issues)
+	}
+	if pool.AtRead != 0 {
+		t.Fatalf("pool.AtRead = %v, want 0 when multi-device member has offline secondary", pool.AtRead)
+	}
+	if pool.Estimate != 0 {
+		t.Fatalf("pool.Estimate = %v, want 0 when multi-device member has offline secondary", pool.Estimate)
+	}
+}
+
+func TestDynamicPerDeviceAlignmentBidirectionalCrossRead(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	reset := now.Add(3 * 24 * time.Hour).UnixMilli()
+	t1 := now.Add(-2 * time.Hour).UnixMilli()
+	t2 := now.Add(-10 * time.Minute).UnixMilli()
+	t3 := now.Add(-2 * time.Minute).UnixMilli()
+
+	// Case A: pool.Read (t2) > member.read (t1), primary kept reporting past t2 with buckets,
+	// secondary went offline at t1 (> fresh behind t2). Static member.atReadUnaligned was false
+	// because both devices were aligned at t1, yet alignment at t2 MUST fail.
+	memberAfterRead := Member{
+		Name:            "alice@example.invalid",
+		At:              t3,
+		Coverage:        "partial",
+		Amount:          Amount{Input: 150},
+		read:            t1,
+		AtRead:          100,
+		atReadUnaligned: false,
+		buckets: []UsageBucket{
+			{At: t1 / 1000, Input: 100},
+			{At: t2 / 1000, Input: 30},
+			{At: t3 / 1000, Input: 20},
+		},
+		Devices: []MemberDeviceUsage{
+			{
+				DeviceID:     "desktop",
+				USD:          120,
+				LastReportAt: t3,
+				amount:       Amount{Input: 120},
+				read:         t1,
+				atRead:       70,
+				lastUsageAt:  t3,
+				buckets: []UsageBucket{
+					{At: t1 / 1000, Input: 70},
+					{At: t2 / 1000, Input: 30},
+					{At: t3 / 1000, Input: 20},
+				},
+			},
+			{
+				DeviceID:     "laptop",
+				USD:          30,
+				LastReportAt: t1, // offline > fresh behind t2
+				amount:       Amount{Input: 30},
+				read:         t1,
+				atRead:       30,
+				lastUsageAt:  t1,
+			},
+		},
+	}
+	poolAhead := &Pool{
+		Name:  "Gemini",
+		Start: reset - weekMS,
+		Reset: reset,
+		Read:  t2,
+	}
+	if usd, ok, grace := (*Server)(nil).alignedMemberUSDAtReadWithGrace("Ultra-Cross", poolAhead, memberAfterRead, t2, freshMS); ok || usd != 0 || grace {
+		t.Fatalf("alignedMemberUSDAtReadWithGrace(pool.Read > member.read, offline secondary) = (%v, %v, %v), want (0, false, false)",
+			usd, ok, grace)
+	}
+
+	// Case B: pool.Read (t1) < member.read (t2). At t2, laptop was offline so static
+	// member.atReadUnaligned == true. However, BOTH devices covered earlier t1:
+	// desktop reported at t2 with buckets ($70 at t1, $50 at t2) and laptop reported at t1+10m
+	// with lastUsageAt == t1 ($30). Historical alignment at t1 MUST succeed with exact $100.
+	laptopCoverT1 := t1 + int64(10*time.Minute/time.Millisecond)
+	memberHistorical := Member{
+		Name:            "alice@example.invalid",
+		At:              t2,
+		Coverage:        "partial",
+		Amount:          Amount{Input: 150},
+		read:            t2,
+		AtRead:          0,
+		atReadUnaligned: true,
+		Devices: []MemberDeviceUsage{
+			{
+				DeviceID:     "desktop",
+				USD:          120,
+				LastReportAt: t2,
+				amount:       Amount{Input: 120},
+				read:         t2,
+				atRead:       120,
+				lastUsageAt:  t2,
+				buckets: []UsageBucket{
+					{At: t1 / 1000, Input: 70},
+					{At: t2 / 1000, Input: 50},
+				},
+			},
+			{
+				DeviceID:     "laptop",
+				USD:          30,
+				LastReportAt: laptopCoverT1, // >= t1, even though offline by t2
+				amount:       Amount{Input: 30},
+				lastUsageAt:  t1,
+				buckets: []UsageBucket{
+					{At: t1 / 1000, Input: 30},
+				},
+			},
+		},
+	}
+	poolBehind := &Pool{
+		Name:  "Gemini",
+		Start: reset - weekMS,
+		Reset: reset,
+		Read:  t1,
+	}
+	usd, ok, grace := (*Server)(nil).alignedMemberUSDAtReadWithGrace("Ultra-Cross", poolBehind, memberHistorical, t1, freshMS)
+	if !ok || grace || math.Abs(usd-100) > 1e-6 {
+		t.Fatalf("alignedMemberUSDAtReadWithGrace(pool.Read < member.read, both cover t1) = (%v, %v, %v), want (100, true, false)",
+			usd, ok, grace)
+	}
+}
+
+func TestBuildMemberPostResetViewRespectsPolicyFreshWindow(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	reset := now.Add(3 * 24 * time.Hour).UnixMilli()
+	floorMS := now.Add(-6 * time.Hour).UnixMilli()
+	readMS := now.Add(-5 * time.Minute).UnixMilli()
+	// Secondary device lags 90m behind readMS: > 45m default freshMS, <= 2h policy freshWindow(3600).
+	laptopAt := readMS - int64(90*time.Minute/time.Millisecond)
+	policyFresh := freshWindow(3600) // 2 hours
+	used20 := 20.0
+	used15 := 15.0
+
+	memberKey := digest("alice@example.invalid")
+	postBucketDesktop := readMS / 1000
+	postBucketLaptop := laptopAt / 1000
+	fullDevs := map[string]sample{
+		"desktop": {
+			At: readMS,
+			Window: Window{
+				Pool:   "Gemini",
+				Read:   readMS,
+				Reset:  reset,
+				Used:   &used20,
+				Last:   readMS,
+				AtRead: 100,
+				Amount: Amount{Input: 100},
+				Buckets: []UsageBucket{
+					{At: postBucketDesktop, Input: 100},
+				},
+			},
+		},
+		"laptop": {
+			At: laptopAt,
+			Window: Window{
+				Pool:   "Gemini",
+				Read:   laptopAt,
+				Reset:  reset,
+				Used:   &used15,
+				Last:   laptopAt,
+				AtRead: 30,
+				Amount: Amount{Input: 30},
+				Buckets: []UsageBucket{
+					{At: postBucketLaptop, Input: 30},
+				},
+			},
+		},
+	}
+	fullEntry := mergeDeviceSamplesWithFresh(fullDevs, policyFresh)
+
+	book := &ledger{
+		Current: period{
+			Reset:        reset,
+			CycleFloorMS: floorMS,
+			Read:         readMS,
+			Used:         used20,
+			Entries: map[string]sample{
+				memberKey: fullEntry,
+			},
+			DeviceEntries: map[string]map[string]sample{
+				memberKey: fullDevs,
+			},
+		},
+	}
+
+	// With 2h policy fresh window, post-reset merge must NOT mark atReadUnaligned.
+	_, postEntryPolicy, _, _ := book.buildMemberPostResetView(memberKey, fullDevs, fullEntry, 0, policyFresh)
+	if postEntryPolicy.atReadUnaligned {
+		t.Fatalf("buildMemberPostResetView with 2h policy fresh marked atReadUnaligned=true, want false")
+	}
+	if !postEntryPolicy.atReadGrace || math.Abs(postEntryPolicy.AtRead-130) > 1e-6 {
+		t.Fatalf("buildMemberPostResetView with 2h policy fresh = (AtRead=%v, grace=%v), want (130, true)",
+			postEntryPolicy.AtRead, postEntryPolicy.atReadGrace)
+	}
+
+	// With default 45m freshMS, the same 90m lag must be rejected as unaligned.
+	_, postEntryDefault, _, _ := book.buildMemberPostResetView(memberKey, fullDevs, fullEntry, 0, freshMS)
+	if !postEntryDefault.atReadUnaligned || postEntryDefault.AtRead != 0 {
+		t.Fatalf("buildMemberPostResetView with 45m freshMS = (AtRead=%v, unaligned=%v), want (0, true)",
+			postEntryDefault.AtRead, postEntryDefault.atReadUnaligned)
+	}
+
+	// Full reportWithFresh with 2h policyFresh should align pool.AtRead via grace and keep coverage complete.
+	grp := &group{
+		Name: "Ultra-PostResetFresh",
+		Members: []memberSpec{
+			{Name: "alice@example.invalid"},
+		},
+	}
+	pool := book.reportWithFresh("Gemini", grp, now.UnixMilli(), policyFresh)
+	if pool.Members[0].Coverage != "complete" {
+		t.Fatalf("reportWithFresh with 2h policyFresh: coverage=%q reasons=%v, want complete",
+			pool.Members[0].Coverage, pool.Members[0].Reasons)
+	}
+	if math.Abs(pool.AtRead-130) > 1e-6 || !pool.atReadGrace {
+		t.Fatalf("reportWithFresh with 2h policyFresh: AtRead=%v grace=%v, want (130, true)",
+			pool.AtRead, pool.atReadGrace)
+	}
+}
+
+func TestFuseQuotaSnapshotsClearsMemberAtReadForAuditAndAlignment(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	reset := now.Add(3 * 24 * time.Hour).UnixMilli()
+	oldReadMS := now.Add(-30 * time.Minute).UnixMilli()
+	memberAtMS := now.Add(-15 * time.Minute).UnixMilli()
+	snapReadMS := now.Add(-2 * time.Minute).UnixMilli() // strictly newer than memberAtMS -> QuotaBehindUsage == false
+	used20 := 20.0
+	used25 := 25.0
+
+	// Member Bob had stale AtRead=10 from oldReadMS, then jumped to $100 at memberAtMS.
+	// When an official snapshot advances pool.Read to snapReadMS (> memberAtMS),
+	// QuotaBehindUsage is false, so populatePoolAlignment skips recomputing AtRead.
+	// fuseQuotaSnapshots MUST zero pool.Members[i].AtRead so detectPrejoinPollution
+	// evaluates Bob's full $100 against the new official 25% reading rather than old AtRead=10.
+	rep := Report{
+		Group: "Ultra-SnapAudit",
+		Now:   now.UnixMilli(),
+		Pools: []Pool{
+			{
+				Name:        "Gemini",
+				Start:       reset - weekMS,
+				Reset:       reset,
+				Read:        oldReadMS,
+				Used:        &used20,
+				LastUsageAt: memberAtMS / 1000,
+				AtRead:      10,
+				atReadGrace: true,
+				Estimate:    50,
+				Total:       Amount{Input: 100},
+				Members: []Member{
+					{
+						Name:        "bob@example.invalid",
+						At:          memberAtMS,
+						Coverage:    "complete",
+						Amount:      Amount{Input: 100},
+						AtRead:      10,
+						read:        oldReadMS,
+						atReadGrace: true,
+					},
+				},
+			},
+		},
+	}
+
+	fuseQuotaSnapshots(&rep, directory{}, map[string]QuotaSnapshot{
+		"Gemini": {
+			Family: "Ultra-SnapAudit",
+			Pool:   "Gemini",
+			Used:   &used25,
+			Reset:  reset,
+			Read:   snapReadMS,
+			Source: "vps-gcp-agy",
+		},
+	})
+
+	pool := &rep.Pools[0]
+	if pool.Read != snapReadMS {
+		t.Fatalf("expected pool.Read=%d, got %d", snapReadMS, pool.Read)
+	}
+	if pool.Members[0].AtRead != 0 || pool.Members[0].atReadGrace {
+		t.Fatalf("fuseQuotaSnapshots did not clear member AtRead/atReadGrace: got (%v, %v), want (0, false)",
+			pool.Members[0].AtRead, pool.Members[0].atReadGrace)
+	}
+
+	(*Server)(nil).populatePoolAlignment("Ultra-SnapAudit", pool)
+	if pool.QuotaBehindUsage {
+		t.Fatal("expected QuotaBehindUsage=false when snapReadMS > LastUsageAt")
+	}
+	if pool.Members[0].AtRead != 0 {
+		t.Fatalf("expected member AtRead to stay 0 when QuotaBehindUsage=false, got %v", pool.Members[0].AtRead)
+	}
+
+	// With baselineEst=200 and pool.Used=25%, Bob's $100 implies 50% > 25%*1.15=28.75% -> Check A MUST fire.
+	suspects := detectPrejoinPollution(
+		pool.Members,
+		pool.Start,
+		pool.Reset,
+		pool.Read,
+		pool.Used,
+		pool.QuotaBehindUsage,
+		pool.Total.USD(),
+		200,
+		nil,
+		nil,
+		"owner@example.invalid",
+	)
+	if len(suspects) != 1 || suspects[0].Member != "bob@example.invalid" {
+		t.Fatalf("detectPrejoinPollution after snapshot advance = %+v, want bob@example.invalid flagged", suspects)
+	}
+
+	// Also verify populatePoolAlignment clears stale member AtRead when alignment fails
+	// under QuotaBehindUsage == true.
+	afterSnapMS := snapReadMS + int64(5*time.Minute/time.Millisecond)
+	offlineAt := snapReadMS - freshMS - int64(20*time.Minute/time.Millisecond)
+	poolLag := &Pool{
+		Name:        "Gemini",
+		Start:       reset - weekMS,
+		Reset:       reset,
+		Read:        snapReadMS,
+		Used:        &used25,
+		LastUsageAt: afterSnapMS / 1000,
+		Total:       Amount{Input: 120},
+		Members: []Member{
+			{
+				Name:        "alice@example.invalid",
+				At:          afterSnapMS,
+				Coverage:    "partial",
+				Amount:      Amount{Input: 120},
+				AtRead:      77, // stale leftover from an earlier read
+				read:        oldReadMS,
+				atReadGrace: true,
+				Devices: []MemberDeviceUsage{
+					{
+						DeviceID:     "desktop",
+						USD:          100,
+						LastReportAt: afterSnapMS,
+						amount:       Amount{Input: 100},
+						lastUsageAt:  afterSnapMS,
+						buckets:      []UsageBucket{{At: snapReadMS / 1000, Input: 80}, {At: afterSnapMS / 1000, Input: 20}},
+					},
+					{
+						DeviceID:     "laptop",
+						USD:          20,
+						LastReportAt: offlineAt,
+						amount:       Amount{Input: 20},
+						lastUsageAt:  offlineAt,
+					},
+				},
+			},
+		},
+	}
+	(*Server)(nil).populatePoolAlignment("Ultra-SnapAudit", poolLag)
+	if !poolLag.QuotaBehindUsage {
+		t.Fatal("expected poolLag.QuotaBehindUsage=true")
+	}
+	if poolLag.Members[0].AtRead != 0 || poolLag.Members[0].atReadGrace {
+		t.Fatalf("populatePoolAlignment must clear stale member AtRead on failure, got (%v, %v)",
+			poolLag.Members[0].AtRead, poolLag.Members[0].atReadGrace)
+	}
+	if poolLag.AtRead != 0 {
+		t.Fatalf("populatePoolAlignment must keep pool.AtRead=0 on failure, got %v", poolLag.AtRead)
+	}
+}
+
+func TestMemberDeviceUsageJSONExcludesAlignmentMetadata(t *testing.T) {
+	dev := MemberDeviceUsage{
+		DeviceID:     "desktop",
+		Label:        "desktop",
+		USD:          42.5,
+		LastReportAt: 1700000000000,
+		amount:       Amount{Input: 42.5},
+		read:         1700000000000,
+		atRead:       40.0,
+		lastUsageAt:  1699999900000,
+		buckets:      []UsageBucket{{At: 1700000000, Input: 42.5}},
+	}
+	raw, err := json.Marshal(dev)
+	if err != nil {
+		t.Fatalf("json.Marshal(MemberDeviceUsage): %v", err)
+	}
+	s := string(raw)
+	for _, forbidden := range []string{`"read"`, `"atRead"`, `"lastUsageAt"`, `"buckets"`} {
+		if strings.Contains(s, forbidden) {
+			t.Fatalf("MemberDeviceUsage JSON leaked unexported field %s: %s", forbidden, s)
+		}
+	}
+}

@@ -367,6 +367,17 @@ type MemberDeviceUsage struct {
 	IntegrityRejectCount int                  `json:"integrityRejectCount,omitempty"`
 	Audit                []string             `json:"audit,omitempty"`
 	amount               Amount
+	read                 int64
+	atRead               float64
+	lastUsageAt          int64
+	buckets              []UsageBucket
+}
+
+func (d MemberDeviceUsage) effectiveUSD() float64 {
+	if u := d.amount.USD(); u > 0 {
+		return u
+	}
+	return d.USD
 }
 
 type Member struct {
