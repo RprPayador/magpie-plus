@@ -537,6 +537,13 @@ function bootFamily(initialPayload, opts = {}) {
   renderMemberAuditFold,
   renderAuditDrawer,
   renderColoredHeartbeat,
+  poolCycleAmount,
+  memberCycleAmount,
+  memberHasCycleData,
+  resolveMemberCycleTokens,
+  resolveMemberCycleModels,
+  collectPoolModelsDetailed,
+  detailRows,
   date,
   getState: () => ({ payload, hasValidData, admin, reports, refreshBanner, view }),
   getInlineState: () => ({ pendingPollPayload, saving: !!saving, savingLimit: savingLimits.size > 0, savingLimitsSize: savingLimits.size }),
@@ -2323,6 +2330,299 @@ test("member limit editors isolate saves by email, show busy feedback on concurr
 
   env.dispatchParentMessage({ type: "family:member-limit-result", ok: true, email: emailB });
   assert.equal(barB.isConnected, true, "late receipt after timeout must be safely ignored");
+});
+
+test("unified full-cycle aggregation helpers handle early-reset, fallback, and non-early-reset inputs consistently", () => {
+  const env = bootFamily(baseReport([]));
+  const {
+    poolCycleAmount,
+    memberCycleAmount,
+    memberHasCycleData,
+    resolveMemberCycleTokens,
+    resolveMemberCycleModels
+  } = env.exports;
+
+  // 1. poolCycleAmount: earlyResetCount > 0 with cycleTotal
+  const poolWithCycleTotal = {
+    name: "claude",
+    earlyResetCount: 1,
+    total: { input: 5, output: 10, cache: 1 },
+    cycleTotal: { input: 25, output: 50, cache: 5 },
+    members: []
+  };
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(poolCycleAmount(poolWithCycleTotal))),
+    { input: 25, output: 50, cache: 5 }
+  );
+
+  // 2. poolCycleAmount: earlyResetCount > 0 without cycleTotal falls back to total + member preReset
+  const poolFallbackMembers = {
+    name: "claude",
+    earlyResetCount: 1,
+    total: { input: 5, output: 10, cache: 1 },
+    members: [
+      { name: "a@example.com", coverage: "complete", preReset: { input: 10, output: 20, cache: 2 } },
+      { name: "exempt@example.com", coverage: "exempt", preReset: { input: 99, output: 99, cache: 99 } }
+    ]
+  };
+  const fbAmt = JSON.parse(JSON.stringify(poolCycleAmount(poolFallbackMembers)));
+  assert.equal(fbAmt.input, 15);
+  assert.equal(fbAmt.output, 30);
+  assert.equal(fbAmt.cache, 3);
+
+  // 3. poolCycleAmount: earlyResetCount === 0 returns pool.total unchanged
+  const normalPool = {
+    name: "claude",
+    earlyResetCount: 0,
+    total: { input: 4, output: 8, cache: 2 },
+    cycleTotal: { input: 99, output: 99, cache: 99 }
+  };
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(poolCycleAmount(normalPool))),
+    { input: 4, output: 8, cache: 2 }
+  );
+
+  // 4. memberCycleAmount & memberHasCycleData
+  const preOnlyMember = {
+    name: "bob@example.com",
+    coverage: "waiting",
+    at: 0,
+    input: null,
+    output: null,
+    cache: null,
+    preReset: { input: 15, output: 30, cache: 3, unpriced: 2, models: [{ model: "claude-opus-4", input: 15, output: 30, cache: 3, unpriced: 2 }] },
+    preResetTokens: 500000,
+    preResetEstimatedTokens: true
+  };
+  assert.equal(memberHasCycleData(preOnlyMember), true);
+  const preOnlyAmt = JSON.parse(JSON.stringify(memberCycleAmount(preOnlyMember)));
+  assert.equal(preOnlyAmt.input, 15);
+  assert.equal(preOnlyAmt.output, 30);
+  assert.equal(preOnlyAmt.cache, 3);
+  assert.equal(preOnlyAmt.unpriced, 2);
+
+  const emptyWaiting = { name: "dave@example.com", coverage: "waiting", at: 0, input: null, output: null, cache: null };
+  assert.equal(memberHasCycleData(emptyWaiting), false);
+  assert.equal(memberCycleAmount(emptyWaiting).input, null);
+
+  // 5. resolveMemberCycleTokens merges post + preReset tokens and propagates estimated flag
+  const bothMember = {
+    name: "alice@example.com",
+    coverage: "complete",
+    at: NOW - HOUR,
+    input: 3,
+    output: 6,
+    cache: 1,
+    totalTokens: 100000,
+    estimatedTokens: false,
+    preReset: { input: 5, output: 10, cache: 1 },
+    preResetTokens: 200000,
+    preResetEstimatedTokens: true
+  };
+  const bothTok = JSON.parse(JSON.stringify(resolveMemberCycleTokens(bothMember, "claude")));
+  assert.equal(bothTok.total, 300000);
+  assert.equal(bothTok.estimated, true);
+
+  // 6. resolveMemberCycleModels respects full vs post scope and merges unpriced counts
+  const modelsFull = JSON.parse(JSON.stringify(resolveMemberCycleModels(preOnlyMember, poolWithCycleTotal, "full")));
+  assert.equal(modelsFull.models.length, 1);
+  assert.equal(modelsFull.models[0].model, "claude-opus-4");
+  assert.equal(modelsFull.unpriced, 2);
+  const modelsPost = JSON.parse(JSON.stringify(resolveMemberCycleModels(preOnlyMember, poolWithCycleTotal, "post")));
+  assert.equal(modelsPost.models.length, 0);
+  assert.equal(modelsPost.unpriced, 0);
+});
+
+test("early-reset full-cycle aggregation aligns summary strip, members, models, and details views with overview", () => {
+  const pool = {
+    name: "claude",
+    start: NOW - 12 * HOUR,
+    cycleStart: START,
+    reset: RESET,
+    read: NOW - 5 * 60_000,
+    used: 18,
+    earlyResetCount: 1,
+    earlyResetAt: NOW - 12 * HOUR,
+    archivedPreResetUsd: 64,
+    total: { input: 5, output: 10, cache: 1 },
+    cycleTotal: { input: 25, output: 50, cache: 5 },
+    members: [
+      {
+        name: "alice@example.com",
+        salutation: "爱丽丝",
+        coverage: "complete",
+        at: NOW - HOUR,
+        input: 3,
+        output: 6,
+        cache: 1,
+        totalTokens: 100000,
+        estimatedTokens: false,
+        unpriced: 0,
+        models: [{ model: "claude-sonnet-4", input: 3, output: 6, cache: 1, unpriced: 0 }],
+        preReset: {
+          input: 5,
+          output: 10,
+          cache: 1,
+          unpriced: 1,
+          models: [{ model: "claude-sonnet-4", input: 5, output: 10, cache: 1, unpriced: 1 }]
+        },
+        preResetTokens: 200000,
+        preResetEstimatedTokens: false,
+        cycleModels: [{ model: "claude-sonnet-4", input: 8, output: 16, cache: 2, unpriced: 1 }]
+      },
+      {
+        name: "bob@example.com",
+        salutation: "鲍勃",
+        coverage: "waiting",
+        at: 0,
+        input: 0,
+        output: 0,
+        cache: 0,
+        totalTokens: 0,
+        unpriced: 0,
+        models: [],
+        preReset: {
+          input: 15,
+          output: 30,
+          cache: 3,
+          unpriced: 2,
+          models: [{ model: "claude-opus-4", input: 15, output: 30, cache: 3, unpriced: 2 }]
+        },
+        preResetTokens: 500000,
+        preResetEstimatedTokens: true
+      },
+      {
+        name: "carol@example.com",
+        salutation: "卡罗尔",
+        coverage: "complete",
+        at: NOW - 2 * HOUR,
+        input: 2,
+        output: 4,
+        cache: 0,
+        totalTokens: 50000,
+        estimatedTokens: false,
+        unpriced: 0,
+        models: [{ model: "claude-haiku-4", input: 2, output: 4, cache: 0, unpriced: 0 }]
+      },
+      {
+        name: "dave@example.com",
+        salutation: "戴夫",
+        coverage: "waiting",
+        at: 0,
+        input: null,
+        output: null,
+        cache: null
+      },
+      {
+        name: "exempt@example.com",
+        salutation: "免报成员",
+        coverage: "exempt",
+        at: 0,
+        input: null,
+        output: null,
+        cache: null
+      }
+    ],
+    history: [
+      { start: START - 168 * HOUR, end: START, input: 10, output: 20, cache: 2 }
+    ]
+  };
+
+  const payload = {
+    admin: true,
+    revision: 1,
+    reports: [baseReport([pool])]
+  };
+  const env = bootFamily(payload);
+
+  // Overview: verify collectPoolModelsDetailed preserves full vs post switching and active panel order
+  const overviewFullModels = JSON.parse(JSON.stringify(env.exports.collectPoolModelsDetailed(pool, "full")));
+  assert.deepEqual(
+    overviewFullModels.map(r => [r.model, r.usd]),
+    [["claude-opus-4", 48], ["claude-sonnet-4", 26], ["claude-haiku-4", 6]]
+  );
+  const overviewPostModels = JSON.parse(JSON.stringify(env.exports.collectPoolModelsDetailed(pool, "post")));
+  assert.deepEqual(
+    overviewPostModels.map(r => [r.model, r.usd]),
+    [["claude-sonnet-4", 10], ["claude-haiku-4", 6]]
+  );
+  const overviewActiveOrder = env.mainEl.querySelectorAll(".mem-panel").map(el => el.querySelector(".mem-name-top b").textContent);
+  assert.deepEqual(overviewActiveOrder, ["鲍勃", "爱丽丝", "卡罗尔"]);
+
+  // Members view + Summary Strip (4-cell strip renders on non-overview views)
+  env.exports.setView("members");
+  const summaryCells = env.mainEl.querySelectorAll(".summary-strip .summary-cell");
+  assert.ok(summaryCells.length >= 3, "expected full summary strip on members view");
+  const costCellText = summaryCells[2].textContent;
+  assert.match(costCellText, /\$80\.00/, "summary strip must show full-cycle pool total $80.00");
+  assert.match(costCellText, /≈ 850K tokens/, "summary strip must show full-cycle tokens (≈ 850K) with estimated marker");
+
+  // Members view: active panels order must match overview (sorted by memberCycleTotalUsd)
+  const membersActiveOrder = env.mainEl.querySelectorAll(".mem-panel").map(el => el.querySelector(".mem-name-top b").textContent);
+  assert.deepEqual(membersActiveOrder, overviewActiveOrder);
+
+  // Members view: all-members summary table must include pre-reset-only member Bob with full amounts & tokens
+  const memberRows = env.mainEl.querySelectorAll("tbody tr");
+  const findRowByText = (rows, needle) => rows.find(tr => tr.textContent.includes(needle));
+  const bobMemberRow = findRowByText(memberRows, "鲍勃");
+  const aliceMemberRow = findRowByText(memberRows, "爱丽丝");
+  const daveMemberRow = findRowByText(memberRows, "戴夫");
+  assert.ok(bobMemberRow, "expected Bob row in members summary table");
+  assert.match(bobMemberRow.textContent, /≈ 500K/);
+  assert.match(bobMemberRow.textContent, /\$15\.00/);
+  assert.match(bobMemberRow.textContent, /\$30\.00/);
+  assert.match(bobMemberRow.textContent, /\$3\.00/);
+  assert.match(bobMemberRow.textContent, /\$48\.00/);
+  assert.ok(aliceMemberRow, "expected Alice row in members summary table");
+  assert.match(aliceMemberRow.textContent, /300K/);
+  assert.match(aliceMemberRow.textContent, /\$26\.00/);
+  assert.ok(daveMemberRow, "expected Dave row in members summary table");
+  assert.doesNotMatch(daveMemberRow.textContent, /\$/);
+
+  // Models view: includes archived preReset models & unpriced calls, no false missing-model warning
+  env.exports.setView("models");
+  assert.doesNotMatch(env.mainEl.textContent, /未携带模型分类/, "must not falsely warn about missing models when archived models exist");
+  const modelRows = env.mainEl.querySelectorAll("tbody tr");
+  const opusRow = findRowByText(modelRows, "claude-opus-4");
+  const sonnetRow = findRowByText(modelRows, "claude-sonnet-4");
+  const haikuRow = findRowByText(modelRows, "claude-haiku-4");
+  assert.ok(opusRow, "expected Bob's archived claude-opus-4 row in models view");
+  assert.match(opusRow.textContent, /\$48\.00/);
+  assert.match(opusRow.textContent, /2 笔/);
+  assert.ok(sonnetRow, "expected Alice's full-cycle claude-sonnet-4 row in models view");
+  assert.match(sonnetRow.textContent, /\$26\.00/);
+  assert.match(sonnetRow.textContent, /1 笔/);
+  assert.ok(haikuRow, "expected Carol's claude-haiku-4 row in models view");
+  assert.match(haikuRow.textContent, /\$6\.00/);
+
+  // Details view: current rows show full-cycle amounts including pre-reset-only member Bob
+  env.exports.setView("details");
+  const detailTrs = env.mainEl.querySelectorAll("tbody tr");
+  const bobDetailRow = findRowByText(detailTrs, "鲍勃");
+  const aliceDetailRow = findRowByText(detailTrs, "爱丽丝");
+  const daveDetailRow = findRowByText(detailTrs, "戴夫");
+  assert.ok(bobDetailRow, "expected Bob row in details view");
+  assert.match(bobDetailRow.textContent, /\$15\.00/);
+  assert.match(bobDetailRow.textContent, /\$30\.00/);
+  assert.match(bobDetailRow.textContent, /\$3\.00/);
+  assert.match(bobDetailRow.textContent, /\$48\.00/);
+  assert.ok(aliceDetailRow, "expected Alice row in details view");
+  assert.match(aliceDetailRow.textContent, /\$8\.00/);
+  assert.match(aliceDetailRow.textContent, /\$16\.00/);
+  assert.match(aliceDetailRow.textContent, /\$2\.00/);
+  assert.match(aliceDetailRow.textContent, /\$26\.00/);
+  assert.ok(daveDetailRow, "expected Dave row in details view");
+  assert.doesNotMatch(daveDetailRow.textContent, /\$/);
+
+  // Switch details timeRange filter to "past" and verify pool.history stays untouched ($32.00)
+  const rangeSelect = env.mainEl.querySelectorAll("select").find(s => s.getAttribute("aria-label") === "周期");
+  assert.ok(rangeSelect, "expected time range selector in details view");
+  rangeSelect.value = "past";
+  rangeSelect.onchange();
+  const pastTrs = env.mainEl.querySelectorAll("tbody tr");
+  assert.equal(pastTrs.length, 1);
+  assert.match(pastTrs[0].textContent, /家庭合计/);
+  assert.match(pastTrs[0].textContent, /\$32\.00/);
 });
 
 function cooldownAdminPayload(serverNow, cooldownUntil, extra = {}) {

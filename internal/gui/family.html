@@ -3315,6 +3315,28 @@ function resolveMemberTokens(m, poolName) {
   if ((usd(m) || 0) > 0) return estimateTokensFallback(m, poolName);
   return { input: 0, output: 0, cache: 0, total: 0, estimated: false };
 }
+function resolveMemberPreResetTokens(m, poolName) {
+  if (!m) return { input: 0, output: 0, cache: 0, total: 0, estimated: false };
+  if (!m.preReset && !(numeric(m.preResetTokens) && m.preResetTokens > 0)) {
+    return { input: 0, output: 0, cache: 0, total: 0, estimated: false };
+  }
+  return resolveMemberTokens({
+    ...(m.preReset || {}),
+    totalTokens: m.preResetTokens || m.preReset?.totalTokens,
+    estimatedTokens: m.preResetEstimatedTokens || m.preReset?.estimatedTokens
+  }, poolName);
+}
+function resolveMemberCycleTokens(m, poolName) {
+  const post = resolveMemberTokens(m, poolName);
+  const pre = resolveMemberPreResetTokens(m, poolName);
+  return {
+    input: post.input + pre.input,
+    output: post.output + pre.output,
+    cache: post.cache + pre.cache,
+    total: post.total + pre.total,
+    estimated: (post.total > 0 && post.estimated) || (pre.total > 0 && pre.estimated)
+  };
+}
 function resolvePoolTokens(pool) {
   let total = 0, estimated = false;
   for (const m of pool?.members || []) {
@@ -3392,6 +3414,92 @@ function poolEarlyResetMarkers(pool) {
 }
 function memberCycleTotalUsd(m) {
   return (usd(m) || 0) + (usd(m?.preReset) || 0);
+}
+function poolCycleAmount(pool) {
+  if (!pool) return null;
+  const hasEarly = numeric(pool.earlyResetCount) && pool.earlyResetCount > 0;
+  if (!hasEarly) return pool.total || null;
+  if (pool.cycleTotal && numeric(usd(pool.cycleTotal))) return pool.cycleTotal;
+  const out = newAmount();
+  let hasAny = false;
+  if (numeric(usd(pool.total))) {
+    addAmount(out, pool.total);
+    hasAny = true;
+  }
+  let preMemberSum = 0;
+  for (const m of pool.members || []) {
+    if (m.coverage === "exempt") continue;
+    const preUsd = usd(m.preReset);
+    if (numeric(preUsd) && preUsd > 0) {
+      addAmount(out, m.preReset);
+      preMemberSum += preUsd;
+      hasAny = true;
+    }
+  }
+  if (preMemberSum <= 0 && numeric(pool.archivedPreResetUsd) && pool.archivedPreResetUsd > 0) {
+    out.output += pool.archivedPreResetUsd;
+    hasAny = true;
+  }
+  return hasAny ? out : (pool.total || null);
+}
+function memberHasPreResetUsage(m) {
+  if (!m || m.coverage === "exempt") return false;
+  return (usd(m.preReset) || 0) > 0 ||
+    (numeric(m.preResetTokens) && m.preResetTokens > 0) ||
+    (numeric(m.preReset?.totalTokens) && m.preReset.totalTokens > 0) ||
+    (numeric(m.preReset?.unpriced) && m.preReset.unpriced > 0) ||
+    (Array.isArray(m.preReset?.models) && m.preReset.models.length > 0);
+}
+function memberHasCycleData(m) {
+  return !!m && m.coverage !== "exempt" && (reported(m) || memberHasPreResetUsage(m));
+}
+function memberCycleAmount(m) {
+  const hasPost = numeric(usd(m));
+  const hasPre = numeric(usd(m?.preReset));
+  if (!hasPost && !hasPre) {
+    return {
+      input: null,
+      output: null,
+      cache: null,
+      unpriced: (m?.unpriced || 0) + (m?.preReset?.unpriced || 0),
+      incomplete: !!(m?.incomplete || m?.preReset?.incomplete),
+      overlap: !!(m?.overlap || m?.preReset?.overlap)
+    };
+  }
+  const out = newAmount();
+  if (hasPost) {
+    addAmount(out, m);
+  } else if (m) {
+    out.unpriced += m.unpriced || 0;
+    out.incomplete = out.incomplete || !!m.incomplete;
+    out.overlap = out.overlap || !!m.overlap;
+  }
+  if (hasPre) {
+    addAmount(out, m.preReset);
+  } else if (m?.preReset) {
+    out.unpriced += m.preReset.unpriced || 0;
+    out.incomplete = out.incomplete || !!m.preReset.incomplete;
+    out.overlap = out.overlap || !!m.preReset.overlap;
+  }
+  return out;
+}
+function resolveMemberCycleModels(member, pool, scope = "full") {
+  if (!member) return { models: [], unpriced: 0 };
+  const hasEarly = numeric(pool?.earlyResetCount) && pool.earlyResetCount > 0;
+  const useFull = hasEarly && scope !== "post";
+  const postModels = Array.isArray(member.models) ? member.models : [];
+  let models = postModels;
+  if (useFull) {
+    if (Array.isArray(member.cycleModels) && member.cycleModels.length > 0) {
+      models = member.cycleModels;
+    } else if (Array.isArray(member.preReset?.models) && member.preReset.models.length > 0) {
+      models = postModels.length > 0 ? [...postModels, ...member.preReset.models] : member.preReset.models;
+    }
+  }
+  const unpriced = useFull
+    ? (member.unpriced || 0) + (member.preReset?.unpriced || 0)
+    : (member.unpriced || 0);
+  return { models, unpriced };
 }
 function resolveMemberTimeline(m, pool, winInfo, tokInfo, scope = "full") {
   const weekMs = 7 * 86400000;
@@ -4187,12 +4295,7 @@ function collectPoolModelsDetailed(pool, scope = "full") {
     if (member.coverage === "exempt") continue;
     const targetUsd = useFull ? memberCycleTotalUsd(member) : (usd(member) || 0);
     if (!(targetUsd > 0) && !reported(member)) continue;
-    let sourceModels = useFull && Array.isArray(member.cycleModels) && member.cycleModels.length > 0
-      ? member.cycleModels
-      : (member.models || []);
-    if (useFull && !sourceModels.length && Array.isArray(member.preReset?.models) && member.preReset.models.length > 0) {
-      sourceModels = member.preReset.models;
-    }
+    const { models: sourceModels } = resolveMemberCycleModels(member, pool, scope);
     let classified = 0;
     for (const model of sourceModels) {
       const cost = usd(model);
@@ -5237,11 +5340,12 @@ function renderTopHeaderAndSummary(selected) {
       primaryPools.push({ group: rep.group, rem: remainOf(primary.used) });
     }
     for (const p of pools) {
-      if (usd(p.total) > 0) addAmount(globalAmount, p.total);
+      const pAmt = poolCycleAmount(p);
+      if (usd(pAmt) > 0) addAmount(globalAmount, pAmt);
       for (const m of p.members || []) {
         if (m.overQuotaLimit) overLimitCount++;
         if (m.coverage === "exempt") continue;
-        const tk = resolveMemberTokens(m, p.name);
+        const tk = resolveMemberCycleTokens(m, p.name);
         if (tk.total > 0) {
           globalTokens += tk.total;
           if (tk.estimated) globalTokensEst = true;
@@ -7195,11 +7299,7 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
   const sharePct = numeric(m.sharePct) ? m.sharePct : (totalUsd > 0 ? (mUsd / totalUsd) * 100 : null);
   const winInfo = resolveMemberWindowPct(m, pool);
   const tokInfo = resolveMemberTokens(m, pool.name);
-  const preTokInfo = m.preReset ? resolveMemberTokens({
-    ...m.preReset,
-    totalTokens: m.preResetTokens || m.preReset.totalTokens,
-    estimatedTokens: m.preResetEstimatedTokens || m.preReset.estimatedTokens
-  }, pool.name) : { input: 0, output: 0, cache: 0, total: 0, estimated: false };
+  const preTokInfo = resolveMemberPreResetTokens(m, pool.name);
   const softLimit = resolveMemberSoftLimit(m, pool, winInfo);
   const estX = estimates.get(m.name);
 
@@ -8136,7 +8236,7 @@ function renderMembersView(selected) {
       const member = pool.members[mIdx];
       const isActive = isActiveMember(member);
       if (isActive) {
-        activeEntries.push({ report, pool, member, estimates, memberColor: resolveMemberColor(memberColors, member, mIdx), usd: usd(member) || 0 });
+        activeEntries.push({ report, pool, member, estimates, memberColor: resolveMemberColor(memberColors, member, mIdx), usd: memberCycleTotalUsd(member) });
       }
       const key = report.group + "\u0000" + member.name;
       const sl = resolveMemberSoftLimit(member, pool, resolveMemberWindowPct(member, pool));
@@ -8146,14 +8246,23 @@ function renderMembersView(selected) {
         tokens: 0, tokensEst: false, windowPct: null, softLimit: sl
       };
       if (sl && !row.softLimit) row.softLimit = sl;
-      if (reported(member)) {
-        addAmount(row.amount, member);
+      if (memberHasCycleData(member)) {
+        const cycleAmt = memberCycleAmount(member);
+        if (numeric(usd(cycleAmt))) {
+          addAmount(row.amount, cycleAmt);
+        } else {
+          row.amount.unpriced += cycleAmt.unpriced || 0;
+          row.amount.incomplete = row.amount.incomplete || !!cycleAmt.incomplete;
+          row.amount.overlap = row.amount.overlap || !!cycleAmt.overlap;
+        }
         row.reported = true;
-        const tk = resolveMemberTokens(member, pool.name);
+        const tk = resolveMemberCycleTokens(member, pool.name);
         row.tokens += tk.total;
         if (tk.estimated) row.tokensEst = true;
-        const wp = resolveMemberWindowPct(member, pool);
-        if (wp && (!numeric(row.windowPct) || wp.pct > row.windowPct)) row.windowPct = wp.pct;
+        if (reported(member)) {
+          const wp = resolveMemberWindowPct(member, pool);
+          if (wp && (!numeric(row.windowPct) || wp.pct > row.windowPct)) row.windowPct = wp.pct;
+        }
       }
       if (member.coverage === "partial" || member.coverage === "stale") row.coverage = member.coverage;
       row.reasons = [...new Set([...row.reasons, ...(member.reasons || [])])];
@@ -8216,8 +8325,8 @@ function renderModelsView(selected) {
   let anyUnpriced = false;
   for (const { report, pool } of currentPools(selected)) {
     for (const member of pool.members || []) {
-      const models = member.models || [];
-      if (!models.length && member.at) missing++;
+      const { models, unpriced: totalUnpriced } = resolveMemberCycleModels(member, pool, "full");
+      if (!models.length && (member.at || (usd(member.preReset) || 0) > 0)) missing++;
       let namedUnpriced = 0;
       for (const model of models) {
         const key = report.group + "\u0000" + member.name + "\u0000" + model.model;
@@ -8229,7 +8338,7 @@ function renderModelsView(selected) {
         }
         rows.set(key, row);
       }
-      const unnamed = Math.max(0, (member.unpriced || 0) - namedUnpriced);
+      const unnamed = Math.max(0, totalUnpriced - namedUnpriced);
       if (unnamed > 0) {
         anyUnpriced = true;
         const label = "未上报模型名（旧版或空模型字段）";
@@ -8303,11 +8412,14 @@ function detailRows(selected) {
   return selected.flatMap(report => shownPools(report).flatMap(pool => {
     const current = (pool.members || []).map(member => ({
       group: report.group, pool: pool.name, start: pool.start, end: pool.reset,
-      name: memberDisplayName(member), rawName: member.name, at: member.at, amount: member, status: member.coverage, reasons: member.reasons
+      name: memberDisplayName(member), rawName: member.name, at: member.at,
+      amount: memberCycleAmount(member), hasData: memberHasCycleData(member),
+      status: member.coverage, reasons: member.reasons
     }));
     const past = (pool.history || []).map(period => ({
       group: report.group, pool: pool.name, start: period.start, end: period.end,
-      name: "家庭合计", rawName: "家庭合计", at: 0, amount: period, status: partial(period) ? "partial" : "complete"
+      name: "家庭合计", rawName: "家庭合计", at: 0, amount: period, hasData: true,
+      status: partial(period) ? "partial" : "complete"
     }));
     return timeRange === "current" ? current : timeRange === "past" ? past : [...current, ...past];
   }));
@@ -8365,7 +8477,7 @@ function renderDetailsView(selected) {
       add(tr, "td", poolLabel(item.pool));
       add(tr, "td", item.start && item.end ? `${date(item.start)} – ${date(item.end)}` : "—");
       add(tr, "td", item.at ? date(item.at) : "—");
-      const hasRep = item.at || item.name === "家庭合计";
+      const hasRep = item.at || item.hasData || item.name === "家庭合计";
       for (const [k] of fields) add(tr, "td", hasRep ? money(item.amount[k]) : "—", "num");
       add(tr, "td", hasRep ? money(usd(item.amount)) : "—", "num");
       const st = add(tr, "td");
