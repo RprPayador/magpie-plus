@@ -1087,7 +1087,8 @@ function usageTokens(part) {
   if (sum > 0) return { total: sum, estimated: !!part.estimatedTokens };
   return { total: 0, estimated: false };
 }
-function reportedPoolAmount(report, targetPool) {
+function reportedPoolAmount(report, targetPool, options = {}) {
+  const includePreReset = !!options?.includePreReset;
   const members = list(report?.members);
   let amount = 0, found = false, partial = false, tracked = 0, missingMembers = 0, totalTok = 0, estTok = false;
   for (const member of members) {
@@ -1107,7 +1108,25 @@ function reportedPoolAmount(report, targetPool) {
         totalTok += tk.total;
         if (tk.estimated) estTok = true;
       }
-      partial = partial || evidence.partial;
+      let partPartial = evidence.partial;
+      if (includePreReset && part?.preReset) {
+        const preEvidence = pricedAmount(part.preReset);
+        if (Number.isFinite(preEvidence.amount) && preEvidence.amount > 0) {
+          amount += preEvidence.amount;
+          found = memberFound = true;
+          partPartial = (Number.isFinite(evidence.amount) ? evidence.partial : amountFlags(part)) || preEvidence.partial;
+        } else {
+          partPartial = partPartial || amountFlags(part.preReset);
+        }
+        const preTk = numeric(part.preResetTokens) && part.preResetTokens > 0
+          ? { total: part.preResetTokens, estimated: !!part.preResetEstimatedTokens }
+          : usageTokens(part.preReset);
+        if (preTk.total > 0) {
+          totalTok += preTk.total;
+          if (preTk.estimated || part.preResetEstimatedTokens) estTok = true;
+        }
+      }
+      partial = partial || partPartial;
     }
     if (!memberFound) { partial = true; missingMembers++; }
   }
@@ -2205,8 +2224,22 @@ function renderSelectedPoolView(report, pools, members, now) {
       const card = mk("div", "", "mem-card" + (member.you ? " is-you" : ""));
       const col = resolveMemberColor(colorMap, member, mIdx);
       const usage = list(member.usage);
-      const totalUsd = usage.reduce((s, u) => s + useUsd(u), 0);
+      const useFull = focusHasEarly && scope !== "post";
+      const totalUsd = usage.reduce((s, u) => s + useUsd(u) + (useFull ? useUsd(u.preReset) : 0), 0);
       const focusUse = focusPool ? usage.find(u => u.pool === focusPool.name) : usage[0];
+      const displayUsd = focusUse ? (useFull ? useUsd(focusUse) + useUsd(focusUse.preReset) : useUsd(focusUse)) : 0;
+      const postTok = usageTokens(focusUse);
+      let displayTokens = postTok.total;
+      let displayEstimatedTokens = postTok.estimated;
+      if (useFull && focusUse) {
+        const preTok = numeric(focusUse.preResetTokens) && focusUse.preResetTokens > 0
+          ? { total: focusUse.preResetTokens, estimated: !!focusUse.preResetEstimatedTokens }
+          : usageTokens(focusUse.preReset);
+        if (preTok.total > 0) {
+          displayTokens += preTok.total;
+          if (preTok.estimated || focusUse.preResetEstimatedTokens) displayEstimatedTokens = true;
+        }
+      }
       const softLimit = resolveSoftLimit(member, focusUse, focusPool);
       const hasLim = !!(softLimit && softLimit.limitPct > 0);
 
@@ -2243,11 +2276,11 @@ function renderSelectedPoolView(report, pools, members, now) {
       const statusText = member.viewOnly
         ? "无需上报"
         : focusUse
-          ? money(useUsd(focusUse))
+          ? money(displayUsd)
           : (usage.length ? (pools.length > 1 ? "本池暂无消耗" : money(totalUsd)) : "本周暂无上报");
       const idR = mk("span", "", "row");
       idR.append(mk("strong", statusText));
-      if (focusUse && (focusUse.totalTokens || 0) > 0) idR.append(mk("small", `${formatTok(focusUse.totalTokens, focusUse.estimatedTokens)} tok`));
+      if (focusUse && displayTokens > 0) idR.append(mk("small", `${formatTok(displayTokens, displayEstimatedTokens)} tok`));
       if (numeric(focusUse?.windowPct)) idR.append(mk("small", `占整窗 ${pct(focusUse.windowPct)}`));
       top.append(idL, idR);
       card.append(top);
@@ -2345,6 +2378,9 @@ function renderFamilyReport(report) {
       ? (numeric(pool.capacityX) && pool.capacityX > 0 ? pool.capacityX : (numeric(activeLimit?.capacityX) && activeLimit.capacityX > 0 ? activeLimit.capacityX : 0))
       : 0;
     const memberAmount = reportedPoolAmount(report, pool.name);
+    const poolTotalAmount = hasPoolEarlyReset(pool)
+      ? reportedPoolAmount(report, pool.name, { includePreReset: true })
+      : memberAmount;
     const recovered = pool.reason === "recovered" || !!pool.recovered;
     const untriggered = !validTime(pool.reset) && measured && pool.used === 0;
     const basis = typeof pool.estimateBasis === "string" ? pool.estimateBasis.trim() : "";
@@ -2435,9 +2471,9 @@ function renderFamilyReport(report) {
 
     const meta = mk("div", "", "pool-meta-bar");
     const leftMeta = mk("span");
-    if (Number.isFinite(memberAmount?.amount) && memberAmount.amount > 0) {
-      const tokStr = memberAmount.tokens > 0 ? ` · ${formatTok(memberAmount.tokens, memberAmount.estimatedTokens)} tok` : "";
-      leftMeta.append("本期成员合计 ", mk("strong", money(memberAmount.amount)), tokStr + (memberAmount.partial ? " · 部分证据" : ""));
+    if (Number.isFinite(poolTotalAmount?.amount) && poolTotalAmount.amount > 0) {
+      const tokStr = poolTotalAmount.tokens > 0 ? ` · ${formatTok(poolTotalAmount.tokens, poolTotalAmount.estimatedTokens)} tok` : "";
+      leftMeta.append("本期成员合计 ", mk("strong", money(poolTotalAmount.amount)), tokStr + (poolTotalAmount.partial ? " · 部分证据" : ""));
     } else if (untriggered) {
       leftMeta.textContent = "本期暂无消耗";
     } else {

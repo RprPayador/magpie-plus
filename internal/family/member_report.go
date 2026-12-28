@@ -1,49 +1,60 @@
 package family
 
 import (
+	"slices"
 	"strconv"
 	"time"
 )
 
 type memberPool struct {
-	Name             string             `json:"name"`
-	Start            int64              `json:"start,omitempty"`
-	Used             *float64           `json:"used,omitempty"`
-	SessionUsed      *float64           `json:"sessionUsed,omitempty"`
-	SessionReset     int64              `json:"sessionReset,omitempty"`
-	Read             int64              `json:"read"`
-	Reset            int64              `json:"reset"`
-	CapacityX        float64            `json:"capacityX,omitempty"`
-	Estimate         float64            `json:"estimate,omitempty"`
-	EstimateBasis    string             `json:"estimateBasis,omitempty"`
-	EstimateBias     string             `json:"estimateBias,omitempty"`
-	EstimateNote     string             `json:"estimateNote,omitempty"`
-	AtRead           float64            `json:"atRead,omitempty"`
-	QuotaSource      string             `json:"quotaSource,omitempty"`
-	QuotaReadAt      int64              `json:"quotaReadAt,omitempty"`
-	LastUsageAt      int64              `json:"lastUsageAt,omitempty"`
-	QuotaBehindUsage bool               `json:"quotaBehindUsage,omitempty"`
-	QuotaLagSeconds  int64              `json:"quotaLagSeconds,omitempty"`
-	Observations     []QuotaObservation `json:"observations,omitempty"`
-	UsageTimeline    []MemberPoint      `json:"usageTimeline,omitempty"`
-	Audit            *QuotaAudit        `json:"audit,omitempty"`
+	Name               string             `json:"name"`
+	Start              int64              `json:"start,omitempty"`
+	CycleStart         int64              `json:"cycleStart,omitempty"`
+	Used               *float64           `json:"used,omitempty"`
+	SessionUsed        *float64           `json:"sessionUsed,omitempty"`
+	SessionReset       int64              `json:"sessionReset,omitempty"`
+	Read               int64              `json:"read"`
+	Reset              int64              `json:"reset"`
+	CapacityX          float64            `json:"capacityX,omitempty"`
+	Estimate           float64            `json:"estimate,omitempty"`
+	EstimateBasis      string             `json:"estimateBasis,omitempty"`
+	EstimateBias       string             `json:"estimateBias,omitempty"`
+	EstimateNote       string             `json:"estimateNote,omitempty"`
+	EarlyResetCount    int                `json:"earlyResetCount,omitempty"`
+	EarlyResetAt       int64              `json:"earlyResetAt,omitempty"`
+	EarlyResets        []int64            `json:"earlyResets,omitempty"`
+	AtRead             float64            `json:"atRead,omitempty"`
+	QuotaSource        string             `json:"quotaSource,omitempty"`
+	QuotaReadAt        int64              `json:"quotaReadAt,omitempty"`
+	LastUsageAt        int64              `json:"lastUsageAt,omitempty"`
+	QuotaBehindUsage   bool               `json:"quotaBehindUsage,omitempty"`
+	QuotaLagSeconds    int64              `json:"quotaLagSeconds,omitempty"`
+	Observations       []QuotaObservation `json:"observations,omitempty"`
+	CycleObservations  []QuotaObservation `json:"cycleObservations,omitempty"`
+	UsageTimeline      []MemberPoint      `json:"usageTimeline,omitempty"`
+	CycleUsageTimeline []MemberPoint      `json:"cycleUsageTimeline,omitempty"`
+	Audit              *QuotaAudit        `json:"audit,omitempty"`
 }
 
 type memberUsage struct {
-	Pool              string        `json:"pool"`
-	At                int64         `json:"at"`
-	TotalTokens       int64         `json:"totalTokens,omitempty"`
-	EstimatedTokens   bool          `json:"estimatedTokens,omitempty"`
-	WindowPct         *float64      `json:"windowPct,omitempty"`
-	WindowPctBasis    string        `json:"windowPctBasis,omitempty"`
-	SharePct          *float64      `json:"sharePct,omitempty"`
-	TimelineSource    string        `json:"timelineSource,omitempty"`
-	Timeline          []MemberPoint `json:"timeline,omitempty"`
-	QuotaLimitX       float64       `json:"quotaLimitX,omitempty"`
-	QuotaLimitPct     float64       `json:"quotaLimitPct,omitempty"`
-	QuotaLimitUsedPct *float64      `json:"quotaLimitUsedPct,omitempty"`
-	OverQuotaLimit    bool          `json:"overQuotaLimit,omitempty"`
-	DeviceCount       int           `json:"deviceCount,omitempty"`
+	Pool                    string        `json:"pool"`
+	At                      int64         `json:"at"`
+	TotalTokens             int64         `json:"totalTokens,omitempty"`
+	EstimatedTokens         bool          `json:"estimatedTokens,omitempty"`
+	WindowPct               *float64      `json:"windowPct,omitempty"`
+	WindowPctBasis          string        `json:"windowPctBasis,omitempty"`
+	SharePct                *float64      `json:"sharePct,omitempty"`
+	TimelineSource          string        `json:"timelineSource,omitempty"`
+	Timeline                []MemberPoint `json:"timeline,omitempty"`
+	QuotaLimitX             float64       `json:"quotaLimitX,omitempty"`
+	QuotaLimitPct           float64       `json:"quotaLimitPct,omitempty"`
+	QuotaLimitUsedPct       *float64      `json:"quotaLimitUsedPct,omitempty"`
+	OverQuotaLimit          bool          `json:"overQuotaLimit,omitempty"`
+	DeviceCount             int           `json:"deviceCount,omitempty"`
+	PreReset                *Amount       `json:"preReset,omitempty"`
+	PreResetTokens          int64         `json:"preResetTokens,omitempty"`
+	PreResetEstimatedTokens bool          `json:"preResetEstimatedTokens,omitempty"`
+	CycleTimeline           []MemberPoint `json:"cycleTimeline,omitempty"`
 	Amount
 }
 
@@ -113,10 +124,10 @@ func (srv *Server) memberReportWithDeviceOption(access grant, now time.Time, inc
 }
 
 func (srv *Server) memberReportWithAllOptions(access grant, now time.Time, includeAudit, includeMetrics, includeDevicesJSON, includeEstimateMeta bool) (memberReport, int, error) {
-	return srv.memberReportWithRecords(access, now, includeAudit, includeMetrics, includeDevicesJSON, includeEstimateMeta, nil)
+	return srv.memberReportWithRecords(access, now, includeAudit, includeMetrics, includeDevicesJSON, includeEstimateMeta, false, nil)
 }
 
-func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeAudit, includeMetrics, includeDevicesJSON, includeEstimateMeta bool, records map[string]authorization) (memberReport, int, error) {
+func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeAudit, includeMetrics, includeDevicesJSON, includeEstimateMeta, includeEarlyReset bool, records map[string]authorization) (memberReport, int, error) {
 	full, err := srv.report(access.group, now)
 	if err != nil {
 		return memberReport{}, 0, err
@@ -288,6 +299,14 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 			mp.QuotaLagSeconds = pool.QuotaLagSeconds
 			mp.Observations = observations[pool.Name]
 			mp.UsageTimeline = pool.UsageTimeline
+			if includeEarlyReset {
+				mp.CycleStart = pool.CycleStart
+				mp.EarlyResetCount = pool.EarlyResetCount
+				mp.EarlyResetAt = pool.EarlyResetAt
+				mp.EarlyResets = slices.Clone(pool.EarlyResets)
+				mp.CycleObservations = pool.CycleObservations
+				mp.CycleUsageTimeline = pool.CycleUsageTimeline
+			}
 		}
 		report.Pools = append(report.Pools, mp)
 		if capacity > 0 || est > 0 {
@@ -313,7 +332,8 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 			if includeDevicesJSON && person.DeviceCount > row.DeviceCount {
 				row.DeviceCount = person.DeviceCount
 			}
-			if person.At > 0 || (includeMetrics && len(person.Timeline) > 0) {
+			if person.At > 0 || (includeMetrics && len(person.Timeline) > 0) ||
+				(includeMetrics && includeEarlyReset && (person.PreReset != nil || len(person.CycleTimeline) > 0)) {
 				if includeMetrics {
 					mu := memberUsage{
 						Pool:              pool.Name,
@@ -333,6 +353,15 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 					}
 					if includeDevicesJSON && person.DeviceCount > 0 {
 						mu.DeviceCount = person.DeviceCount
+					}
+					if includeEarlyReset {
+						if person.PreReset != nil {
+							pre := cloneAmount(*person.PreReset)
+							mu.PreReset = &pre
+						}
+						mu.PreResetTokens = person.PreResetTokens
+						mu.PreResetEstimatedTokens = person.PreResetEstimatedTokens
+						mu.CycleTimeline = person.CycleTimeline
 					}
 					row.Usage = append(row.Usage, mu)
 				} else {

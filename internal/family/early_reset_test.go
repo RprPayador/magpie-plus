@@ -838,7 +838,7 @@ func TestCycleOnlyQuotaLimitOverrideAndStrictMemberDecode(t *testing.T) {
 
 	// Verify memberReport (agy-usage 0.4.18) strict DisallowUnknownFields decode and effective limit=1.5x.
 	access := grant{group: manager.service.groups["Ultra-095"], writer: "cust@example.invalid"}
-	mRep, _, err := manager.service.memberReportWithRecords(access, now, false, true, true, true, nil)
+	mRep, _, err := manager.service.memberReportWithRecords(access, now, false, true, true, true, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

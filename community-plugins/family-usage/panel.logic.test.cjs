@@ -1075,7 +1075,9 @@ test("panel.html supports early reset full/post scope toggle, divider markers, a
       name: "林尘", you: true,
       usage: [{
         pool: "Gemini", input: 75, output: 75, cache: 0,
+        totalTokens: 150000, estimatedTokens: false,
         preReset: { input: 400, output: 400, cache: 0 },
+        preResetTokens: 800000, preResetEstimatedTokens: true,
         cycleTimeline: [
           { at: cycleStart + HOUR, usd: 400 },
           { at: earlyResetAt - HOUR, usd: 800 },
@@ -1085,10 +1087,20 @@ test("panel.html supports early reset full/post scope toggle, divider markers, a
           { at: earlyResetAt + HOUR, usd: 150 }
         ]
       }]
+    }, {
+      name: "沉舟",
+      usage: [{
+        pool: "Gemini", at: 0, input: 0, output: 0, cache: 0,
+        preReset: { input: 120, output: 80, cache: 0, inputTokens: 120000, outputTokens: 80000, cacheTokens: 0 },
+        cycleTimeline: [
+          { at: cycleStart + HOUR, usd: 200 }
+        ]
+      }]
     }]
   };
 
   env.exports.renderFamilyReport(earlyReport);
+  const poolsEl = env.byId.get("familyPools");
   const trendEl = env.byId.get("familyTrend");
   const membersEl = env.byId.get("familyMembers");
   const buttons = trendEl.querySelectorAll("button");
@@ -1098,14 +1110,47 @@ test("panel.html supports early reset full/post scope toggle, divider markers, a
   assert.equal(fullBtn.getAttribute("aria-pressed"), "true");
   assert.equal(trendEl.querySelectorAll(".early-reset-line").length, 1, "full-cycle trend must draw early-reset-line");
   assert.equal(trendEl.querySelectorAll(".early-reset-badge").length, 1, "full-cycle trend must draw early-reset-badge");
-  assert.equal(membersEl.querySelectorAll(".early-reset-line").length, 1, "full-cycle member timeline must draw early-reset-line");
+  assert.equal(membersEl.querySelectorAll(".early-reset-line").length, 2, "full-cycle member timelines must draw early-reset-line for both members");
 
-  // Switch to 仅重置后: single post-reset point still renders centered without early-reset divider
+  // Full-cycle member card header USD & tokens include preReset; pre-reset-only member shows archived spend (not 本周暂无上报)
+  const fullCards = membersEl.querySelectorAll(".mem-card");
+  assert.equal(fullCards.length, 2);
+  assert.ok(fullCards[0].textContent.includes("$950.00"), "full-cycle active member header must sum post+pre ($950.00), got: " + fullCards[0].textContent);
+  assert.ok(fullCards[0].textContent.includes("≈ 950K tok"), "full-cycle active member header must sum tokens and preserve estimated flag, got: " + fullCards[0].textContent);
+  assert.ok(fullCards[1].textContent.includes("$200.00"), "full-cycle pre-reset-only member must show archived $200.00, got: " + fullCards[1].textContent);
+  assert.ok(fullCards[1].textContent.includes("200K tok"), "full-cycle pre-reset-only member must fallback to usageTokens(preReset), got: " + fullCards[1].textContent);
+  assert.ok(!fullCards[1].textContent.includes("本周暂无上报"), "pre-reset-only member must not show 本周暂无上报");
+
+  // Pool card bottom 本期成员合计 includes preReset USD & tokens without falsely marking 部分证据
+  const poolMetaText = poolsEl.querySelector(".pool-meta-bar").textContent;
+  assert.ok(poolMetaText.includes("本期成员合计 $1150.00"), "pool bottom total must include preReset ($1150.00), got: " + poolMetaText);
+  assert.ok(poolMetaText.includes("≈ 1.15M tok"), "pool bottom total must include preReset tokens, got: " + poolMetaText);
+  assert.ok(!poolMetaText.includes("部分证据"), "complete pre-reset-only member must not falsely mark 部分证据, got: " + poolMetaText);
+
+  // Switch to 仅重置后: member card headers drop back to post-reset single segment
   postBtn.click();
   assert.equal(trendEl.querySelectorAll(".early-reset-line").length, 0, "post-reset scope hides early-reset-line");
   assert.equal(membersEl.querySelectorAll(".early-reset-line").length, 0, "post-reset member timeline hides early-reset-line");
   assert.ok(trendEl.querySelectorAll("svg").length >= 1, "single post-reset point still renders trend SVG");
   assert.equal(membersEl.querySelector(".mem-tl").querySelectorAll("svg").length, 1, "single post-reset point still renders member timeline SVG");
+  const postCards = membersEl.querySelectorAll(".mem-card");
+  assert.ok(postCards[0].textContent.includes("$150.00"), "post-reset active member header must show $150.00, got: " + postCards[0].textContent);
+  assert.ok(!postCards[0].textContent.includes("$950.00"), "post-reset active member header must not include preReset");
+  assert.ok(postCards[0].textContent.includes("150K tok") && !postCards[0].textContent.includes("≈ 150K tok"), "post-reset active member tokens must drop preReset & estimated flag, got: " + postCards[0].textContent);
+  assert.ok(postCards[1].textContent.includes("$0.00"), "post-reset pre-reset-only member header must show $0.00, got: " + postCards[1].textContent);
+  assert.ok(!postCards[1].textContent.includes("200K tok"), "post-reset pre-reset-only member must not show preReset tokens");
+
+  // 1b. Early-reset pool WITHOUT server estimate: fallbackEstimate must still divide ONLY post-reset amount ($150 / 15% = $1000),
+  // while pool bottom 本期成员合计 still shows full-cycle $1150.00.
+  const fallbackReport = JSON.parse(JSON.stringify(earlyReport));
+  delete fallbackReport.pools[0].estimate;
+  fallbackReport.pools[0].observations = [];
+  env.exports.renderFamilyReport(fallbackReport);
+  const fbPoolCard = env.byId.get("familyPools").querySelector(".pool-card");
+  assert.ok(fbPoolCard.textContent.includes("至少 $1000.00") || fbPoolCard.textContent.includes("≈ $1000.00"),
+    "fallbackEstimate must use post-reset single-pool amount ($150 / 15% = $1000), got: " + fbPoolCard.textContent);
+  assert.ok(fbPoolCard.querySelector(".pool-meta-bar").textContent.includes("本期成员合计 $1150.00"),
+    "pool bottom total must still include preReset ($1150.00) when using fallbackEstimate");
 
   // 2. Single-point report without early reset: no scope toggle, point centered at padL + plotW / 2, hover tooltip works
   const singleAt = Date.UTC(2026, 11, 20, 4, 0, 0);
