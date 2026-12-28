@@ -528,6 +528,7 @@ func (srv *Server) saveDevice(access grant, deviceID string, snap Snapshot, cove
 		if err := steady.WriteFile(path, data, 0600); err != nil {
 			return err
 		}
+		var fresh int64
 		for _, window := range snap.Windows {
 			book := pools[window.Pool]
 			if book == nil || book.Current.Reset != window.Reset {
@@ -537,8 +538,11 @@ func (srv *Server) saveDevice(access grant, deviceID string, snap Snapshot, cove
 			if acceptedPools[window.Pool] || entry.At == snap.At {
 				recEntry := entry
 				if book.Current.CycleFloorMS > 0 {
+					if fresh == 0 {
+						fresh = srv.freshWindowMS()
+					}
 					fullDevs := book.Current.memberDevices(memberKey)
-					_, postEntry, _, _ := book.buildMemberPostResetView(memberKey, fullDevs, entry, usageSince)
+					_, postEntry, _, _ := book.buildMemberPostResetView(memberKey, fullDevs, entry, usageSince, fresh)
 					recEntry = postEntry
 				}
 				if err := srv.recordQuota(access.group.Name, access.writer, recEntry); err != nil {

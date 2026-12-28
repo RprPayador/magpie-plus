@@ -300,12 +300,17 @@ func fuseQuotaSnapshots(report *Report, book directory, snaps map[string]QuotaSn
 			}
 			pool.QuotaRead = snap.Read
 			if shouldPreferOfficialSnapshot(pool, snap) {
-				if pool.Read > 0 && snap.Read != pool.Read {
+				if snap.Read != pool.Read {
 					// Official snapshot replaced the previous aligned estimate;
-					// clear stale AtRead/Estimate so alignment recalculates at snap.Read.
+					// clear stale pool and member AtRead/Estimate so alignment
+					// recalculates at snap.Read and audits never read old values.
 					pool.AtRead = 0
 					pool.atReadGrace = false
 					pool.Estimate = 0
+					for i := range pool.Members {
+						pool.Members[i].AtRead = 0
+						pool.Members[i].atReadGrace = false
+					}
 				}
 				pool.Used = cloneFloat(snap.Used)
 				pool.Read = snap.Read

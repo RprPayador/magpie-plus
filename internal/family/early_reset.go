@@ -521,7 +521,7 @@ func (book *ledger) archivedPreResetForDevice(reset int64, memberKey, devID stri
 // merged member samples for a ledger with CycleFloorMS > 0, deriving clean
 // post-reset per-model breakdowns at device granularity first and falling back
 // to member granularity only when device archives lack models.
-func (book *ledger) buildMemberPostResetView(memberKey string, fullDevs map[string]sample, fullEntry sample, effSince int64) (postDevs map[string]sample, postEntry sample, preAmt Amount, hasPre bool) {
+func (book *ledger) buildMemberPostResetView(memberKey string, fullDevs map[string]sample, fullEntry sample, effSince int64, fresh int64) (postDevs map[string]sample, postEntry sample, preAmt Amount, hasPre bool) {
 	cycle := book.Current
 	poolFloor := cycle.CycleFloorMS
 	preAmt, hasPre = book.archivedPreResetForMember(cycle.Reset, memberKey)
@@ -558,7 +558,7 @@ func (book *ledger) buildMemberPostResetView(memberKey string, fullDevs map[stri
 			}
 			postDevs[devID] = cs
 		}
-		postEntry = mergeDeviceSamples(postDevs)
+		postEntry = mergeDeviceSamplesWithFresh(postDevs, fresh)
 	} else {
 		postEntry, _ = clipSampleUsageSinceWithFloor(fullEntry, effSince, poolFloor)
 		postDevs = fullDevs

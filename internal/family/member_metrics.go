@@ -261,11 +261,30 @@ func (srv *Server) alignedMemberUSDAtReadWithGrace(group string, pool *Pool, mem
 	if member.Coverage == "exempt" {
 		return 0, true, false
 	}
-	if member.At <= 0 || member.Coverage == "waiting" || member.atReadUnaligned {
+	if member.At <= 0 || member.Coverage == "waiting" {
 		return 0, false, false
 	}
 	if fresh <= 0 {
 		fresh = freshMS
+	}
+	if len(member.Devices) > 1 {
+		if readMS <= 0 {
+			return 0, false, false
+		}
+		if member.At < readMS && member.Coverage == "stale" {
+			return 0, false, false
+		}
+		usd, ok, grace := alignDevicesAtRead(member.Devices, readMS, fresh)
+		if !ok {
+			return 0, false, false
+		}
+		if usd > member.USD() {
+			usd = member.USD()
+		}
+		return math.Round(usd*10000) / 10000, true, grace
+	}
+	if member.atReadUnaligned {
+		return 0, false, false
 	}
 	// When the member's latest upload is strictly before readMS, only allow
 	// fresh-sync grace if the member is not stale/waiting and the gap is within
@@ -409,6 +428,8 @@ func (srv *Server) populatePoolAlignment(group string, pool *Pool) {
 			}
 			v, ok, grace := srv.alignedMemberUSDAtReadWithGrace(group, pool, m, pool.Read, fresh)
 			if !ok {
+				pool.Members[i].AtRead = 0
+				pool.Members[i].atReadGrace = false
 				allAligned = false
 				continue
 			}
@@ -417,6 +438,7 @@ func (srv *Server) populatePoolAlignment(group string, pool *Pool) {
 			}
 			if pool.Members[i].AtRead <= 0 || m.At > pool.Read || (m.read > 0 && m.read != pool.Read) {
 				pool.Members[i].AtRead = v
+				pool.Members[i].atReadGrace = grace
 			}
 			alignedSum += v
 		}
