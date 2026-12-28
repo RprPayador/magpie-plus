@@ -255,7 +255,7 @@ function bootPanel(fetchHandler, opts = {}) {
   for (const id of [
     "syncBtn", "readFamily", "state", "setup", "invite", "server", "join",
     "familyReport", "familyName", "familyState", "familyPools", "familyPoolPick", "familyTrend", "familyMembers",
-    "member", "remote", "until", "scope", "sent", "pools", "stopBox", "stop", "confirm", "cancel", "remove"
+    "member", "remote", "until", "scope", "sent", "localDiag", "pools", "stopBox", "stop", "confirm", "cancel", "remove"
   ]) {
     const el = new FakeElement("div", doc, null, opts);
     el.id = id;
@@ -336,6 +336,9 @@ function bootPanel(fetchHandler, opts = {}) {
   evalAt,
   continuousLine,
   preview,
+  resolveStateMessage,
+  renderLocalDiagnostics,
+  auditSummary,
   isErrorState,
   markSessionExpired,
   flushPendingChartDraws,
@@ -919,7 +922,7 @@ test("panel.html marks all error states and quota:* prefixes as data-err and hol
 
   const allErrorStates = [
     "denied", "expired", "identity", "invite", "storage", "refresh", "offline",
-    "rejected", "proxy-env-blocked", "integrity",
+    "rejected", "proxy-env-blocked", "update-failed", "integrity",
     "quota:no_exe", "quota:timeout", "quota:exec_err", "quota:parse_err", "quota:email_mismatch", "quota:no_reset", "quota:custom_err"
   ];
   for (const state of allErrorStates) {
@@ -1209,6 +1212,129 @@ test("panel.html preserves scroll position on manual readFamily refresh and unlo
   env.flushRaf();
   assert.equal(env.scrollCalls.length, callsAfterWheel, "rAF must not override user scroll after wheel");
   assert.equal(env.sandbox.scrollY, 680);
+});
+
+test("panel.html maps update-failed, 5 new skipReasonLabels, and audit warning/anomaly to Chinese labels", async () => {
+  const env = bootPanel(async () => okJson({ state: "off", server: "" }));
+  await new Promise(r => setImmediate(r));
+
+  // 1. update-failed state message and error classification
+  assert.equal(env.exports.isErrorState("update-failed"), true);
+  const updateFailedMsg = env.exports.resolveStateMessage("update-failed");
+  assert.match(updateFailedMsg, /升级失败/);
+  assert.doesNotMatch(updateFailedMsg, /状态未知/);
+
+  // 2. renderLocalDiagnostics maps all 5 newly added skip reason keys without leaking raw English keys
+  const newSkips = {
+    "env-endpoint-override": 2,
+    "hosts-hijack": 1,
+    "env-signin-override": 3,
+    "db-limit": 4,
+    "foreign-owner": 5
+  };
+  env.exports.renderLocalDiagnostics({ skipped: newSkips });
+  const diagEl = env.byId.get("localDiag");
+  assert.equal(diagEl.hidden, false);
+  const diagText = diagEl.textContent;
+  assert.match(diagText, /环境变量端点覆盖 ×2/);
+  assert.match(diagText, /Hosts 劫持 ×1/);
+  assert.match(diagText, /环境变量登录覆盖 ×3/);
+  assert.match(diagText, /数据库读取限额 ×4/);
+  assert.match(diagText, /非本人归属会话 ×5/);
+  for (const rawKey of Object.keys(newSkips)) {
+    assert.equal(diagText.includes(rawKey), false, `localDiag must not leak raw skip key: ${rawKey}`);
+  }
+
+  // 3. auditSummary maps warning and anomaly to 异常告警 instead of 状态未知
+  const warnSummary = env.exports.auditSummary({ status: "warning", samples: 6, signals: [{ kind: "gap" }] });
+  const anomalySummary = env.exports.auditSummary({ status: "anomaly", samples: 8, signals: [{ kind: "leak_risk" }] });
+  assert.match(warnSummary, /反向校验：异常告警/);
+  assert.match(anomalySummary, /反向校验：异常告警/);
+  assert.doesNotMatch(warnSummary, /状态未知/);
+  assert.doesNotMatch(anomalySummary, /状态未知/);
+});
+
+test("panel.html renders incomplete, overlap, and retained tags on member cards and incomplete notice on local #pools", async () => {
+  const env = bootPanel(async () => okJson({ state: "off", server: "" }));
+  await new Promise(r => setImmediate(r));
+
+  env.exports.renderFamilyReport({
+    group: "覆盖度家庭",
+    now: NOW,
+    uploadAllowed: true,
+    pools: [{
+      name: "Gemini", start: START, reset: RESET, read: NOW, used: 35, estimate: 1000,
+      audit: { status: "warning", samples: 5, signals: [{ kind: "gap", detail: "差额偏大" }] }
+    }],
+    members: [
+      {
+        name: "成员甲", you: true,
+        usage: [{ pool: "Gemini", input: 40, output: 60, cache: 0, incomplete: true, overlap: true, retained: true }]
+      },
+      {
+        name: "成员乙",
+        usage: [{ pool: "Gemini", input: 20, output: 30, cache: 0, incomplete: false, overlap: false, retained: false }]
+      }
+    ]
+  });
+
+  const poolCardText = env.byId.get("familyPools").querySelector(".pool-card").textContent;
+  assert.match(poolCardText, /反向校验：异常告警/);
+
+  const cards = env.byId.get("familyMembers").querySelectorAll(".mem-card");
+  assert.equal(cards.length, 2);
+  const tags0 = cards[0].querySelectorAll(".tag").map(el => el.textContent);
+  assert.ok(tags0.includes("部分覆盖"), `expected 部分覆盖 tag, got: ${tags0.join(", ")}`);
+  assert.ok(tags0.includes("可能重叠"), `expected 可能重叠 tag, got: ${tags0.join(", ")}`);
+  assert.ok(tags0.includes("保留较高记录"), `expected 保留较高记录 tag, got: ${tags0.join(", ")}`);
+
+  const tags1 = cards[1].querySelectorAll(".tag").map(el => el.textContent);
+  assert.equal(tags1.includes("部分覆盖"), false);
+  assert.equal(tags1.includes("可能重叠"), false);
+  assert.equal(tags1.includes("保留较高记录"), false);
+
+  // Local #pools list renders 部分覆盖 alongside 可能重叠 and 本周额度曾恢复
+  env.exports.render({
+    server: "https://family.test",
+    state: "sent",
+    sent: NOW,
+    until: RESET,
+    windows: [
+      {
+        pool: "Gemini",
+        used: 35,
+        read: NOW,
+        reset: RESET,
+        input: 12.5,
+        output: 25.5,
+        cache: 2,
+        unpriced: 0,
+        incomplete: true,
+        overlap: true,
+        recovered: true
+      },
+      {
+        pool: "Claude",
+        used: 10,
+        read: NOW,
+        reset: RESET,
+        input: 5,
+        output: 5,
+        cache: 0,
+        unpriced: 0,
+        incomplete: false,
+        overlap: false,
+        recovered: false
+      }
+    ]
+  }, false);
+
+  const localItems = env.byId.get("pools").querySelectorAll(".local-pool-item");
+  assert.equal(localItems.length, 2);
+  assert.match(localItems[0].textContent, /部分覆盖/);
+  assert.match(localItems[0].textContent, /可能重叠/);
+  assert.match(localItems[0].textContent, /本周额度曾恢复/);
+  assert.doesNotMatch(localItems[1].textContent, /部分覆盖|可能重叠|本周额度曾恢复/);
 });
 
 function deferred() {
