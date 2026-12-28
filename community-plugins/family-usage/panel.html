@@ -987,7 +987,7 @@ const formatCountdown = (reset, now) => {
 };
 const useUsd = u => u && parts.every(k => numeric(u[k])) ? u.input + u.output + u.cache : 0;
 
-let busy = false, sending = false, readingFamily = false, reportLoaded = false, hasRenderedReport = false, reportAllowed = true, pollTimer = null, sessionExpired = false;
+let busy = false, polling = false, writing = false, actionSeq = 0, pendingJoin = false, readingFamily = false, reportLoaded = false, hasRenderedReport = false, reportAllowed = true, pollTimer = null, sessionExpired = false;
 const trendModeByPool = new Map();
 const cycleScopeByPool = new Map();
 const memberMetricByKey = new Map();
@@ -2459,6 +2459,14 @@ function render(data, fromPoll = false) {
   get("syncBtn").hidden = !data.server || data.state === "view-only";
   get("setup").hidden = !!data.server || data.state === "storage";
   get("stopBox").hidden = !data.server && data.state !== "storage";
+  if (pendingJoin) {
+    if (data.server) {
+      pendingJoin = false;
+      if (get("invite").value) get("invite").value = "";
+    } else if (!data.busy && data.state !== "syncing") {
+      pendingJoin = false;
+    }
+  }
   preview();
   if (!data.server) {
     renderLocalDiagnostics(null);
@@ -2621,9 +2629,18 @@ async function readFamily() {
 }
 
 async function act(op, extra = {}, fromPoll = false) {
-  if (sending) return null;
-  sending = true;
-  if (!fromPoll && op !== "status") clearPinnedError();
+  const isStatus = op === "status";
+  if (isStatus) {
+    if (polling || writing) return null;
+    polling = true;
+  } else {
+    if (writing) return null;
+    writing = true;
+    actionSeq += 1;
+    if (op === "stop") pendingJoin = false;
+  }
+  const reqSeq = actionSeq;
+  if (!fromPoll && !isStatus) clearPinnedError();
   const syncBtn = get("syncBtn");
   const joinBtn = get("join");
   if (op === "sync") {
@@ -2635,32 +2652,45 @@ async function act(op, extra = {}, fromPoll = false) {
   }
   try {
     const response = await fetch("/member", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: JSON.stringify({ op, ...extra }), credentials: "omit", redirect: "error" });
+    if (isStatus && reqSeq !== actionSeq) return null;
     if (response.status === 403) {
       markSessionExpired();
-      return;
+      return null;
     }
     if (response.status === 503) {
-      get("state").dataset.ok = "false";
-      get("state").textContent = messages.busy;
-      return;
+      if (!isStatus) {
+        showErrorState(messages.busy);
+      } else if (!fromPoll || !(pinnedError && Date.now() < pinnedErrorUntil)) {
+        get("state").dataset.ok = "false";
+        get("state").textContent = messages.busy;
+      }
+      return null;
     }
     if (!response.ok) throw Error();
-    sessionExpired = false;
     const data = await response.json();
+    if (isStatus && reqSeq !== actionSeq) return null;
+    sessionExpired = false;
+    if (op === "join") pendingJoin = true;
     render(data, fromPoll);
-    if (op === "join" && !data.server) {
-      showErrorState(resolveStateMessage(data.state, "加入家庭失败，请核对邀请码与服务地址后重试。"));
+    if (op === "join") {
+      if (!data.server && data.state !== "syncing" && data.busy !== true && isErrorState(data.state)) {
+        showErrorState(resolveStateMessage(data.state, "加入家庭失败，请核对邀请码与服务地址后重试。"));
+      }
     } else if (op === "sync" && isErrorState(data.state)) {
       showErrorState(resolveStateMessage(data.state, "同步失败，请稍后重试。"));
+    } else if (op === "stop" && (data.server || data.state !== "off")) {
+      showErrorState(resolveStateMessage(data.state, "停止上报失败，请稍后重试。"));
     }
     return data;
   } catch {
+    if (isStatus && reqSeq !== actionSeq) return null;
     if (!fromPoll || !(pinnedError && Date.now() < pinnedErrorUntil)) {
       showErrorState("无法连接本机插件。请确认插件已启用并重新打开本页。");
     }
     return null;
   } finally {
-    sending = false;
+    if (isStatus) polling = false;
+    else writing = false;
     if (op === "sync") {
       syncBtn.disabled = false;
       syncBtn.textContent = "立即同步";
@@ -2760,10 +2790,10 @@ get("setup").oninput = () => {
 };
 get("join").onclick = async () => {
   const server = preview();
-  if (get("join").disabled || sending) return;
+  if (get("join").disabled || writing) return;
   const invite = get("invite").value.trim();
   const data = await act("join", { invite, server });
-  if (data && data.server) {
+  if (data && data.server && get("invite").value) {
     get("invite").value = "";
     preview();
   }
@@ -2772,7 +2802,25 @@ get("readFamily").onclick = readFamily;
 get("syncBtn").onclick = () => act("sync");
 get("stop").onclick = () => { get("stop").hidden = true; get("confirm").hidden = false; };
 get("cancel").onclick = () => { get("stop").hidden = false; get("confirm").hidden = true; };
-get("remove").onclick = () => { get("cancel").click(); act("stop", { consent: true }); };
+get("remove").onclick = async () => {
+  const removeBtn = get("remove");
+  const cancelBtn = get("cancel");
+  if (removeBtn.disabled || writing) return;
+  removeBtn.disabled = true;
+  cancelBtn.disabled = true;
+  removeBtn.textContent = "停报中…";
+  try {
+    const data = await act("stop", { consent: true });
+    if (data && !data.server && data.state === "off") {
+      get("stop").hidden = false;
+      get("confirm").hidden = true;
+    }
+  } finally {
+    removeBtn.disabled = false;
+    cancelBtn.disabled = false;
+    removeBtn.textContent = "确认停报并删除授权";
+  }
+};
 postToHost({ type: "ready" });
 act("status");
 pollTimer = setInterval(() => { if (isPanelVisible() && !sessionExpired) act("status", {}, true); }, 1700);

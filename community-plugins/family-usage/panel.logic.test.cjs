@@ -353,7 +353,7 @@ function bootPanel(fetchHandler, opts = {}) {
   readFamily,
   act,
   getActiveTipCtrl: () => activeTipCtrl,
-  getFlags: () => ({ reportLoaded, hasRenderedReport, reportAllowed, sending })
+  getFlags: () => ({ reportLoaded, hasRenderedReport, reportAllowed, polling, writing, pendingJoin, pinnedErrorUntil, actionSeq })
 };`;
   new vm.Script(panelScriptSource + hook, { filename: "community-plugins/family-usage/panel.html" }).runInContext(ctx);
   return {
@@ -1209,4 +1209,239 @@ test("panel.html preserves scroll position on manual readFamily refresh and unlo
   env.flushRaf();
   assert.equal(env.scrollCalls.length, callsAfterWheel, "rAF must not override user scroll after wheel");
   assert.equal(env.sandbox.scrollY, 680);
+});
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+const VALID_INVITE = `https://family.test#${"a".repeat(80)}`;
+
+test("panel.html async join accepts syncing without error lock, renders on next poll, clears #invite, and handles async failure", async () => {
+  let statusResp = { busy: false, state: "off", server: "" };
+  let joinResp = { busy: true, state: "syncing", server: "" };
+  const env = bootPanel(async body => {
+    if (body.op === "status") return okJson(statusResp);
+    if (body.op === "join") return okJson(joinResp);
+    if (body.op === "report") return okJson({ state: "offline" });
+    return okJson({});
+  });
+  await new Promise(r => setImmediate(r));
+
+  const inviteEl = env.byId.get("invite");
+  const joinBtn = env.byId.get("join");
+  const st = env.byId.get("state");
+
+  inviteEl.value = VALID_INVITE;
+  env.exports.preview();
+  assert.equal(joinBtn.disabled, false);
+
+  // 1. Submit valid invite -> backend returns async syncing with empty server
+  await joinBtn.onclick();
+  assert.equal(st.dataset.err, "false", "syncing transition must not trigger error banner");
+  assert.equal(st.dataset.ok, "false");
+  assert.match(st.textContent, /正在核验授权并同步/);
+  assert.equal(env.exports.getFlags().pinnedErrorUntil, 0, "syncing transition must not set 10s error lock");
+  assert.equal(env.exports.getFlags().pendingJoin, true, "pendingJoin tracks in-flight async join");
+  assert.equal(inviteEl.value, VALID_INVITE, "#invite stays populated until server confirms join");
+
+  // 2. Subsequent 1.7s poll returns joined state -> immediately renders joined view and clears #invite
+  statusResp = { busy: false, state: "sent", server: "https://family.test", sent: NOW, until: RESET, scope: { cli: true } };
+  await env.exports.act("status", {}, true);
+  assert.equal(env.byId.get("member").hidden, false, "joined view must render immediately on next poll");
+  assert.equal(env.byId.get("setup").hidden, true);
+  assert.equal(st.dataset.ok, "true");
+  assert.equal(st.dataset.err, "false");
+  assert.equal(inviteEl.value, "", "#invite must be cleared after async join completes");
+  assert.equal(env.exports.getFlags().pendingJoin, false);
+  assert.equal(joinBtn.disabled, true, "preview() refreshed after clearing #invite");
+
+  // 3. Async join failing on next poll shows red error and preserves #invite for editing
+  statusResp = { busy: false, state: "off", server: "" };
+  await env.exports.act("status", {}, true);
+  inviteEl.value = VALID_INVITE;
+  env.exports.preview();
+  await joinBtn.onclick();
+  assert.equal(env.exports.getFlags().pendingJoin, true);
+
+  statusResp = { busy: false, state: "invite", server: "" };
+  await env.exports.act("status", {}, true);
+  assert.equal(st.dataset.err, "true", "async join failure must show red error state");
+  assert.match(st.textContent, /请检查完整邀请和服务地址/);
+  assert.equal(inviteEl.value, VALID_INVITE, "failed join must preserve #invite for user edits");
+  assert.equal(env.exports.getFlags().pendingJoin, false);
+  assert.equal(joinBtn.disabled, false, "user can retry after async join failure");
+
+  // 4. Synchronous join error triggers red error banner and 10s lock
+  joinResp = { busy: false, state: "denied", server: "" };
+  await joinBtn.onclick();
+  assert.equal(st.dataset.err, "true");
+  assert.ok(env.exports.getFlags().pinnedErrorUntil > Date.now(), "explicit error state sets error lock");
+  assert.equal(inviteEl.value, VALID_INVITE);
+});
+
+test("panel.html splits poll and write locks so in-flight status polls never drop join, sync, or stop", async () => {
+  let activePoll = null;
+  const env = bootPanel(async body => {
+    if (body.op === "status") {
+      if (activePoll) return activePoll.promise;
+      return okJson({ busy: false, state: "sent", server: "https://family.test", sent: NOW, until: RESET });
+    }
+    if (body.op === "sync") return okJson({ busy: false, state: "sent", server: "https://family.test", sent: NOW, until: RESET });
+    if (body.op === "stop") return okJson({ busy: false, state: "off", server: "" });
+    if (body.op === "join") return okJson({ busy: true, state: "syncing", server: "" });
+    if (body.op === "report") return okJson({ state: "offline" });
+    return okJson({});
+  });
+  await new Promise(r => setImmediate(r));
+
+  // Start an in-flight status poll
+  activePoll = deferred();
+  const poll1 = env.exports.act("status", {}, true);
+  assert.equal(env.exports.getFlags().polling, true);
+
+  // Concurrent status poll while polling is skipped
+  const callsBeforeDup = env.fetchCalls.length;
+  const dupPoll = await env.exports.act("status", {}, true);
+  assert.equal(dupPoll, null);
+  assert.equal(env.fetchCalls.length, callsBeforeDup, "duplicate status poll must be skipped");
+
+  // 1. Click sync while status poll is in-flight -> NOT dropped
+  const syncPromise = env.byId.get("syncBtn").onclick();
+  assert.equal(env.fetchCalls.at(-1).body.op, "sync", "sync must be sent while status poll is in-flight");
+  await syncPromise;
+
+  // 2. Click stop (#remove) while status poll is still in-flight -> NOT dropped
+  env.byId.get("stop").onclick();
+  const stopPromise = env.byId.get("remove").onclick();
+  assert.equal(env.fetchCalls.at(-1).body.op, "stop", "stop must be sent while status poll is in-flight");
+  assert.equal(env.fetchCalls.at(-1).body.consent, true);
+  await stopPromise;
+
+  // 3. Click join while status poll is still in-flight -> NOT dropped
+  env.byId.get("invite").value = VALID_INVITE;
+  env.exports.preview();
+  const joinPromise = env.byId.get("join").onclick();
+  assert.equal(env.fetchCalls.at(-1).body.op, "join", "join must be sent while status poll is in-flight");
+  await joinPromise;
+
+  // Finish the old poll cleanly
+  activePoll.resolve(okJson({ busy: false, state: "sent", server: "https://family.test" }));
+  await poll1;
+  assert.equal(env.exports.getFlags().polling, false);
+  assert.equal(env.exports.getFlags().writing, false);
+});
+
+test("panel.html discards stale status poll responses and errors that started before a foreground write", async () => {
+  let pollDeferred = null;
+  let stopDeferred = null;
+  const env = bootPanel(async body => {
+    if (body.op === "status") {
+      if (pollDeferred) return pollDeferred.promise;
+      return okJson({ busy: false, state: "sent", server: "https://family.test", sent: NOW, until: RESET });
+    }
+    if (body.op === "stop") {
+      if (stopDeferred) return stopDeferred.promise;
+      return okJson({ busy: false, state: "off", server: "" });
+    }
+    if (body.op === "join") return okJson({ busy: true, state: "syncing", server: "" });
+    if (body.op === "report") return okJson({ state: "offline" });
+    return okJson({});
+  });
+  await new Promise(r => setImmediate(r));
+
+  // 1. Poll starts while joined -> user stops -> stale poll resolves late with old joined snapshot
+  pollDeferred = deferred();
+  const stalePoll = env.exports.act("status", {}, true);
+  env.byId.get("stop").onclick();
+  await env.byId.get("remove").onclick();
+  assert.equal(env.byId.get("member").hidden, true, "stop must switch UI to logged-out view");
+  assert.equal(env.byId.get("setup").hidden, false);
+
+  pollDeferred.resolve(okJson({ busy: false, state: "sent", server: "https://family.test", sent: NOW, until: RESET }));
+  const staleResult = await stalePoll;
+  assert.equal(staleResult, null, "stale poll must be discarded");
+  assert.equal(env.byId.get("member").hidden, true, "stale poll must not re-open joined view after stop");
+  assert.equal(env.byId.get("setup").hidden, false);
+
+  // 2. Poll starts while off -> user joins (syncing) -> stale poll rejects with network error
+  pollDeferred = deferred();
+  const staleErrPoll = env.exports.act("status", {}, true);
+  env.byId.get("invite").value = VALID_INVITE;
+  env.exports.preview();
+  await env.byId.get("join").onclick();
+  assert.equal(env.byId.get("state").dataset.err, "false");
+  assert.match(env.byId.get("state").textContent, /正在核验授权并同步/);
+
+  pollDeferred.reject(new Error("stale network failure"));
+  assert.equal(await staleErrPoll, null);
+  assert.equal(env.byId.get("state").dataset.err, "false", "stale poll error must not overwrite syncing state");
+  assert.match(env.byId.get("state").textContent, /正在核验授权并同步/);
+});
+
+test("panel.html #remove disables buttons during stop and closes confirm bar only after backend confirms exit", async () => {
+  let stopHandler = async () => okJson({ busy: false, state: "off", server: "" });
+  const env = bootPanel(async body => {
+    if (body.op === "status") return okJson({ busy: false, state: "sent", server: "https://family.test", sent: NOW, until: RESET });
+    if (body.op === "stop") return stopHandler(body);
+    if (body.op === "report") return okJson({ state: "offline" });
+    return okJson({});
+  });
+  await new Promise(r => setImmediate(r));
+
+  const stopBtn = env.byId.get("stop");
+  const confirmBar = env.byId.get("confirm");
+  const cancelBtn = env.byId.get("cancel");
+  const removeBtn = env.byId.get("remove");
+  const st = env.byId.get("state");
+
+  // Open confirmation bar
+  stopBtn.onclick();
+  assert.equal(stopBtn.hidden, true);
+  assert.equal(confirmBar.hidden, false);
+
+  // 1. HTTP 503 keeps confirmation bar visible and displays error banner
+  stopHandler = async () => ({ ok: false, status: 503, async json() { return {}; } });
+  await removeBtn.onclick();
+  assert.equal(confirmBar.hidden, false, "confirm bar must remain visible on HTTP 503");
+  assert.equal(stopBtn.hidden, true);
+  assert.equal(removeBtn.disabled, false, "remove button must re-enable after failure");
+  assert.equal(cancelBtn.disabled, false);
+  assert.equal(st.dataset.err, "true");
+  assert.match(st.textContent, /插件正在同步/);
+
+  // 2. Network error keeps confirmation bar visible and displays error banner
+  stopHandler = async () => { throw new Error("network down"); };
+  await removeBtn.onclick();
+  assert.equal(confirmBar.hidden, false, "confirm bar must remain visible on network error");
+  assert.equal(st.dataset.err, "true");
+  assert.match(st.textContent, /无法连接本机插件/);
+
+  // 3. Backend returning non-off state (storage error) keeps confirmation bar visible
+  stopHandler = async () => okJson({ busy: false, state: "storage", server: "" });
+  await removeBtn.onclick();
+  assert.equal(confirmBar.hidden, false, "confirm bar must remain visible when stop returns storage error");
+  assert.equal(st.dataset.err, "true");
+
+  // 4. While stop is in-flight, buttons are disabled and duplicate clicks are ignored; closes on { state: "off", server: "" }
+  const pendingStop = deferred();
+  stopHandler = () => pendingStop.promise;
+  const callsBeforeStop = env.fetchCalls.length;
+  const inFlight = removeBtn.onclick();
+  assert.equal(removeBtn.disabled, true, "remove button must be disabled while stop is in-flight");
+  assert.equal(cancelBtn.disabled, true, "cancel button must be disabled while stop is in-flight");
+  assert.equal(confirmBar.hidden, false, "confirm bar must stay visible while waiting for stop confirmation");
+  removeBtn.click(); // duplicate click ignored
+  assert.equal(env.fetchCalls.length, callsBeforeStop + 1, "duplicate remove click must not send second stop");
+
+  pendingStop.resolve(okJson({ busy: false, state: "off", server: "" }));
+  await inFlight;
+  assert.equal(confirmBar.hidden, true, "confirm bar closes after backend confirms state==='off' and empty server");
+  assert.equal(stopBtn.hidden, false);
+  assert.equal(removeBtn.disabled, false);
+  assert.equal(cancelBtn.disabled, false);
+  assert.equal(env.byId.get("member").hidden, true);
+  assert.equal(env.byId.get("setup").hidden, false);
 });
