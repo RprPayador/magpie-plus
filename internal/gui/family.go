@@ -696,23 +696,33 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 				return
 			}
 		}
-		safeData := strings.ReplaceAll(string(data), "</", `<\/`)
-		html := strings.Replace(familyPage, "__REPORT__", safeData, 1)
 		resp := map[string]any{
 			"report": json.RawMessage(data),
 		}
+		var localRaw []byte
 		if familyLocal(req, web) {
 			if localStat, statErr := familyStatus(web); statErr == nil {
-				if localRaw, mErr := json.Marshal(localStat); mErr == nil {
-					safeLocal := strings.ReplaceAll(string(localRaw), "</", `<\/`)
-					html = strings.Replace(html, "/*__LOCAL_STATUS__*/null", safeLocal, 1)
+				if raw, mErr := json.Marshal(localStat); mErr == nil {
+					localRaw = raw
 					resp["localStatus"] = json.RawMessage(localRaw)
 				}
 			}
 		}
-		resp["html"] = html
+		resp["html"] = renderFamilyPageHTML(data, localRaw)
 		writeJSON(rw, resp)
 	})
+}
+
+func renderFamilyPageHTML(data, localRaw []byte) string {
+	safeData := strings.ReplaceAll(string(data), "</", `<\/`)
+	localReplacement := "null"
+	if len(localRaw) > 0 {
+		localReplacement = strings.ReplaceAll(string(localRaw), "</", `<\/`)
+	}
+	return strings.NewReplacer(
+		"__REPORT__", safeData,
+		"/*__LOCAL_STATUS__*/null", localReplacement,
+	).Replace(familyPage)
 }
 
 func familyAdminError(err error, action string, connecting bool) map[string]any {
