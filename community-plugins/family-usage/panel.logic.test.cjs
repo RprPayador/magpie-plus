@@ -264,12 +264,21 @@ function bootPanel(fetchHandler, opts = {}) {
   }
   const fetchCalls = [];
   const parentWin = opts.parentWindow || null;
+  const FakeDate = typeof opts.now === "function"
+    ? class extends Date {
+        constructor(...args) {
+          if (args.length === 0) super(opts.now());
+          else super(...args);
+        }
+        static now() { return opts.now(); }
+      }
+    : Date;
   let rafId = 0;
   const sandbox = {
     console,
-    Math, Date, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error, Intl,
+    Math, Date: FakeDate, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error, Intl,
     queueMicrotask,
-    performance: { now: () => Date.now() },
+    performance: { now: () => FakeDate.now() },
     navigator: { platform: "Win32", userAgent: "Windows" },
     document: doc,
     location: { hash: "#" + "a".repeat(64), origin: "http://127.0.0.1:4321" },
@@ -354,9 +363,10 @@ function bootPanel(fetchHandler, opts = {}) {
   bindTipHoverBridge,
   render,
   readFamily,
+  maybeRefreshFamilyReport,
   act,
   getActiveTipCtrl: () => activeTipCtrl,
-  getFlags: () => ({ reportLoaded, hasRenderedReport, reportAllowed, polling, writing, pendingJoin, pinnedErrorUntil, actionSeq })
+  getFlags: () => ({ reportLoaded, hasRenderedReport, reportAllowed, polling, writing, readingFamily, sessionExpired, pendingJoin, pinnedErrorUntil, actionSeq, lastSeenSent, lastReportFetchAt })
 };`;
   new vm.Script(panelScriptSource + hook, { filename: "community-plugins/family-usage/panel.html" }).runInContext(ctx);
   return {
@@ -1571,3 +1581,289 @@ test("panel.html #remove disables buttons during stop and closes confirm bar onl
   assert.equal(env.byId.get("member").hidden, true);
   assert.equal(env.byId.get("setup").hidden, false);
 });
+
+function makeFamilyReport(used = 25, usd = 120) {
+  return {
+    group: "晴空家庭",
+    now: NOW,
+    uploadAllowed: true,
+    pools: [{ name: "Gemini", start: START, reset: RESET, read: NOW, used, estimate: 1000 }],
+    members: [{ name: "小林", you: true, usage: [{ pool: "Gemini", input: usd, output: 0, cache: 0 }] }]
+  };
+}
+
+test("panel.html auto-refreshes read-only report when data.sent advances without duplicating initial load and resets on stop", async () => {
+  let nowMs = NOW;
+  let statusResp = { busy: false, state: "sent", server: "https://family.test", sent: NOW, until: RESET, scope: { cli: true } };
+  let reportUsed = 25;
+  const env = bootPanel(async body => {
+    if (body.op === "status") return okJson(statusResp);
+    if (body.op === "report") return okJson(makeFamilyReport(reportUsed, reportUsed * 4));
+    if (body.op === "stop") return okJson({ busy: false, state: "off", server: "" });
+    return okJson({});
+  }, { now: () => nowMs });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  const reportCalls = () => env.fetchCalls.filter(c => c.body.op === "report");
+  assert.equal(reportCalls().length, 1, "initial joined load must fetch report exactly once");
+  assert.deepEqual(reportCalls()[0].body, { op: "report" });
+  assert.equal(env.exports.getFlags().lastSeenSent, NOW);
+  assert.equal(env.exports.getFlags().lastReportFetchAt, NOW);
+
+  // Subsequent poll with unchanged data.sent must not re-fetch report
+  nowMs += 1700;
+  await env.exports.act("status", {}, true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 1, "unchanged data.sent must not trigger report fetch");
+
+  // Scroll down, then advance data.sent -> triggers read-only report fetch and preserves scroll
+  env.sandbox.scrollX = 0;
+  env.sandbox.scrollY = 240;
+  reportUsed = 40;
+  nowMs += 1700;
+  statusResp = { ...statusResp, sent: NOW + 5000 };
+  await env.exports.act("status", {}, true);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 2, "advancing data.sent must trigger exactly one read-only report refresh");
+  assert.deepEqual(reportCalls()[1].body, { op: "report" });
+  assert.equal(env.exports.getFlags().lastSeenSent, NOW + 5000);
+  assert.equal(env.exports.getFlags().lastReportFetchAt, nowMs);
+  assert.equal(env.sandbox.scrollY, 240, "auto-refresh must preserve scroll position");
+
+  // Repeating the same newer data.sent does not fetch again
+  nowMs += 1700;
+  await env.exports.act("status", {}, true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 2);
+
+  // Stopping resets lastSeenSent and lastReportFetchAt; rejoining fetches once cleanly
+  env.byId.get("stop").onclick();
+  await env.byId.get("remove").onclick();
+  assert.equal(env.exports.getFlags().reportLoaded, false);
+  assert.equal(env.exports.getFlags().lastSeenSent, 0);
+  assert.equal(env.exports.getFlags().lastReportFetchAt, 0);
+
+  nowMs += 1700;
+  statusResp = { ...statusResp, sent: NOW + 6000 };
+  await env.exports.act("status", {}, true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 3, "rejoining after stop must fetch initial report once");
+  assert.equal(env.exports.getFlags().lastSeenSent, NOW + 6000);
+});
+
+test("panel.html throttles host visibility and document visibilitychange report refreshes to 30s and resets on manual refresh", async () => {
+  let nowMs = NOW;
+  const parentWin = { postMessage() {} };
+  const statusResp = { busy: false, state: "sent", server: "https://family.test", sent: NOW, until: RESET, scope: { cli: true } };
+  const env = bootPanel(async body => {
+    if (body.op === "status") return okJson(statusResp);
+    if (body.op === "report") return okJson(makeFamilyReport(30, 120));
+    return okJson({});
+  }, { now: () => nowMs, parentWindow: parentWin });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  const reportCalls = () => env.fetchCalls.filter(c => c.body.op === "report");
+  const sendHostVisibility = visible => env.emitWindow("message", {
+    source: parentWin,
+    origin: "http://127.0.0.1:4321",
+    data: { familyBridge: 1, type: "visibility", visible }
+  });
+
+  assert.equal(reportCalls().length, 1);
+
+  // 1. Host visibility return before 30s is throttled (status still runs, report does not)
+  sendHostVisibility(false);
+  nowMs += 29_999;
+  sendHostVisibility(true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 1, "host visibility return <30s must not trigger report fetch");
+
+  // 2. Host visibility return at >=30s triggers one read-only report fetch
+  sendHostVisibility(false);
+  nowMs += 1;
+  sendHostVisibility(true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 2, "host visibility return >=30s must trigger report fetch");
+  assert.deepEqual(reportCalls()[1].body, { op: "report" });
+
+  // 3. Browser visibilitychange before 30s is throttled
+  env.doc.hidden = true;
+  env.emitDocument("visibilitychange");
+  nowMs += 20_000;
+  env.doc.hidden = false;
+  env.emitDocument("visibilitychange");
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 2, "visibilitychange <30s must not trigger report fetch");
+
+  // 4. Browser visibilitychange at >=30s triggers one read-only report fetch
+  env.doc.hidden = true;
+  env.emitDocument("visibilitychange");
+  nowMs += 10_000;
+  env.doc.hidden = false;
+  env.emitDocument("visibilitychange");
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 3, "visibilitychange >=30s must trigger report fetch");
+
+  // 5. Manual click on #readFamily resets the 30s throttle window
+  nowMs += 10_000;
+  await env.byId.get("readFamily").onclick();
+  assert.equal(reportCalls().length, 4);
+  assert.equal(env.exports.getFlags().lastReportFetchAt, nowMs);
+
+  env.doc.hidden = true;
+  env.emitDocument("visibilitychange");
+  nowMs += 25_000;
+  env.doc.hidden = false;
+  env.emitDocument("visibilitychange");
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 4, "manual refresh must reset 30s visibility throttle window");
+});
+
+test("panel.html refreshes report every 90s via single 1700ms interval when visible and pauses when hidden or sessionExpired", async () => {
+  let nowMs = NOW;
+  let statusCode = 200;
+  const parentWin = { postMessage() {} };
+  const statusResp = { busy: false, state: "sent", server: "https://family.test", sent: NOW, until: RESET, scope: { cli: true } };
+  const env = bootPanel(async body => {
+    if (statusCode === 403) return { ok: false, status: 403, async json() { return {}; } };
+    if (body.op === "status") return okJson(statusResp);
+    if (body.op === "report") return okJson(makeFamilyReport(35, 140));
+    return okJson({});
+  }, { now: () => nowMs, parentWindow: parentWin });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(env.intervals.length, 1, "panel.html must keep a single 1700ms interval");
+  assert.equal(env.intervals[0].ms, 1700);
+
+  const reportCalls = () => env.fetchCalls.filter(c => c.body.op === "report");
+  assert.equal(reportCalls().length, 1);
+
+  // Before 90s: 1700ms tick polls status only
+  nowMs += 89_999;
+  env.intervals[0].fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 1, "visible poll before 90s must not refresh report");
+
+  // At 90s: 1700ms tick polls status and refreshes report once
+  nowMs += 1;
+  env.intervals[0].fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 2, "visible poll at 90s must refresh report once");
+  assert.deepEqual(reportCalls()[1].body, { op: "report" });
+
+  // Immediately next 1700ms tick does not re-fetch report
+  nowMs += 1700;
+  env.intervals[0].fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 2);
+
+  // Hidden (document.hidden or hostVisible=false) pauses both polling and report refresh even past 90s
+  nowMs += 120_000;
+  env.doc.hidden = true;
+  env.intervals[0].fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 2, "document.hidden must pause 90s report refresh");
+
+  env.doc.hidden = false;
+  env.emitWindow("message", {
+    source: parentWin,
+    origin: "http://127.0.0.1:4321",
+    data: { familyBridge: 1, type: "visibility", visible: false }
+  });
+  env.intervals[0].fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 2, "host visibility=false must pause 90s report refresh");
+
+  // Session expiry (403) clears interval and blocks subsequent auto-refreshes
+  env.emitWindow("message", {
+    source: parentWin,
+    origin: "http://127.0.0.1:4321",
+    data: { familyBridge: 1, type: "visibility", visible: true }
+  });
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 3);
+
+  statusCode = 403;
+  nowMs += 120_000;
+  await env.exports.act("status", {}, true);
+  assert.equal(env.exports.getFlags().sessionExpired, true);
+  assert.equal(env.intervals[0].cleared, true);
+
+  env.doc.hidden = true;
+  env.emitDocument("visibilitychange");
+  env.doc.hidden = false;
+  env.emitDocument("visibilitychange");
+  env.intervals[0].fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 3, "sessionExpired must suppress visibility and poll report refreshes");
+});
+
+test("panel.html coordinates auto-refresh with PR #44 writing/polling/actionSeq and readingFamily locks", async () => {
+  let nowMs = NOW;
+  let syncDeferred = null;
+  let reportDeferred = null;
+  let statusResp = { busy: false, state: "sent", server: "https://family.test", sent: NOW, until: RESET, scope: { cli: true } };
+  const env = bootPanel(async body => {
+    if (body.op === "status") return okJson(statusResp);
+    if (body.op === "sync") {
+      if (syncDeferred) return syncDeferred.promise;
+      return okJson({ ...statusResp, sent: NOW + 10_000 });
+    }
+    if (body.op === "report") {
+      if (reportDeferred) return reportDeferred.promise;
+      return okJson(makeFamilyReport(45, 180));
+    }
+    return okJson({});
+  }, { now: () => nowMs });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  const reportCalls = () => env.fetchCalls.filter(c => c.body.op === "report");
+  assert.equal(reportCalls().length, 1);
+
+  // 1. While a foreground write (sync) is in-flight, visibility/poll/render must NOT start background report fetches
+  syncDeferred = deferred();
+  const syncPromise = env.byId.get("syncBtn").onclick();
+  assert.equal(env.exports.getFlags().writing, true);
+
+  nowMs += 120_000;
+  assert.equal(env.exports.maybeRefreshFamilyReport(30_000), false, "writing lock must block visibility/poll report refresh");
+  env.intervals[0].fn();
+  env.emitDocument("visibilitychange");
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 1, "no background report fetch may fire while writing is true");
+
+  // Even if sync returns a newer data.sent synchronously while writing is still true inside act(),
+  // render() defers the refresh until writing clears, then next status poll picks it up.
+  statusResp = { ...statusResp, sent: NOW + 10_000 };
+  syncDeferred.resolve(okJson(statusResp));
+  await syncPromise;
+  assert.equal(env.exports.getFlags().writing, false);
+  assert.equal(reportCalls().length, 1, "report refresh is not started mid-write");
+
+  await env.exports.act("status", {}, true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(reportCalls().length, 2, "next status poll after write finishes refreshes report for new data.sent");
+  assert.equal(env.exports.getFlags().lastSeenSent, NOW + 10_000);
+
+  // 2. While readingFamily is in-flight, concurrent visibility/poll/data.sent triggers are deduplicated
+  reportDeferred = deferred();
+  nowMs += 120_000;
+  const manualRead = env.exports.readFamily();
+  assert.equal(env.exports.getFlags().readingFamily, true);
+  assert.equal(reportCalls().length, 3);
+
+  assert.equal(env.exports.maybeRefreshFamilyReport(0), false, "readingFamily lock must prevent concurrent report fetch");
+  statusResp = { ...statusResp, sent: NOW + 20_000 };
+  await env.exports.act("status", {}, true);
+  assert.equal(reportCalls().length, 3, "in-flight report fetch must not be duplicated");
+
+  reportDeferred.resolve(okJson(makeFamilyReport(55, 220)));
+  await manualRead;
+  assert.equal(env.exports.getFlags().readingFamily, false);
+});
+

@@ -993,7 +993,7 @@ const formatCountdown = (reset, now) => {
 };
 const useUsd = u => u && parts.every(k => numeric(u[k])) ? u.input + u.output + u.cache : 0;
 
-let busy = false, polling = false, writing = false, actionSeq = 0, pendingJoin = false, readingFamily = false, reportLoaded = false, hasRenderedReport = false, reportAllowed = true, pollTimer = null, sessionExpired = false;
+let busy = false, polling = false, writing = false, actionSeq = 0, pendingJoin = false, readingFamily = false, reportLoaded = false, hasRenderedReport = false, reportAllowed = true, pollTimer = null, sessionExpired = false, lastSeenSent = 0, lastReportFetchAt = 0;
 const trendModeByPool = new Map();
 const cycleScopeByPool = new Map();
 const memberMetricByKey = new Map();
@@ -1002,6 +1002,8 @@ let selectedPoolName = "", selectedTrendMode = "", selectedMemberTimelineMode = 
 let pinnedError = "", pinnedErrorUntil = 0;
 let scrollLockRaf = 0, activeScrollUnlock = null;
 const ERROR_HOLD_MS = 10000;
+const REPORT_VISIBILITY_THROTTLE_MS = 30000;
+const REPORT_POLL_INTERVAL_MS = 90000;
 const ERROR_STATES = new Set(["denied", "expired", "identity", "invite", "storage", "refresh", "offline", "rejected", "proxy-env-blocked", "update-failed", "integrity"]);
 
 function isErrorState(state) {
@@ -2503,9 +2505,19 @@ function render(data, fromPoll = false) {
     hasRenderedReport = false;
     reportAllowed = true;
     selectedPoolName = "";
+    lastSeenSent = 0;
+    lastReportFetchAt = 0;
     return;
   }
-  if (!reportLoaded) { reportLoaded = true; readFamily(); }
+  const nextSent = numeric(data.sent) && data.sent > 0 ? data.sent : 0;
+  if (!reportLoaded) {
+    reportLoaded = true;
+    lastSeenSent = nextSent;
+    readFamily();
+  } else if (nextSent > lastSeenSent && !writing && !sessionExpired) {
+    lastSeenSent = nextSent;
+    readFamily();
+  }
   get("remote").textContent = data.server;
   get("until").textContent = "授权截止 " + date(data.until);
   get("scope").textContent = [data.scope?.cli && "CLI / Orca", data.scope?.desktop && (data.observing ? "桌面观察中" : "桌面缺少连续登录证据"), data.scope?.gateway && "本机网关"].filter(Boolean).join(" · ");
@@ -2605,6 +2617,7 @@ function renderFamilyReportWithScroll(report, preserveScroll) {
 async function readFamily() {
   if (readingFamily) return;
   readingFamily = true;
+  lastReportFetchAt = Date.now();
   const btn = get("readFamily");
   btn.disabled = true;
   btn.textContent = "刷新中…";
@@ -2726,6 +2739,13 @@ let hostVisible = true;
 const isPanelVisible = () => !document.hidden && hostVisible;
 const ALLOWED_HOST_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|wails\.localhost)(?::\d+)?$/;
 
+function maybeRefreshFamilyReport(minIntervalMs) {
+  if (!isPanelVisible() || sessionExpired || !reportLoaded || writing || readingFamily) return false;
+  if (lastReportFetchAt > 0 && Date.now() - lastReportFetchAt < minIntervalMs) return false;
+  readFamily();
+  return true;
+}
+
 function applyHostTheme(theme) {
   if (!theme || typeof theme !== "object") return;
   const root = document.documentElement;
@@ -2785,13 +2805,19 @@ window.addEventListener("message", event => {
     hostVisible = nextVisible;
     if (becameVisible && !document.hidden) {
       flushPendingChartDraws();
-      if (!sessionExpired) act("status", {}, true);
+      if (!sessionExpired) {
+        act("status", {}, true);
+        maybeRefreshFamilyReport(REPORT_VISIBILITY_THROTTLE_MS);
+      }
     }
   }
 });
 
 document.addEventListener("visibilitychange", () => {
-  if (isPanelVisible()) flushPendingChartDraws();
+  if (isPanelVisible()) {
+    flushPendingChartDraws();
+    maybeRefreshFamilyReport(REPORT_VISIBILITY_THROTTLE_MS);
+  }
 });
 
 window.addEventListener("error", event => {
@@ -2844,6 +2870,11 @@ get("remove").onclick = async () => {
 };
 postToHost({ type: "ready" });
 act("status");
-pollTimer = setInterval(() => { if (isPanelVisible() && !sessionExpired) act("status", {}, true); }, 1700);
+pollTimer = setInterval(() => {
+  if (isPanelVisible() && !sessionExpired) {
+    act("status", {}, true);
+    maybeRefreshFamilyReport(REPORT_POLL_INTERVAL_MS);
+  }
+}, 1700);
 </script>
 </html>
