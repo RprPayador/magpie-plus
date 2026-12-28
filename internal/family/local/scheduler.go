@@ -158,34 +158,40 @@ func clientVersion() string {
 	return "0.0.0"
 }
 
-func canAutoRefresh(upload string, now time.Time) bool {
+func canAutoRefresh(upload, login string, now time.Time) bool {
 	if upload == "" {
 		return false
 	}
 	latest.Lock()
-	defer latest.Unlock()
-	if last, ok := latest.lastRefreshAt[upload]; ok && !last.After(now) && now.Sub(last) < autoRefreshMinGap {
+	last, ok := latest.lastRefreshAt[upload]
+	latest.Unlock()
+	if ok && !last.After(now) && now.Sub(last) < autoRefreshMinGap {
+		return false
+	}
+	if _, active := provider.AgyCooldownActive(login, autoRefreshMinGap, now); active {
 		return false
 	}
 	return true
 }
 
-func noteAutoRefresh(upload string, now time.Time) {
+func noteAutoRefresh(upload, login string, now time.Time) {
 	if upload == "" {
 		return
 	}
 	latest.Lock()
-	defer latest.Unlock()
 	if latest.lastRefreshAt == nil {
 		latest.lastRefreshAt = map[string]time.Time{}
 	}
 	latest.lastRefreshAt[upload] = now
+	latest.Unlock()
+	provider.NoteAgyRefresh(login, now)
 }
 
 func resetAutoRefreshForTest() {
 	latest.Lock()
 	latest.lastRefreshAt = nil
 	latest.Unlock()
+	provider.ResetAgyRefreshCoordinatorForTest()
 }
 
 func pollPolicy(ctx context.Context, client family.Client, login, upload, state string) {
@@ -239,7 +245,7 @@ func syncUsageWith(ctx context.Context, identity func() string, cards quotaSourc
 	isAuto := false
 	if refreshFn == nil && autoRefresh != nil && !settings.AccountDiscoveryOff() && settings.Shared().QuotaReads != "asked" {
 		now := time.Now()
-		if client.LocalPermit(login, now) && canAutoRefresh(slotUpload, now) {
+		if client.LocalPermit(login, now) && canAutoRefresh(slotUpload, login, now) {
 			var since time.Time
 			if from := slot.Permit.UsageFrom(); from > 0 {
 				since = time.UnixMilli(from)
@@ -263,7 +269,7 @@ func syncUsageWith(ctx context.Context, identity func() string, cards quotaSourc
 				slot = curSlot
 				slotUpload = curSlot.Upload
 				if isAuto {
-					noteAutoRefresh(slotUpload, time.Now())
+					noteAutoRefresh(slotUpload, login, time.Now())
 				}
 				refreshFn(login)
 			}

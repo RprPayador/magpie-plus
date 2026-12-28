@@ -277,3 +277,60 @@ func TestLastQuotasConcurrentReloadAndKeepLast(t *testing.T) {
 		t.Fatalf("unexpected final card after concurrent access: %+v", cards)
 	}
 }
+
+func TestKeepLastReadAtMonotonicScopedToAgyProviders(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ForgetKeptCardsForTest()
+	t.Cleanup(ForgetKeptCardsForTest)
+
+	now := time.Now().Truncate(time.Second)
+	newerAt := now
+	olderAt := now.Add(-5 * time.Minute)
+	reset := now.Add(5 * time.Hour)
+
+	for _, prov := range []string{"antigravity", "agy-cli", "agy-cli-plugin"} {
+		user := prov + "@example.invalid"
+		newer := SubscriptionQuota{
+			Provider: prov,
+			Name:     prov,
+			User:     user,
+			ReadAt:   &newerAt,
+			Windows:  []QuotaWindow{{Name: "7 days", Pool: "Gemini", Used: 42, ResetsAt: &reset, Span: 7 * 24 * time.Hour, Aside: true}},
+		}
+		older := SubscriptionQuota{
+			Provider: prov,
+			Name:     prov,
+			User:     user,
+			ReadAt:   &olderAt,
+			Windows:  []QuotaWindow{{Name: "7 days", Pool: "Gemini", Used: 10, ResetsAt: &reset, Span: 7 * 24 * time.Hour, Aside: true}},
+		}
+		keepLast(newer, user)
+		got := keepLast(older, user)
+		if got.ReadAt == nil || !got.ReadAt.Equal(newerAt) || len(got.Windows) != 1 || got.Windows[0].Used != 42 {
+			t.Fatalf("%s: older ReadAt overwrote newer reading: got %+v", prov, got)
+		}
+	}
+
+	// Non-Antigravity providers (e.g. claude) must preserve re-read semantics and
+	// not be blocked by ReadAt monotonicity when an older ReadAt is passed.
+	claudeUser := "claude@example.invalid"
+	claudeNewer := SubscriptionQuota{
+		Provider: "claude",
+		Name:     "Claude",
+		User:     claudeUser,
+		ReadAt:   &newerAt,
+		Windows:  []QuotaWindow{{Name: "5 hours", Used: 25, ResetsAt: &reset, Span: 5 * time.Hour}},
+	}
+	claudeOlder := SubscriptionQuota{
+		Provider: "claude",
+		Name:     "Claude",
+		User:     claudeUser,
+		ReadAt:   &olderAt,
+		Windows:  []QuotaWindow{{Name: "5 hours", Used: 10, ResetsAt: &reset, Span: 5 * time.Hour}},
+	}
+	keepLast(claudeNewer, claudeUser)
+	got := keepLast(claudeOlder, claudeUser)
+	if got.ReadAt == nil || !got.ReadAt.Equal(olderAt) || len(got.Windows) != 1 || got.Windows[0].Used != 10 {
+		t.Fatalf("claude: keepLast unexpectedly blocked older ReadAt replacement: got %+v", got)
+	}
+}

@@ -3220,12 +3220,14 @@ func (manager *Managed) handleAgentDeleteFamily(rw http.ResponseWriter, req *htt
 		delete(store, famName)
 		_ = writeQuotaSnapshots(manager.dir, store)
 	}
+	manager.quotaStateMu.Lock()
 	if rState, rErr := readQuotaRefreshState(manager.dir); rErr == nil && len(rState.Families) > 0 {
 		if _, ok := rState.Families[famName]; ok {
 			delete(rState.Families, famName)
 			_ = writeQuotaRefreshState(manager.dir, rState)
 		}
 	}
+	manager.quotaStateMu.Unlock()
 
 	body := writeAgentOK(rw, manager.book.Revision, now, map[string]any{
 		"deleted": famName,
@@ -4810,6 +4812,8 @@ func (manager *Managed) handleAgentRefresh(rw http.ResponseWriter, req *http.Req
 		}
 	}
 
+	manager.quotaStateMu.Lock()
+	defer manager.quotaStateMu.Unlock()
 	state, err := readQuotaRefreshState(manager.dir)
 	if err != nil {
 		writeAgentError(rw, http.StatusInternalServerError, manager.book.Revision, "internal_error", "failed to read refresh state", nil)

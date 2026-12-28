@@ -454,6 +454,7 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 			serverTimeMs = time.Now().UnixMilli()
 		}
 		requestedAt := sig.RefreshRequestedAt
+		completedAt := sig.RefreshCompletedAt
 		var refreshingCount, cooldownCount, unauthCount, boundCount int
 		var maxCooldownUntil int64
 		var queuedFamilies []string
@@ -469,8 +470,15 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 			if !ok {
 				continue
 			}
-			if reqFamily != "" && st.RequestedAt > 0 {
-				requestedAt = st.RequestedAt
+			if reqFamily != "" {
+				if st.RequestedAt > 0 {
+					requestedAt = st.RequestedAt
+				}
+				if st.CompletedAt > 0 {
+					completedAt = st.CompletedAt
+				} else if st.RequestedAt > 0 {
+					completedAt = 0
+				}
 			}
 			if st.Refreshing || st.Mode == "refreshing" {
 				refreshingCount++
@@ -548,7 +556,7 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 			})
 			return
 		}
-		completed := sig.RefreshCompletedAt >= requestedAt && requestedAt > 0
+		completed := completedAt >= requestedAt && requestedAt > 0
 		msg := "已向 VPS 发送刷新信号，当前展示最新服务端读数"
 		if completed {
 			msg = "VPS 美区出口已完成官方 AGY 刷新"
@@ -558,7 +566,7 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 			"vps":          true,
 			"remote":       !local,
 			"completed":    completed,
-			"completedAt":  sig.RefreshCompletedAt,
+			"completedAt":  completedAt,
 			"requestedAt":  requestedAt,
 			"serverTimeMs": serverTimeMs,
 			"message":      msg,

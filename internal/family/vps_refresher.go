@@ -115,6 +115,7 @@ type vpsRefreshJob struct {
 type VPSRefresher struct {
 	cfg             VPSRefresherConfig
 	onDone          func(familyName string, snapshots []QuotaSnapshot, status FamilyRefreshStatus)
+	onAttempt       func(owner string, attemptAt time.Time)
 	mu              sync.Mutex
 	running         bool
 	idleCh          chan struct{}
@@ -367,6 +368,54 @@ func (r *VPSRefresher) UnauthenticatedStatus(owner string, existing *FamilyRefre
 	return st
 }
 
+// HydrateLastRun restores persisted per-owner cooldown timestamps (keyed by
+// 16-hex OwnerHomeKey hashes) into memory on startup without overwriting newer
+// in-memory values.
+func (r *VPSRefresher) HydrateLastRun(ownerLastRunMS map[string]int64) {
+	if r == nil || len(ownerLastRunMS) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lastRun == nil {
+		r.lastRun = map[string]time.Time{}
+	}
+	for rawKey, tsMS := range ownerLastRunMS {
+		key := strings.ToLower(strings.TrimSpace(rawKey))
+		if tsMS <= 0 || !validHex(key, 16) {
+			continue
+		}
+		at := time.UnixMilli(tsMS)
+		if at.After(r.lastRun[key]) {
+			r.lastRun[key] = at
+		}
+	}
+}
+
+// NoteExternalSnapshot monotonically advances the per-owner cooldown timestamp
+// when a fresh official snapshot (agy-live or vps-gcp-agy) is uploaded via
+// POST /v1/admin quota-snapshot. Never performs I/O or callbacks under r.mu.
+func (r *VPSRefresher) NoteExternalSnapshot(owner string, readAt time.Time) bool {
+	if r == nil {
+		return false
+	}
+	norm := strings.ToLower(strings.TrimSpace(owner))
+	if norm == "" || readAt.IsZero() {
+		return false
+	}
+	key := OwnerHomeKey(norm)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lastRun == nil {
+		r.lastRun = map[string]time.Time{}
+	}
+	if readAt.After(r.lastRun[key]) {
+		r.lastRun[key] = readAt
+		return true
+	}
+	return false
+}
+
 // StatusOverlay returns an active refreshing or cooldown overlay for a family,
 // if any is currently in effect.
 func (r *VPSRefresher) StatusOverlay(familyName, owner string, existing *FamilyRefreshStatus, now time.Time) (FamilyRefreshStatus, bool) {
@@ -382,32 +431,34 @@ func (r *VPSRefresher) StatusOverlay(familyName, owner string, existing *FamilyR
 		return r.refreshingStatus(existing, job.reason, now), true
 	}
 	normOwner := strings.ToLower(strings.TrimSpace(owner))
-	if last, ok := r.lastRun[normOwner]; ok && !last.IsZero() {
-		until := last.Add(r.cfg.ManualCooldown)
-		if now.Before(until) {
-			st := FamilyRefreshStatus{
-				Mode:          "live-agy",
-				Source:        vpsQuotaSource,
-				UpdatedAt:     last.UnixMilli(),
-				Cooldown:      true,
-				CooldownUntil: until.UnixMilli(),
-				Egress:        r.cfg.EgressLabel,
-			}
-			if existing != nil {
-				st.RequestedAt = existing.RequestedAt
-				st.CompletedAt = existing.CompletedAt
-				if existing.Mode != "" {
-					st.Mode = existing.Mode
-					if existing.Source != "" {
-						st.Source = existing.Source
-					}
-					if existing.UpdatedAt > 0 {
-						st.UpdatedAt = existing.UpdatedAt
-					}
-					st.Message = existing.Message
+	if normOwner != "" {
+		if last, ok := r.lastRun[OwnerHomeKey(normOwner)]; ok && !last.IsZero() {
+			until := last.Add(r.cfg.ManualCooldown)
+			if now.Before(until) {
+				st := FamilyRefreshStatus{
+					Mode:          "live-agy",
+					Source:        vpsQuotaSource,
+					UpdatedAt:     last.UnixMilli(),
+					Cooldown:      true,
+					CooldownUntil: until.UnixMilli(),
+					Egress:        r.cfg.EgressLabel,
 				}
+				if existing != nil {
+					st.RequestedAt = existing.RequestedAt
+					st.CompletedAt = existing.CompletedAt
+					if existing.Mode != "" {
+						st.Mode = existing.Mode
+						if existing.Source != "" {
+							st.Source = existing.Source
+						}
+						if existing.UpdatedAt > 0 {
+							st.UpdatedAt = existing.UpdatedAt
+						}
+						st.Message = existing.Message
+					}
+				}
+				return st, true
 			}
-			return st, true
 		}
 	}
 	return FamilyRefreshStatus{}, false
@@ -486,7 +537,7 @@ func (r *VPSRefresher) Enqueue(familyName, owner, reason string, existing *Famil
 		}
 	}
 
-	if last, ok := r.lastRun[normOwner]; ok && !last.IsZero() {
+	if last, ok := r.lastRun[OwnerHomeKey(normOwner)]; ok && !last.IsZero() {
 		until := last.Add(cooldown)
 		if now.Before(until) {
 			return r.cooldownStatus(existing, reason, now, until), false
@@ -803,9 +854,16 @@ func (r *VPSRefresher) drain() {
 			// Record attempt time right before execution so concurrent triggers
 			// immediately respect per-owner cooldown.
 			attemptAt := r.cfg.Now()
+			ownerKey := OwnerHomeKey(job.owner)
 			r.mu.Lock()
-			r.lastRun[job.owner] = attemptAt
+			if attemptAt.After(r.lastRun[ownerKey]) {
+				r.lastRun[ownerKey] = attemptAt
+			}
+			onAttempt := r.onAttempt
 			r.mu.Unlock()
+			if onAttempt != nil {
+				onAttempt(job.owner, attemptAt)
+			}
 
 			snaps, status = r.executeOne(job)
 			r.recordOutcome(job.owner, status, r.cfg.Now())

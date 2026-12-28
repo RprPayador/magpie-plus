@@ -13,24 +13,37 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/lazyre"
 )
 
 const lastQuotasSettled = 2 * time.Second
 
-var lastQuotas lastQuotasT
+var lastQuotas = lastQuotasT{
+	fl: filelock.Mutex{Path: func() string { return lastQuotasPath() + ".lock" }},
+}
 
 type lastQuotasT struct {
-	sync.Mutex
+	fl     filelock.Mutex
 	m      map[string]lastQuota // provider/user
 	loaded bool
 	path   string
 	mod    time.Time
 	size   int64
 	raw    []byte // kept while mod is within lastQuotasSettled for coarse FS clocks
+}
+
+func (c *lastQuotasT) Lock() {
+	if c.fl.Path == nil {
+		c.fl.Path = func() string { return lastQuotasPath() + ".lock" }
+	}
+	c.fl.Lock()
+}
+
+func (c *lastQuotasT) Unlock() {
+	c.fl.Unlock()
 }
 
 type lastQuota struct {
@@ -75,6 +88,17 @@ func keyTag(kind, key string) string {
 	return kind + " " + hex.EncodeToString(sum[:8])
 }
 
+// isAgyQuotaProvider reports whether provider belongs to the Antigravity quota
+// family whose readings are synchronized across processes via quotas.json.
+func isAgyQuotaProvider(provider string) bool {
+	switch provider {
+	case "antigravity", "agy-cli", "agy-cli-plugin":
+		return true
+	default:
+		return false
+	}
+}
+
 // keepLast is q, or the last reading of its account when q failed in
 // passing; a good reading is kept for next time.
 func keepLast(q SubscriptionQuota, user string) SubscriptionQuota {
@@ -90,9 +114,17 @@ func keepLast(q SubscriptionQuota, user string) SubscriptionQuota {
 	defer c.Unlock()
 	c.load()
 	if q.Error == "" {
-		if kept := c.m[key].Q; q.readSeq != 0 && kept.readSeq > q.readSeq {
-			kept.Name, kept.Icon, kept.User = q.Name, q.Icon, q.User
-			return kept
+		if existing, hasExisting := c.m[key]; hasExisting {
+			if q.readSeq != 0 && existing.Q.readSeq > q.readSeq {
+				kept := existing.Q
+				kept.Name, kept.Icon, kept.User = q.Name, q.Icon, q.User
+				return kept
+			}
+			if isAgyQuotaProvider(q.Provider) && q.ReadAt != nil && existing.Q.ReadAt != nil && existing.Q.ReadAt.After(*q.ReadAt) {
+				kept := existing.Q
+				kept.Name, kept.Icon, kept.User = q.Name, q.Icon, q.User
+				return kept
+			}
 		}
 		if len(q.Windows) == 0 && q.Balance == "" {
 			return q
@@ -115,22 +147,7 @@ func keepLast(q SubscriptionQuota, user string) SubscriptionQuota {
 			c.m = map[string]lastQuota{}
 		}
 		c.m[key] = e
-		if b, err := json.Marshal(c.m); err == nil {
-			path := lastQuotasPath()
-			os.MkdirAll(filepath.Dir(path), 0o700)
-			if writeFileAtomic(path, b) == nil {
-				c.path = path
-				if info, err := os.Stat(path); err == nil {
-					c.mod = info.ModTime()
-					c.size = info.Size()
-					if time.Since(c.mod) < lastQuotasSettled {
-						c.raw = b
-					} else {
-						c.raw = nil
-					}
-				}
-			}
-		}
+		c.saveLocked()
 		return q
 	}
 	if q.Provider == "claude" && claudeDenied(q.Error) {
@@ -157,6 +174,67 @@ func keepLast(q SubscriptionQuota, user string) SubscriptionQuota {
 		out.Name, out.Icon = c.m[key].Q.Name, c.m[key].Q.Icon
 	}
 	return out
+}
+
+// saveLocked persists c.m atomically to quotas.json. Called with c held.
+func (c *lastQuotasT) saveLocked() bool {
+	b, err := json.Marshal(c.m)
+	if err != nil {
+		return false
+	}
+	path := lastQuotasPath()
+	os.MkdirAll(filepath.Dir(path), 0o700)
+	if writeFileAtomic(path, b) != nil {
+		return false
+	}
+	c.path = path
+	if info, err := os.Stat(path); err == nil {
+		c.mod = info.ModTime()
+		c.size = info.Size()
+		if time.Since(c.mod) < lastQuotasSettled {
+			c.raw = b
+		} else {
+			c.raw = nil
+		}
+	}
+	return true
+}
+
+// recordQuotaMonotonic persists q under key in quotas.json only if readAt is
+// not older than the existing persisted reading. Protected by quotas.json.lock.
+func recordQuotaMonotonic(key string, q SubscriptionQuota, readAt time.Time) bool {
+	if key == "" || len(q.Windows) == 0 || readAt.IsZero() {
+		return false
+	}
+	c := &lastQuotas
+	c.Lock()
+	defer c.Unlock()
+	c.load()
+	if existing, ok := c.m[key]; ok {
+		if existing.Q.ReadAt != nil && existing.Q.ReadAt.After(readAt) {
+			return false
+		}
+		if existing.At.After(readAt) {
+			return false
+		}
+	}
+	e := lastQuota{At: readAt, Q: q}
+	for _, w := range q.Windows {
+		if w.matches != nil && w.models == nil && w.notModels == nil {
+			return false
+		}
+		e.Spans = append(e.Spans, lastWindow{w.Span, w.Model, w.Aside, w.models, w.notModels})
+	}
+	e.Q.Error = ""
+	e.Q.AsOf = nil
+	e.Q.ReadDeferred = false
+	e.Q.ReadError = ""
+	e.Q.Actions = nil
+	if c.m == nil {
+		c.m = map[string]lastQuota{}
+	}
+	c.m[key] = e
+	return c.saveLocked()
 }
 
 // hadReading is whether a good reading of provider's account (or key
