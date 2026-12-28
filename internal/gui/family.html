@@ -3984,6 +3984,12 @@ let group = "", poolKey = "", timeRange = "current", search = "", coverage = "",
 let refreshBanner = null;
 let pollTimer = null, pollAttempts = 0;
 const maxPollAttempts = 6;
+const REFRESH_POLL_INTERVAL_MS = 4000;
+const GENTLE_POLL_INTERVAL_MS = 90000;
+const VISIBILITY_RESYNC_THROTTLE_MS = 30000;
+let gentlePollTimer = null;
+let pollDenied = false;
+let lastReportSyncAt = hasValidData ? Date.now() : 0;
 let scrollLockRaf = 0;
 let clearScrollLockListeners = null;
 const selectedPoolByGroup = new Map();
@@ -4669,35 +4675,93 @@ function tickCooldownCountdown() {
   updateRefreshControls();
   syncCooldownTimer();
 }
-document.addEventListener("visibilitychange", () => {
-  if (isDocumentHidden()) {
-    stopCooldownTimer();
-    return;
-  }
-  tickCooldownCountdown();
-});
+function isShortPollNeeded() {
+  return admin && (anyFamilyRefreshing() || refreshBanner?.state === "running");
+}
 function stopRefreshPoll() {
   if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
 }
+function stopGentlePoll() {
+  if (gentlePollTimer) { clearTimeout(gentlePollTimer); gentlePollTimer = null; }
+}
+function stopAllPolling() {
+  stopRefreshPoll();
+  stopGentlePoll();
+}
+function sendReadOnlyPoll() {
+  parent.postMessage({ type: "family:poll-report" }, "*");
+}
+function scheduleGentlePoll(delayMs = GENTLE_POLL_INTERVAL_MS) {
+  stopGentlePoll();
+  if (!hasValidData || pollDenied || document.hidden) return;
+  if (pollTimer) return;
+  const waitMs = Math.max(0, Number.isFinite(delayMs) ? delayMs : GENTLE_POLL_INTERVAL_MS);
+  gentlePollTimer = setTimeout(() => {
+    gentlePollTimer = null;
+    if (!hasValidData || pollDenied || document.hidden || pollTimer) return;
+    sendReadOnlyPoll();
+  }, waitMs);
+}
 function scheduleRefreshPoll(resetCounter = false) {
-  if (!admin) return;
   if (resetCounter) pollAttempts = 0;
   stopRefreshPoll();
-  if (!anyFamilyRefreshing() && refreshBanner?.state !== "running") return;
+  if (!hasValidData || pollDenied || document.hidden) {
+    stopGentlePoll();
+    return;
+  }
+  if (!isShortPollNeeded()) {
+    scheduleGentlePoll();
+    return;
+  }
   if (pollAttempts >= maxPollAttempts) {
     if (refreshBanner?.state === "running") {
       refreshBanner = { state: "warn", text: "后台仍在刷新或暂未返回最新状态，已保留当前数据", retry: true };
       updateRefreshControls();
     }
+    scheduleGentlePoll();
     return;
   }
+  stopGentlePoll();
   pollTimer = setTimeout(() => {
     pollTimer = null;
-    if (!anyFamilyRefreshing() && refreshBanner?.state !== "running") return;
+    if (!hasValidData || pollDenied || document.hidden) return;
+    if (!isShortPollNeeded()) {
+      scheduleGentlePoll();
+      return;
+    }
     pollAttempts++;
-    parent.postMessage({ type: "family:poll-report" }, "*");
-  }, 4000);
+    sendReadOnlyPoll();
+  }, REFRESH_POLL_INTERVAL_MS);
 }
+function handleVisibilityChange() {
+  if (isDocumentHidden()) {
+    stopAllPolling();
+    stopCooldownTimer();
+    return;
+  }
+  tickCooldownCountdown();
+  if (!hasValidData || pollDenied) return;
+  const now = Date.now();
+  const elapsed = lastReportSyncAt > 0 ? Math.max(0, now - lastReportSyncAt) : VISIBILITY_RESYNC_THROTTLE_MS;
+  const activeShortPoll = isShortPollNeeded() && pollAttempts < maxPollAttempts;
+  if (elapsed >= VISIBILITY_RESYNC_THROTTLE_MS) {
+    stopAllPolling();
+    if (activeShortPoll) {
+      pollAttempts++;
+      sendReadOnlyPoll();
+    } else {
+      sendReadOnlyPoll();
+      scheduleGentlePoll(GENTLE_POLL_INTERVAL_MS);
+    }
+    return;
+  }
+  if (activeShortPoll) {
+    scheduleRefreshPoll(false);
+  } else {
+    scheduleGentlePoll(Math.max(0, GENTLE_POLL_INTERVAL_MS - elapsed));
+  }
+}
+document.addEventListener("visibilitychange", handleVisibilityChange);
 
 window.addEventListener("message", event => {
   if (event.source !== parent || !event.data) return;
@@ -4728,13 +4792,27 @@ window.addEventListener("message", event => {
   if (event.data.type === "family:report-update-error") {
     const errCode = event.data.error || "unavailable";
     if (!hasValidData) {
-      stopRefreshPoll();
+      stopAllPolling();
       stopCooldownTimer();
       activeCooldownUntil = 0;
+      if (errCode === "denied") pollDenied = true;
       payload = { error: errCode };
       admin = false;
       reports = [];
       renderErrorEmpty(errCode);
+      return;
+    }
+    if (errCode === "denied") {
+      pollDenied = true;
+      stopAllPolling();
+      pollAttempts = 0;
+      refreshBanner = {
+        state: "warn",
+        staleNotice: true,
+        text: "查看权限已失效，暂保留上次数据",
+        retry: false
+      };
+      updateRefreshControls();
       return;
     }
     if (refreshBanner?.state === "running" && !event.data.fromPoll) {
@@ -4744,12 +4822,14 @@ window.addEventListener("message", event => {
     refreshBanner = {
       state: "warn",
       staleNotice: true,
-      text: errCode === "denied" ? "查看权限已失效，暂保留上次数据" : "更新失败（暂保留上次数据）",
-      retry: errCode !== "denied"
+      text: "更新失败（暂保留上次数据）",
+      retry: true
     };
     updateRefreshControls();
-    if (event.data.fromPoll && pollAttempts < maxPollAttempts && anyFamilyRefreshing()) {
+    if (event.data.fromPoll && admin && pollAttempts < maxPollAttempts && anyFamilyRefreshing()) {
       scheduleRefreshPoll(false);
+    } else {
+      scheduleGentlePoll();
     }
     return;
   }
@@ -4780,14 +4860,20 @@ window.addEventListener("message", event => {
     if (!isValidReportPayload(next)) {
       const errCode = (next && typeof next === "object" && next.error) ? next.error : "unavailable";
       if (!hasValidData) {
-        stopRefreshPoll();
+        stopAllPolling();
         stopCooldownTimer();
         activeCooldownUntil = 0;
+        if (errCode === "denied") pollDenied = true;
         payload = { error: errCode };
         admin = false;
         reports = [];
         renderErrorEmpty(errCode);
         return;
+      }
+      if (errCode === "denied") {
+        pollDenied = true;
+        stopAllPolling();
+        pollAttempts = 0;
       }
       refreshBanner = {
         state: "warn",
@@ -4796,8 +4882,13 @@ window.addEventListener("message", event => {
         retry: errCode !== "denied"
       };
       updateRefreshControls();
+      if (errCode !== "denied") {
+        scheduleGentlePoll();
+      }
       return;
     }
+    pollDenied = false;
+    lastReportSyncAt = Date.now();
     if (event.data.fromPoll && hasActiveInlineEdit()) {
       pendingPollPayload = next;
       if ("localStatus" in event.data) updateLocalSlotsStrip();

@@ -387,7 +387,9 @@ function bootFamily(initialPayload, opts = {}) {
   let nextTimerId = 1;
   let execCopyResult = opts.execCopyResult ?? false;
   let execCopyCalls = 0;
-  let fakeNow = typeof opts.initialNow === "number" ? opts.initialNow : null;
+  let fakeNow = typeof opts.initialNow === "number"
+    ? opts.initialNow
+    : (typeof opts.now === "number" ? opts.now : null);
 
   const RealDate = Date;
   function FakeDate(...args) {
@@ -402,9 +404,10 @@ function bootFamily(initialPayload, opts = {}) {
   FakeDate.UTC = RealDate.UTC.bind(RealDate);
   FakeDate.parse = RealDate.parse.bind(RealDate);
 
+  const initialHidden = Boolean(opts.hidden);
   const doc = {
-    hidden: false,
-    visibilityState: "visible",
+    hidden: initialHidden,
+    visibilityState: initialHidden ? "hidden" : "visible",
     activeElement: null,
     documentElement: null,
     body: null,
@@ -439,9 +442,9 @@ function bootFamily(initialPayload, opts = {}) {
 
   const sandbox = {
     console,
-    Math, Date: fakeNow !== null ? FakeDate : Date, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error, TypeError, RangeError, Infinity, NaN, isFinite, isNaN, parseFloat, parseInt, encodeURIComponent, decodeURIComponent,
+    Math, Date: FakeDate, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error, TypeError, RangeError, Infinity, NaN, isFinite, isNaN, parseFloat, parseInt, encodeURIComponent, decodeURIComponent,
     queueMicrotask,
-    performance: { now: () => (fakeNow !== null ? fakeNow : RealDate.now()) },
+    performance: { now: () => FakeDate.now() },
     document: doc,
     parent: parentObj,
     navigator: {
@@ -537,6 +540,17 @@ function bootFamily(initialPayload, opts = {}) {
   date,
   getState: () => ({ payload, hasValidData, admin, reports, refreshBanner, view }),
   getInlineState: () => ({ pendingPollPayload, saving: !!saving, savingLimit: savingLimits.size > 0, savingLimitsSize: savingLimits.size }),
+  getPollState: () => ({
+    pollTimer,
+    gentlePollTimer,
+    pollAttempts,
+    maxPollAttempts,
+    pollDenied,
+    lastReportSyncAt,
+    REFRESH_POLL_INTERVAL_MS,
+    GENTLE_POLL_INTERVAL_MS,
+    VISIBILITY_RESYNC_THROTTLE_MS
+  }),
   setView: v => { view = v; draw(); }
 };`;
   new vm.Script(familyScriptSource + exportsHook, { filename: "internal/gui/family.html" }).runInContext(ctx);
@@ -555,10 +569,11 @@ function bootFamily(initialPayload, opts = {}) {
     setExecCopyResult(v) { execCopyResult = v; },
     getExecCopyCalls() { return execCopyCalls; },
     activeIntervals() { return intervals.filter(x => !x.cleared); },
+    activeTimers() { return timers.filter(t => !t.cleared); },
     setNow(ms) { fakeNow = ms; },
     getNow() { return FakeDate.now(); },
     advanceTime(ms) {
-      assert.notEqual(fakeNow, null, "advanceTime requires opts.initialNow");
+      if (fakeNow === null) fakeNow = RealDate.now();
       const target = fakeNow + ms;
       while (true) {
         let next = null;
@@ -573,9 +588,12 @@ function bootFamily(initialPayload, opts = {}) {
       }
       fakeNow = target;
     },
-    setVisibility(state) {
-      doc.visibilityState = state;
-      doc.hidden = state === "hidden";
+    setVisibility(stateOrHidden) {
+      const hidden = typeof stateOrHidden === "string"
+        ? stateOrHidden === "hidden"
+        : Boolean(stateOrHidden);
+      doc.hidden = hidden;
+      doc.visibilityState = hidden ? "hidden" : "visible";
       for (const fn of [...(docListeners.get("visibilitychange") || [])]) fn({ type: "visibilitychange" });
     },
     dispatchDocEvent(type, ev = {}) {
@@ -2549,3 +2567,225 @@ test("partial multi-family cooldown keeps top refresh enabled while ticking indi
   assert.equal(env.activeIntervals().length, 0);
 });
 
+test("member mode runs gentle read-only polling (60-120s), preserves scroll on update, and never triggers family:refresh-quotas", () => {
+  const memberReport = (groupName, used = 25) => baseReport([{
+    name: "Gemini", start: START, reset: RESET, read: NOW, used, estimate: 1000,
+    total: { input: 100, output: 150, cache: 20, unpriced: 0 },
+    members: [{ name: "member-a", at: NOW, coverage: "complete", input: 100, output: 150, cache: 20 }]
+  }], { group: groupName });
+
+  const env = bootFamily(memberReport("成员家庭-初始", 25), { now: NOW });
+  assert.equal(env.exports.getState().admin, false);
+
+  const pollState = env.exports.getPollState();
+  assert.ok(
+    pollState.GENTLE_POLL_INTERVAL_MS >= 60_000 && pollState.GENTLE_POLL_INTERVAL_MS <= 120_000,
+    `gentle poll interval must be within 60-120s, got ${pollState.GENTLE_POLL_INTERVAL_MS}`
+  );
+  assert.equal(pollState.lastReportSyncAt, NOW);
+  assert.equal(pollState.pollTimer, null, "member mode must never schedule admin short-poll timer");
+  assert.notEqual(pollState.gentlePollTimer, null, "member mode must schedule gentle poll timer on visible load");
+
+  const active = env.activeTimers();
+  assert.equal(active.length, 1);
+  assert.equal(active[0].delay, pollState.GENTLE_POLL_INTERVAL_MS);
+
+  // Fire gentle timer -> emits read-only family:poll-report
+  env.advanceTime(pollState.GENTLE_POLL_INTERVAL_MS);
+  env.flushTimers();
+  const pollMsgs = env.postedMessages.filter(m => m.msg?.type === "family:poll-report");
+  assert.equal(pollMsgs.length, 1);
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length, 0);
+
+  // Simulate scrolled viewport and incoming poll update
+  env.ctx.scrollY = 420;
+  env.dispatchParentMessage({
+    type: "family:report-update",
+    payload: memberReport("成员家庭-已同步", 32),
+    fromPoll: true
+  });
+  assert.match(env.mainEl.textContent, /成员家庭-已同步/);
+  assert.equal(env.ctx.scrollY, 420, "scroll position must be preserved after poll redraw");
+  assert.equal(env.exports.getPollState().lastReportSyncAt, NOW + pollState.GENTLE_POLL_INTERVAL_MS);
+  assert.notEqual(env.exports.getPollState().gentlePollTimer, null, "gentle poll must reschedule after update");
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length, 0);
+});
+
+test("admin mode switches between idle gentle polling and 4s refresh short polling (max 6 attempts) then falls back to gentle polling", () => {
+  const idleFixture = () => {
+    const f = dashboardFixture();
+    for (const r of f.reports) {
+      if (r.refreshStatus) r.refreshStatus = { ...r.refreshStatus, refreshing: false, mode: "idle" };
+    }
+    return f;
+  };
+  const refreshingFixture = () => {
+    const f = idleFixture();
+    f.reports[0].refreshStatus = { refreshing: true, mode: "refreshing" };
+    return f;
+  };
+
+  const env = bootFamily(idleFixture(), { now: NOW });
+  assert.equal(env.exports.getState().admin, true);
+  const { GENTLE_POLL_INTERVAL_MS, REFRESH_POLL_INTERVAL_MS, maxPollAttempts } = env.exports.getPollState();
+  assert.equal(REFRESH_POLL_INTERVAL_MS, 4000);
+  assert.equal(maxPollAttempts, 6);
+
+  // Idle admin starts with gentle polling only
+  assert.equal(env.exports.getPollState().pollTimer, null);
+  assert.notEqual(env.exports.getPollState().gentlePollTimer, null);
+  assert.equal(env.activeTimers().length, 1);
+  assert.equal(env.activeTimers()[0].delay, GENTLE_POLL_INTERVAL_MS);
+
+  // Enter running state via family:refresh-quotas-result -> switches to 4s short polling and cancels gentle timer
+  env.dispatchParentMessage({ type: "family:refresh-quotas-result", ok: true, refreshing: true });
+  assert.equal(env.exports.getPollState().gentlePollTimer, null, "gentle timer must stop while short poll is active");
+  assert.notEqual(env.exports.getPollState().pollTimer, null);
+  assert.equal(env.activeTimers().length, 1);
+  assert.equal(env.activeTimers()[0].delay, 4000);
+
+  // Run all 6 short-poll attempts while report remains refreshing
+  for (let i = 1; i <= maxPollAttempts; i++) {
+    const shortTimer = env.activeTimers().find(t => t.delay === 4000);
+    assert.ok(shortTimer, `expected 4s short-poll timer before attempt ${i}`);
+    env.advanceTime(4000);
+    env.flushTimers();
+    assert.equal(env.exports.getPollState().pollAttempts, i);
+    assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, i);
+    env.dispatchParentMessage({ type: "family:report-update", payload: refreshingFixture(), fromPoll: true });
+  }
+
+  // After 6 attempts, short poll stops, timeout warning is shown, and admin falls back to gentle polling
+  assert.equal(env.exports.getPollState().pollTimer, null);
+  assert.equal(env.exports.getState().refreshBanner?.state, "warn");
+  assert.match(env.exports.getState().refreshBanner?.text || "", /后台仍在刷新/);
+  assert.notEqual(env.exports.getPollState().gentlePollTimer, null, "must fall back to gentle polling after max short-poll attempts");
+  assert.ok(env.activeTimers().some(t => t.delay === GENTLE_POLL_INTERVAL_MS));
+
+  // Starting another refresh and completing early before 6 attempts also falls back to gentle polling
+  env.dispatchParentMessage({ type: "family:refresh-quotas-result", ok: true, refreshing: true });
+  assert.equal(env.exports.getPollState().pollAttempts, 0);
+  assert.notEqual(env.exports.getPollState().pollTimer, null);
+  env.advanceTime(4000);
+  env.flushTimers();
+  env.dispatchParentMessage({ type: "family:report-update", payload: idleFixture(), fromPoll: true });
+  assert.equal(env.exports.getPollState().pollTimer, null);
+  assert.equal(env.exports.getState().refreshBanner?.state, "good");
+  assert.notEqual(env.exports.getPollState().gentlePollTimer, null, "must fall back to gentle polling after refresh completes");
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length, 0);
+});
+
+test("visibilitychange pauses all timers when hidden and applies 30s throttle vs remaining-interval reschedule on return", () => {
+  const memberPayload = baseReport([{
+    name: "Gemini", start: START, reset: RESET, read: NOW, used: 20, estimate: 1000,
+    total: { input: 100, output: 100, cache: 0, unpriced: 0 },
+    members: []
+  }]);
+  const env = bootFamily(memberPayload, { now: NOW });
+  const { GENTLE_POLL_INTERVAL_MS, VISIBILITY_RESYNC_THROTTLE_MS } = env.exports.getPollState();
+  assert.equal(VISIBILITY_RESYNC_THROTTLE_MS, 30_000);
+  assert.equal(env.activeTimers().length, 1);
+
+  // 1. Hide page -> all timers cleared, zero polls while hidden
+  env.advanceTime(10_000);
+  env.setVisibility(true);
+  assert.equal(env.exports.getPollState().gentlePollTimer, null);
+  assert.equal(env.exports.getPollState().pollTimer, null);
+  assert.equal(env.activeTimers().length, 0, "no polling timer may remain active while hidden");
+  env.advanceTime(15_000); // total 25s since lastReportSyncAt (< 30s)
+  env.flushTimers();
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 0, "zero polls while hidden");
+
+  // 2. Return before 30s elapsed (25s < 30s) -> no immediate poll, rescheduled for remaining interval (90s - 25s = 65s)
+  env.setVisibility(false);
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 0, "must not immediately poll when < 30s elapsed");
+  const remainingTimers = env.activeTimers();
+  assert.equal(remainingTimers.length, 1);
+  assert.equal(remainingTimers[0].delay, GENTLE_POLL_INTERVAL_MS - 25_000);
+
+  // 3. Hide again and stay away past 30s (total 40s since lastReportSyncAt >= 30s) -> immediate catch-up poll & reset cycle
+  env.setVisibility(true);
+  assert.equal(env.activeTimers().length, 0);
+  env.advanceTime(15_000); // total 40s elapsed
+  env.setVisibility(false);
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 1, "must immediately catch up when >= 30s elapsed");
+  const resetTimers = env.activeTimers();
+  assert.equal(resetTimers.length, 1);
+  assert.equal(resetTimers[0].delay, GENTLE_POLL_INTERVAL_MS, "cycle must reset to full gentle interval on catch-up");
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length, 0);
+});
+
+test("member inline input focus defers gentle poll updates to pendingPollPayload and flushes on focusout preserving scroll", async () => {
+  const memberPayload = groupName => baseReport([{
+    name: "Gemini", start: START, reset: RESET, read: NOW, used: 20, estimate: 1000,
+    total: { input: 100, output: 100, cache: 0, unpriced: 0 },
+    members: [{ name: "member-a", at: NOW, coverage: "complete", input: 100, output: 100, cache: 0 }]
+  }], { group: groupName });
+
+  const env = bootFamily(memberPayload("成员-旧视图"), { now: NOW });
+  const input = env.doc.createElement("input");
+  env.mainEl.append(input);
+  input.focus();
+  assert.equal(env.exports.hasActiveInlineEdit(), true);
+
+  env.ctx.scrollY = 310;
+  env.dispatchParentMessage({
+    type: "family:report-update",
+    payload: memberPayload("成员-暂存新视图"),
+    fromPoll: true
+  });
+  assert.equal(env.exports.getInlineState().pendingPollPayload?.group, "成员-暂存新视图");
+  assert.match(env.mainEl.textContent, /成员-旧视图/, "focused input must prevent poll redraw");
+
+  // Blur + focusout flushes deferred update and preserves scroll
+  input.blur();
+  env.mainEl.dispatchEvent({ type: "focusout", target: input });
+  await Promise.resolve();
+  assert.equal(env.exports.getInlineState().pendingPollPayload, null);
+  assert.match(env.mainEl.textContent, /成员-暂存新视图/);
+  assert.equal(env.ctx.scrollY, 310, "scroll position must be preserved when flushing deferred poll update");
+});
+
+test("report-update-error stops all polling on denied and retries gently on transient unavailable while preserving snapshot", () => {
+  const memberPayload = baseReport([{
+    name: "Gemini", start: START, reset: RESET, read: NOW, used: 20, estimate: 1000,
+    total: { input: 100, output: 100, cache: 0, unpriced: 0 },
+    members: []
+  }], { group: "保留快照家庭" });
+  const env = bootFamily(memberPayload, { now: NOW });
+  const { GENTLE_POLL_INTERVAL_MS } = env.exports.getPollState();
+
+  // Fire initial gentle poll, then simulate transient unavailable error
+  env.advanceTime(GENTLE_POLL_INTERVAL_MS);
+  env.flushTimers();
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 1);
+
+  env.dispatchParentMessage({ type: "family:report-update-error", error: "unavailable", fromPoll: true });
+  assert.match(env.mainEl.textContent, /保留快照家庭/, "transient error must retain last valid snapshot");
+  assert.equal(env.exports.getState().refreshBanner?.staleNotice, true);
+  assert.equal(env.exports.getPollState().pollDenied, false);
+  assert.notEqual(env.exports.getPollState().gentlePollTimer, null, "transient error while visible must continue gentle retries");
+
+  // Retry fires on gentle interval
+  env.advanceTime(GENTLE_POLL_INTERVAL_MS);
+  env.flushTimers();
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 2);
+
+  // Now simulate denied error -> stops all polling permanently (even across visibilitychange)
+  env.dispatchParentMessage({ type: "family:report-update-error", error: "denied", fromPoll: true });
+  assert.match(env.mainEl.textContent, /保留快照家庭/, "denied error must retain last valid snapshot");
+  assert.match(env.exports.getState().refreshBanner?.text || "", /权限已失效/);
+  assert.equal(env.exports.getState().refreshBanner?.retry, false);
+  assert.equal(env.exports.getPollState().pollDenied, true);
+  assert.equal(env.exports.getPollState().gentlePollTimer, null);
+  assert.equal(env.exports.getPollState().pollTimer, null);
+  assert.equal(env.activeTimers().length, 0);
+
+  // Visibility toggle after denied must NOT resume polling
+  env.setVisibility(true);
+  env.advanceTime(60_000);
+  env.setVisibility(false);
+  env.flushTimers();
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 2, "denied state must never emit further polls");
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length, 0);
+});
