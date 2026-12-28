@@ -269,6 +269,12 @@ func NewManaged(dir string) (*Managed, error) {
 	}
 	manager.clock.Store(&defaultClock)
 	manager.refresher = NewVPSRefresherFromEnv(manager.onVPSRefreshDone)
+	if manager.refresher != nil {
+		manager.refresher.onAttempt = manager.onVPSRefreshAttempt
+		if state, stateErr := readQuotaRefreshState(dir); stateErr == nil {
+			manager.refresher.HydrateLastRun(state.OwnerLastRun)
+		}
+	}
 	if !validHex(manager.key, 64) {
 		return nil, ErrDenied
 	}
@@ -385,8 +391,16 @@ func (manager *Managed) SetReleasePublicKey(hexKey string) {
 func (manager *Managed) SetVPSRefresher(refresher *VPSRefresher) {
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
-	if refresher != nil && refresher.onDone == nil {
-		refresher.onDone = manager.onVPSRefreshDone
+	if refresher != nil {
+		if refresher.onDone == nil {
+			refresher.onDone = manager.onVPSRefreshDone
+		}
+		if refresher.onAttempt == nil {
+			refresher.onAttempt = manager.onVPSRefreshAttempt
+		}
+		if state, err := readQuotaRefreshState(manager.dir); err == nil {
+			refresher.HydrateLastRun(state.OwnerLastRun)
+		}
 	}
 	manager.refresher = refresher
 }
@@ -503,6 +517,21 @@ func (manager *Managed) now() time.Time {
 	return time.Now()
 }
 
+func (manager *Managed) onVPSRefreshAttempt(owner string, attemptAt time.Time) {
+	if strings.TrimSpace(owner) == "" || attemptAt.IsZero() {
+		return
+	}
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	state, err := readQuotaRefreshState(manager.dir)
+	if err != nil {
+		state = quotaRefreshState{}
+	}
+	if updateOwnerLastRun(&state, owner, attemptAt.UnixMilli()) {
+		_ = writeQuotaRefreshState(manager.dir, state)
+	}
+}
+
 func (manager *Managed) onVPSRefreshDone(familyName string, snaps []QuotaSnapshot, status FamilyRefreshStatus) {
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
@@ -539,6 +568,21 @@ func (manager *Managed) onVPSRefreshDone(familyName string, snaps []QuotaSnapsho
 			norm.UpdatedAt = nowMS
 		}
 		state.Families[familyName] = norm
+	}
+	if owner := strings.ToLower(strings.TrimSpace(manager.book.Owners[familyName])); owner != "" {
+		var runMS int64
+		if status.UpdatedAt > runMS {
+			runMS = status.UpdatedAt
+		}
+		for _, snap := range snaps {
+			if snap.Read > runMS {
+				runMS = snap.Read
+			}
+		}
+		if runMS == 0 {
+			runMS = nowMS
+		}
+		updateOwnerLastRun(&state, owner, runMS)
 	}
 	state.CompletedAt = nowMS
 	_ = writeQuotaRefreshState(manager.dir, state)
@@ -1061,6 +1105,15 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			refreshState.Families = map[string]FamilyRefreshStatus{}
 		}
 		for _, snap := range normalized {
+			if snap.Source == "agy-live" || snap.Source == vpsQuotaSource {
+				if owner := strings.ToLower(strings.TrimSpace(book.Owners[snap.Family])); owner != "" && snap.Read > 0 {
+					effectiveMS := min(snap.Read, nowMS)
+					updateOwnerLastRun(&refreshState, owner, effectiveMS)
+					if manager.refresher != nil {
+						manager.refresher.NoteExternalSnapshot(owner, time.UnixMilli(effectiveMS))
+					}
+				}
+			}
 			if _, explicit := input.RefreshStatuses[snap.Family]; explicit {
 				continue
 			}
@@ -1094,6 +1147,15 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			}
 			if norm.UpdatedAt == 0 {
 				norm.UpdatedAt = nowMS
+			}
+			if norm.Mode == "live-agy" && (norm.Source == "agy-live" || norm.Source == vpsQuotaSource) && norm.UpdatedAt > 0 {
+				if owner := strings.ToLower(strings.TrimSpace(book.Owners[fam])); owner != "" {
+					effectiveMS := min(norm.UpdatedAt, nowMS)
+					updateOwnerLastRun(&refreshState, owner, effectiveMS)
+					if manager.refresher != nil {
+						manager.refresher.NoteExternalSnapshot(owner, time.UnixMilli(effectiveMS))
+					}
+				}
 			}
 			if manager.refresher != nil {
 				if owner := strings.ToLower(strings.TrimSpace(book.Owners[fam])); owner != "" {

@@ -63,6 +63,10 @@ func resetLocalAgyUsageCache() {
 	localAgyCache.mu.Lock()
 	localAgyCache.byUser = nil
 	localAgyCache.mu.Unlock()
+	agyRefreshCoord.mu.Lock()
+	agyRefreshCoord.lastRun = nil
+	agyRefreshCoord.inFlight = nil
+	agyRefreshCoord.mu.Unlock()
 }
 
 // defaultLocalAgyBinary finds the official `agy` binary on PATH or in its
@@ -160,7 +164,7 @@ func (g googleAccount) localAgyUsageQuota(ctx context.Context, q SubscriptionQuo
 		return q, true
 	}
 	force := localAgyForceRefresh(ctx)
-	ws, readAt, err := readLocalAgyUsage(ctx, bin, g.user, force)
+	ws, readAt, asOf, err := readLocalAgyUsage(ctx, bin, g.user, force)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			q.Error = fmt.Sprintf("Antigravity: agy usage timed out (%v)", err)
@@ -178,6 +182,10 @@ func (g googleAccount) localAgyUsageQuota(ctx context.Context, q SubscriptionQuo
 		t := readAt
 		q.ReadAt = &t
 	}
+	if asOf != nil && !asOf.IsZero() {
+		t := *asOf
+		q.AsOf = &t
+	}
 	return q, true
 }
 
@@ -189,36 +197,35 @@ func localAgyForceRefresh(ctx context.Context) bool {
 	return ok && r.provider == "antigravity"
 }
 
-func readLocalAgyUsage(ctx context.Context, bin, user string, force bool) ([]QuotaWindow, time.Time, error) {
-	key := strings.ToLower(strings.TrimSpace(user))
+func readLocalAgyUsage(ctx context.Context, bin, user string, force bool) ([]QuotaWindow, time.Time, *time.Time, error) {
+	key := normalizeAgyAccount(user)
 	now := localAgyUsageNow()
-	if !force {
-		localAgyCache.mu.Lock()
-		entry, ok := localAgyCache.byUser[key]
-		localAgyCache.mu.Unlock()
-		if ok && !entry.at.IsZero() && !entry.at.After(now) && now.Sub(entry.at) < localAgyUsageTTL {
-			return cloneLocalAgyWindows(entry.windows, now), entry.at, nil
+	// Both background polls and force refreshes honor the 3-minute per-account
+	// manual cooldown window, reusing fresh memory or quotas.json readings and
+	// aligning agyAuto.tried so automatic reads stay synchronized.
+	if card, ok := FreshAgyQuotaCard(key, localAgyUsageTTL, now); ok {
+		readAt := now
+		if card.ReadAt != nil && !card.ReadAt.IsZero() {
+			readAt = *card.ReadAt
+		} else if card.AsOf != nil && !card.AsOf.IsZero() {
+			readAt = *card.AsOf
 		}
+		NoteAgyRefresh(key, readAt)
+		return cloneLocalAgyWindows(card.Windows, now), readAt, card.AsOf, nil
 	}
-	raw, err := localAgyUsageExec(ctx, bin)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	readAt := localAgyUsageNow()
-	ws, err := parseLocalAgyUsage(raw, readAt)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	localAgyCache.mu.Lock()
-	if localAgyCache.byUser == nil {
-		localAgyCache.byUser = map[string]localAgyCacheEntry{}
-	}
-	localAgyCache.byUser[key] = localAgyCacheEntry{
-		windows: cloneLocalAgyWindows(ws, readAt),
-		at:      readAt,
-	}
-	localAgyCache.mu.Unlock()
-	return cloneLocalAgyWindows(ws, readAt), readAt, nil
+	_ = force
+	return doLocalAgySingleflight(ctx, key, now, func(runCtx context.Context) ([]QuotaWindow, time.Time, error) {
+		raw, err := localAgyUsageExec(runCtx, bin)
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+		readAt := localAgyUsageNow()
+		ws, err := parseLocalAgyUsage(raw, readAt)
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+		return ws, readAt, nil
+	})
 }
 
 func cloneLocalAgyWindows(ws []QuotaWindow, now time.Time) []QuotaWindow {

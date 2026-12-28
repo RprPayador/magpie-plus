@@ -120,13 +120,19 @@ var agyAuto struct {
 // magpie's own next read waits agyAutoReadEvery from it, and what its own
 // last one failed with is no longer shown.
 func agyAutoAsked(user string, at time.Time) {
+	key := normalizeAgyAccount(user)
+	if key == "" || at.IsZero() {
+		return
+	}
 	agyAuto.Lock()
 	defer agyAuto.Unlock()
 	if agyAuto.tried == nil {
 		agyAuto.tried = map[string]time.Time{}
 	}
-	agyAuto.tried[strings.ToLower(user)] = at
-	delete(agyAuto.failed, strings.ToLower(user))
+	if at.After(agyAuto.tried[key]) {
+		agyAuto.tried[key] = at
+	}
+	delete(agyAuto.failed, key)
 }
 
 // agyReadsItself says magpie may read the usage of the account agy is on,
@@ -176,14 +182,15 @@ func agyAutoReading(ctx context.Context, pp plugin.Provider, on Login) Subscript
 		return agyAutoShown(on)
 	}
 	kept := keptAgyReading(on)
-	user := strings.ToLower(on.User)
+	user := normalizeAgyAccount(on.User)
 	now := time.Now()
+	_, coordFresh := AgyCooldownActive(user, agyAutoReadEvery, now)
 	agyAuto.Lock()
 	tried := agyAuto.tried[user]
 	failed, hasFailed := agyAuto.failed[user]
 	keptNew := kept.AsOf != nil && now.Sub(*kept.AsOf) < agyAutoReadEvery && !kept.AsOf.After(now)
 	triedNew := now.Sub(tried) < agyAutoReadEvery && !tried.After(now)
-	if agyAuto.busy || keptNew || triedNew {
+	if agyAuto.busy || keptNew || triedNew || coordFresh {
 		agyAuto.Unlock()
 		return agyAutoFailed(kept, failed, hasFailed, tried)
 	}
@@ -232,5 +239,8 @@ func agyAutoReading(ctx context.Context, pp plugin.Provider, on Login) Subscript
 		delete(agyAuto.failed, user)
 	}
 	agyAuto.Unlock()
+	if q.Error == "" && q.ReadError == "" && !q.ReadDeferred {
+		NoteAgyRefresh(user, now)
+	}
 	return q
 }

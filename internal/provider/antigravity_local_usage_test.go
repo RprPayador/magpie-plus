@@ -223,27 +223,46 @@ func TestAgyLocalUsageBypassesPrivateAPIAndHonorsCacheAndForceRefresh(t *testing
 		t.Fatalf("cached ResetSecs = %d, want %d", q2.Windows[0].ResetSecs, q1.Windows[0].ResetSecs-60)
 	}
 
-	// User clicks card refresh button (Asked(ctx)) -> bypasses TTL immediately!
+	// User clicks card refresh button (Asked(ctx)) within 3-minute cooldown -> reuses cached reading and aligns agyAuto.tried!
 	q3 := g.quota(Asked(t.Context()), "")
-	if runs.Load() != 2 {
-		t.Fatalf("manual Asked refresh did not force agy usage: runs=%d", runs.Load())
+	if runs.Load() != 1 {
+		t.Fatalf("manual Asked refresh within cooldown ran agy usage: runs=%d, want 1", runs.Load())
 	}
-	if q3.Windows[0].Used != 15 || q3.Windows[1].Used != 9 {
-		t.Fatalf("manual refresh did not pick up new values: %+v", q3.Windows)
+	if q3.ReadAt == nil || !q3.ReadAt.Equal(time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)) {
+		t.Fatalf("cooldown Asked refresh ReadAt = %v, want original read time", q3.ReadAt)
+	}
+	if q3.AsOf == nil || !q3.AsOf.Equal(time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)) {
+		t.Fatalf("cooldown Asked refresh AsOf = %v, want original read time", q3.AsOf)
+	}
+	agyAuto.Lock()
+	triedAt := agyAuto.tried[strings.ToLower(g.user)]
+	agyAuto.Unlock()
+	if !triedAt.Equal(time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)) {
+		t.Fatalf("agyAuto.tried = %v, want %v", triedAt, time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC))
 	}
 
-	// Single-card RefreshUsage context also bypasses TTL immediately.
+	// Single-card RefreshUsage context within cooldown also reuses cached reading.
 	cardCtx := context.WithValue(t.Context(), cardRefreshKey{}, cardRefresh{provider: "antigravity", user: g.user})
 	_ = g.quota(cardCtx, "")
-	if runs.Load() != 3 {
-		t.Fatalf("cardRefreshKey did not force agy usage: runs=%d", runs.Load())
+	if runs.Load() != 1 {
+		t.Fatalf("cardRefreshKey within cooldown ran agy usage: runs=%d, want 1", runs.Load())
+	}
+
+	// Once 3-minute cooldown expires, manual Asked refresh runs agy usage and picks up new values.
+	curNow = curNow.Add(localAgyUsageTTL + time.Second)
+	q4 := g.quota(Asked(t.Context()), "")
+	if runs.Load() != 2 {
+		t.Fatalf("post-cooldown Asked refresh did not run agy usage: runs=%d, want 2", runs.Load())
+	}
+	if q4.Windows[0].Used != 15 || q4.Windows[1].Used != 9 {
+		t.Fatalf("post-cooldown manual refresh did not pick up new values: %+v", q4.Windows)
 	}
 
 	// Background poll after TTL expires (3m) runs agy usage again.
 	curNow = curNow.Add(localAgyUsageTTL + time.Second)
 	_ = g.quota(t.Context(), "")
-	if runs.Load() != 4 {
-		t.Fatalf("post-TTL poll did not re-run agy usage: runs=%d", runs.Load())
+	if runs.Load() != 3 {
+		t.Fatalf("post-TTL poll did not re-run agy usage: runs=%d, want 3", runs.Load())
 	}
 }
 
@@ -254,7 +273,9 @@ func TestAgyLocalUsageErrorKeepsPriorReadingAndHonorsHeldRead(t *testing.T) {
 	}
 	googleSandbox(t, vendor)
 
-	now := time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
+	futureReset := now.Add(5 * 24 * time.Hour).Format(time.RFC3339)
+	futureTSV := strings.ReplaceAll(realAgyUsageTSV, "2026-12-27T09:37:26Z", futureReset)
 	failNext := false
 	var runs atomic.Int32
 	stubLocalAgyUsage(t, "/fake/agy", func(ctx context.Context, bin string) ([]byte, error) {
@@ -262,7 +283,7 @@ func TestAgyLocalUsageErrorKeepsPriorReadingAndHonorsHeldRead(t *testing.T) {
 		if failNext {
 			return nil, context.DeadlineExceeded
 		}
-		return []byte(realAgyUsageTSV), nil
+		return []byte(futureTSV), nil
 	}, func() time.Time { return now })
 
 	app, _ := googleAppOf("antigravity")
@@ -273,7 +294,8 @@ func TestAgyLocalUsageErrorKeepsPriorReadingAndHonorsHeldRead(t *testing.T) {
 		t.Fatalf("initial reading failed: %+v", good)
 	}
 
-	// Transient timeout preserves last good reading via keepLast with AsOf + ReadError.
+	// Transient timeout after cooldown expires preserves last good reading via keepLast with AsOf + ReadError.
+	now = now.Add(localAgyUsageTTL + time.Second)
 	failNext = true
 	degraded := keepReading(Asked(t.Context()), readNow(g.quota(Asked(t.Context()), "")), g.user)
 	if degraded.Error != "" {

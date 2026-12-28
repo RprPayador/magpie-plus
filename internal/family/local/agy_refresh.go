@@ -15,10 +15,12 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/family"
 	"github.com/yetone/magpie/internal/proc"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 type FamilyRefreshItem struct {
@@ -42,7 +44,213 @@ type RefreshAllResult struct {
 	Message         string              `json:"message,omitempty"`
 }
 
-var refreshing = make(chan struct{}, 1)
+type ownerRefreshCall struct {
+	done     chan struct{}
+	items    []LocalAccountQuota
+	signedIn bool
+	reused   bool
+	readAt   time.Time
+	err      error
+}
+
+var ownerRefreshFlight struct {
+	mu       sync.Mutex
+	inFlight map[string]*ownerRefreshCall
+}
+
+func cloneLocalAccountQuotas(items []LocalAccountQuota) []LocalAccountQuota {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]LocalAccountQuota, len(items))
+	for i, item := range items {
+		if item.SessionUsed != nil {
+			v := *item.SessionUsed
+			item.SessionUsed = &v
+		}
+		out[i] = item
+	}
+	return out
+}
+
+func freshLocalQuotasFromProvider(owner string, now time.Time) ([]LocalAccountQuota, time.Time, bool) {
+	norm := strings.ToLower(strings.TrimSpace(owner))
+	if norm == "" {
+		return nil, time.Time{}, false
+	}
+	card, ok := provider.FreshAgyQuotaCard(norm, provider.LocalAgyManualCooldown, now)
+	if !ok || card.Error != "" || len(card.Windows) == 0 {
+		return nil, time.Time{}, false
+	}
+	var readAt time.Time
+	if card.ReadAt != nil && !card.ReadAt.IsZero() {
+		readAt = *card.ReadAt
+	} else if card.AsOf != nil && !card.AsOf.IsZero() {
+		readAt = *card.AsOf
+	}
+	if readAt.IsZero() || readAt.After(now) {
+		return nil, time.Time{}, false
+	}
+	type poolAcc struct {
+		hasWeekly    bool
+		used         float64
+		reset        int64
+		sessionUsed  *float64
+		sessionReset int64
+	}
+	byPool := map[string]*poolAcc{}
+	getAcc := func(pool string) *poolAcc {
+		acc := byPool[pool]
+		if acc == nil {
+			acc = &poolAcc{}
+			byPool[pool] = acc
+		}
+		return acc
+	}
+	for _, w := range card.Windows {
+		if !w.PoolWindow() || !w.HasMeasuredShare() {
+			continue
+		}
+		pool := family.NormalizePoolName(w.Pool)
+		if pool == "" {
+			continue
+		}
+		span := provider.WindowSpan(w)
+		var resetMS int64
+		if w.ResetsAt != nil && !w.ResetsAt.IsZero() {
+			resetMS = w.ResetsAt.UnixMilli()
+		}
+		acc := getAcc(pool)
+		switch {
+		case span == family.Week || strings.EqualFold(w.Name, "7 days"):
+			acc.hasWeekly = true
+			acc.used = w.Used
+			acc.reset = resetMS
+		case span == 5*time.Hour || strings.EqualFold(w.Name, "5 hours"):
+			v := w.Used
+			acc.sessionUsed = &v
+			acc.sessionReset = resetMS
+		}
+	}
+	readMS := readAt.UnixMilli()
+	out := make([]LocalAccountQuota, 0, len(byPool))
+	for _, pool := range []string{"Gemini", "Claude & GPT", "Claude", "GPT"} {
+		acc := byPool[pool]
+		if acc == nil || !acc.hasWeekly {
+			continue
+		}
+		out = append(out, LocalAccountQuota{
+			Email:        norm,
+			Pool:         pool,
+			Used:         acc.used,
+			Reset:        acc.reset,
+			Read:         readMS,
+			SessionUsed:  acc.sessionUsed,
+			SessionReset: acc.sessionReset,
+			Source:       "agy-live",
+		})
+	}
+	if len(out) == 0 {
+		return nil, time.Time{}, false
+	}
+	return out, readAt, true
+}
+
+func localQuotasToProviderWindows(items []LocalAccountQuota, readAt time.Time) []provider.QuotaWindow {
+	out := make([]provider.QuotaWindow, 0, len(items)*2)
+	for _, item := range items {
+		if item.SessionUsed != nil {
+			w := provider.QuotaWindow{
+				Pool:  item.Pool,
+				Name:  "5 hours",
+				Span:  5 * time.Hour,
+				Used:  *item.SessionUsed,
+				Aside: true,
+			}
+			if item.SessionReset > 0 {
+				t := time.UnixMilli(item.SessionReset)
+				w.ResetsAt = &t
+				w.ResetSecs = int64(max(t.Sub(readAt), 0) / time.Second)
+			}
+			out = append(out, w)
+		}
+		w := provider.QuotaWindow{
+			Pool:  item.Pool,
+			Name:  "7 days",
+			Span:  family.Week,
+			Used:  item.Used,
+			Aside: true,
+		}
+		if item.Reset > 0 {
+			t := time.UnixMilli(item.Reset)
+			w.ResetsAt = &t
+			w.ResetSecs = int64(max(t.Sub(readAt), 0) / time.Second)
+		}
+		out = append(out, w)
+	}
+	return out
+}
+
+func refreshOwnerQuota(ctx context.Context, owner string, now time.Time) ([]LocalAccountQuota, bool, bool, time.Time, error) {
+	norm := strings.ToLower(strings.TrimSpace(owner))
+	if items, readAt, ok := freshLocalQuotasFromProvider(norm, now); ok {
+		provider.NoteAgyRefresh(norm, readAt)
+		return items, true, true, readAt, nil
+	}
+
+	ownerRefreshFlight.mu.Lock()
+	if call, ok := ownerRefreshFlight.inFlight[norm]; ok {
+		ownerRefreshFlight.mu.Unlock()
+		select {
+		case <-call.done:
+			return cloneLocalAccountQuotas(call.items), call.signedIn, call.reused, call.readAt, call.err
+		case <-ctx.Done():
+			return nil, false, false, time.Time{}, ctx.Err()
+		}
+	}
+	call := &ownerRefreshCall{done: make(chan struct{})}
+	if ownerRefreshFlight.inFlight == nil {
+		ownerRefreshFlight.inFlight = map[string]*ownerRefreshCall{}
+	}
+	ownerRefreshFlight.inFlight[norm] = call
+	ownerRefreshFlight.mu.Unlock()
+
+	defer func() {
+		ownerRefreshFlight.mu.Lock()
+		delete(ownerRefreshFlight.inFlight, norm)
+		close(call.done)
+		ownerRefreshFlight.mu.Unlock()
+	}()
+
+	if items, readAt, ok := freshLocalQuotasFromProvider(norm, time.Now()); ok {
+		provider.NoteAgyRefresh(norm, readAt)
+		call.items = cloneLocalAccountQuotas(items)
+		call.signedIn = true
+		call.reused = true
+		call.readAt = readAt
+		return items, true, true, readAt, nil
+	}
+
+	liveItems, signedIn, liveErr := runIsolatedAgyUsage(ctx, norm)
+	call.items = cloneLocalAccountQuotas(liveItems)
+	call.signedIn = signedIn
+	call.err = liveErr
+	if signedIn && liveErr == nil && len(liveItems) > 0 {
+		var newestMS int64
+		for _, item := range liveItems {
+			if item.Read > newestMS {
+				newestMS = item.Read
+			}
+		}
+		readAt := time.Now()
+		if newestMS > 0 {
+			readAt = time.UnixMilli(newestMS)
+		}
+		call.readAt = readAt
+		provider.RecordAgyLiveQuota(norm, localQuotasToProviderWindows(liveItems, readAt), readAt)
+	}
+	return liveItems, signedIn, false, call.readAt, liveErr
+}
 
 // OwnerHomeKey returns the stable 16-hex directory key for a family owner's
 // isolated official Linux/WSL agy home directory.
@@ -315,11 +523,8 @@ func defaultHasLocalQuotaSources() bool {
 // summaries are uploaded to the family-usage server.
 func RefreshAllQuotas(ctx context.Context) (RefreshAllResult, error) {
 	result := RefreshAllResult{Families: []FamilyRefreshItem{}}
-	select {
-	case refreshing <- struct{}{}:
-		defer func() { <-refreshing }()
-	case <-ctx.Done():
-		return result, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return result, err
 	}
 	if !HasLocalQuotaSources() {
 		return result, ErrNoQuota
@@ -353,7 +558,7 @@ func RefreshAllQuotas(ctx context.Context) (RefreshAllResult, error) {
 			})
 			continue
 		}
-		liveItems, signedIn, liveErr := runIsolatedAgyUsage(ctx, owner)
+		liveItems, signedIn, reused, readAt, liveErr := refreshOwnerQuota(ctx, owner, time.Now())
 		if signedIn && liveErr == nil && len(liveItems) > 0 {
 			for _, item := range liveItems {
 				used := item.Used
@@ -369,11 +574,24 @@ func RefreshAllQuotas(ctx context.Context) (RefreshAllResult, error) {
 				})
 			}
 			msg := "已通过隔离官方 AGY 实时刷新"
+			updatedAt := nowMS
+			cooldown := false
+			var cooldownUntil int64
+			if reused {
+				msg = "防风控冷却期内复用本地新鲜官方读数"
+				if !readAt.IsZero() {
+					updatedAt = readAt.UnixMilli()
+					cooldown = true
+					cooldownUntil = readAt.Add(provider.LocalAgyManualCooldown).UnixMilli()
+				}
+			}
 			statuses[fam] = family.FamilyRefreshStatus{
-				Mode:      "live-agy",
-				Source:    "agy-live",
-				UpdatedAt: nowMS,
-				Message:   msg,
+				Mode:          "live-agy",
+				Source:        "agy-live",
+				UpdatedAt:     updatedAt,
+				Cooldown:      cooldown,
+				CooldownUntil: cooldownUntil,
+				Message:       msg,
 			}
 			result.LiveCount++
 			result.Families = append(result.Families, FamilyRefreshItem{

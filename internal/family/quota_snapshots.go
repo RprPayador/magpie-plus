@@ -29,9 +29,26 @@ type QuotaSnapshot struct {
 type quotaSnapshotStore map[string]map[string]QuotaSnapshot
 
 type quotaRefreshState struct {
-	RequestedAt int64                          `json:"requestedAt,omitempty"`
-	CompletedAt int64                          `json:"completedAt,omitempty"`
-	Families    map[string]FamilyRefreshStatus `json:"families,omitempty"`
+	RequestedAt  int64                          `json:"requestedAt,omitempty"`
+	CompletedAt  int64                          `json:"completedAt,omitempty"`
+	Families     map[string]FamilyRefreshStatus `json:"families,omitempty"`
+	OwnerLastRun map[string]int64               `json:"ownerLastRun,omitempty"`
+}
+
+func updateOwnerLastRun(state *quotaRefreshState, owner string, atMS int64) bool {
+	norm := strings.ToLower(strings.TrimSpace(owner))
+	if state == nil || norm == "" || atMS <= 0 {
+		return false
+	}
+	key := OwnerHomeKey(norm)
+	if state.OwnerLastRun == nil {
+		state.OwnerLastRun = map[string]int64{}
+	}
+	if atMS > state.OwnerLastRun[key] {
+		state.OwnerLastRun[key] = atMS
+		return true
+	}
+	return false
 }
 
 func quotaRefreshPath(dir string) string {
