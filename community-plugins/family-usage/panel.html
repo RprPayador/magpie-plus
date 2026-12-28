@@ -828,6 +828,7 @@ const messages = {
   offline: "未收到服务确认。请检查网络和证书，已有授权会自动重试。",
   rejected: "本机上报快照被服务端校验拒绝（常见原因为系统时间偏差或快照数据异常），已跳过无效缓存，将在下次同步重新采集。",
   "proxy-env-blocked": "检测到异常的 API 端点覆盖或 hosts 劫持配置，已暂停采集与上报。请清理异常环境变量或 hosts 条目后重试。",
+  "update-failed": "插件自动升级失败，将在后续同步中重试；如持续失败请检查网络连接或手动重新安装官方版本。",
   integrity: "客户端完整性校验未通过（疑似修改或非官方构建）。请前往 https://github.com/RprPayador/agy-family-usage 重新安装官方签名版本，如需功能改进欢迎提交 Issue 或 PR。",
   busy: "插件正在同步，请稍后刷新。"
 };
@@ -840,7 +841,12 @@ const skipReasonLabels = {
   "steps-row-limit": "步骤行数截断",
   "gen-metadata-budget": "元数据预算截断",
   "conflicting-duplicate": "冲突重复记录",
-  "proxy-env-blocked": "代理环境拦截"
+  "proxy-env-blocked": "代理环境拦截",
+  "env-endpoint-override": "环境变量端点覆盖",
+  "hosts-hijack": "Hosts 劫持",
+  "env-signin-override": "环境变量登录覆盖",
+  "db-limit": "数据库读取限额",
+  "foreign-owner": "非本人归属会话"
 };
 function resolveStateMessage(state, fallback = "状态未知，已暂停。") {
   if (typeof state === "string" && Object.hasOwn(messages, state)) return messages[state];
@@ -996,7 +1002,7 @@ let selectedPoolName = "", selectedTrendMode = "", selectedMemberTimelineMode = 
 let pinnedError = "", pinnedErrorUntil = 0;
 let scrollLockRaf = 0, activeScrollUnlock = null;
 const ERROR_HOLD_MS = 10000;
-const ERROR_STATES = new Set(["denied", "expired", "identity", "invite", "storage", "refresh", "offline", "rejected", "proxy-env-blocked", "integrity"]);
+const ERROR_STATES = new Set(["denied", "expired", "identity", "invite", "storage", "refresh", "offline", "rejected", "proxy-env-blocked", "update-failed", "integrity"]);
 
 function isErrorState(state) {
   return typeof state === "string" && (ERROR_STATES.has(state) || state.startsWith("quota:"));
@@ -1107,7 +1113,7 @@ function reportedPoolAmount(report, targetPool) {
     ? { amount, partial, tracked, missingMembers, tokens: totalTok, estimatedTokens: estTok }
     : { amount: null, partial, tracked, missingMembers, tokens: totalTok, estimatedTokens: estTok };
 }
-const auditNames = { ok: "一致", review: "需要复核", limited: "证据有限", learning: "积累样本中" };
+const auditNames = { ok: "一致", review: "需要复核", warning: "异常告警", anomaly: "异常告警", limited: "证据有限", learning: "积累样本中" };
 function auditSummary(audit) {
   if (!audit) return "";
   const status = auditNames[audit.status] || "状态未知";
@@ -2217,6 +2223,21 @@ function renderSelectedPoolView(report, pools, members, now) {
         ut.title = upTip;
         idL.append(ut);
       }
+      if (focusUse && focusUse.incomplete) {
+        const inc = mk("span", "部分覆盖", "tag warning");
+        inc.title = "本周期内仅覆盖部分时段或数据不完整";
+        idL.append(inc);
+      }
+      if (focusUse && focusUse.overlap) {
+        const ov = mk("span", "可能重叠", "tag warning");
+        ov.title = "存在多端或同周期重叠时段记录";
+        idL.append(ov);
+      }
+      if (focusUse && focusUse.retained) {
+        const ret = mk("span", "保留较高记录", "tag");
+        ret.title = "服务端保留了同周期内较高的已核验记录";
+        idL.append(ret);
+      }
       const statusText = member.viewOnly
         ? "无需上报"
         : focusUse
@@ -2495,7 +2516,7 @@ function render(data, fromPoll = false) {
     item.append(
       mk("strong", `${poolLabel(pool.pool)} · ${quota}`, left <= 0 ? "spent" : ""),
       mk("small", `读数 ${date(pool.read)} · 周截止 ${date(pool.reset)}`),
-      mk("small", `已计价 $${(pool.input + pool.output + pool.cache).toFixed(4)} · 未计价 ${pool.unpriced} 笔${upSuffix}` + (pool.overlap ? " · 可能重叠" : "") + (pool.recovered ? " · 本周额度曾恢复" : ""))
+      mk("small", `已计价 $${(pool.input + pool.output + pool.cache).toFixed(4)} · 未计价 ${pool.unpriced} 笔${upSuffix}` + (pool.incomplete ? " · 部分覆盖" : "") + (pool.overlap ? " · 可能重叠" : "") + (pool.recovered ? " · 本周额度曾恢复" : ""))
     );
     poolsEl.append(item);
   }
