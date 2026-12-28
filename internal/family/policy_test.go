@@ -5,10 +5,12 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -921,4 +923,90 @@ func TestPerMemberAutoUpgradePolicy(t *testing.T) {
 		Action: "set-member-auto-upgrade", Revision: admin.Revision, Email: memberOff,
 		AutoUpgrade: &falseVal, ClearAutoUpgrade: true,
 	}, 409)
+}
+
+func TestManualTargetPolicyContract(t *testing.T) {
+	f := newAttestTestFixture(t)
+	writeSignedReleaseFixture(t, f.manager.dir, "0.4.22", []byte("official-agy-0.4.22-binary"), f.priv)
+
+	memberEmail := "targeted@example.invalid"
+	client := f.addAndRedeemMember(t, memberEmail, false)
+
+	// Initial attest-v1 poll registers the device at agy 0.4.21.
+	rec, _ := f.doAttestWithRetry(client, http.MethodPost, "/v1/policy", f.policyBody(), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("initial /v1/policy failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Disable silent auto-upgrade for this member, then push a one-time targeted upgrade to 0.4.22.
+	f.adminCall(t, `{"action":"set-member-auto-upgrade","email":"`+memberEmail+`","autoUpgrade":false,"revision":`+strconv.Itoa(f.revision)+`}`)
+	f.adminCall(t, `{"action":"upgrade","email":"`+memberEmail+`","client":"agy","version":"0.4.22","revision":`+strconv.Itoa(f.revision)+`}`)
+
+	// 1. Client with X-Magpie-Attest-Version: v1 + X-Magpie-Manual-Target: 1 receives
+	// autoUpgrade:false, manualTarget:true, targetVersion:"0.4.22", and signed update.
+	rec, _ = f.doAttestWithRetry(client, http.MethodPost, "/v1/policy", f.policyBody(), map[string]string{
+		hdrManualTarget: "1",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("attested manualTarget /v1/policy failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var pol clientPolicy
+	if err := decode(rec.Body.Bytes(), &pol); err != nil {
+		t.Fatalf("strict decode of manualTarget /v1/policy failed: %v body=%s", err, rec.Body.String())
+	}
+	if pol.AutoUpgrade == nil || *pol.AutoUpgrade {
+		t.Fatalf("expected autoUpgrade=false, got %+v", pol.AutoUpgrade)
+	}
+	if !pol.ManualTarget {
+		t.Fatalf("expected manualTarget=true, got body=%s", rec.Body.String())
+	}
+	if pol.Update == nil || pol.Update.Version != "0.4.22" || pol.TargetVersion != "0.4.22" {
+		t.Fatalf("expected update and targetVersion 0.4.22, got %+v", pol)
+	}
+
+	// 2. Client with X-Magpie-Attest-Version: v1 but WITHOUT X-Magpie-Manual-Target MUST NOT
+	// receive the manualTarget key so older strict DisallowUnknownFields decoders continue working.
+	recNoCap, _ := f.doAttestWithRetry(client, http.MethodPost, "/v1/policy", f.policyBody(), nil)
+	if recNoCap.Code != http.StatusOK {
+		t.Fatalf("attested without manualTarget cap failed: %d %s", recNoCap.Code, recNoCap.Body.String())
+	}
+	if strings.Contains(recNoCap.Body.String(), "manualTarget") {
+		t.Fatalf("expected manualTarget omitted without %s header, got body=%s", hdrManualTarget, recNoCap.Body.String())
+	}
+	type strictPreManualTargetPolicy struct {
+		IntervalSeconds    int            `json:"intervalSeconds"`
+		UploadAllowed      bool           `json:"uploadAllowed"`
+		AutoUpgrade        *bool          `json:"autoUpgrade,omitempty"`
+		TargetVersion      string         `json:"targetVersion,omitempty"`
+		Update             *updateRelease `json:"update,omitempty"`
+		Challenge          string         `json:"challenge,omitempty"`
+		ChallengeExpiresAt int64          `json:"challengeExpiresAt,omitempty"`
+		ChallengeKeySalt   string         `json:"challengeKeySalt,omitempty"`
+	}
+	var prePol strictPreManualTargetPolicy
+	if err := decode(recNoCap.Body.Bytes(), &prePol); err != nil {
+		t.Fatalf("strict DisallowUnknownFields decode failed without capability header: %v body=%s", err, recNoCap.Body.String())
+	}
+	if prePol.AutoUpgrade == nil || *prePol.AutoUpgrade || prePol.Update == nil || prePol.Update.Version != "0.4.22" {
+		t.Fatalf("unexpected pre-capability policy: %+v", prePol)
+	}
+
+	// 3. Cancel targeted upgrade -> manualTarget is omitted and update is nil even with capability header.
+	f.adminCall(t, `{"action":"cancel-upgrade","email":"`+memberEmail+`","revision":`+strconv.Itoa(f.revision)+`}`)
+	recCancelled, _ := f.doAttestWithRetry(client, http.MethodPost, "/v1/policy", f.policyBody(), map[string]string{
+		hdrManualTarget: "1",
+	})
+	if recCancelled.Code != http.StatusOK {
+		t.Fatalf("cancelled /v1/policy failed: %d %s", recCancelled.Code, recCancelled.Body.String())
+	}
+	if strings.Contains(recCancelled.Body.String(), "manualTarget") {
+		t.Fatalf("expected manualTarget omitted after cancel-upgrade, got body=%s", recCancelled.Body.String())
+	}
+	var cancelledPol clientPolicy
+	if err := decode(recCancelled.Body.Bytes(), &cancelledPol); err != nil {
+		t.Fatalf("decode cancelled policy failed: %v body=%s", err, recCancelled.Body.String())
+	}
+	if cancelledPol.ManualTarget || cancelledPol.Update != nil || cancelledPol.AutoUpgrade == nil || *cancelledPol.AutoUpgrade {
+		t.Fatalf("unexpected policy after cancel-upgrade: %+v", cancelledPol)
+	}
 }
