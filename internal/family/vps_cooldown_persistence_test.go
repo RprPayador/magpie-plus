@@ -310,3 +310,71 @@ func TestVPSRefresherAndManagedConcurrentLockOrderRaceFree(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestVPSOnRefreshQueuedDoesNotBlockManagerReadLockAndLogsWriteError(t *testing.T) {
+	dir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := "queued-owner@example.com"
+	if _, err := manager.handle(AdminRequest{Action: "create", Name: "Fam-Q", OwnerEmail: &owner}); err != nil {
+		t.Fatal(err)
+	}
+
+	var logged atomic.Int32
+	refresher := NewVPSRefresher(VPSRefresherConfig{
+		AgyBin:   "/fake/agy",
+		HomesDir: t.TempDir(),
+		Logf: func(format string, args ...any) {
+			logged.Add(1)
+		},
+	}, nil)
+	manager.SetVPSRefresher(refresher)
+
+	// Hold manager.mu.RLock() while calling onVPSRefreshQueued: if it acquired
+	// an exclusive manager.mu.Lock() during disk I/O, this would deadlock.
+	manager.mu.RLock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		manager.onVPSRefreshQueued("Fam-Q", FamilyRefreshStatus{
+			Mode:       "refreshing",
+			Source:     vpsQuotaSource,
+			Refreshing: true,
+			Reason:     "manual",
+		}, 1700000000000)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		manager.mu.RUnlock()
+		t.Fatal("onVPSRefreshQueued blocked on manager.mu exclusive lock")
+	}
+	manager.mu.RUnlock()
+
+	state, err := readQuotaRefreshState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Families["Fam-Q"].RequestedAt != 1700000000000 {
+		t.Fatalf("expected per-family RequestedAt=1700000000000, got %d", state.Families["Fam-Q"].RequestedAt)
+	}
+
+	// Point quota_refresh.json at a directory to force a write error and verify it is logged.
+	if err := os.Remove(quotaRefreshPath(dir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(quotaRefreshPath(dir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	manager.onVPSRefreshQueued("Fam-Q", FamilyRefreshStatus{
+		Mode:       "refreshing",
+		Source:     vpsQuotaSource,
+		Refreshing: true,
+		Reason:     "manual",
+	}, 1700000005000)
+	if logged.Load() == 0 {
+		t.Fatal("expected writeQuotaRefreshState failure in onVPSRefreshQueued to be logged")
+	}
+}

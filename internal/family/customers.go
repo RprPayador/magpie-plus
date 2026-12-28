@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"math"
 	"net/http"
@@ -216,12 +217,14 @@ type AdminReports struct {
 
 // Managed coordinates directory mutations, Server reloads, and admin/agent endpoints.
 // Lock hierarchy:
-//   - Managed.mu must always be acquired strictly before access.json.lock or ledgerMu.
-//   - Managed.mu must never be acquired while holding access.json.lock or ledgerMu.
+//   - Managed.mu must always be acquired strictly before quotaStateMu, access.json.lock, ledgerMu, or VPSRefresher.mu.
+//   - Managed.mu must never be acquired while holding quotaStateMu, access.json.lock, ledgerMu, or VPSRefresher.mu.
+//   - quotaStateMu serializes quota_refresh.json read-modify-write I/O without holding Managed.mu during background callbacks.
 //   - ledgerMu is shared across all Server instances built by this Managed to serialize
 //     in-flight ledger writes with reloads and scrubMemberUsageSince.
 type Managed struct {
 	mu               sync.RWMutex
+	quotaStateMu     sync.Mutex
 	dir, key         string
 	book             directory
 	service          *Server
@@ -525,31 +528,60 @@ func (manager *Managed) now() time.Time {
 	return time.Now()
 }
 
+func (manager *Managed) logQuotaStateError(logf func(string, ...any), op string, err error) {
+	if err == nil {
+		return
+	}
+	if logf != nil {
+		logf("family-usage: %s: %v", op, err)
+		return
+	}
+	log.Printf("family-usage: %s: %v", op, err)
+}
+
 func (manager *Managed) onVPSRefreshAttempt(owner string, attemptAt time.Time) {
 	if strings.TrimSpace(owner) == "" || attemptAt.IsZero() {
 		return
 	}
-	manager.mu.Lock()
-	defer manager.mu.Unlock()
-	state, err := readQuotaRefreshState(manager.dir)
+	manager.mu.RLock()
+	dir := manager.dir
+	var logf func(string, ...any)
+	if manager.refresher != nil {
+		logf = manager.refresher.cfg.Logf
+	}
+	manager.mu.RUnlock()
+
+	manager.quotaStateMu.Lock()
+	defer manager.quotaStateMu.Unlock()
+	state, err := readQuotaRefreshState(dir)
 	if err != nil {
 		state = quotaRefreshState{}
 	}
 	if updateOwnerLastRun(&state, owner, attemptAt.UnixMilli()) {
-		_ = writeQuotaRefreshState(manager.dir, state)
+		if writeErr := writeQuotaRefreshState(dir, state); writeErr != nil {
+			manager.logQuotaStateError(logf, "persist vps refresh attempt failed", writeErr)
+		}
 	}
 }
 
 func (manager *Managed) onVPSRefreshQueued(familyName string, status FamilyRefreshStatus, requestedAtMS int64) {
-	manager.mu.Lock()
-	defer manager.mu.Unlock()
-	if !slices.Contains(manager.book.Families, familyName) {
+	manager.mu.RLock()
+	hasFamily := slices.Contains(manager.book.Families, familyName)
+	dir := manager.dir
+	var logf func(string, ...any)
+	if manager.refresher != nil {
+		logf = manager.refresher.cfg.Logf
+	}
+	manager.mu.RUnlock()
+	if !hasFamily {
 		return
 	}
 	if requestedAtMS <= 0 {
 		requestedAtMS = manager.now().UnixMilli()
 	}
-	state, err := readQuotaRefreshState(manager.dir)
+	manager.quotaStateMu.Lock()
+	defer manager.quotaStateMu.Unlock()
+	state, err := readQuotaRefreshState(dir)
 	if err != nil {
 		state = quotaRefreshState{}
 	}
@@ -567,7 +599,9 @@ func (manager *Managed) onVPSRefreshQueued(familyName string, status FamilyRefre
 	next.RequestedAt = requestedAtMS
 	state.Families[familyName] = next
 	state.RequestedAt = requestedAtMS
-	_ = writeQuotaRefreshState(manager.dir, state)
+	if writeErr := writeQuotaRefreshState(dir, state); writeErr != nil {
+		manager.logQuotaStateError(logf, "persist vps refresh queued state failed", writeErr)
+	}
 }
 
 func (manager *Managed) onVPSRefreshDone(familyName string, snaps []QuotaSnapshot, status FamilyRefreshStatus) {
@@ -594,6 +628,12 @@ func (manager *Managed) onVPSRefreshDone(familyName string, snaps []QuotaSnapsho
 		}
 	}
 	nowMS := manager.now().UnixMilli()
+	var logf func(string, ...any)
+	if manager.refresher != nil {
+		logf = manager.refresher.cfg.Logf
+	}
+	manager.quotaStateMu.Lock()
+	defer manager.quotaStateMu.Unlock()
 	state, err := readQuotaRefreshState(manager.dir)
 	if err != nil {
 		state = quotaRefreshState{}
@@ -628,7 +668,9 @@ func (manager *Managed) onVPSRefreshDone(familyName string, snaps []QuotaSnapsho
 		updateOwnerLastRun(&state, owner, runMS)
 	}
 	state.CompletedAt = nowMS
-	_ = writeQuotaRefreshState(manager.dir, state)
+	if writeErr := writeQuotaRefreshState(manager.dir, state); writeErr != nil {
+		manager.logQuotaStateError(logf, "persist vps refresh completion failed", writeErr)
+	}
 }
 
 func (manager *Managed) onUsageSaved(familyName string, deltaUSD float64, lastUsageMS int64) {
@@ -1107,8 +1149,10 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				}
 			}
 		}
+		manager.quotaStateMu.Lock()
 		state, err := readQuotaRefreshState(manager.dir)
 		if err != nil {
+			manager.quotaStateMu.Unlock()
 			return result, err
 		}
 		state.RequestedAt = nowMS
@@ -1152,8 +1196,10 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				state.Families[fam] = st
 			}
 		}
-		if err := writeQuotaRefreshState(manager.dir, state); err != nil {
-			return result, err
+		writeErr := writeQuotaRefreshState(manager.dir, state)
+		manager.quotaStateMu.Unlock()
+		if writeErr != nil {
+			return result, writeErr
 		}
 	case "quota-snapshot":
 		if (len(input.QuotaSnapshots) == 0 && len(input.RefreshStatuses) == 0) || len(input.QuotaSnapshots) > 256 || len(input.RefreshStatuses) > 64 {
@@ -1184,8 +1230,10 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 		if manager.service != nil {
 			nowMS = manager.service.Now().UnixMilli()
 		}
+		manager.quotaStateMu.Lock()
 		refreshState, err := readQuotaRefreshState(manager.dir)
 		if err != nil {
+			manager.quotaStateMu.Unlock()
 			return result, err
 		}
 		if refreshState.Families == nil {
@@ -1230,10 +1278,12 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 		}
 		for fam, rawStatus := range input.RefreshStatuses {
 			if !slices.Contains(book.Families, fam) {
+				manager.quotaStateMu.Unlock()
 				return result, ErrDenied
 			}
 			norm, ok := normalizeRefreshStatus(rawStatus)
 			if !ok {
+				manager.quotaStateMu.Unlock()
 				return result, ErrDenied
 			}
 			if norm.UpdatedAt == 0 {
@@ -1266,8 +1316,10 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			refreshState.Families[fam] = norm
 		}
 		refreshState.CompletedAt = nowMS
-		if err := writeQuotaRefreshState(manager.dir, refreshState); err != nil {
-			return result, err
+		writeErr := writeQuotaRefreshState(manager.dir, refreshState)
+		manager.quotaStateMu.Unlock()
+		if writeErr != nil {
+			return result, writeErr
 		}
 	case "policy":
 		service := &Server{dir: manager.dir}
@@ -1635,12 +1687,14 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				_ = writeQuotaSnapshots(manager.dir, store)
 			}
 			removeOfficialQuotaFiles(manager.dir, deletedFamily)
+			manager.quotaStateMu.Lock()
 			if rState, rErr := readQuotaRefreshState(manager.dir); rErr == nil && len(rState.Families) > 0 {
 				if _, ok := rState.Families[deletedFamily]; ok {
 					delete(rState.Families, deletedFamily)
 					_ = writeQuotaRefreshState(manager.dir, rState)
 				}
 			}
+			manager.quotaStateMu.Unlock()
 		}
 	case "invite", "revoke":
 		if input.Action == "invite" {
