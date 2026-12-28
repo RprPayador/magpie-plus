@@ -53,6 +53,16 @@ type lastQuota struct {
 	Spans []lastWindow `json:"spans,omitempty"`
 }
 
+// effectiveAt returns the effective sampling timestamp of a persisted quota
+// entry: Q.ReadAt when present and non-zero, falling back to At for legacy
+// entries that lack ReadAt.
+func (e lastQuota) effectiveAt() time.Time {
+	if e.Q.ReadAt != nil && !e.Q.ReadAt.IsZero() {
+		return *e.Q.ReadAt
+	}
+	return e.At
+}
+
 type lastWindow struct {
 	Span  time.Duration `json:"span,omitempty"`
 	Model string        `json:"model,omitempty"`
@@ -120,7 +130,10 @@ func keepLast(q SubscriptionQuota, user string) SubscriptionQuota {
 				kept.Name, kept.Icon, kept.User = q.Name, q.Icon, q.User
 				return kept
 			}
-			if isAgyQuotaProvider(q.Provider) && q.ReadAt != nil && existing.Q.ReadAt != nil && existing.Q.ReadAt.After(*q.ReadAt) {
+			if isAgyQuotaProvider(q.Provider) &&
+				q.ReadAt != nil && !q.ReadAt.IsZero() &&
+				existing.Q.ReadAt != nil && !existing.Q.ReadAt.IsZero() &&
+				!q.ReadAt.After(*existing.Q.ReadAt) {
 				kept := existing.Q
 				kept.Name, kept.Icon, kept.User = q.Name, q.Icon, q.User
 				return kept
@@ -129,7 +142,11 @@ func keepLast(q SubscriptionQuota, user string) SubscriptionQuota {
 		if len(q.Windows) == 0 && q.Balance == "" {
 			return q
 		}
-		e := lastQuota{At: time.Now(), Q: q}
+		at := time.Now()
+		if isAgyQuotaProvider(q.Provider) && q.ReadAt != nil && !q.ReadAt.IsZero() {
+			at = *q.ReadAt
+		}
+		e := lastQuota{At: at, Q: q}
 		for _, w := range q.Windows {
 			if w.matches != nil && w.models == nil && w.notModels == nil {
 				return q // a pool that can't be written down isn't kept
@@ -211,10 +228,7 @@ func recordQuotaMonotonic(key string, q SubscriptionQuota, readAt time.Time) boo
 	defer c.Unlock()
 	c.load()
 	if existing, ok := c.m[key]; ok {
-		if existing.Q.ReadAt != nil && existing.Q.ReadAt.After(readAt) {
-			return false
-		}
-		if existing.At.After(readAt) {
+		if existing.effectiveAt().After(readAt) {
 			return false
 		}
 	}
@@ -267,18 +281,17 @@ func readDeferred(err string) bool {
 }
 
 // lastQuotaNewer reports whether cand represents a strictly newer reading than
-// cur, comparing write time (At) first and falling back to ReadAt on ties.
+// cur, comparing effective sampling time (ReadAt when present, else At) first
+// and breaking ties by At.
 func lastQuotaNewer(cand, cur lastQuota) bool {
-	if cand.At.After(cur.At) {
+	candEff, curEff := cand.effectiveAt(), cur.effectiveAt()
+	if candEff.After(curEff) {
 		return true
 	}
-	if cur.At.After(cand.At) {
+	if curEff.After(candEff) {
 		return false
 	}
-	if cand.Q.ReadAt != nil && (cur.Q.ReadAt == nil || cand.Q.ReadAt.After(*cur.Q.ReadAt)) {
-		return true
-	}
-	return false
+	return cand.At.After(cur.At)
 }
 
 // load reads the last readings from disk on first use and reloads whenever
@@ -401,7 +414,7 @@ func (c *lastQuotasT) reported(key string) (SubscriptionQuota, bool) {
 			out.Windows[i].matches, out.Windows[i].models, out.Windows[i].notModels = windowMatches(sp.Models, sp.NotModels)
 		}
 	}
-	at := e.At
+	at := e.effectiveAt()
 	out.AsOf = &at
 	return out, true
 }
