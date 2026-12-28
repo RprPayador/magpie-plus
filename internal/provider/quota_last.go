@@ -88,6 +88,17 @@ func keyTag(kind, key string) string {
 	return kind + " " + hex.EncodeToString(sum[:8])
 }
 
+// isAgyQuotaProvider reports whether provider belongs to the Antigravity quota
+// family whose readings are synchronized across processes via quotas.json.
+func isAgyQuotaProvider(provider string) bool {
+	switch provider {
+	case "antigravity", "agy-cli", "agy-cli-plugin":
+		return true
+	default:
+		return false
+	}
+}
+
 // keepLast is q, or the last reading of its account when q failed in
 // passing; a good reading is kept for next time.
 func keepLast(q SubscriptionQuota, user string) SubscriptionQuota {
@@ -109,7 +120,7 @@ func keepLast(q SubscriptionQuota, user string) SubscriptionQuota {
 				kept.Name, kept.Icon, kept.User = q.Name, q.Icon, q.User
 				return kept
 			}
-			if q.ReadAt != nil && existing.Q.ReadAt != nil && existing.Q.ReadAt.After(*q.ReadAt) {
+			if isAgyQuotaProvider(q.Provider) && q.ReadAt != nil && existing.Q.ReadAt != nil && existing.Q.ReadAt.After(*q.ReadAt) {
 				kept := existing.Q
 				kept.Name, kept.Icon, kept.User = q.Name, q.Icon, q.User
 				return kept
