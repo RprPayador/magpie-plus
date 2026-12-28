@@ -25,6 +25,7 @@ const (
 	maxClientAuditEntries  = 16
 	maxClientAuditEntryLen = 96
 	hdrManualUpgrade       = "X-Magpie-Manual-Upgrade"
+	hdrManualTarget        = "X-Magpie-Manual-Target"
 )
 
 var validUpdatePlatforms = []string{
@@ -282,6 +283,7 @@ type clientPolicy struct {
 	IntervalSeconds    int            `json:"intervalSeconds"`
 	UploadAllowed      bool           `json:"uploadAllowed"`
 	AutoUpgrade        *bool          `json:"autoUpgrade,omitempty"`
+	ManualTarget       bool           `json:"manualTarget,omitempty"`
 	TargetVersion      string         `json:"targetVersion,omitempty"`
 	Update             *updateRelease `json:"update,omitempty"`
 	Challenge          string         `json:"challenge,omitempty"`
@@ -711,6 +713,10 @@ func (srv *Server) recordHelloDevice(rw http.ResponseWriter, req *http.Request, 
 	result := clientPolicy{IntervalSeconds: policy.IntervalSeconds, UploadAllowed: !access.viewOnly}
 	if !plus {
 		result.Update = policy.offerSlotFor(id, slots[targetIdx], access.autoUpgrade)
+		manualTargetCap := req != nil && strings.TrimSpace(req.Header.Get(hdrManualTarget)) == "1"
+		if manualTargetCap && result.Update != nil && policy.manualSlot(id, slots[targetIdx]) {
+			result.ManualTarget = true
+		}
 	}
 	manualUpgradeReq := req != nil && strings.TrimSpace(req.Header.Get(hdrManualUpgrade)) == "1"
 	if isAttestV1Request(req) || manualUpgradeReq {
