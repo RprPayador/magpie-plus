@@ -411,6 +411,9 @@ type Member struct {
 	CycleTimeline           []MemberPoint       `json:"cycleTimeline,omitempty"`
 	CycleModels             []ModelAmount       `json:"cycleModels,omitempty"`
 	AtRead                  float64             `json:"-"`
+	read                    int64
+	atReadGrace             bool
+	atReadUnaligned         bool
 	buckets                 []UsageBucket
 	fullBuckets             []UsageBucket
 	Amount
@@ -466,6 +469,7 @@ type Pool struct {
 	memberJoinAt       map[string]int64
 	ownerEmail         string
 	memberObservations []QuotaObservation
+	atReadGrace        bool
 }
 
 type Report struct {
