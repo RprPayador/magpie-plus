@@ -30,8 +30,6 @@ var familyPage string
 var familyLogin = provider.ActiveAgyLogin
 var familyTray func() (bool, bool)
 var setFamilyTray = autostart.Set
-var familyRefreshWaitWindow = 18 * time.Second
-var familyRefreshPollInterval = 3 * time.Second
 
 type familyOptions struct {
 	Desktop bool  `json:"desktop"`
@@ -421,24 +419,48 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 				return
 			}
 		}
+		var body struct {
+			Family string `json:"family"`
+		}
+		if req.Body != nil {
+			dec := json.NewDecoder(io.LimitReader(req.Body, 4<<10))
+			if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+				rw.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		}
+		reqFamily := strings.TrimSpace(body.Family)
 		// Always trigger server-side VPS isolated AGY refresh via request-refresh.
 		// Never spawn local wsl.exe / orca_quotas from this route; manual local
 		// Orca sync remains available via POST /api/artifacts/family/sync-orca-quotas.
-		sig, err := family.Admin(req.Context(), "", "", family.AdminRequest{Action: "request-refresh", LedgerOnly: true})
+		adminReq := family.AdminRequest{Action: "request-refresh", LedgerOnly: true}
+		if reqFamily != "" {
+			adminReq.Family = &reqFamily
+		}
+		sig, err := family.Admin(req.Context(), "", "", adminReq)
 		if err != nil {
 			writeJSON(rw, map[string]any{
-				"ok":      false,
-				"failed":  true,
-				"vps":     true,
-				"remote":  !local,
-				"message": "发送 VPS 刷新信号失败，请检查服务连接",
+				"ok":           false,
+				"failed":       true,
+				"vps":          true,
+				"remote":       !local,
+				"serverTimeMs": time.Now().UnixMilli(),
+				"message":      "发送 VPS 刷新信号失败，请检查服务连接",
 			})
 			return
+		}
+		serverTimeMs := sig.ServerTimeMs
+		if serverTimeMs <= 0 {
+			serverTimeMs = time.Now().UnixMilli()
 		}
 		requestedAt := sig.RefreshRequestedAt
 		var refreshingCount, cooldownCount, unauthCount, boundCount int
 		var maxCooldownUntil int64
+		var queuedFamilies []string
 		for _, fam := range sig.Families {
+			if reqFamily != "" && !strings.EqualFold(fam, reqFamily) {
+				continue
+			}
 			if strings.TrimSpace(sig.Owners[fam]) == "" {
 				continue
 			}
@@ -447,8 +469,12 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 			if !ok {
 				continue
 			}
+			if reqFamily != "" && st.RequestedAt > 0 {
+				requestedAt = st.RequestedAt
+			}
 			if st.Refreshing || st.Mode == "refreshing" {
 				refreshingCount++
+				queuedFamilies = append(queuedFamilies, fam)
 			} else if st.Cooldown || st.Mode == "cooldown" {
 				cooldownCount++
 				if st.CooldownUntil > maxCooldownUntil {
@@ -460,17 +486,18 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 		}
 		if boundCount == 0 {
 			writeJSON(rw, map[string]any{
-				"ok":        true,
-				"vps":       true,
-				"remote":    !local,
-				"completed": true,
-				"message":   "暂无绑定主号的家庭组",
+				"ok":           true,
+				"vps":          true,
+				"remote":       !local,
+				"completed":    true,
+				"serverTimeMs": serverTimeMs,
+				"message":      "暂无绑定主号的家庭组",
 			})
 			return
 		}
 		// All bound owners are in anti-risk cooldown: return cached immediately.
 		if refreshingCount == 0 && unauthCount == 0 && cooldownCount > 0 {
-			remSec := int64(math.Ceil(float64(maxCooldownUntil-time.Now().UnixMilli()) / 1000))
+			remSec := int64(math.Ceil(float64(maxCooldownUntil-serverTimeMs) / 1000))
 			if remSec < 1 {
 				remSec = 1
 			}
@@ -482,68 +509,29 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 				"cooldown":        true,
 				"cooldownUntil":   maxCooldownUntil,
 				"cooldownSeconds": remSec,
+				"serverTimeMs":    serverTimeMs,
 				"message":         fmt.Sprintf("防风控冷却中（剩余 %ds），已展示最新读数", remSec),
 			})
 			return
 		}
-		// VPS refresher queued >=1 owners: poll briefly for completion; if still
-		// running (e.g. multi-owner 8-12s stagger), return refreshing so the UI
-		// finishes via lightweight auto-poll without blocking.
+		// VPS refresher queued >=1 owners: return immediately so the UI
+		// finishes via lightweight auto-poll without blocking HTTP.
 		if refreshingCount > 0 {
-			deadline := time.NewTimer(familyRefreshWaitWindow)
-			defer deadline.Stop()
-			tick := time.NewTicker(familyRefreshPollInterval)
-			defer tick.Stop()
-			for {
-				select {
-				case <-req.Context().Done():
-					return
-				case <-deadline.C:
-					writeJSON(rw, map[string]any{
-						"ok":          true,
-						"vps":         true,
-						"remote":      !local,
-						"completed":   false,
-						"refreshing":  true,
-						"requestedAt": requestedAt,
-						"message":     "VPS 美区出口正在后台串行刷新，页面将自动更新",
-					})
-					return
-				case <-tick.C:
-					reps, repErr := client.Reports(req.Context())
-					if repErr != nil {
-						continue
-					}
-					stillRefreshing := false
-					liveCount, cachedCount := 0, 0
-					for _, r := range reps.Reports {
-						if r.RefreshStatus == nil {
-							continue
-						}
-						if r.RefreshStatus.Refreshing || r.RefreshStatus.Mode == "refreshing" {
-							stillRefreshing = true
-						} else if r.RefreshStatus.Mode == "live-agy" {
-							liveCount++
-						} else if r.RefreshStatus.Mode == "orca-cache" || r.RefreshStatus.Mode == "unauthenticated" {
-							cachedCount++
-						}
-					}
-					if !stillRefreshing {
-						writeJSON(rw, map[string]any{
-							"ok":          true,
-							"vps":         true,
-							"remote":      !local,
-							"completed":   true,
-							"completedAt": reps.RefreshCompletedAt,
-							"liveCount":   liveCount,
-							"cachedCount": cachedCount,
-							"total":       len(reps.Reports),
-							"message":     "VPS 美区出口已完成官方 AGY 刷新",
-						})
-						return
-					}
-				}
+			resp := map[string]any{
+				"ok":           true,
+				"vps":          true,
+				"remote":       !local,
+				"completed":    false,
+				"refreshing":   true,
+				"requestedAt":  requestedAt,
+				"serverTimeMs": serverTimeMs,
+				"message":      "VPS 美区出口正在后台串行刷新，页面将自动更新",
 			}
+			if len(queuedFamilies) > 0 {
+				resp["queuedFamilies"] = queuedFamilies
+			}
+			writeJSON(rw, resp)
+			return
 		}
 		if unauthCount > 0 {
 			writeJSON(rw, map[string]any{
@@ -555,6 +543,7 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 				"cooldown":        cooldownCount > 0,
 				"cooldownUntil":   maxCooldownUntil,
 				"requestedAt":     requestedAt,
+				"serverTimeMs":    serverTimeMs,
 				"message":         "主号尚未在服务端完成授权，请运行 family-owner-login 完成一次性登录（当前展示已有读数）",
 			})
 			return
@@ -565,13 +554,14 @@ func familyArtifact(mux *http.ServeMux, web bool) {
 			msg = "VPS 美区出口已完成官方 AGY 刷新"
 		}
 		writeJSON(rw, map[string]any{
-			"ok":          true,
-			"vps":         true,
-			"remote":      !local,
-			"completed":   completed,
-			"completedAt": sig.RefreshCompletedAt,
-			"requestedAt": requestedAt,
-			"message":     msg,
+			"ok":           true,
+			"vps":          true,
+			"remote":       !local,
+			"completed":    completed,
+			"completedAt":  sig.RefreshCompletedAt,
+			"requestedAt":  requestedAt,
+			"serverTimeMs": serverTimeMs,
+			"message":      msg,
 		})
 	})
 	mux.HandleFunc("POST /api/artifacts/family/manage", func(rw http.ResponseWriter, req *http.Request) {

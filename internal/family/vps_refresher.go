@@ -59,6 +59,7 @@ type VPSRefresherConfig struct {
 	RandInt63n              func(int64) int64
 	Sleep                   func(context.Context, time.Duration) error
 	RunAgy                  func(ctx context.Context, bin, homeDir, httpProxy, socksProxy string) ([]byte, error)
+	OnQueued                func(familyName string, status FamilyRefreshStatus, requestedAtMS int64)
 	Logf                    func(format string, args ...any)
 }
 
@@ -112,20 +113,21 @@ type vpsRefreshJob struct {
 //   - Serial execution with 8-12s random jitter between distinct owners.
 //   - Never invokes `agy` when isolated credentials are absent.
 type VPSRefresher struct {
-	cfg          VPSRefresherConfig
-	onDone       func(familyName string, snapshots []QuotaSnapshot, status FamilyRefreshStatus)
-	mu           sync.Mutex
-	running      bool
-	idleCh       chan struct{}
-	pending      map[string]vpsRefreshJob
-	order        []string
-	active       map[string]string // family -> reason
-	lastRun      map[string]time.Time
-	failCount    map[string]int
-	backoffUntil map[string]time.Time
-	autoRunning  bool
-	autoDone     chan struct{}
-	lastSweep    VPSAutoRefreshSweepStats
+	cfg             VPSRefresherConfig
+	onDone          func(familyName string, snapshots []QuotaSnapshot, status FamilyRefreshStatus)
+	mu              sync.Mutex
+	running         bool
+	idleCh          chan struct{}
+	pending         map[string]vpsRefreshJob
+	manualOrder     []string
+	backgroundOrder []string
+	active          map[string]string // family -> reason
+	lastRun         map[string]time.Time
+	failCount       map[string]int
+	backoffUntil    map[string]time.Time
+	autoRunning     bool
+	autoDone        chan struct{}
+	lastSweep       VPSAutoRefreshSweepStats
 }
 
 // OwnerHomeKey returns the deterministic 16-hex directory name for an owner's
@@ -351,12 +353,16 @@ func (r *VPSRefresher) UnauthenticatedStatus(owner string, existing *FamilyRefre
 		Message:    fmt.Sprintf("待 VPS 授权，请运行 %s", VPSLoginCommand(owner)),
 		Egress:     r.cfg.EgressLabel,
 	}
-	if existing != nil && existing.Source != "" && existing.Source != vpsQuotaSource {
-		st.Source = existing.Source
-		if existing.UpdatedAt > 0 {
-			st.UpdatedAt = existing.UpdatedAt
+	if existing != nil {
+		st.RequestedAt = existing.RequestedAt
+		st.CompletedAt = existing.CompletedAt
+		if existing.Source != "" && existing.Source != vpsQuotaSource {
+			st.Source = existing.Source
+			if existing.UpdatedAt > 0 {
+				st.UpdatedAt = existing.UpdatedAt
+			}
+			st.Message = fmt.Sprintf("待 VPS 授权 · 暂用缓存（请运行 %s）", VPSLoginCommand(owner))
 		}
-		st.Message = fmt.Sprintf("待 VPS 授权 · 暂用缓存（请运行 %s）", VPSLoginCommand(owner))
 	}
 	return st
 }
@@ -387,15 +393,19 @@ func (r *VPSRefresher) StatusOverlay(familyName, owner string, existing *FamilyR
 				CooldownUntil: until.UnixMilli(),
 				Egress:        r.cfg.EgressLabel,
 			}
-			if existing != nil && existing.Mode != "" {
-				st.Mode = existing.Mode
-				if existing.Source != "" {
-					st.Source = existing.Source
+			if existing != nil {
+				st.RequestedAt = existing.RequestedAt
+				st.CompletedAt = existing.CompletedAt
+				if existing.Mode != "" {
+					st.Mode = existing.Mode
+					if existing.Source != "" {
+						st.Source = existing.Source
+					}
+					if existing.UpdatedAt > 0 {
+						st.UpdatedAt = existing.UpdatedAt
+					}
+					st.Message = existing.Message
 				}
-				if existing.UpdatedAt > 0 {
-					st.UpdatedAt = existing.UpdatedAt
-				}
-				st.Message = existing.Message
 			}
 			return st, true
 		}
@@ -418,8 +428,12 @@ func (r *VPSRefresher) refreshingStatus(existing *FamilyRefreshStatus, reason st
 	} else if reason == "auto_hourly" {
 		st.Message = "每小时自动巡检：正在经 VPS 美区出口刷新官方额度…"
 	}
-	if existing != nil && existing.Source != "" {
-		st.Source = existing.Source
+	if existing != nil {
+		st.RequestedAt = existing.RequestedAt
+		st.CompletedAt = existing.CompletedAt
+		if existing.Source != "" {
+			st.Source = existing.Source
+		}
 	}
 	return st
 }
@@ -457,8 +471,13 @@ func (r *VPSRefresher) Enqueue(familyName, owner, reason string, existing *Famil
 			job.isManual = true
 			job.reason = reason
 			r.pending[familyName] = job
+			r.promoteToManualLocked(familyName)
 		}
-		return r.refreshingStatus(existing, job.reason, now), false
+		st := r.refreshingStatus(existing, job.reason, now)
+		if isManual {
+			st.RequestedAt = now.UnixMilli()
+		}
+		return st, false
 	}
 
 	if reason == "auto_hourly" {
@@ -480,13 +499,34 @@ func (r *VPSRefresher) Enqueue(familyName, owner, reason string, existing *Famil
 		reason:   reason,
 		isManual: isManual,
 	}
-	r.order = append(r.order, familyName)
+	if isManual {
+		r.manualOrder = append(r.manualOrder, familyName)
+	} else {
+		r.backgroundOrder = append(r.backgroundOrder, familyName)
+	}
 	if !r.running {
 		r.running = true
 		r.idleCh = make(chan struct{})
 		go r.drain()
 	}
-	return r.refreshingStatus(existing, reason, now), true
+	st := r.refreshingStatus(existing, reason, now)
+	st.RequestedAt = now.UnixMilli()
+	return st, true
+}
+
+func (r *VPSRefresher) promoteToManualLocked(familyName string) {
+	for i, fam := range r.backgroundOrder {
+		if fam == familyName {
+			r.backgroundOrder = append(r.backgroundOrder[:i], r.backgroundOrder[i+1:]...)
+			break
+		}
+	}
+	for _, fam := range r.manualOrder {
+		if fam == familyName {
+			return
+		}
+	}
+	r.manualOrder = append(r.manualOrder, familyName)
 }
 
 func (r *VPSRefresher) cooldownStatus(existing *FamilyRefreshStatus, reason string, now, until time.Time) FamilyRefreshStatus {
@@ -497,7 +537,10 @@ func (r *VPSRefresher) cooldownStatus(existing *FamilyRefreshStatus, reason stri
 	mode := "cooldown"
 	src := vpsQuotaSource
 	updatedAt := now.UnixMilli()
+	var requestedAt, completedAt int64
 	if existing != nil {
+		requestedAt = existing.RequestedAt
+		completedAt = existing.CompletedAt
 		if existing.Mode == "live-agy" || existing.Mode == "orca-cache" {
 			mode = existing.Mode
 		}
@@ -512,6 +555,8 @@ func (r *VPSRefresher) cooldownStatus(existing *FamilyRefreshStatus, reason stri
 		Mode:          mode,
 		Source:        src,
 		UpdatedAt:     updatedAt,
+		RequestedAt:   requestedAt,
+		CompletedAt:   completedAt,
 		Cooldown:      true,
 		CooldownUntil: until.UnixMilli(),
 		Reason:        reason,
@@ -660,9 +705,12 @@ func (r *VPSRefresher) RunAutoRefreshSweep(candidates []VPSAutoRefreshCandidate)
 			continue
 		}
 		// Lazy Skip 4: In-flight, cooldown, or failure backoff enforced atomically inside Enqueue.
-		_, queued := r.Enqueue(cand.Family, owner, "auto_hourly", cand.ExistingStatus)
+		st, queued := r.Enqueue(cand.Family, owner, "auto_hourly", cand.ExistingStatus)
 		if queued {
 			stats.Queued++
+			if r.cfg.OnQueued != nil {
+				r.cfg.OnQueued(cand.Family, st, nowMS)
+			}
 		} else {
 			stats.SkippedBusyOrBackoff++
 		}
@@ -706,15 +754,21 @@ func (r *VPSRefresher) drain() {
 
 	for {
 		r.mu.Lock()
-		if len(r.order) == 0 {
+		if len(r.manualOrder) == 0 && len(r.backgroundOrder) == 0 {
 			r.running = false
 			clear(r.active)
 			close(r.idleCh)
 			r.mu.Unlock()
 			return
 		}
-		fam := r.order[0]
-		r.order = r.order[1:]
+		var fam string
+		if len(r.manualOrder) > 0 {
+			fam = r.manualOrder[0]
+			r.manualOrder = r.manualOrder[1:]
+		} else {
+			fam = r.backgroundOrder[0]
+			r.backgroundOrder = r.backgroundOrder[1:]
+		}
 		job, ok := r.pending[fam]
 		if !ok {
 			r.mu.Unlock()

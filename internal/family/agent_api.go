@@ -39,12 +39,13 @@ type agentErrorBody struct {
 }
 
 type agentEnvelope struct {
-	OK         bool            `json:"ok"`
-	APIVersion string          `json:"apiVersion"`
-	Revision   int             `json:"revision"`
-	ServerTime int64           `json:"serverTime,omitempty"`
-	Data       any             `json:"data,omitempty"`
-	Error      *agentErrorBody `json:"error,omitempty"`
+	OK           bool            `json:"ok"`
+	APIVersion   string          `json:"apiVersion"`
+	Revision     int             `json:"revision"`
+	ServerTime   int64           `json:"serverTime,omitempty"`
+	ServerTimeMs int64           `json:"serverTimeMs,omitempty"`
+	Data         any             `json:"data,omitempty"`
+	Error        *agentErrorBody `json:"error,omitempty"`
 }
 
 type agentIdempotencyRecord struct {
@@ -110,25 +111,32 @@ func writeAgentJSON(rw http.ResponseWriter, status int, payload agentEnvelope) [
 
 func writeAgentOK(rw http.ResponseWriter, revision int, now time.Time, data any) []byte {
 	return writeAgentJSON(rw, http.StatusOK, agentEnvelope{
-		OK:         true,
-		APIVersion: agentAPIVersion,
-		Revision:   revision,
-		ServerTime: now.Unix(),
-		Data:       data,
+		OK:           true,
+		APIVersion:   agentAPIVersion,
+		Revision:     revision,
+		ServerTime:   now.Unix(),
+		ServerTimeMs: now.UnixMilli(),
+		Data:         data,
 	})
 }
 
-func writeAgentError(rw http.ResponseWriter, status, revision int, code, message string, details any) []byte {
+func writeAgentErrorAt(rw http.ResponseWriter, status, revision int, now time.Time, code, message string, details any) []byte {
 	return writeAgentJSON(rw, status, agentEnvelope{
-		OK:         false,
-		APIVersion: agentAPIVersion,
-		Revision:   revision,
+		OK:           false,
+		APIVersion:   agentAPIVersion,
+		Revision:     revision,
+		ServerTime:   now.Unix(),
+		ServerTimeMs: now.UnixMilli(),
 		Error: &agentErrorBody{
 			Code:    code,
 			Message: message,
 			Details: details,
 		},
 	})
+}
+
+func writeAgentError(rw http.ResponseWriter, status, revision int, code, message string, details any) []byte {
+	return writeAgentErrorAt(rw, status, revision, time.Now(), code, message, details)
 }
 
 func (manager *Managed) requireAdmin(rw http.ResponseWriter, req *http.Request) bool {
@@ -4822,9 +4830,17 @@ func (manager *Managed) handleAgentRefresh(rw http.ResponseWriter, req *http.Req
 			})
 			return
 		}
-		state.RequestedAt = now.UnixMilli()
+		nowMS := now.UnixMilli()
+		state.RequestedAt = nowMS
+		if strings.TrimSpace(input.Family) != "" {
+			for _, fam := range targets {
+				st := state.Families[fam]
+				st.RequestedAt = nowMS
+				state.Families[fam] = st
+			}
+		}
 		if err := writeQuotaRefreshState(manager.dir, state); err != nil {
-			writeAgentError(rw, http.StatusInternalServerError, manager.book.Revision, "internal_error", "failed to persist refresh request", nil)
+			writeAgentErrorAt(rw, http.StatusInternalServerError, manager.book.Revision, now, "internal_error", "failed to persist refresh request", nil)
 			return
 		}
 		body := writeAgentOK(rw, manager.book.Revision, now, map[string]any{
@@ -4867,10 +4883,11 @@ func (manager *Managed) handleAgentRefresh(rw http.ResponseWriter, req *http.Req
 		}
 		if len(targets) > 0 && wouldQueue == 0 && cooldownCount == len(targets) {
 			remSec := max(int64(1), int64(math.Ceil(float64(maxCooldownUntil-now.UnixMilli())/1000.0)))
-			writeAgentError(rw, http.StatusTooManyRequests, manager.book.Revision, "cooldown_active", fmt.Sprintf("防风控冷却中（剩余 %ds）", remSec), map[string]any{
+			writeAgentErrorAt(rw, http.StatusTooManyRequests, manager.book.Revision, now, "cooldown_active", fmt.Sprintf("防风控冷却中（剩余 %ds）", remSec), map[string]any{
 				"dryRun":          true,
 				"cooldownSeconds": remSec,
 				"cooldownUntil":   maxCooldownUntil,
+				"serverTimeMs":    now.UnixMilli(),
 				"families":        preview,
 			})
 			return
@@ -4891,6 +4908,7 @@ func (manager *Managed) handleAgentRefresh(rw http.ResponseWriter, req *http.Req
 	statuses := map[string]FamilyRefreshStatus{}
 	var maxCooldownUntil int64
 
+	nowMS := now.UnixMilli()
 	for _, fam := range targets {
 		owner := strings.ToLower(strings.TrimSpace(manager.book.Owners[fam]))
 		var existingPtr *FamilyRefreshStatus
@@ -4899,6 +4917,9 @@ func (manager *Managed) handleAgentRefresh(rw http.ResponseWriter, req *http.Req
 			existingPtr = &copied
 		}
 		st, queued := manager.refresher.Enqueue(fam, owner, "manual", existingPtr)
+		if queued || st.Refreshing {
+			st.RequestedAt = nowMS
+		}
 		state.Families[fam] = st
 		statuses[fam] = st
 		switch {
@@ -4915,21 +4936,22 @@ func (manager *Managed) handleAgentRefresh(rw http.ResponseWriter, req *http.Req
 	}
 
 	if len(targets) > 0 && len(queuedFamilies) == 0 && len(unauthFamilies) == 0 && len(cooldownFamilies) > 0 {
-		remSec := max(int64(1), int64(math.Ceil(float64(maxCooldownUntil-now.UnixMilli())/1000.0)))
-		writeAgentError(rw, http.StatusTooManyRequests, manager.book.Revision, "cooldown_active", fmt.Sprintf("防风控冷却中（剩余 %ds），请稍后重试", remSec), map[string]any{
+		remSec := max(int64(1), int64(math.Ceil(float64(maxCooldownUntil-nowMS)/1000.0)))
+		writeAgentErrorAt(rw, http.StatusTooManyRequests, manager.book.Revision, now, "cooldown_active", fmt.Sprintf("防风控冷却中（剩余 %ds），请稍后重试", remSec), map[string]any{
 			"cooldownSeconds": remSec,
 			"cooldownUntil":   maxCooldownUntil,
+			"serverTimeMs":    nowMS,
 			"families":        statuses,
 		})
 		return
 	}
 
-	state.RequestedAt = now.UnixMilli()
+	state.RequestedAt = nowMS
 	if len(queuedFamilies) == 0 && len(unauthFamilies) == 0 {
-		state.CompletedAt = now.UnixMilli()
+		state.CompletedAt = nowMS
 	}
 	if err := writeQuotaRefreshState(manager.dir, state); err != nil {
-		writeAgentError(rw, http.StatusInternalServerError, manager.book.Revision, "internal_error", "failed to persist refresh state", nil)
+		writeAgentErrorAt(rw, http.StatusInternalServerError, manager.book.Revision, now, "internal_error", "failed to persist refresh state", nil)
 		return
 	}
 
@@ -4962,17 +4984,20 @@ func agentSchemaDocument() map[string]any {
 		},
 		"envelope": map[string]any{
 			"success": map[string]string{
-				"ok":         "true",
-				"apiVersion": "v1",
-				"revision":   "int (monotonic customers.json revision)",
-				"serverTime": "int64 (Unix seconds)",
-				"data":       "object",
+				"ok":           "true",
+				"apiVersion":   "v1",
+				"revision":     "int (monotonic customers.json revision)",
+				"serverTime":   "int64 (Unix seconds)",
+				"serverTimeMs": "int64 (Unix milliseconds)",
+				"data":         "object",
 			},
 			"error": map[string]string{
-				"ok":         "false",
-				"apiVersion": "v1",
-				"revision":   "int",
-				"error":      "{code, message, details?}",
+				"ok":           "false",
+				"apiVersion":   "v1",
+				"revision":     "int",
+				"serverTime":   "int64 (Unix seconds)",
+				"serverTimeMs": "int64 (Unix milliseconds)",
+				"error":        "{code, message, details?}",
 			},
 		},
 		"errorCodes": map[string]any{
