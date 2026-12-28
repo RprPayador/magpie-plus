@@ -255,7 +255,7 @@ function bootPanel(fetchHandler, opts = {}) {
   for (const id of [
     "syncBtn", "readFamily", "state", "setup", "invite", "server", "join",
     "familyReport", "familyName", "familyState", "familyPools", "familyPoolPick", "familyTrend", "familyMembers",
-    "member", "remote", "until", "scope", "sent", "pools", "stopBox", "stop", "confirm", "cancel", "remove"
+    "member", "remote", "until", "scope", "sent", "localDiag", "pools", "stopBox", "stop", "confirm", "cancel", "remove"
   ]) {
     const el = new FakeElement("div", doc, null, opts);
     el.id = id;
@@ -336,6 +336,9 @@ function bootPanel(fetchHandler, opts = {}) {
   evalAt,
   continuousLine,
   preview,
+  resolveStateMessage,
+  renderLocalDiagnostics,
+  auditSummary,
   isErrorState,
   markSessionExpired,
   flushPendingChartDraws,
@@ -353,7 +356,7 @@ function bootPanel(fetchHandler, opts = {}) {
   readFamily,
   act,
   getActiveTipCtrl: () => activeTipCtrl,
-  getFlags: () => ({ reportLoaded, hasRenderedReport, reportAllowed, sending })
+  getFlags: () => ({ reportLoaded, hasRenderedReport, reportAllowed, polling, writing, pendingJoin, pinnedErrorUntil, actionSeq })
 };`;
   new vm.Script(panelScriptSource + hook, { filename: "community-plugins/family-usage/panel.html" }).runInContext(ctx);
   return {
@@ -919,7 +922,7 @@ test("panel.html marks all error states and quota:* prefixes as data-err and hol
 
   const allErrorStates = [
     "denied", "expired", "identity", "invite", "storage", "refresh", "offline",
-    "rejected", "proxy-env-blocked", "integrity",
+    "rejected", "proxy-env-blocked", "update-failed", "integrity",
     "quota:no_exe", "quota:timeout", "quota:exec_err", "quota:parse_err", "quota:email_mismatch", "quota:no_reset", "quota:custom_err"
   ];
   for (const state of allErrorStates) {
@@ -1209,4 +1212,362 @@ test("panel.html preserves scroll position on manual readFamily refresh and unlo
   env.flushRaf();
   assert.equal(env.scrollCalls.length, callsAfterWheel, "rAF must not override user scroll after wheel");
   assert.equal(env.sandbox.scrollY, 680);
+});
+
+test("panel.html maps update-failed, 5 new skipReasonLabels, and audit warning/anomaly to Chinese labels", async () => {
+  const env = bootPanel(async () => okJson({ state: "off", server: "" }));
+  await new Promise(r => setImmediate(r));
+
+  // 1. update-failed state message and error classification
+  assert.equal(env.exports.isErrorState("update-failed"), true);
+  const updateFailedMsg = env.exports.resolveStateMessage("update-failed");
+  assert.match(updateFailedMsg, /升级失败/);
+  assert.doesNotMatch(updateFailedMsg, /状态未知/);
+
+  // 2. renderLocalDiagnostics maps all 5 newly added skip reason keys without leaking raw English keys
+  const newSkips = {
+    "env-endpoint-override": 2,
+    "hosts-hijack": 1,
+    "env-signin-override": 3,
+    "db-limit": 4,
+    "foreign-owner": 5
+  };
+  env.exports.renderLocalDiagnostics({ skipped: newSkips });
+  const diagEl = env.byId.get("localDiag");
+  assert.equal(diagEl.hidden, false);
+  const diagText = diagEl.textContent;
+  assert.match(diagText, /环境变量端点覆盖 ×2/);
+  assert.match(diagText, /Hosts 劫持 ×1/);
+  assert.match(diagText, /环境变量登录覆盖 ×3/);
+  assert.match(diagText, /数据库读取限额 ×4/);
+  assert.match(diagText, /非本人归属会话 ×5/);
+  for (const rawKey of Object.keys(newSkips)) {
+    assert.equal(diagText.includes(rawKey), false, `localDiag must not leak raw skip key: ${rawKey}`);
+  }
+
+  // 3. auditSummary maps warning and anomaly to 异常告警 instead of 状态未知
+  const warnSummary = env.exports.auditSummary({ status: "warning", samples: 6, signals: [{ kind: "gap" }] });
+  const anomalySummary = env.exports.auditSummary({ status: "anomaly", samples: 8, signals: [{ kind: "leak_risk" }] });
+  assert.match(warnSummary, /反向校验：异常告警/);
+  assert.match(anomalySummary, /反向校验：异常告警/);
+  assert.doesNotMatch(warnSummary, /状态未知/);
+  assert.doesNotMatch(anomalySummary, /状态未知/);
+});
+
+test("panel.html renders incomplete, overlap, and retained tags on member cards and incomplete notice on local #pools", async () => {
+  const env = bootPanel(async () => okJson({ state: "off", server: "" }));
+  await new Promise(r => setImmediate(r));
+
+  env.exports.renderFamilyReport({
+    group: "覆盖度家庭",
+    now: NOW,
+    uploadAllowed: true,
+    pools: [{
+      name: "Gemini", start: START, reset: RESET, read: NOW, used: 35, estimate: 1000,
+      audit: { status: "warning", samples: 5, signals: [{ kind: "gap", detail: "差额偏大" }] }
+    }],
+    members: [
+      {
+        name: "成员甲", you: true,
+        usage: [{ pool: "Gemini", input: 40, output: 60, cache: 0, incomplete: true, overlap: true, retained: true }]
+      },
+      {
+        name: "成员乙",
+        usage: [{ pool: "Gemini", input: 20, output: 30, cache: 0, incomplete: false, overlap: false, retained: false }]
+      }
+    ]
+  });
+
+  const poolCardText = env.byId.get("familyPools").querySelector(".pool-card").textContent;
+  assert.match(poolCardText, /反向校验：异常告警/);
+
+  const cards = env.byId.get("familyMembers").querySelectorAll(".mem-card");
+  assert.equal(cards.length, 2);
+  const tags0 = cards[0].querySelectorAll(".tag").map(el => el.textContent);
+  assert.ok(tags0.includes("部分覆盖"), `expected 部分覆盖 tag, got: ${tags0.join(", ")}`);
+  assert.ok(tags0.includes("可能重叠"), `expected 可能重叠 tag, got: ${tags0.join(", ")}`);
+  assert.ok(tags0.includes("保留较高记录"), `expected 保留较高记录 tag, got: ${tags0.join(", ")}`);
+
+  const tags1 = cards[1].querySelectorAll(".tag").map(el => el.textContent);
+  assert.equal(tags1.includes("部分覆盖"), false);
+  assert.equal(tags1.includes("可能重叠"), false);
+  assert.equal(tags1.includes("保留较高记录"), false);
+
+  // Local #pools list renders 部分覆盖 alongside 可能重叠 and 本周额度曾恢复
+  env.exports.render({
+    server: "https://family.test",
+    state: "sent",
+    sent: NOW,
+    until: RESET,
+    windows: [
+      {
+        pool: "Gemini",
+        used: 35,
+        read: NOW,
+        reset: RESET,
+        input: 12.5,
+        output: 25.5,
+        cache: 2,
+        unpriced: 0,
+        incomplete: true,
+        overlap: true,
+        recovered: true
+      },
+      {
+        pool: "Claude",
+        used: 10,
+        read: NOW,
+        reset: RESET,
+        input: 5,
+        output: 5,
+        cache: 0,
+        unpriced: 0,
+        incomplete: false,
+        overlap: false,
+        recovered: false
+      }
+    ]
+  }, false);
+
+  const localItems = env.byId.get("pools").querySelectorAll(".local-pool-item");
+  assert.equal(localItems.length, 2);
+  assert.match(localItems[0].textContent, /部分覆盖/);
+  assert.match(localItems[0].textContent, /可能重叠/);
+  assert.match(localItems[0].textContent, /本周额度曾恢复/);
+  assert.doesNotMatch(localItems[1].textContent, /部分覆盖|可能重叠|本周额度曾恢复/);
+});
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+const VALID_INVITE = `https://family.test#${"a".repeat(80)}`;
+
+test("panel.html async join accepts syncing without error lock, renders on next poll, clears #invite, and handles async failure", async () => {
+  let statusResp = { busy: false, state: "off", server: "" };
+  let joinResp = { busy: true, state: "syncing", server: "" };
+  const env = bootPanel(async body => {
+    if (body.op === "status") return okJson(statusResp);
+    if (body.op === "join") return okJson(joinResp);
+    if (body.op === "report") return okJson({ state: "offline" });
+    return okJson({});
+  });
+  await new Promise(r => setImmediate(r));
+
+  const inviteEl = env.byId.get("invite");
+  const joinBtn = env.byId.get("join");
+  const st = env.byId.get("state");
+
+  inviteEl.value = VALID_INVITE;
+  env.exports.preview();
+  assert.equal(joinBtn.disabled, false);
+
+  // 1. Submit valid invite -> backend returns async syncing with empty server
+  await joinBtn.onclick();
+  assert.equal(st.dataset.err, "false", "syncing transition must not trigger error banner");
+  assert.equal(st.dataset.ok, "false");
+  assert.match(st.textContent, /正在核验授权并同步/);
+  assert.equal(env.exports.getFlags().pinnedErrorUntil, 0, "syncing transition must not set 10s error lock");
+  assert.equal(env.exports.getFlags().pendingJoin, true, "pendingJoin tracks in-flight async join");
+  assert.equal(inviteEl.value, VALID_INVITE, "#invite stays populated until server confirms join");
+
+  // 2. Subsequent 1.7s poll returns joined state -> immediately renders joined view and clears #invite
+  statusResp = { busy: false, state: "sent", server: "https://family.test", sent: NOW, until: RESET, scope: { cli: true } };
+  await env.exports.act("status", {}, true);
+  assert.equal(env.byId.get("member").hidden, false, "joined view must render immediately on next poll");
+  assert.equal(env.byId.get("setup").hidden, true);
+  assert.equal(st.dataset.ok, "true");
+  assert.equal(st.dataset.err, "false");
+  assert.equal(inviteEl.value, "", "#invite must be cleared after async join completes");
+  assert.equal(env.exports.getFlags().pendingJoin, false);
+  assert.equal(joinBtn.disabled, true, "preview() refreshed after clearing #invite");
+
+  // 3. Async join failing on next poll shows red error and preserves #invite for editing
+  statusResp = { busy: false, state: "off", server: "" };
+  await env.exports.act("status", {}, true);
+  inviteEl.value = VALID_INVITE;
+  env.exports.preview();
+  await joinBtn.onclick();
+  assert.equal(env.exports.getFlags().pendingJoin, true);
+
+  statusResp = { busy: false, state: "invite", server: "" };
+  await env.exports.act("status", {}, true);
+  assert.equal(st.dataset.err, "true", "async join failure must show red error state");
+  assert.match(st.textContent, /请检查完整邀请和服务地址/);
+  assert.equal(inviteEl.value, VALID_INVITE, "failed join must preserve #invite for user edits");
+  assert.equal(env.exports.getFlags().pendingJoin, false);
+  assert.equal(joinBtn.disabled, false, "user can retry after async join failure");
+
+  // 4. Synchronous join error triggers red error banner and 10s lock
+  joinResp = { busy: false, state: "denied", server: "" };
+  await joinBtn.onclick();
+  assert.equal(st.dataset.err, "true");
+  assert.ok(env.exports.getFlags().pinnedErrorUntil > Date.now(), "explicit error state sets error lock");
+  assert.equal(inviteEl.value, VALID_INVITE);
+});
+
+test("panel.html splits poll and write locks so in-flight status polls never drop join, sync, or stop", async () => {
+  let activePoll = null;
+  const env = bootPanel(async body => {
+    if (body.op === "status") {
+      if (activePoll) return activePoll.promise;
+      return okJson({ busy: false, state: "sent", server: "https://family.test", sent: NOW, until: RESET });
+    }
+    if (body.op === "sync") return okJson({ busy: false, state: "sent", server: "https://family.test", sent: NOW, until: RESET });
+    if (body.op === "stop") return okJson({ busy: false, state: "off", server: "" });
+    if (body.op === "join") return okJson({ busy: true, state: "syncing", server: "" });
+    if (body.op === "report") return okJson({ state: "offline" });
+    return okJson({});
+  });
+  await new Promise(r => setImmediate(r));
+
+  // Start an in-flight status poll
+  activePoll = deferred();
+  const poll1 = env.exports.act("status", {}, true);
+  assert.equal(env.exports.getFlags().polling, true);
+
+  // Concurrent status poll while polling is skipped
+  const callsBeforeDup = env.fetchCalls.length;
+  const dupPoll = await env.exports.act("status", {}, true);
+  assert.equal(dupPoll, null);
+  assert.equal(env.fetchCalls.length, callsBeforeDup, "duplicate status poll must be skipped");
+
+  // 1. Click sync while status poll is in-flight -> NOT dropped
+  const syncPromise = env.byId.get("syncBtn").onclick();
+  assert.equal(env.fetchCalls.at(-1).body.op, "sync", "sync must be sent while status poll is in-flight");
+  await syncPromise;
+
+  // 2. Click stop (#remove) while status poll is still in-flight -> NOT dropped
+  env.byId.get("stop").onclick();
+  const stopPromise = env.byId.get("remove").onclick();
+  assert.equal(env.fetchCalls.at(-1).body.op, "stop", "stop must be sent while status poll is in-flight");
+  assert.equal(env.fetchCalls.at(-1).body.consent, true);
+  await stopPromise;
+
+  // 3. Click join while status poll is still in-flight -> NOT dropped
+  env.byId.get("invite").value = VALID_INVITE;
+  env.exports.preview();
+  const joinPromise = env.byId.get("join").onclick();
+  assert.equal(env.fetchCalls.at(-1).body.op, "join", "join must be sent while status poll is in-flight");
+  await joinPromise;
+
+  // Finish the old poll cleanly
+  activePoll.resolve(okJson({ busy: false, state: "sent", server: "https://family.test" }));
+  await poll1;
+  assert.equal(env.exports.getFlags().polling, false);
+  assert.equal(env.exports.getFlags().writing, false);
+});
+
+test("panel.html discards stale status poll responses and errors that started before a foreground write", async () => {
+  let pollDeferred = null;
+  let stopDeferred = null;
+  const env = bootPanel(async body => {
+    if (body.op === "status") {
+      if (pollDeferred) return pollDeferred.promise;
+      return okJson({ busy: false, state: "sent", server: "https://family.test", sent: NOW, until: RESET });
+    }
+    if (body.op === "stop") {
+      if (stopDeferred) return stopDeferred.promise;
+      return okJson({ busy: false, state: "off", server: "" });
+    }
+    if (body.op === "join") return okJson({ busy: true, state: "syncing", server: "" });
+    if (body.op === "report") return okJson({ state: "offline" });
+    return okJson({});
+  });
+  await new Promise(r => setImmediate(r));
+
+  // 1. Poll starts while joined -> user stops -> stale poll resolves late with old joined snapshot
+  pollDeferred = deferred();
+  const stalePoll = env.exports.act("status", {}, true);
+  env.byId.get("stop").onclick();
+  await env.byId.get("remove").onclick();
+  assert.equal(env.byId.get("member").hidden, true, "stop must switch UI to logged-out view");
+  assert.equal(env.byId.get("setup").hidden, false);
+
+  pollDeferred.resolve(okJson({ busy: false, state: "sent", server: "https://family.test", sent: NOW, until: RESET }));
+  const staleResult = await stalePoll;
+  assert.equal(staleResult, null, "stale poll must be discarded");
+  assert.equal(env.byId.get("member").hidden, true, "stale poll must not re-open joined view after stop");
+  assert.equal(env.byId.get("setup").hidden, false);
+
+  // 2. Poll starts while off -> user joins (syncing) -> stale poll rejects with network error
+  pollDeferred = deferred();
+  const staleErrPoll = env.exports.act("status", {}, true);
+  env.byId.get("invite").value = VALID_INVITE;
+  env.exports.preview();
+  await env.byId.get("join").onclick();
+  assert.equal(env.byId.get("state").dataset.err, "false");
+  assert.match(env.byId.get("state").textContent, /正在核验授权并同步/);
+
+  pollDeferred.reject(new Error("stale network failure"));
+  assert.equal(await staleErrPoll, null);
+  assert.equal(env.byId.get("state").dataset.err, "false", "stale poll error must not overwrite syncing state");
+  assert.match(env.byId.get("state").textContent, /正在核验授权并同步/);
+});
+
+test("panel.html #remove disables buttons during stop and closes confirm bar only after backend confirms exit", async () => {
+  let stopHandler = async () => okJson({ busy: false, state: "off", server: "" });
+  const env = bootPanel(async body => {
+    if (body.op === "status") return okJson({ busy: false, state: "sent", server: "https://family.test", sent: NOW, until: RESET });
+    if (body.op === "stop") return stopHandler(body);
+    if (body.op === "report") return okJson({ state: "offline" });
+    return okJson({});
+  });
+  await new Promise(r => setImmediate(r));
+
+  const stopBtn = env.byId.get("stop");
+  const confirmBar = env.byId.get("confirm");
+  const cancelBtn = env.byId.get("cancel");
+  const removeBtn = env.byId.get("remove");
+  const st = env.byId.get("state");
+
+  // Open confirmation bar
+  stopBtn.onclick();
+  assert.equal(stopBtn.hidden, true);
+  assert.equal(confirmBar.hidden, false);
+
+  // 1. HTTP 503 keeps confirmation bar visible and displays error banner
+  stopHandler = async () => ({ ok: false, status: 503, async json() { return {}; } });
+  await removeBtn.onclick();
+  assert.equal(confirmBar.hidden, false, "confirm bar must remain visible on HTTP 503");
+  assert.equal(stopBtn.hidden, true);
+  assert.equal(removeBtn.disabled, false, "remove button must re-enable after failure");
+  assert.equal(cancelBtn.disabled, false);
+  assert.equal(st.dataset.err, "true");
+  assert.match(st.textContent, /插件正在同步/);
+
+  // 2. Network error keeps confirmation bar visible and displays error banner
+  stopHandler = async () => { throw new Error("network down"); };
+  await removeBtn.onclick();
+  assert.equal(confirmBar.hidden, false, "confirm bar must remain visible on network error");
+  assert.equal(st.dataset.err, "true");
+  assert.match(st.textContent, /无法连接本机插件/);
+
+  // 3. Backend returning non-off state (storage error) keeps confirmation bar visible
+  stopHandler = async () => okJson({ busy: false, state: "storage", server: "" });
+  await removeBtn.onclick();
+  assert.equal(confirmBar.hidden, false, "confirm bar must remain visible when stop returns storage error");
+  assert.equal(st.dataset.err, "true");
+
+  // 4. While stop is in-flight, buttons are disabled and duplicate clicks are ignored; closes on { state: "off", server: "" }
+  const pendingStop = deferred();
+  stopHandler = () => pendingStop.promise;
+  const callsBeforeStop = env.fetchCalls.length;
+  const inFlight = removeBtn.onclick();
+  assert.equal(removeBtn.disabled, true, "remove button must be disabled while stop is in-flight");
+  assert.equal(cancelBtn.disabled, true, "cancel button must be disabled while stop is in-flight");
+  assert.equal(confirmBar.hidden, false, "confirm bar must stay visible while waiting for stop confirmation");
+  removeBtn.click(); // duplicate click ignored
+  assert.equal(env.fetchCalls.length, callsBeforeStop + 1, "duplicate remove click must not send second stop");
+
+  pendingStop.resolve(okJson({ busy: false, state: "off", server: "" }));
+  await inFlight;
+  assert.equal(confirmBar.hidden, true, "confirm bar closes after backend confirms state==='off' and empty server");
+  assert.equal(stopBtn.hidden, false);
+  assert.equal(removeBtn.disabled, false);
+  assert.equal(cancelBtn.disabled, false);
+  assert.equal(env.byId.get("member").hidden, true);
+  assert.equal(env.byId.get("setup").hidden, false);
 });

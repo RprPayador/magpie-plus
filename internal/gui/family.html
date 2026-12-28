@@ -2627,11 +2627,11 @@ const clientDiagDict = {
     detail: "家庭服务暂时无法连接，请检查网络与代理设置后重试。"
   },
   refresh: {
-    short: "刷新中",
-    group: "info",
-    tone: "accent",
-    rank: 1,
-    detail: "客户端正在执行额度或数据刷新同步，请稍候。"
+    short: "额度刷新失败",
+    group: "warn",
+    tone: "warn",
+    rank: 2,
+    detail: "本机额度刷新失败，客户端将自动重试；如持续失败请检查网络代理与登录状态。"
   },
   waiting: {
     short: "等待首次同步",
@@ -4789,6 +4789,7 @@ const localSyncText = {
   identity: "账号未匹配",
   integrity: "完整性校验失败",
   "proxy-env-blocked": "代理环境拦截",
+  denied: "权限被拒",
   rejected: "服务端已拒绝",
   expired: "授权已过期",
   offline: "离线",

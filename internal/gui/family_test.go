@@ -285,27 +285,21 @@ func TestFamilyRefreshAllQuotasUsesVPSOnly(t *testing.T) {
 	}
 
 	prevHasLocal := familylocal.HasLocalQuotaSources
-	prevWait := familyRefreshWaitWindow
-	prevPoll := familyRefreshPollInterval
 	t.Cleanup(func() {
 		familylocal.HasLocalQuotaSources = prevHasLocal
-		familyRefreshWaitWindow = prevWait
-		familyRefreshPollInterval = prevPoll
 	})
 	var localSourceCalls atomic.Int32
 	familylocal.HasLocalQuotaSources = func() bool {
 		localSourceCalls.Add(1)
 		return true
 	}
-	familyRefreshWaitWindow = 2 * time.Second
-	familyRefreshPollInterval = 20 * time.Millisecond
 
 	mux := http.NewServeMux()
 	familyArtifact(mux, false)
 	window := ownWindow(noFramedAPI(mux))
-	postLocal := func(path string) map[string]any {
+	postLocalBody := func(path, rawBody string) map[string]any {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "http://wails.localhost/api/artifacts/family/"+path, strings.NewReader(`{}`))
+		req := httptest.NewRequest(http.MethodPost, "http://wails.localhost/api/artifacts/family/"+path, strings.NewReader(rawBody))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Origin", "http://wails.localhost")
 		rw := httptest.NewRecorder()
@@ -319,6 +313,9 @@ func TestFamilyRefreshAllQuotasUsesVPSOnly(t *testing.T) {
 		}
 		return out
 	}
+	postLocal := func(path string) map[string]any {
+		return postLocalBody(path, `{}`)
+	}
 
 	// 1. Unauthenticated on VPS: must return unauthenticated guidance immediately
 	// without falling back to local WSL/Orca RefreshAllQuotas.
@@ -326,12 +323,16 @@ func TestFamilyRefreshAllQuotasUsesVPSOnly(t *testing.T) {
 	if unauthRes["ok"] != true || unauthRes["vps"] != true || unauthRes["unauthenticated"] != true {
 		t.Fatalf("expected VPS unauthenticated response, got %+v", unauthRes)
 	}
+	if serverTimeMs, ok := unauthRes["serverTimeMs"].(float64); !ok || serverTimeMs <= 0 {
+		t.Fatalf("expected positive serverTimeMs on unauthenticated response, got %+v", unauthRes)
+	}
 	if localSourceCalls.Load() != 0 || vpsCalls.Load() != 0 {
 		t.Fatalf("expected zero local/vps calls when unauthenticated, got local=%d vps=%d", localSourceCalls.Load(), vpsCalls.Load())
 	}
 
-	// 2. Provision owner credential on VPS: refresh-all-quotas executes through
-	// server-side VPSRefresher and completes without touching local sources.
+	// 2. Provision owner credential on VPS: refresh-all-quotas returns immediately
+	// with refreshing=true, completed=false, serverTimeMs, and queuedFamilies
+	// without blocking HTTP on the 18s poll loop.
 	credDir := filepath.Join(homesDir, family.OwnerHomeKey(owner), ".gemini", "antigravity-cli")
 	if err := os.MkdirAll(credDir, 0700); err != nil {
 		t.Fatal(err)
@@ -339,31 +340,51 @@ func TestFamilyRefreshAllQuotasUsesVPSOnly(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(credDir, "antigravity-oauth-token"), []byte(`{"token":"ok"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	liveRes := postLocal("refresh-all-quotas")
+	started := time.Now()
+	liveRes := postLocalBody("refresh-all-quotas", `{"family":"Family-A"}`)
+	elapsed := time.Since(started)
+	if elapsed > 2*time.Second {
+		t.Fatalf("refresh-all-quotas blocked for %s, want immediate async response", elapsed)
+	}
+	if liveRes["ok"] != true || liveRes["vps"] != true || liveRes["refreshing"] != true || liveRes["completed"] != false {
+		t.Fatalf("expected immediate async refreshing response, got %+v", liveRes)
+	}
+	if serverTimeMs, ok := liveRes["serverTimeMs"].(float64); !ok || serverTimeMs <= 0 {
+		t.Fatalf("expected positive serverTimeMs on refreshing response, got %+v", liveRes)
+	}
+	if queued, ok := liveRes["queuedFamilies"].([]any); !ok || len(queued) != 1 || queued[0] != "Family-A" {
+		t.Fatalf("expected queuedFamilies=[Family-A], got %+v", liveRes["queuedFamilies"])
+	}
 	if err := refresher.WaitIdle(t.Context()); err != nil {
 		t.Fatal(err)
-	}
-	if liveRes["ok"] != true || liveRes["vps"] != true || liveRes["completed"] != true {
-		t.Fatalf("expected completed VPS refresh response, got %+v", liveRes)
 	}
 	if vpsCalls.Load() != 1 || localSourceCalls.Load() != 0 {
 		t.Fatalf("expected 1 VPS call and 0 local calls, got vps=%d local=%d", vpsCalls.Load(), localSourceCalls.Load())
 	}
 
-	// 3. Immediate second click hits VPS anti-risk cooldown with zero local fallback.
+	// 3. Immediate second click hits VPS anti-risk cooldown with serverTimeMs and zero local fallback.
 	coolRes := postLocal("refresh-all-quotas")
 	if coolRes["ok"] != true || coolRes["vps"] != true || coolRes["cooldown"] != true {
 		t.Fatalf("expected VPS cooldown response, got %+v", coolRes)
+	}
+	if serverTimeMs, ok := coolRes["serverTimeMs"].(float64); !ok || serverTimeMs <= 0 {
+		t.Fatalf("expected positive serverTimeMs on cooldown response, got %+v", coolRes)
+	}
+	if coolSec, ok := coolRes["cooldownSeconds"].(float64); !ok || coolSec < 1 {
+		t.Fatalf("expected positive cooldownSeconds, got %+v", coolRes)
 	}
 	if vpsCalls.Load() != 1 || localSourceCalls.Load() != 0 {
 		t.Fatalf("expected cooldown to avoid extra calls, got vps=%d local=%d", vpsCalls.Load(), localSourceCalls.Load())
 	}
 
-	// 4. Upstream server failure returns clean VPS error without local WSL/Orca fallback.
+	// 4. Upstream server failure returns clean VPS error with serverTimeMs and no local fallback.
 	srv.Close()
 	failRes := postLocal("refresh-all-quotas")
 	if failRes["ok"] != false || failRes["failed"] != true || failRes["vps"] != true {
 		t.Fatalf("expected clean VPS failure without local fallback, got %+v", failRes)
+	}
+	if serverTimeMs, ok := failRes["serverTimeMs"].(float64); !ok || serverTimeMs <= 0 {
+		t.Fatalf("expected positive serverTimeMs on failure response, got %+v", failRes)
 	}
 	if localSourceCalls.Load() != 0 {
 		t.Fatalf("upstream failure must not fall back to local RefreshAllQuotas, localCalls=%d", localSourceCalls.Load())

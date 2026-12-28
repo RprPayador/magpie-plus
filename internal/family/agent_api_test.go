@@ -40,6 +40,7 @@ func (e *agentTestEnv) now() time.Time {
 }
 
 func (e *agentTestEnv) bindClock() {
+	e.manager.SetNow(e.now)
 	if e.manager.service != nil {
 		e.manager.service.Now = e.now
 	}

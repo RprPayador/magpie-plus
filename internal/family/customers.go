@@ -202,6 +202,7 @@ type AdminResult struct {
 	RefreshRequestedAt  int64                          `json:"refreshRequestedAt,omitempty"`
 	RefreshCompletedAt  int64                          `json:"refreshCompletedAt,omitempty"`
 	RefreshStatuses     map[string]FamilyRefreshStatus `json:"refreshStatuses,omitempty"`
+	ServerTimeMs        int64                          `json:"serverTimeMs,omitempty"`
 }
 
 type AdminReports struct {
@@ -210,6 +211,7 @@ type AdminReports struct {
 	RefreshRequestedAt int64                          `json:"refreshRequestedAt,omitempty"`
 	RefreshCompletedAt int64                          `json:"refreshCompletedAt,omitempty"`
 	RefreshStatuses    map[string]FamilyRefreshStatus `json:"refreshStatuses,omitempty"`
+	ServerTimeMs       int64                          `json:"serverTimeMs,omitempty"`
 }
 
 // Managed coordinates directory mutations, Server reloads, and admin/agent endpoints.
@@ -271,6 +273,9 @@ func NewManaged(dir string) (*Managed, error) {
 	manager.refresher = NewVPSRefresherFromEnv(manager.onVPSRefreshDone)
 	if manager.refresher != nil {
 		manager.refresher.onAttempt = manager.onVPSRefreshAttempt
+		if manager.refresher.cfg.OnQueued == nil {
+			manager.refresher.cfg.OnQueued = manager.onVPSRefreshQueued
+		}
 		if state, stateErr := readQuotaRefreshState(dir); stateErr == nil {
 			manager.refresher.HydrateLastRun(state.OwnerLastRun)
 		}
@@ -402,6 +407,9 @@ func (manager *Managed) SetVPSRefresher(refresher *VPSRefresher) {
 			refresher.HydrateLastRun(state.OwnerLastRun)
 		}
 	}
+	if refresher != nil && refresher.cfg.OnQueued == nil {
+		refresher.cfg.OnQueued = manager.onVPSRefreshQueued
+	}
 	manager.refresher = refresher
 }
 
@@ -532,6 +540,36 @@ func (manager *Managed) onVPSRefreshAttempt(owner string, attemptAt time.Time) {
 	}
 }
 
+func (manager *Managed) onVPSRefreshQueued(familyName string, status FamilyRefreshStatus, requestedAtMS int64) {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if !slices.Contains(manager.book.Families, familyName) {
+		return
+	}
+	if requestedAtMS <= 0 {
+		requestedAtMS = manager.now().UnixMilli()
+	}
+	state, err := readQuotaRefreshState(manager.dir)
+	if err != nil {
+		state = quotaRefreshState{}
+	}
+	if state.Families == nil {
+		state.Families = map[string]FamilyRefreshStatus{}
+	}
+	prev := state.Families[familyName]
+	next := prev
+	if norm, ok := normalizeRefreshStatus(status); ok {
+		next = norm
+		if next.CompletedAt == 0 {
+			next.CompletedAt = prev.CompletedAt
+		}
+	}
+	next.RequestedAt = requestedAtMS
+	state.Families[familyName] = next
+	state.RequestedAt = requestedAtMS
+	_ = writeQuotaRefreshState(manager.dir, state)
+}
+
 func (manager *Managed) onVPSRefreshDone(familyName string, snaps []QuotaSnapshot, status FamilyRefreshStatus) {
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
@@ -563,10 +601,15 @@ func (manager *Managed) onVPSRefreshDone(familyName string, snaps []QuotaSnapsho
 	if state.Families == nil {
 		state.Families = map[string]FamilyRefreshStatus{}
 	}
+	prev := state.Families[familyName]
 	if norm, ok := normalizeRefreshStatus(status); ok {
 		if norm.UpdatedAt == 0 {
 			norm.UpdatedAt = nowMS
 		}
+		if norm.RequestedAt == 0 {
+			norm.RequestedAt = prev.RequestedAt
+		}
+		norm.CompletedAt = nowMS
 		state.Families[familyName] = norm
 	}
 	if owner := strings.ToLower(strings.TrimSpace(manager.book.Owners[familyName])); owner != "" {
@@ -620,7 +663,9 @@ func (manager *Managed) onUsageSaved(familyName string, deltaUSD float64, lastUs
 			existing = &copied
 		}
 	}
-	_, _ = refresher.Enqueue(familyName, owner, "usage_event", existing)
+	if st, queued := refresher.Enqueue(familyName, owner, "usage_event", existing); queued {
+		manager.onVPSRefreshQueued(familyName, st, manager.now().UnixMilli())
+	}
 }
 
 func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) {
@@ -659,11 +704,14 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 	if refreshErr != nil {
 		refreshState = quotaRefreshState{}
 	}
-	now := time.Now()
+	now := manager.now()
 	if service != nil {
 		now = service.Now()
 	}
-	result := AdminReports{Reports: make([]Report, 0, len(book.Families))}
+	result := AdminReports{
+		Reports:      make([]Report, 0, len(book.Families)),
+		ServerTimeMs: now.UnixMilli(),
+	}
 	withAudit := req.Header.Get("Accept") == auditMediaType
 	var inputs []QuotaInput
 	var targets []*Pool
@@ -796,7 +844,13 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 							triggerReason = "stale"
 						}
 						if triggerReason != "" {
-							st, _ := refresher.Enqueue(report.Group, owner, triggerReason, report.RefreshStatus)
+							st, queued := refresher.Enqueue(report.Group, owner, triggerReason, report.RefreshStatus)
+							if queued {
+								reqAt := now.UnixMilli()
+								st.RequestedAt = reqAt
+								report.RefreshRequestedAt = reqAt
+								manager.onVPSRefreshQueued(report.Group, st, reqAt)
+							}
 							report.RefreshStatus = &st
 						} else if overlay, ok := refresher.StatusOverlay(report.Group, owner, report.RefreshStatus, now); ok {
 							report.RefreshStatus = &overlay
@@ -1032,6 +1086,27 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 	case "request-refresh":
 		now := manager.now()
 		nowMS := now.UnixMilli()
+		var targets []string
+		famRaw := ""
+		if input.Family != nil {
+			famRaw = strings.TrimSpace(*input.Family)
+		}
+		if famRaw != "" {
+			resolved, ok := findFamilyName(book, famRaw)
+			if !ok {
+				return result, fmt.Errorf("%w: family %q not found", errValidation, famRaw)
+			}
+			if strings.TrimSpace(book.Owners[resolved]) == "" {
+				return result, fmt.Errorf("%w: family %q has no owner email bound", errValidation, resolved)
+			}
+			targets = []string{resolved}
+		} else {
+			for _, fam := range book.Families {
+				if strings.TrimSpace(book.Owners[fam]) != "" {
+					targets = append(targets, fam)
+				}
+			}
+		}
 		state, err := readQuotaRefreshState(manager.dir)
 		if err != nil {
 			return result, err
@@ -1041,8 +1116,8 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			if state.Families == nil {
 				state.Families = map[string]FamilyRefreshStatus{}
 			}
-			queuedCount, unauthCount := 0, 0
-			for _, fam := range book.Families {
+			queuedCount, unauthCount, cooldownCount := 0, 0, 0
+			for _, fam := range targets {
 				owner := strings.ToLower(strings.TrimSpace(book.Owners[fam]))
 				if owner == "" {
 					continue
@@ -1053,16 +1128,28 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 					existingPtr = &copied
 				}
 				st, queued := manager.refresher.Enqueue(fam, owner, "manual", existingPtr)
-				state.Families[fam] = st
 				if queued || st.Refreshing {
+					st.RequestedAt = nowMS
 					queuedCount++
 				}
 				if st.Mode == "unauthenticated" {
 					unauthCount++
+				} else if st.Cooldown || st.Mode == "cooldown" {
+					cooldownCount++
 				}
+				state.Families[fam] = st
 			}
-			if queuedCount == 0 && unauthCount == 0 {
+			if queuedCount == 0 && unauthCount == 0 && cooldownCount == 0 {
 				state.CompletedAt = nowMS
+			}
+		} else if famRaw != "" {
+			if state.Families == nil {
+				state.Families = map[string]FamilyRefreshStatus{}
+			}
+			for _, fam := range targets {
+				st := state.Families[fam]
+				st.RequestedAt = nowMS
+				state.Families[fam] = st
 			}
 		}
 		if err := writeQuotaRefreshState(manager.dir, state); err != nil {
@@ -1135,6 +1222,10 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 					}
 				}
 			}
+			if prev, ok := refreshState.Families[snap.Family]; ok {
+				st.RequestedAt = prev.RequestedAt
+			}
+			st.CompletedAt = nowMS
 			refreshState.Families[snap.Family] = st
 		}
 		for fam, rawStatus := range input.RefreshStatuses {
@@ -1156,6 +1247,12 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 						manager.refresher.NoteExternalSnapshot(owner, time.UnixMilli(effectiveMS))
 					}
 				}
+			}
+			if prev, hasPrev := refreshState.Families[fam]; hasPrev && norm.RequestedAt == 0 {
+				norm.RequestedAt = prev.RequestedAt
+			}
+			if norm.CompletedAt == 0 {
+				norm.CompletedAt = nowMS
 			}
 			if manager.refresher != nil {
 				if owner := strings.ToLower(strings.TrimSpace(book.Owners[fam])); owner != "" {
@@ -1596,6 +1693,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 	}
 	result.directory = cloneDirectory(manager.book)
 	result.Capacities = nil
+	result.ServerTimeMs = manager.now().UnixMilli()
 	effMap := map[string]int64{}
 	for _, customer := range book.Customers {
 		if eff := customerEffectiveUsageSince(book, customer); eff > 0 {

@@ -82,6 +82,7 @@ type amount struct {
 	Unpriced     int           `json:"unpriced"`
 	Incomplete   bool          `json:"incomplete"`
 	Overlap      bool          `json:"overlap,omitempty"`
+	Retained     bool          `json:"retained,omitempty"`
 	Models       []modelAmount `json:"models,omitempty"`
 }
 
@@ -111,6 +112,7 @@ func (bill *amount) addModel(model string, part amount) {
 			bill.Models[index].Unpriced += part.Unpriced
 			bill.Models[index].Incomplete = bill.Models[index].Incomplete || part.Incomplete
 			bill.Models[index].Overlap = bill.Models[index].Overlap || part.Overlap
+			bill.Models[index].Retained = bill.Models[index].Retained || part.Retained
 			return
 		}
 	}
@@ -254,7 +256,6 @@ type quotaSignal struct {
 type memberUse struct {
 	Pool              string        `json:"pool"`
 	At                int64         `json:"at"`
-	Retained          bool          `json:"retained,omitempty"`
 	TotalTokens       int64         `json:"totalTokens,omitempty"`
 	EstimatedTokens   bool          `json:"estimatedTokens,omitempty"`
 	WindowPct         *float64      `json:"windowPct,omitempty"`
@@ -344,6 +345,13 @@ func strict(data []byte, target any) bool {
 	return decoder.Decode(target) == nil && decoder.Decode(new(any)) == io.EOF
 }
 
+// decodeResponse decodes server HTTP JSON responses forward-compatibly by
+// ignoring unknown future fields while still enforcing a single JSON value.
+func decodeResponse(data []byte, target any) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	return decoder.Decode(target) == nil && decoder.Decode(new(any)) == io.EOF
+}
+
 func (member membership) transport() (*http.Transport, error) {
 	base, err := url.Parse(member.Server)
 	if err != nil || !hostName.MatchString(base.Hostname()) || base.User != nil ||
@@ -421,7 +429,7 @@ func (member membership) request(ctx context.Context, path, token string, report
 			limit = 1 << 20
 		}
 		body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
-		if err == nil && int64(len(body)) <= limit && strict(body, result) {
+		if err == nil && int64(len(body)) <= limit && decodeResponse(body, result) {
 			return nil
 		}
 	}
@@ -476,7 +484,7 @@ func (member membership) policy(ctx context.Context, client, version, state stri
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 8192))
 	var policy clientPolicy
-	if err != nil || !strict(body, &policy) || policy.IntervalSeconds < 60 || policy.IntervalSeconds > 3600 {
+	if err != nil || !decodeResponse(body, &policy) || policy.IntervalSeconds < 60 || policy.IntervalSeconds > 3600 {
 		return clientPolicy{}, offline
 	}
 	return policy, nil
