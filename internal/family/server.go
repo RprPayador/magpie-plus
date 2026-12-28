@@ -22,7 +22,10 @@ import (
 	"github.com/yetone/magpie/internal/steady"
 )
 
-const hdrEstimateMeta = "X-Magpie-Family-Estimate-Meta"
+const (
+	hdrEstimateMeta = "X-Magpie-Family-Estimate-Meta"
+	hdrEarlyReset   = "X-Magpie-Family-Early-Reset"
+)
 
 type group struct {
 	Name    string       `json:"name"`
@@ -372,7 +375,8 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		includeLimits := req.Header.Get("X-Magpie-Family-Limits") == "1"
 		includeDevicesJSON := metricsHeader == "2" || req.Header.Get("X-Magpie-Family-Devices") == "1"
 		includeEstimateMeta := req.Header.Get(hdrEstimateMeta) == "1"
-		report, myDeviceCount, err := srv.memberReportWithRecords(access, now, includeLimits && !includeMetrics, includeMetrics, includeDevicesJSON, includeEstimateMeta, reportRecords)
+		includeEarlyReset := req.Header.Get(hdrEarlyReset) == "1"
+		report, myDeviceCount, err := srv.memberReportWithRecords(access, now, includeLimits && !includeMetrics, includeMetrics, includeDevicesJSON, includeEstimateMeta, includeEarlyReset, reportRecords)
 		if err != nil {
 			rw.WriteHeader(http.StatusInternalServerError)
 			return

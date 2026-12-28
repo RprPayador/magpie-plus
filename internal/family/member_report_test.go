@@ -880,3 +880,273 @@ func TestMemberReportAgyUsage0412StrictDecode(t *testing.T) {
 		}
 	}
 }
+
+func TestMemberReportEarlyResetHeaderGatingAndLegacyStrictDecode(t *testing.T) {
+	dir := t.TempDir()
+	resetTime := bjtTime(2026, 12, 27, 17, 37, 26)
+	resetMS := resetTime.UnixMilli()
+	preTime := bjtTime(2026, 12, 25, 7, 24, 47).UnixMilli()
+	postTime := bjtTime(2026, 12, 25, 9, 51, 59)
+	postMS := postTime.UnixMilli()
+
+	ownerEmail := "owner-er@example.invalid"
+	preOnlyEmail := "preonly-er@example.invalid"
+	cfg := []group{{
+		Name:    "EarlyReset-Member",
+		Owner:   ownerEmail,
+		Viewers: []string{digest(strings.Repeat("v", 64))},
+		Members: []memberSpec{
+			{Name: ownerEmail, Alias: "主号"},
+			{Name: preOnlyEmail, Alias: "仅重置前"},
+		},
+	}}
+	cfgBytes, _ := json.Marshal(cfg)
+	srv, err := NewServer(cfgBytes, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.capacities = map[string]map[string]float64{
+		"EarlyReset-Member": {"Gemini": 20},
+	}
+	srv.Now = func() time.Time { return postTime }
+
+	// Seed active upload token for owner so /v1/check authenticates via HTTP.
+	uploadToken := strings.Repeat("e", 64)
+	permit := Permit{
+		Salt:  strings.Repeat("1", 64),
+		Code:  strings.Repeat("2", 16),
+		From:  resetTime.Add(-Week).UnixMilli(),
+		Until: resetTime.Add(Week).UnixMilli(),
+	}
+	ownerID := cfg[0].Members[0].id("EarlyReset-Member")
+	if err := srv.storeAccess(map[string]authorization{
+		ownerID: {Upload: digest(uploadToken), Permit: permit},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-reset uploads (owner has explicit tokens; preOnly has USD without tokens so preResetEstimatedTokens=true).
+	ownerPre := UsageBucket{
+		At:    bjtTime(2026, 12, 25, 7, 0, 0).Unix(),
+		Input: 300, Output: 100, Cache: 0,
+		InputTokens: 600000, OutputTokens: 200000, CacheTokens: 100000,
+	}
+	preOnlyBucket := UsageBucket{
+		At:    bjtTime(2026, 12, 25, 5, 30, 0).Unix(),
+		Input: 120, Output: 80, Cache: 0,
+	}
+	ownerPost := UsageBucket{
+		At:    bjtTime(2026, 12, 25, 9, 0, 0).Unix(),
+		Input: 60, Output: 40, Cache: 0,
+		InputTokens: 100000, OutputTokens: 50000, CacheTokens: 25000,
+	}
+	saveWin := func(member string, at int64, w Window) {
+		t.Helper()
+		if err := srv.save(grant{group: &cfg[0], writer: member}, Snapshot{Basis: Basis, At: at, Windows: []Window{w}}, resetMS-weekMS); err != nil {
+			t.Fatalf("save %s failed: %v", member, err)
+		}
+	}
+	saveWin(ownerEmail, preTime, Window{
+		Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: preTime, Reset: resetMS, Used: testFloatPtr(40.0),
+		Last: preTime - 1000, AtRead: 400.0, Buckets: []UsageBucket{ownerPre},
+		Amount: Amount{
+			Input: 300, Output: 100, Cache: 0,
+			InputTokens: 600000, OutputTokens: 200000, CacheTokens: 100000,
+			Models: []ModelAmount{{Model: "gemini-2.5-pro", Amount: Amount{Input: 300, Output: 100}}},
+		},
+	})
+	saveWin(preOnlyEmail, preTime, Window{
+		Pool: "Gemini", Codes: []string{"2222222222222222"}, Read: preTime, Reset: resetMS, Used: testFloatPtr(40.0),
+		Last: preTime - 2000, AtRead: 200.0, Buckets: []UsageBucket{preOnlyBucket},
+		Amount: Amount{Input: 120, Output: 80, Cache: 0},
+	})
+
+	// Record official quota samples showing an early reset (40% -> 0% -> 10% with same natural reset).
+	writeOfficialSamples(t, dir, "EarlyReset-Member", "Gemini", []officialQuotaSample{
+		{Read: bjtTime(2026, 12, 25, 7, 15, 0).UnixMilli(), Reset: resetMS, Used: 40.0},
+		{Read: bjtTime(2026, 12, 25, 8, 0, 0).UnixMilli(), Reset: resetMS, Used: 0.0},
+		{Read: postMS, Reset: resetMS, Used: 10.0},
+	})
+
+	// Post-reset upload only from owner (preOnlyEmail has NO post-reset activity).
+	saveWin(ownerEmail, postMS, Window{
+		Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: postMS, Reset: resetMS, Used: testFloatPtr(10.0),
+		Last: postMS - 1000, AtRead: 100.0, Buckets: []UsageBucket{ownerPre, ownerPost},
+		Amount: Amount{
+			Input: 360, Output: 140, Cache: 0,
+			InputTokens: 700000, OutputTokens: 250000, CacheTokens: 125000,
+		},
+	})
+
+	const reportType = "application/vnd.magpie.family-report+json"
+	doCheck := func(headers map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+		req.RemoteAddr = "127.0.0.1:50002"
+		req.Header.Set("Authorization", "Bearer "+uploadToken)
+		req.Header.Set("Accept", reportType)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("/v1/check status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		return rec
+	}
+
+	// 1. With X-Magpie-Family-Early-Reset: 1 + Metrics + Estimate-Meta: returns all early-reset fields & pre-reset-only member.
+	earlyRec := doCheck(map[string]string{
+		"X-Magpie-Family-Metrics": "1",
+		hdrEstimateMeta:           "1",
+		hdrEarlyReset:             "1",
+	})
+	bodyStr := earlyRec.Body.String()
+	if strings.Contains(bodyStr, ownerEmail) || strings.Contains(bodyStr, preOnlyEmail) {
+		t.Fatalf("member report leaked real member email: %s", bodyStr)
+	}
+	var got memberReport
+	if err := json.Unmarshal(earlyRec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal early reset report: %v", err)
+	}
+	if len(got.Pools) != 1 {
+		t.Fatalf("expected 1 pool, got %d", len(got.Pools))
+	}
+	pool := got.Pools[0]
+	if pool.CycleStart <= 0 || pool.EarlyResetCount != 1 || pool.EarlyResetAt <= 0 || len(pool.EarlyResets) != 1 {
+		t.Fatalf("missing early reset metadata on memberPool: %+v", pool)
+	}
+	if len(pool.CycleObservations) == 0 || len(pool.CycleUsageTimeline) == 0 {
+		t.Fatalf("expected non-empty cycleObservations (%d) and cycleUsageTimeline (%d)", len(pool.CycleObservations), len(pool.CycleUsageTimeline))
+	}
+	// Estimate & Limits stay anchored to post-reset single pool ($100 / 10% = $1000), not full cycle ($700 / 10% = $7000).
+	if pool.Estimate <= 0 || pool.Estimate > 2000 {
+		t.Fatalf("expected single-pool estimate (~1000), got %.2f", pool.Estimate)
+	}
+	if lim := got.Limits["Gemini"]; lim.Estimate != pool.Estimate {
+		t.Fatalf("limits estimate %.2f != pool estimate %.2f", lim.Estimate, pool.Estimate)
+	}
+
+	byAlias := map[string]memberRow{}
+	for _, m := range got.Members {
+		byAlias[m.Name] = m
+	}
+	ownerRow := byAlias["主号"]
+	if len(ownerRow.Usage) != 1 {
+		t.Fatalf("expected 1 usage for owner, got %+v", ownerRow.Usage)
+	}
+	ownerUse := ownerRow.Usage[0]
+	if ownerUse.PreReset == nil || ownerUse.PreReset.USD() < 399.9 || ownerUse.PreResetTokens != 900000 || len(ownerUse.CycleTimeline) == 0 {
+		t.Fatalf("owner usage missing preReset details: %+v", ownerUse)
+	}
+	preOnlyRow := byAlias["仅重置前"]
+	if len(preOnlyRow.Usage) != 1 {
+		t.Fatalf("pre-reset-only member must be preserved when early reset header is set, got %+v", preOnlyRow.Usage)
+	}
+	preOnlyUse := preOnlyRow.Usage[0]
+	if preOnlyUse.PreReset == nil || preOnlyUse.PreReset.USD() < 199.9 || preOnlyUse.PreResetTokens <= 0 || !preOnlyUse.PreResetEstimatedTokens || len(preOnlyUse.CycleTimeline) == 0 {
+		t.Fatalf("pre-reset-only member missing archived usage/tokens/timeline: %+v", preOnlyUse)
+	}
+
+	// 2. Without X-Magpie-Family-Early-Reset (legacy agy-usage 0.4.12): omits all 10 new fields and passes DisallowUnknownFields.
+	legacyRec := doCheck(map[string]string{
+		"X-Magpie-Family-Metrics": "1",
+		hdrEstimateMeta:           "1",
+	})
+	forbiddenFields := []string{
+		`"cycleStart"`, `"earlyResetCount"`, `"earlyResetAt"`, `"earlyResets"`,
+		`"cycleObservations"`, `"cycleUsageTimeline"`,
+		`"preReset"`, `"preResetTokens"`, `"preResetEstimatedTokens"`, `"cycleTimeline"`,
+	}
+	for _, field := range forbiddenFields {
+		if bytes.Contains(legacyRec.Body.Bytes(), []byte(field)) {
+			t.Fatalf("legacy response without %s unexpectedly included %s", hdrEarlyReset, field)
+		}
+	}
+	type legacyMemberPool struct {
+		Name             string             `json:"name"`
+		Start            int64              `json:"start,omitempty"`
+		Used             *float64           `json:"used,omitempty"`
+		SessionUsed      *float64           `json:"sessionUsed,omitempty"`
+		SessionReset     int64              `json:"sessionReset,omitempty"`
+		Read             int64              `json:"read"`
+		Reset            int64              `json:"reset"`
+		CapacityX        float64            `json:"capacityX,omitempty"`
+		Estimate         float64            `json:"estimate,omitempty"`
+		EstimateBasis    string             `json:"estimateBasis,omitempty"`
+		EstimateBias     string             `json:"estimateBias,omitempty"`
+		EstimateNote     string             `json:"estimateNote,omitempty"`
+		AtRead           float64            `json:"atRead,omitempty"`
+		QuotaSource      string             `json:"quotaSource,omitempty"`
+		QuotaReadAt      int64              `json:"quotaReadAt,omitempty"`
+		LastUsageAt      int64              `json:"lastUsageAt,omitempty"`
+		QuotaBehindUsage bool               `json:"quotaBehindUsage,omitempty"`
+		QuotaLagSeconds  int64              `json:"quotaLagSeconds,omitempty"`
+		Observations     []QuotaObservation `json:"observations,omitempty"`
+		UsageTimeline    []MemberPoint      `json:"usageTimeline,omitempty"`
+		Audit            *QuotaAudit        `json:"audit,omitempty"`
+	}
+	type legacyMemberUse struct {
+		Pool              string        `json:"pool"`
+		At                int64         `json:"at"`
+		TotalTokens       int64         `json:"totalTokens,omitempty"`
+		EstimatedTokens   bool          `json:"estimatedTokens,omitempty"`
+		WindowPct         *float64      `json:"windowPct,omitempty"`
+		WindowPctBasis    string        `json:"windowPctBasis,omitempty"`
+		SharePct          *float64      `json:"sharePct,omitempty"`
+		TimelineSource    string        `json:"timelineSource,omitempty"`
+		Timeline          []MemberPoint `json:"timeline,omitempty"`
+		QuotaLimitX       float64       `json:"quotaLimitX,omitempty"`
+		QuotaLimitPct     float64       `json:"quotaLimitPct,omitempty"`
+		QuotaLimitUsedPct *float64      `json:"quotaLimitUsedPct,omitempty"`
+		OverQuotaLimit    bool          `json:"overQuotaLimit,omitempty"`
+		DeviceCount       int           `json:"deviceCount,omitempty"`
+		Amount
+	}
+	type legacyMemberRow struct {
+		Name          string            `json:"name"`
+		You           bool              `json:"you,omitempty"`
+		ViewOnly      bool              `json:"viewOnly,omitempty"`
+		QuotaLimitX   float64           `json:"quotaLimitX,omitempty"`
+		QuotaLimitPct float64           `json:"quotaLimitPct,omitempty"`
+		DeviceCount   int               `json:"deviceCount,omitempty"`
+		Usage         []legacyMemberUse `json:"usage"`
+	}
+	type legacyReport struct {
+		Group         string                 `json:"group"`
+		Now           int64                  `json:"now"`
+		UploadAllowed bool                   `json:"uploadAllowed"`
+		Pools         []legacyMemberPool     `json:"pools"`
+		Members       []legacyMemberRow      `json:"members"`
+		Limits        map[string]memberLimit `json:"limits,omitempty"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(legacyRec.Body.Bytes()))
+	dec.DisallowUnknownFields()
+	var legacyGot legacyReport
+	if err := dec.Decode(&legacyGot); err != nil {
+		t.Fatalf("legacy DisallowUnknownFields decode failed: %v\nbody=%s", err, legacyRec.Body.String())
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		t.Fatalf("unexpected trailing JSON data: %v", err)
+	}
+	for _, m := range legacyGot.Members {
+		if m.Name == "仅重置前" {
+			for _, u := range m.Usage {
+				if u.USD() != 0 {
+					t.Fatalf("legacy response should not include archived pre-reset USD in post-reset usage, got %+v", u)
+				}
+			}
+		}
+	}
+
+	// 3. With X-Magpie-Family-Early-Reset: 1 but WITHOUT X-Magpie-Family-Metrics: 1: must omit all early-reset fields.
+	noMetricsRec := doCheck(map[string]string{
+		hdrEarlyReset: "1",
+	})
+	for _, field := range forbiddenFields {
+		if bytes.Contains(noMetricsRec.Body.Bytes(), []byte(field)) {
+			t.Fatalf("response without metrics header unexpectedly included %s", field)
+		}
+	}
+}

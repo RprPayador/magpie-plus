@@ -413,6 +413,91 @@ func TestPolicyAutoUpgradeDecode(test *testing.T) {
 	}
 }
 
+func TestReportEarlyResetHeaderAndRoundTrip(test *testing.T) {
+	upload := strings.Repeat("f", 64)
+	now := time.Now().UnixMilli()
+	cycleStart := now - 48*int64(time.Hour/time.Millisecond)
+	earlyResetAt := now - 6*int64(time.Hour/time.Millisecond)
+	resetAt := now + 120*int64(time.Hour/time.Millisecond)
+
+	var gotMetrics, gotEstimateMeta, gotEarlyReset string
+	payload := `{"group":"early-family","now":` + string(mustJSON(test, now)) + `,"uploadAllowed":true,` +
+		`"pools":[{"name":"Gemini","start":` + string(mustJSON(test, earlyResetAt)) + `,"cycleStart":` + string(mustJSON(test, cycleStart)) +
+		`,"used":15,"read":` + string(mustJSON(test, now)) + `,"reset":` + string(mustJSON(test, resetAt)) +
+		`,"estimate":1000,"earlyResetCount":1,"earlyResetAt":` + string(mustJSON(test, earlyResetAt)) +
+		`,"earlyResets":[` + string(mustJSON(test, earlyResetAt)) + `]` +
+		`,"observations":[{"at":` + string(mustJSON(test, now)) + `,"used":15,"usd":150}]` +
+		`,"cycleObservations":[{"at":` + string(mustJSON(test, cycleStart+3600000)) + `,"used":40,"usd":400},{"at":` + string(mustJSON(test, now)) + `,"used":15,"usd":150}]` +
+		`,"usageTimeline":[{"at":` + string(mustJSON(test, now)) + `,"usd":150}]` +
+		`,"cycleUsageTimeline":[{"at":` + string(mustJSON(test, cycleStart+3600000)) + `,"usd":400},{"at":` + string(mustJSON(test, now)) + `,"usd":550}]}],` +
+		`"members":[` +
+		`{"name":"主号","you":true,"usage":[{"pool":"Gemini","at":` + string(mustJSON(test, now)) + `,"input":100,"output":50,"cache":0,"totalTokens":150000,"unpriced":0,"incomplete":false,` +
+		`"preReset":{"input":250,"output":150,"cache":0,"inputTokens":400000,"outputTokens":200000,"unpriced":0,"incomplete":false},` +
+		`"preResetTokens":600000,"preResetEstimatedTokens":true,` +
+		`"timeline":[{"at":` + string(mustJSON(test, now)) + `,"usd":150}],` +
+		`"cycleTimeline":[{"at":` + string(mustJSON(test, cycleStart+3600000)) + `,"usd":400},{"at":` + string(mustJSON(test, now)) + `,"usd":550}]}]},` +
+		`{"name":"仅重置前","usage":[{"pool":"Gemini","at":0,"input":0,"output":0,"cache":0,"unpriced":0,"incomplete":false,` +
+		`"preReset":{"input":120,"output":80,"cache":0,"unpriced":0,"incomplete":false},` +
+		`"preResetTokens":250000,"preResetEstimatedTokens":true,` +
+		`"cycleTimeline":[{"at":` + string(mustJSON(test, cycleStart+3600000)) + `,"usd":200}]}]}]}`
+
+	remote := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/v1/check" {
+			test.Errorf("unexpected route %q", request.URL.Path)
+			writer.WriteHeader(http.StatusNotFound)
+			return
+		}
+		gotMetrics = request.Header.Get("X-Magpie-Family-Metrics")
+		gotEstimateMeta = request.Header.Get("X-Magpie-Family-Estimate-Meta")
+		gotEarlyReset = request.Header.Get("X-Magpie-Family-Early-Reset")
+		writer.Header().Set("Content-Type", reportMediaType)
+		writer.Write([]byte(payload))
+	}))
+	defer remote.Close()
+
+	member := membership{Server: remote.URL, redemption: redemption{Upload: upload}}
+	report, err := member.report(test.Context())
+	if err != nil {
+		test.Fatalf("report() failed: %v", err)
+	}
+	if gotMetrics != "1" || gotEstimateMeta != "1" || gotEarlyReset != "1" {
+		test.Fatalf("missing capability headers: metrics=%q estimateMeta=%q earlyReset=%q", gotMetrics, gotEstimateMeta, gotEarlyReset)
+	}
+	if len(report.Pools) != 1 {
+		test.Fatalf("expected 1 pool, got %d", len(report.Pools))
+	}
+	pool := report.Pools[0]
+	if pool.CycleStart != cycleStart || pool.EarlyResetCount != 1 || pool.EarlyResetAt != earlyResetAt || len(pool.EarlyResets) != 1 || pool.EarlyResets[0] != earlyResetAt {
+		test.Fatalf("pool early-reset metadata lost: %+v", pool)
+	}
+	if len(pool.CycleObservations) != 2 || len(pool.CycleUsageTimeline) != 2 {
+		test.Fatalf("pool cycle arrays lost: obs=%d tl=%d", len(pool.CycleObservations), len(pool.CycleUsageTimeline))
+	}
+	if len(report.Members) != 2 || len(report.Members[0].Usage) != 1 || len(report.Members[1].Usage) != 1 {
+		test.Fatalf("unexpected members shape: %+v", report.Members)
+	}
+	u0 := report.Members[0].Usage[0]
+	if u0.PreReset == nil || u0.PreReset.Input != 250 || u0.PreReset.Output != 150 || u0.PreResetTokens != 600000 || !u0.PreResetEstimatedTokens || len(u0.CycleTimeline) != 2 {
+		test.Fatalf("active member preReset fields lost: %+v", u0)
+	}
+	u1 := report.Members[1].Usage[0]
+	if u1.PreReset == nil || u1.PreReset.Input != 120 || u1.PreReset.Output != 80 || u1.PreResetTokens != 250000 || !u1.PreResetEstimatedTokens || len(u1.CycleTimeline) != 1 {
+		test.Fatalf("pre-reset-only member fields lost: %+v", u1)
+	}
+
+	// Re-encode (as forwarded to panel.html) and verify all early-reset keys survive round-trip.
+	encoded := mustJSON(test, report)
+	for _, key := range []string{
+		`"cycleStart"`, `"earlyResetCount"`, `"earlyResetAt"`, `"earlyResets"`,
+		`"cycleObservations"`, `"cycleUsageTimeline"`,
+		`"preReset"`, `"preResetTokens"`, `"preResetEstimatedTokens"`, `"cycleTimeline"`,
+	} {
+		if !bytes.Contains(encoded, []byte(key)) {
+			test.Fatalf("re-encoded report lost key %s: %s", key, encoded)
+		}
+	}
+}
+
 func mustJSON(test *testing.T, value any) []byte {
 	test.Helper()
 	data, err := json.Marshal(value)
