@@ -214,6 +214,8 @@ type FamilyRefreshStatus struct {
 	Mode          string `json:"mode,omitempty"`
 	Source        string `json:"source,omitempty"`
 	UpdatedAt     int64  `json:"updatedAt,omitempty"`
+	RequestedAt   int64  `json:"requestedAt,omitempty"`
+	CompletedAt   int64  `json:"completedAt,omitempty"`
 	Message       string `json:"message,omitempty"`
 	NeedsLogin    bool   `json:"needsLogin,omitempty"`
 	Refreshing    bool   `json:"refreshing,omitempty"`

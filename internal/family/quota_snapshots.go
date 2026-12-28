@@ -87,13 +87,15 @@ func normalizeRefreshStatus(status FamilyRefreshStatus) (FamilyRefreshStatus, bo
 	if len(egress) > 64 || (egress != "" && !validName(egress)) {
 		return FamilyRefreshStatus{}, false
 	}
-	if status.UpdatedAt < 0 || status.CooldownUntil < 0 {
+	if status.UpdatedAt < 0 || status.CooldownUntil < 0 || status.RequestedAt < 0 || status.CompletedAt < 0 {
 		return FamilyRefreshStatus{}, false
 	}
 	return FamilyRefreshStatus{
 		Mode:          mode,
 		Source:        source,
 		UpdatedAt:     status.UpdatedAt,
+		RequestedAt:   status.RequestedAt,
+		CompletedAt:   status.CompletedAt,
 		Message:       message,
 		NeedsLogin:    status.NeedsLogin,
 		Refreshing:    status.Refreshing,
@@ -503,10 +505,28 @@ func enrichAdminReport(report *Report, book directory, records map[string]author
 	report.PaidCount = paidCount
 	report.ExemptCount = exemptCount
 	report.ActiveCount = len(activeEmails)
-	report.RefreshRequestedAt = refreshState.RequestedAt
-	report.RefreshCompletedAt = refreshState.CompletedAt
+	hasPerFamilyTimestamps := false
+	for _, st := range refreshState.Families {
+		if st.RequestedAt > 0 || st.CompletedAt > 0 {
+			hasPerFamilyTimestamps = true
+			break
+		}
+	}
 	if status, ok := refreshState.Families[report.Group]; ok {
 		copied := status
 		report.RefreshStatus = &copied
+		if copied.RequestedAt > 0 {
+			report.RefreshRequestedAt = copied.RequestedAt
+		} else if !hasPerFamilyTimestamps {
+			report.RefreshRequestedAt = refreshState.RequestedAt
+		}
+		if copied.CompletedAt > 0 {
+			report.RefreshCompletedAt = copied.CompletedAt
+		} else if !hasPerFamilyTimestamps {
+			report.RefreshCompletedAt = refreshState.CompletedAt
+		}
+	} else if !hasPerFamilyTimestamps {
+		report.RefreshRequestedAt = refreshState.RequestedAt
+		report.RefreshCompletedAt = refreshState.CompletedAt
 	}
 }
