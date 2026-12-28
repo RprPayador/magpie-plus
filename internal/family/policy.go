@@ -282,6 +282,7 @@ type clientPolicy struct {
 	IntervalSeconds    int            `json:"intervalSeconds"`
 	UploadAllowed      bool           `json:"uploadAllowed"`
 	AutoUpgrade        *bool          `json:"autoUpgrade,omitempty"`
+	ManualUpgrade      bool           `json:"manualUpgrade,omitempty"`
 	TargetVersion      string         `json:"targetVersion,omitempty"`
 	Update             *updateRelease `json:"update,omitempty"`
 	Challenge          string         `json:"challenge,omitempty"`
@@ -712,16 +713,17 @@ func (srv *Server) recordHelloDevice(rw http.ResponseWriter, req *http.Request, 
 	if !plus {
 		result.Update = policy.offerSlotFor(id, slots[targetIdx], access.autoUpgrade)
 	}
+	manualTargeted := !plus && policy.manualSlot(id, slots[targetIdx])
 	manualUpgradeReq := req != nil && strings.TrimSpace(req.Header.Get(hdrManualUpgrade)) == "1"
 	if isAttestV1Request(req) || manualUpgradeReq {
-		effAuto := policy.autoUpgradeFor(access.autoUpgrade)
-		result.AutoUpgrade = &effAuto
-		if !plus {
-			if result.Update != nil {
-				result.TargetVersion = result.Update.Version
-			} else if avail := policy.availableSlot(slots[targetIdx]); avail != "" {
-				result.TargetVersion = avail
-			}
+		if manualTargeted && result.Update != nil {
+			result.ManualUpgrade = true
+		} else {
+			effAuto := policy.autoUpgradeFor(access.autoUpgrade)
+			result.AutoUpgrade = &effAuto
+		}
+		if !plus && result.Update != nil {
+			result.TargetVersion = result.Update.Version
 		}
 	}
 	if isAttestV1Request(req) && issued.nonce != "" {

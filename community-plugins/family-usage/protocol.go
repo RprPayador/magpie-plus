@@ -292,6 +292,7 @@ type clientPolicy struct {
 	IntervalSeconds int                   `json:"intervalSeconds"`
 	UploadAllowed   bool                  `json:"uploadAllowed"`
 	AutoUpgrade     *bool                 `json:"autoUpgrade,omitempty"`
+	ManualUpgrade   bool                  `json:"manualUpgrade,omitempty"`
 	TargetVersion   string                `json:"targetVersion,omitempty"`
 	Update          *familyupdate.Release `json:"update,omitempty"`
 }

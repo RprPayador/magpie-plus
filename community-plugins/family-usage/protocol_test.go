@@ -411,6 +411,18 @@ func TestPolicyAutoUpgradeDecode(test *testing.T) {
 	if offPolicy.TargetVersion != "1.2.7" {
 		test.Fatalf("TargetVersion = %q, want 1.2.7", offPolicy.TargetVersion)
 	}
+	if offPolicy.ManualUpgrade {
+		test.Fatal("omitted manualUpgrade must decode to false")
+	}
+
+	// Admin manual push flag decodes cleanly with or without autoUpgrade.
+	var manualPolicy clientPolicy
+	if !decodeResponse([]byte(`{"intervalSeconds":300,"uploadAllowed":true,"manualUpgrade":true,"targetVersion":"1.2.7"}`), &manualPolicy) {
+		test.Fatal("decodeResponse failed on manualUpgrade policy")
+	}
+	if !manualPolicy.ManualUpgrade || !manualPolicy.autoUpgradeAllowed() || manualPolicy.TargetVersion != "1.2.7" {
+		test.Fatalf("unexpected manualPolicy: %+v", manualPolicy)
+	}
 }
 
 func mustJSON(test *testing.T, value any) []byte {
