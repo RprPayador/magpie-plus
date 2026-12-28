@@ -383,12 +383,28 @@ function bootFamily(initialPayload, opts = {}) {
   const windowListeners = new Map();
   const docListeners = new Map();
   const timers = [];
+  const intervals = [];
   let nextTimerId = 1;
   let execCopyResult = opts.execCopyResult ?? false;
   let execCopyCalls = 0;
+  let fakeNow = typeof opts.initialNow === "number" ? opts.initialNow : null;
+
+  const RealDate = Date;
+  function FakeDate(...args) {
+    if (new.target) {
+      if (args.length === 0 && fakeNow !== null) return new RealDate(fakeNow);
+      return new RealDate(...args);
+    }
+    return new RealDate(fakeNow !== null ? fakeNow : RealDate.now()).toString();
+  }
+  FakeDate.prototype = RealDate.prototype;
+  FakeDate.now = () => (fakeNow !== null ? fakeNow : RealDate.now());
+  FakeDate.UTC = RealDate.UTC.bind(RealDate);
+  FakeDate.parse = RealDate.parse.bind(RealDate);
 
   const doc = {
     hidden: false,
+    visibilityState: "visible",
     activeElement: null,
     documentElement: null,
     body: null,
@@ -423,9 +439,9 @@ function bootFamily(initialPayload, opts = {}) {
 
   const sandbox = {
     console,
-    Math, Date, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error, TypeError, RangeError, Infinity, NaN, isFinite, isNaN, parseFloat, parseInt, encodeURIComponent, decodeURIComponent,
+    Math, Date: fakeNow !== null ? FakeDate : Date, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error, TypeError, RangeError, Infinity, NaN, isFinite, isNaN, parseFloat, parseInt, encodeURIComponent, decodeURIComponent,
     queueMicrotask,
-    performance: { now: () => Date.now() },
+    performance: { now: () => (fakeNow !== null ? fakeNow : RealDate.now()) },
     document: doc,
     parent: parentObj,
     navigator: {
@@ -455,6 +471,17 @@ function bootFamily(initialPayload, opts = {}) {
       const t = timers.find(x => x.id === id);
       if (t) t.cleared = true;
     },
+    setInterval(fn, delay) {
+      const id = nextTimerId++;
+      const step = Math.max(1, Number(delay) || 1);
+      const now = FakeDate.now();
+      intervals.push({ id, fn, delay: step, nextAt: now + step, cleared: false });
+      return id;
+    },
+    clearInterval(id) {
+      const t = intervals.find(x => x.id === id);
+      if (t) t.cleared = true;
+    },
     requestAnimationFrame(fn) {
       const id = nextTimerId++;
       timers.push({ id, fn, delay: 16, cleared: false });
@@ -474,6 +501,11 @@ function bootFamily(initialPayload, opts = {}) {
   const exportsHook = `
 ;globalThis.__testExports = {
   vpsLoginCmd,
+  vpsRefreshBadge,
+  syncServerClock,
+  serverNowMs,
+  calcCooldownSeconds,
+  getCooldownState: () => ({ clockOffsetMs, hasServerClockSync, activeCooldownUntil, hasTimer: cooldownTimer !== null }),
   copyText,
   fallbackCopy,
   wholeEstimate,
@@ -518,9 +550,34 @@ function bootFamily(initialPayload, opts = {}) {
     windowListeners,
     docListeners,
     timers,
+    intervals,
     exports: sandbox.__testExports,
     setExecCopyResult(v) { execCopyResult = v; },
     getExecCopyCalls() { return execCopyCalls; },
+    activeIntervals() { return intervals.filter(x => !x.cleared); },
+    setNow(ms) { fakeNow = ms; },
+    getNow() { return FakeDate.now(); },
+    advanceTime(ms) {
+      assert.notEqual(fakeNow, null, "advanceTime requires opts.initialNow");
+      const target = fakeNow + ms;
+      while (true) {
+        let next = null;
+        for (const it of intervals) {
+          if (it.cleared) continue;
+          if (it.nextAt <= target && (!next || it.nextAt < next.nextAt)) next = it;
+        }
+        if (!next) break;
+        fakeNow = next.nextAt;
+        next.nextAt += next.delay;
+        next.fn();
+      }
+      fakeNow = target;
+    },
+    setVisibility(state) {
+      doc.visibilityState = state;
+      doc.hidden = state === "hidden";
+      for (const fn of [...(docListeners.get("visibilitychange") || [])]) fn({ type: "visibilitychange" });
+    },
     dispatchDocEvent(type, ev = {}) {
       for (const fn of [...(docListeners.get(type) || [])]) fn({ type, ...ev });
     },
@@ -2249,3 +2306,246 @@ test("member limit editors isolate saves by email, show busy feedback on concurr
   env.dispatchParentMessage({ type: "family:member-limit-result", ok: true, email: emailB });
   assert.equal(barB.isConnected, true, "late receipt after timeout must be safely ignored");
 });
+
+function cooldownAdminPayload(serverNow, cooldownUntil, extra = {}) {
+  const pool = {
+    name: "Gemini",
+    start: serverNow - 48 * HOUR,
+    reset: serverNow + 120 * HOUR,
+    read: serverNow - 60_000,
+    used: 20,
+    total: { input: 50, output: 60, cache: 10, unpriced: 0 },
+    coverage: "complete",
+    members: []
+  };
+  return {
+    serverTimeMs: serverNow,
+    reports: [
+      {
+        group: "晴空家庭",
+        owner: "owner-a@example.com",
+        now: serverNow,
+        pools: [pool],
+        refreshStatus: {
+          mode: cooldownUntil > serverNow ? "cooldown" : "live-agy",
+          source: "vps-gcp-agy",
+          egress: "us-west-1",
+          updatedAt: serverNow - 60_000,
+          cooldownUntil
+        }
+      }
+    ],
+    ...extra
+  };
+}
+
+test("cooldown controller syncs button, title, toast, and vpsRefreshBadge every second with a single timer and recovers at zero without auto-refresh", () => {
+  const serverNow = NOW;
+  const cooldownUntil = serverNow + 5_000;
+  const initial = cooldownAdminPayload(serverNow, 0);
+  const env = bootFamily(initial, { initialNow: serverNow });
+
+  const btn = env.mainEl.querySelector(".btn-refresh-all");
+  const toast = env.mainEl.querySelector("#refreshToast");
+  const badgeNode = env.mainEl.querySelector('[data-vps-refresh-badge="1"]');
+  assert.ok(btn && toast && badgeNode);
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.querySelector("span").textContent, "刷新全部额度");
+  assert.equal(env.activeIntervals().length, 0, "no interval should run when not in cooldown");
+
+  // Trigger cooldown via family:refresh-quotas-result
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    cooldown: true,
+    cooldownUntil,
+    cooldownSeconds: 5,
+    serverTimeMs: serverNow,
+    message: "防风控冷却中（剩余 5s），已展示最新读数"
+  });
+
+  assert.equal(btn.disabled, true, "refresh button must be disabled during cooldown");
+  assert.equal(btn.querySelector("span").textContent, "冷却中 (5s)");
+  assert.equal(btn.title, "防风控冷却中（剩余 5s），已展示最新读数");
+  assert.equal(toast.hidden, false);
+  assert.equal(toast.textContent, "防风控冷却中（剩余 5s），已展示最新读数");
+  assert.match(badgeNode.title, /当前防风控冷却剩余 5s/);
+  assert.equal(env.activeIntervals().length, 1, "exactly one 1s interval must be registered");
+
+  // Sending duplicate cooldown responses or redrawing must NOT create additional timers
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    cooldown: true,
+    cooldownUntil,
+    cooldownSeconds: 5,
+    serverTimeMs: serverNow
+  });
+  env.exports.draw();
+  assert.equal(env.activeIntervals().length, 1, "redraws and duplicate events must not stack intervals");
+
+  // Tick down 1s at a time: 4s, 3s, 2s, 1s
+  for (const expected of [4, 3, 2, 1]) {
+    env.advanceTime(1000);
+    const liveBtn = env.mainEl.querySelector(".btn-refresh-all");
+    const liveToast = env.mainEl.querySelector("#refreshToast");
+    const liveBadge = env.mainEl.querySelector('[data-vps-refresh-badge="1"]');
+    assert.equal(liveBtn.disabled, true);
+    assert.equal(liveBtn.querySelector("span").textContent, `冷却中 (${expected}s)`);
+    assert.equal(liveBtn.title, `防风控冷却中（剩余 ${expected}s），已展示最新读数`);
+    assert.equal(liveToast.textContent, `防风控冷却中（剩余 ${expected}s），已展示最新读数`);
+    assert.match(liveBadge.title, new RegExp(`当前防风控冷却剩余 ${expected}s`));
+  }
+
+  // Final second hits 0: timer clears, button recovers, cooldown toast clears, NO auto-refresh message sent
+  env.advanceTime(1000);
+  const doneBtn = env.mainEl.querySelector(".btn-refresh-all");
+  const doneToast = env.mainEl.querySelector("#refreshToast");
+  const doneBadge = env.mainEl.querySelector('[data-vps-refresh-badge="1"]');
+  assert.equal(env.activeIntervals().length, 0, "interval must stop at 0");
+  assert.equal(env.exports.getCooldownState().hasTimer, false);
+  assert.equal(doneBtn.disabled, false, "button must recover to enabled at 0");
+  assert.equal(doneBtn.querySelector("span").textContent, "刷新全部额度");
+  assert.equal(doneBtn.title, "");
+  assert.equal(doneToast.hidden, true, "cooldown-only toast must be cleared at 0");
+  assert.equal(doneToast.textContent, "");
+  assert.doesNotMatch(doneBadge.title, /当前防风控冷却剩余/);
+  assert.match(doneBadge.title, /单号手动冷却 3 分钟/);
+  assert.equal(
+    env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length,
+    0,
+    "cooldown expiry must NEVER auto-trigger family:refresh-quotas"
+  );
+
+  // Manual click after recovery works immediately without page reload
+  doneBtn.click();
+  assert.equal(
+    env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length,
+    1,
+    "manual click after cooldown expiry should trigger refresh"
+  );
+});
+
+test("server clock calibrator corrects +60s fast and -60s slow client clocks within 1s and falls back to report.now and Date.now()", () => {
+  const serverNow = NOW;
+  const cooldownUntil = serverNow + 180_000;
+
+  // Case 1: Client clock is 60s FAST relative to server
+  const fastClientNow = serverNow + 60_000;
+  const envFast = bootFamily(cooldownAdminPayload(serverNow, cooldownUntil), { initialNow: fastClientNow });
+  let btn = envFast.mainEl.querySelector(".btn-refresh-all");
+  assert.equal(btn.disabled, true);
+  assert.equal(btn.querySelector("span").textContent, "冷却中 (180s)");
+  assert.equal(envFast.exports.getCooldownState().clockOffsetMs, -60_000);
+  envFast.advanceTime(3_000);
+  assert.equal(btn.querySelector("span").textContent, "冷却中 (177s)");
+  assert.match(envFast.mainEl.querySelector('[data-vps-refresh-badge="1"]').title, /剩余 177s/);
+
+  // Case 2: Client clock is 60s SLOW relative to server (via family:refresh-quotas-result)
+  const slowClientNow = serverNow - 60_000;
+  const envSlow = bootFamily(cooldownAdminPayload(serverNow, 0, { serverTimeMs: undefined }), { initialNow: slowClientNow });
+  envSlow.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    cooldown: true,
+    cooldownUntil: serverNow + 120_000,
+    cooldownSeconds: 120,
+    serverTimeMs: serverNow
+  });
+  const slowBtn = envSlow.mainEl.querySelector(".btn-refresh-all");
+  assert.equal(envSlow.exports.getCooldownState().clockOffsetMs, 60_000);
+  assert.equal(slowBtn.querySelector("span").textContent, "冷却中 (120s)");
+  envSlow.advanceTime(2_000);
+  assert.equal(slowBtn.querySelector("span").textContent, "冷却中 (118s)");
+
+  // Case 3: Missing serverTimeMs falls back to report.now
+  const noServerTimePayload = cooldownAdminPayload(serverNow, serverNow + 90_000);
+  delete noServerTimePayload.serverTimeMs;
+  const envFallbackReportNow = bootFamily(noServerTimePayload, { initialNow: serverNow + 45_000 });
+  assert.equal(envFallbackReportNow.exports.getCooldownState().clockOffsetMs, -45_000);
+  assert.equal(envFallbackReportNow.mainEl.querySelector(".btn-refresh-all span").textContent, "冷却中 (90s)");
+  envFallbackReportNow.advanceTime(5_000);
+  assert.equal(envFallbackReportNow.mainEl.querySelector(".btn-refresh-all span").textContent, "冷却中 (85s)");
+
+  // Case 4: Missing both serverTimeMs and report.now falls back to local Date.now()
+  const localOnlyPayload = cooldownAdminPayload(serverNow, serverNow + 30_000);
+  delete localOnlyPayload.serverTimeMs;
+  localOnlyPayload.reports[0].now = 0;
+  const envLocalOnly = bootFamily(localOnlyPayload, { initialNow: serverNow });
+  assert.equal(envLocalOnly.exports.getCooldownState().hasServerClockSync, false);
+  assert.equal(envLocalOnly.mainEl.querySelector(".btn-refresh-all span").textContent, "冷却中 (30s)");
+  envLocalOnly.advanceTime(4_000);
+  assert.equal(envLocalOnly.mainEl.querySelector(".btn-refresh-all span").textContent, "冷却中 (26s)");
+});
+
+test("visibilitychange pauses timer when hidden and immediately resyncs or recovers from wall clock when visible", () => {
+  const serverNow = NOW;
+  const cooldownUntil = serverNow + 100_000;
+  const env = bootFamily(cooldownAdminPayload(serverNow, cooldownUntil), { initialNow: serverNow + 30_000 });
+
+  const btn = env.mainEl.querySelector(".btn-refresh-all");
+  const badge = env.mainEl.querySelector('[data-vps-refresh-badge="1"]');
+  assert.equal(btn.querySelector("span").textContent, "冷却中 (100s)");
+  assert.equal(env.activeIntervals().length, 1);
+
+  // Switch tab to hidden -> timer must pause immediately
+  env.setVisibility("hidden");
+  assert.equal(env.activeIntervals().length, 0, "timer must pause when document becomes hidden");
+  assert.equal(env.exports.getCooldownState().hasTimer, false);
+
+  // Advance wall clock by 65s while hidden -> paused timer does not tick DOM
+  env.advanceTime(65_000);
+  assert.equal(btn.querySelector("span").textContent, "冷却中 (100s)");
+
+  // Return to visible -> immediately jumps to 35s and resumes single timer
+  env.setVisibility("visible");
+  assert.equal(btn.querySelector("span").textContent, "冷却中 (35s)");
+  assert.equal(btn.title, "防风控冷却中（剩余 35s），已展示最新读数");
+  assert.match(badge.title, /当前防风控冷却剩余 35s/);
+  assert.equal(env.activeIntervals().length, 1, "timer must resume when cooldown still remains");
+
+  // Hide again, advance wall clock past expiry (+40s), return to visible -> recovers immediately with 0 timers
+  env.setVisibility("hidden");
+  assert.equal(env.activeIntervals().length, 0);
+  env.advanceTime(40_000);
+  env.setVisibility("visible");
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.querySelector("span").textContent, "刷新全部额度");
+  assert.equal(btn.title, "");
+  assert.doesNotMatch(badge.title, /当前防风控冷却剩余/);
+  assert.equal(env.activeIntervals().length, 0, "expired cooldown must not restart interval on visible");
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length, 0);
+});
+
+test("partial multi-family cooldown keeps top refresh enabled while ticking individual family vpsRefreshBadge", () => {
+  const serverNow = NOW;
+  const base = cooldownAdminPayload(serverNow, serverNow + 3_000);
+  base.reports.push({
+    ...base.reports[0],
+    group: "海风家庭",
+    owner: "owner-b@example.com",
+    refreshStatus: {
+      mode: "live-agy",
+      source: "vps-gcp-agy",
+      egress: "us-west-1",
+      updatedAt: serverNow - 60_000,
+      cooldownUntil: 0
+    }
+  });
+  const env = bootFamily(base, { initialNow: serverNow });
+  const btn = env.mainEl.querySelector(".btn-refresh-all");
+  const badges = env.mainEl.querySelectorAll('[data-vps-refresh-badge="1"]');
+  assert.equal(badges.length, 2);
+  assert.equal(btn.disabled, false, "top button stays enabled when not all bound families are in cooldown");
+  assert.equal(btn.querySelector("span").textContent, "刷新全部额度");
+  assert.match(badges[0].title, /当前防风控冷却剩余 3s/);
+  assert.doesNotMatch(badges[1].title, /当前防风控冷却剩余/);
+  assert.equal(env.activeIntervals().length, 1);
+
+  env.advanceTime(2_000);
+  assert.match(badges[0].title, /当前防风控冷却剩余 1s/);
+  env.advanceTime(1_000);
+  assert.doesNotMatch(badges[0].title, /当前防风控冷却剩余/);
+  assert.equal(env.activeIntervals().length, 0);
+});
+

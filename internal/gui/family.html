@@ -3546,13 +3546,54 @@ function vpsLoginCmd(owner) {
   const safe = clean.replace(/'/g, "''");
   return `family-owner-login -Email '${safe}'`;
 }
-function vpsRefreshBadge(report) {
+let clockOffsetMs = 0;
+let hasServerClockSync = false;
+let activeCooldownUntil = 0;
+let cooldownTimer = null;
+
+function syncServerClock(source) {
+  if (!source || typeof source !== "object") return false;
+  if (numeric(source.serverTimeMs) && source.serverTimeMs > 0) {
+    clockOffsetMs = source.serverTimeMs - Date.now();
+    hasServerClockSync = true;
+    return true;
+  }
+  let fallbackNow = 0;
+  if (numeric(source.now) && source.now > 0) {
+    fallbackNow = source.now;
+  } else if (Array.isArray(source.reports)) {
+    for (const r of source.reports) {
+      if (numeric(r?.now) && r.now > fallbackNow) fallbackNow = r.now;
+    }
+  }
+  if (fallbackNow > 0) {
+    clockOffsetMs = fallbackNow - Date.now();
+    hasServerClockSync = true;
+    return true;
+  }
+  return false;
+}
+
+function serverNowMs(fallbackReport = null) {
+  if (hasServerClockSync) return Date.now() + clockOffsetMs;
+  if (numeric(fallbackReport?.now) && fallbackReport.now > 0) return fallbackReport.now;
+  return Date.now();
+}
+
+function calcCooldownSeconds(cooldownUntil, nowMs = serverNowMs()) {
+  if (!numeric(cooldownUntil) || cooldownUntil <= nowMs) return 0;
+  return Math.max(1, Math.ceil((cooldownUntil - nowMs) / 1000));
+}
+
+function formatCooldownMessage(secs) {
+  return `防风控冷却中（剩余 ${secs}s），已展示最新读数`;
+}
+
+function vpsRefreshBadge(report, nowOverride) {
   const rs = report?.refreshStatus;
-  const nowMs = numeric(report?.now) ? report.now : Date.now();
+  const nowMs = numeric(nowOverride) ? nowOverride : serverNowMs(report);
   const egress = rs?.egress || "egress";
-  const coolRem = numeric(rs?.cooldownUntil) && rs.cooldownUntil > nowMs
-    ? Math.max(1, Math.ceil((rs.cooldownUntil - nowMs) / 1000))
-    : 0;
+  const coolRem = calcCooldownSeconds(rs?.cooldownUntil, nowMs);
   if (rs?.refreshing || rs?.mode === "refreshing") {
     const why = rs.reason === "behind_usage" ? "正在对齐最新消费" : rs.reason === "stale" ? "读数超 30 分钟按需刷新" : "手动触发刷新";
     return {
@@ -3937,6 +3978,7 @@ const isValidReportPayload = d =>
 let hasValidData = isValidReportPayload(payload);
 let admin = hasValidData && Array.isArray(payload.reports);
 let reports = !hasValidData ? [] : (admin ? payload.reports : [payload]);
+if (hasValidData) syncServerClock(payload);
 const pageSize = 25;
 let group = "", poolKey = "", timeRange = "current", search = "", coverage = "", sort = "cost", page = 0, view = "overview";
 let refreshBanner = null;
@@ -4524,10 +4566,15 @@ function hasActiveInlineEdit() {
   return false;
 }
 function applyReportPayload(next) {
+  syncServerClock(next);
   payload = next;
   hasValidData = true;
   admin = Array.isArray(payload.reports);
   reports = admin ? payload.reports : [payload];
+  const nowMs = serverNowMs();
+  if (anyFamilyRefreshing() || (activeCooldownUntil > 0 && activeCooldownUntil <= nowMs)) {
+    activeCooldownUntil = 0;
+  }
   if (!anyFamilyRefreshing()) {
     stopRefreshPoll();
     pollAttempts = 0;
@@ -4539,6 +4586,7 @@ function applyReportPayload(next) {
   } else if (refreshBanner?.staleNotice || refreshBanner?.retry) {
     refreshBanner = { state: "running", text: "VPS 美区出口正在后台串行刷新，页面将自动更新" };
   }
+  syncCooldownTimer();
 }
 function flushPendingPollUpdate() {
   if (hasActiveInlineEdit()) return;
@@ -4563,6 +4611,71 @@ mainEl.addEventListener("focusout", () => {
 function anyFamilyRefreshing() {
   return reports.some(r => r?.refreshStatus?.refreshing || r?.refreshStatus?.mode === "refreshing");
 }
+function getTopCooldownUntil(nowMs = serverNowMs()) {
+  let until = numeric(activeCooldownUntil) && activeCooldownUntil > nowMs ? activeCooldownUntil : 0;
+  const boundReports = reports.filter(r => r?.owner);
+  if (boundReports.length > 0) {
+    let allInCooldown = true;
+    let maxReportUntil = 0;
+    for (const r of boundReports) {
+      const cu = r?.refreshStatus?.cooldownUntil;
+      if (numeric(cu) && cu > nowMs) {
+        if (cu > maxReportUntil) maxReportUntil = cu;
+      } else {
+        allInCooldown = false;
+        break;
+      }
+    }
+    if (allInCooldown && maxReportUntil > until) {
+      until = maxReportUntil;
+    }
+  }
+  return until;
+}
+function hasAnyActiveCooldown(nowMs = serverNowMs()) {
+  if (numeric(activeCooldownUntil) && activeCooldownUntil > nowMs) return true;
+  return reports.some(r => {
+    const cu = r?.refreshStatus?.cooldownUntil;
+    return numeric(cu) && cu > nowMs;
+  });
+}
+function isDocumentHidden() {
+  if (typeof document === "undefined") return false;
+  if (typeof document.visibilityState === "string") {
+    return document.visibilityState === "hidden";
+  }
+  return Boolean(document.hidden);
+}
+function stopCooldownTimer() {
+  if (cooldownTimer !== null) {
+    clearInterval(cooldownTimer);
+    cooldownTimer = null;
+  }
+}
+function syncCooldownTimer() {
+  if (!hasValidData || isDocumentHidden() || !hasAnyActiveCooldown()) {
+    stopCooldownTimer();
+    return;
+  }
+  if (cooldownTimer === null) {
+    cooldownTimer = setInterval(tickCooldownCountdown, 1000);
+  }
+}
+function tickCooldownCountdown() {
+  const nowMs = serverNowMs();
+  if (activeCooldownUntil > 0 && activeCooldownUntil <= nowMs) {
+    activeCooldownUntil = 0;
+  }
+  updateRefreshControls();
+  syncCooldownTimer();
+}
+document.addEventListener("visibilitychange", () => {
+  if (isDocumentHidden()) {
+    stopCooldownTimer();
+    return;
+  }
+  tickCooldownCountdown();
+});
 function stopRefreshPoll() {
   if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
 }
@@ -4616,6 +4729,8 @@ window.addEventListener("message", event => {
     const errCode = event.data.error || "unavailable";
     if (!hasValidData) {
       stopRefreshPoll();
+      stopCooldownTimer();
+      activeCooldownUntil = 0;
       payload = { error: errCode };
       admin = false;
       reports = [];
@@ -4666,6 +4781,8 @@ window.addEventListener("message", event => {
       const errCode = (next && typeof next === "object" && next.error) ? next.error : "unavailable";
       if (!hasValidData) {
         stopRefreshPoll();
+        stopCooldownTimer();
+        activeCooldownUntil = 0;
         payload = { error: errCode };
         admin = false;
         reports = [];
@@ -4701,13 +4818,34 @@ window.addEventListener("message", event => {
   }
   if (event.data.type === "family:refresh-quotas-result") {
     const d = event.data;
-    if (d.cooldown) {
-      const secs = Math.max(1, Math.round(d.cooldownSeconds || (numeric(d.cooldownUntil) ? (d.cooldownUntil - Date.now()) / 1000 : 1)));
-      refreshBanner = { state: "warn", text: d.message || `防风控冷却中（剩余 ${secs}s），已展示最新读数` };
+    syncServerClock(d);
+    if (d.cooldown && !d.unauthenticated) {
+      const nowMs = serverNowMs();
+      const until = numeric(d.cooldownUntil) && d.cooldownUntil > 0
+        ? d.cooldownUntil
+        : (numeric(d.cooldownSeconds) && d.cooldownSeconds > 0 ? nowMs + d.cooldownSeconds * 1000 : 0);
+      if (until > nowMs) {
+        activeCooldownUntil = until;
+        const boundReports = reports.filter(r => r?.owner);
+        for (const r of boundReports) {
+          if (!r.refreshStatus || typeof r.refreshStatus !== "object") continue;
+          const prevUntil = r.refreshStatus.cooldownUntil;
+          if (!numeric(prevUntil) || prevUntil <= nowMs || (boundReports.length === 1 && until > prevUntil)) {
+            r.refreshStatus.cooldownUntil = until;
+          }
+        }
+        const secs = calcCooldownSeconds(until, nowMs);
+        refreshBanner = { state: "warn", cooldown: true, text: formatCooldownMessage(secs) };
+      } else {
+        activeCooldownUntil = 0;
+        if (refreshBanner?.cooldown) refreshBanner = null;
+      }
     } else if (d.refreshing) {
+      activeCooldownUntil = 0;
       refreshBanner = { state: "running", text: d.message || "VPS 美区出口正在后台串行刷新，页面将自动更新" };
       scheduleRefreshPoll(true);
     } else if (d.ok && !d.pending && !d.unauthenticated) {
+      activeCooldownUntil = 0;
       refreshBanner = { state: "good", text: d.message || "已同步完成" };
     } else if (d.unauthenticated || d.pending) {
       refreshBanner = { state: "warn", text: d.message || "主号尚未在 VPS 授权，当前展示缓存读数" };
@@ -4715,18 +4853,56 @@ window.addEventListener("message", event => {
       refreshBanner = { state: "warn", text: d.message || "刷新未完成，请稍后重试", retry: true };
     }
     updateRefreshControls();
+    syncCooldownTimer();
   }
 });
 
+function updateVpsRefreshBadges(nowMs = serverNowMs()) {
+  const nodes = root.querySelectorAll('[data-vps-refresh-badge="1"]');
+  for (const node of nodes) {
+    const grp = node.getAttribute("data-group") || "";
+    const report = reports.find(r => r && r.group === grp);
+    if (!report) continue;
+    const badge = vpsRefreshBadge(report, nowMs);
+    const fallbackSrc = node.getAttribute("data-fallback-src") || "";
+    const fallbackTitle = node.getAttribute("data-fallback-title") || "";
+    const srcText = badge.text || fallbackSrc;
+    if (srcText) {
+      node.hidden = false;
+      node.className = "usage-source" + (badge.tone ? " " + badge.tone : "");
+      node.textContent = srcText;
+      node.title = badge.title || fallbackTitle;
+    } else {
+      node.hidden = true;
+    }
+  }
+}
+
 function updateRefreshControls() {
+  const nowMs = serverNowMs();
+  if (activeCooldownUntil > 0 && activeCooldownUntil <= nowMs) {
+    activeCooldownUntil = 0;
+  }
+  const topCoolSecs = calcCooldownSeconds(getTopCooldownUntil(nowMs), nowMs);
+  if (refreshBanner?.cooldown) {
+    if (topCoolSecs > 0) {
+      refreshBanner = { ...refreshBanner, text: formatCooldownMessage(topCoolSecs) };
+    } else {
+      refreshBanner = null;
+    }
+  }
   const btn = root.querySelector(".btn-refresh-all");
   const toast = root.querySelector("#refreshToast");
   if (btn) {
     const running = refreshBanner?.state === "running";
-    btn.disabled = running;
+    const inCooldown = !running && topCoolSecs > 0;
+    const idleLabel = inCooldown ? `冷却中 (${topCoolSecs}s)` : "刷新全部额度";
+    btn.disabled = running || inCooldown;
     btn.classList.toggle("spinning", running);
+    btn.dataset.idleLabel = idleLabel;
+    btn.title = inCooldown ? formatCooldownMessage(topCoolSecs) : "";
     const lbl = btn.querySelector("span");
-    if (lbl) lbl.textContent = running ? "正在刷新额度…" : (btn.dataset.idleLabel || "刷新全部额度");
+    if (lbl) lbl.textContent = running ? "正在刷新额度…" : idleLabel;
   }
   if (toast) {
     if (!refreshBanner) {
@@ -4752,6 +4928,7 @@ function updateRefreshControls() {
       }
     }
   }
+  updateVpsRefreshBadges(nowMs);
 }
 
 /* ---- Local Multi-Account Upload Slot Strip ---- */
@@ -4926,18 +5103,14 @@ function renderTopHeaderAndSummary(selected) {
     refreshAllBtn.setAttribute("aria-label", "刷新全部额度");
     const rSvg = svgEl(refreshAllBtn, "svg", { viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", "stroke-width": "1.5", "stroke-linecap": "round", "stroke-linejoin": "round" });
     svgEl(rSvg, "path", { d: "M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3" });
-    const boundReports = reports.filter(r => r.owner);
-    const coolSecsList = boundReports.map(r => vpsRefreshBadge(r).cooldownSecs).filter(s => s > 0);
-    const allInCooldown = boundReports.length > 0 && coolSecsList.length === boundReports.length;
-    const maxCoolSec = allInCooldown ? Math.max(...coolSecsList) : 0;
-    const idleText = allInCooldown ? `冷却中 (${maxCoolSec}s)` : "刷新全部额度";
-    refreshAllBtn.dataset.idleLabel = idleText;
-    add(refreshAllBtn, "span", idleText);
-    if (allInCooldown) refreshAllBtn.title = `防风控冷却中（剩余 ${maxCoolSec}s），已展示最新读数`;
+    refreshAllBtn.dataset.idleLabel = "刷新全部额度";
+    add(refreshAllBtn, "span", "刷新全部额度");
     refreshAllBtn.onclick = () => {
-      if (allInCooldown) {
-        refreshBanner = { state: "warn", text: `防风控冷却中（剩余 ${maxCoolSec}s），已展示最新读数` };
+      const coolSecs = calcCooldownSeconds(getTopCooldownUntil());
+      if (coolSecs > 0) {
+        refreshBanner = { state: "warn", cooldown: true, text: formatCooldownMessage(coolSecs) };
         updateRefreshControls();
+        syncCooldownTimer();
         return;
       }
       refreshBanner = { state: "running", text: "正在触发 VPS 美区官方 AGY 额度刷新…" };
@@ -7702,7 +7875,12 @@ function renderFamilyBoard(report) {
 
     const badge = vpsRefreshBadge(report);
     const stamp = formatReadStamp(pool, report.now);
-    const srcText = badge.text || (stamp.src !== "待同步" ? stamp.src : "");
+    const fallbackSrc = stamp.src !== "待同步" ? stamp.src : "";
+    sourceTag.setAttribute("data-vps-refresh-badge", "1");
+    sourceTag.setAttribute("data-group", report.group || "");
+    sourceTag.setAttribute("data-fallback-src", fallbackSrc);
+    sourceTag.setAttribute("data-fallback-title", stamp.text || "");
+    const srcText = badge.text || fallbackSrc;
     if (srcText) {
       sourceTag.hidden = false;
       sourceTag.className = "usage-source" + (badge.tone ? " " + badge.tone : "");
@@ -8266,6 +8444,7 @@ if (!hasValidData) renderErrorEmpty(payload?.error || "unavailable");
 else {
   draw();
   scheduleRefreshPoll(true);
+  syncCooldownTimer();
 }
 </script>
 </html>
