@@ -55,6 +55,7 @@ class FakeElement {
     this.id = "";
     this.className = "";
     this.title = "";
+    this.placeholder = "";
     this.tabIndex = 0;
     this._srcdoc = "";
     this._listeners = new Map();
@@ -181,6 +182,7 @@ class FakeElement {
     if (k === "name") this.name = val;
     if (k === "type") this.type = val;
     if (k === "title") this.title = val;
+    if (k === "placeholder") this.placeholder = val;
     if (k.startsWith("data-")) {
       const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
       this.dataset[camel] = val;
@@ -192,6 +194,7 @@ class FakeElement {
     if (k === "class") return this.className || null;
     if (k === "name") return this.name || null;
     if (k === "type") return this.type || null;
+    if (k === "placeholder") return this.placeholder || null;
     return this.attributes.has(k) ? this.attributes.get(k) : null;
   }
 
@@ -380,17 +383,28 @@ function buildArtifactsMain(doc) {
 
   const join = new FakeElement("details", doc);
   join.id = "artFamily";
+  const joinSummary = new FakeElement("summary", doc);
+  joinSummary.setAttribute("data-t", "");
+  joinSummary.textContent = "Join family usage";
   const identity = new FakeElement("strong", doc);
   identity.id = "familyIdentity";
   const checkBtn = new FakeElement("button", doc);
   checkBtn.id = "familyCheck";
+  checkBtn.setAttribute("data-t", "");
+  checkBtn.textContent = "Check account";
 
   const form = new FakeElement("form", doc);
   form.id = "familyInvite";
   const serverInput = new FakeElement("input", doc);
   serverInput.name = "server";
+  serverInput.setAttribute("placeholder", "Family server");
+  serverInput.setAttribute("aria-label", "Family server");
+  serverInput.setAttribute("data-tp", "");
   const inviteInput = new FakeElement("input", doc);
   inviteInput.name = "invite";
+  inviteInput.setAttribute("placeholder", "Invitation code");
+  inviteInput.setAttribute("aria-label", "Invitation code");
+  inviteInput.setAttribute("data-tp", "");
   const consentInput = new FakeElement("input", doc);
   consentInput.name = "consent";
   consentInput.type = "checkbox";
@@ -433,22 +447,31 @@ function buildArtifactsMain(doc) {
   const slotsBox = new FakeElement("div", doc);
   slotsBox.id = "familySlots";
   slotsBox.hidden = true;
+  const configureBtn = new FakeElement("button", doc);
+  configureBtn.type = "button";
+  configureBtn.setAttribute("data-action", "configure");
+  configureBtn.setAttribute("data-t", "");
+  configureBtn.textContent = "Save permissions";
+  const refreshBtn = new FakeElement("button", doc);
+  refreshBtn.type = "button";
+  refreshBtn.setAttribute("data-action", "refresh");
+  refreshBtn.setAttribute("data-t", "");
+  refreshBtn.textContent = "Refresh AGY allowance once and sync";
+  const syncBtn = new FakeElement("button", doc);
+  syncBtn.type = "button";
+  syncBtn.setAttribute("data-action", "sync");
+  syncBtn.setAttribute("data-t", "");
+  syncBtn.textContent = "Sync usage now";
   const stopDetails = new FakeElement("details", doc);
   const stopBtn = new FakeElement("button", doc);
   stopBtn.dataset.action = "stop";
-  const configureBtn = new FakeElement("button", doc);
-  configureBtn.dataset.action = "configure";
-  const refreshBtn = new FakeElement("button", doc);
-  refreshBtn.dataset.action = "refresh";
-  const syncBtn = new FakeElement("button", doc);
-  syncBtn.dataset.action = "sync";
   stopDetails.append(stopBtn);
   manage.append(inactive, progress, slotsBox, configureBtn, refreshBtn, syncBtn, stopDetails);
 
   const statusSpan = new FakeElement("span", doc);
   statusSpan.setAttribute("role", "status");
 
-  join.append(identity, checkBtn, form, sources, consentWrap, manage, statusSpan);
+  join.append(joinSummary, identity, checkBtn, form, sources, consentWrap, manage, statusSpan);
 
   const artHead = new FakeElement("div", doc);
   artHead.className = "art-head";
@@ -470,7 +493,7 @@ function buildArtifactsMain(doc) {
 
   main.append(toolbar, lockedDiv, desk, join, artHead, artList, artView);
   return {
-    main, toolbar, desk, officeBtn, memberSettingsBtn, join, form, serverInput, inviteInput, consentInput, submitBtn,
+    main, toolbar, desk, officeBtn, memberSettingsBtn, join, joinSummary, form, serverInput, inviteInput, consentInput, submitBtn,
     identity, progress, slotsBox, manage, stopBtn, configureBtn, refreshBtn, syncBtn, statusSpan, checkBtn,
     artQ, artList, artView, artBar, artStage
   };
@@ -483,6 +506,7 @@ function bootArtifacts(apiHandler, opts = {}) {
   let nextTimerId = 1;
   let execCopyResult = opts.execCopyResult ?? true;
   let clipboardImpl = opts.clipboard;
+  let activeDict = opts.dict || null;
 
   class FakeMutationObserver {
     constructor(cb) {
@@ -549,7 +573,7 @@ function bootArtifacts(apiHandler, opts = {}) {
     },
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     t(key, vars) {
-      let out = String(key);
+      let out = String((activeDict && activeDict[key]) || key);
       if (vars && typeof vars === "object") {
         for (const [k, v] of Object.entries(vars)) {
           out = out.replaceAll(`{${k}}`, String(v));
@@ -608,6 +632,7 @@ function bootArtifacts(apiHandler, opts = {}) {
     ...refs,
     setExecCopyResult(v) { execCopyResult = v; },
     setClipboard(impl) { clipboardImpl = impl; },
+    setDict(dict) { activeDict = dict || null; },
     triggerRootMutation() {
       for (const obs of [...observers]) obs.trigger(doc.documentElement);
     },
@@ -1155,6 +1180,185 @@ test("artifacts.js #familyDesk rolls back .fd-member-auto-upgrade checkbox on 40
   env.page.unmount();
 });
 
+function loadLibraryI18n() {
+  const i18nPath = path.join(__dirname, "../assets/plugins/library/i18n.js");
+  const src = fs.readFileSync(i18nPath, "utf8");
+  let captured = null;
+  const ctx = vm.createContext({
+    magpie: { strings(dict) { captured = dict; } }
+  });
+  new vm.Script(src, { filename: "internal/gui/assets/plugins/library/i18n.js" }).runInContext(ctx);
+  return captured;
+}
+
+test("artifacts.js resolveSyncState evaluates lazily across language switches and perform() falls back unknown quota:* states", async () => {
+  const dicts = loadLibraryI18n();
+  let manageResult = { state: "quota:custom_err" };
+  let statusResp = {
+    signedIn: true,
+    activeAccount: "al***@ex***.invalid",
+    uploading: true,
+    matched: true,
+    running: true,
+    desktop: true,
+    cli: false,
+    available: true,
+    tray: false,
+    sync: { state: "quota:custom_err" },
+    slots: [
+      { binding: "a".repeat(64), code: "11223344", state: "active", active: true, sync: { state: "quota:custom_err" } }
+    ]
+  };
+  let deferStatusAfterAction = null;
+
+  const env = bootArtifacts((endpoint, body) => {
+    if (endpoint === "artifacts/family/manage" && body?.action === "status") {
+      if (deferStatusAfterAction) {
+        const d = deferStatusAfterAction;
+        deferStatusAfterAction = null;
+        return d.promise;
+      }
+      return statusResp;
+    }
+    if (endpoint === "artifacts/family/manage" && (body?.action === "sync" || body?.action === "configure")) {
+      return manageResult;
+    }
+    return {};
+  });
+
+  // Mount started in English; open panel and verify initial English quota fallback.
+  env.join.open = true;
+  await env.join.ontoggle();
+  assert.equal(env.progress.textContent, "Refresh the AGY allowance in Usage, then sync again.");
+  assert.match(env.slotsBox.textContent, /Refresh the AGY allowance in Usage, then sync again\./);
+
+  // Switch runtime language to Korean without remounting and trigger perform('sync') with unknown quota:* sub-state.
+  env.setDict(dicts.ko);
+  const pendingStatus = deferred();
+  deferStatusAfterAction = pendingStatus;
+  manageResult = { state: "quota:custom_err" };
+  env.syncBtn.click();
+  await flushMicrotasks();
+  assert.equal(env.progress.textContent, dicts.ko["Refresh the AGY allowance in Usage, then sync again."]);
+  pendingStatus.resolve(statusResp);
+  await flushMicrotasks();
+
+  // perform('configure') with unknown non-quota:* state or empty response still falls back to generic failure in current language.
+  manageResult = { state: "unrecognized_state" };
+  statusResp = { ...statusResp, sync: { state: "sent" } };
+  env.configureBtn.click();
+  await flushMicrotasks();
+  assert.equal(env.statusSpan.textContent, dicts.ko["Action failed. Check the connection and retry."]);
+
+  manageResult = null;
+  env.setDict(dicts.zh);
+  env.configureBtn.click();
+  await flushMicrotasks();
+  assert.equal(env.statusSpan.textContent, dicts.zh["Action failed. Check the connection and retry."]);
+
+  env.page.unmount();
+});
+
+test("artifacts.js relang() refreshes open #artFamily dynamic and static text without network calls, and is safe when collapsed or unloaded", async () => {
+  const dicts = loadLibraryI18n();
+  let statusCalls = 0;
+  const sentAt = Date.UTC(2026, 11, 26, 8, 30, 0);
+  const statusResp = {
+    signedIn: true,
+    activeAccount: "al***@ex***.invalid",
+    uploading: true,
+    matched: true,
+    running: true,
+    desktop: true,
+    cli: false,
+    available: true,
+    tray: false,
+    sync: { state: "quota:no_exe", sent: sentAt },
+    slots: [
+      { binding: "a".repeat(64), code: "11223344", state: "active", active: true, sync: { state: "waiting" } }
+    ]
+  };
+
+  const env = bootArtifacts((endpoint, body) => {
+    if (endpoint === "artifacts") {
+      return { family: true, familyJoin: true, artifacts: [] };
+    }
+    if (endpoint === "artifacts/family/manage" && body?.action === "status") {
+      statusCalls++;
+      return statusResp;
+    }
+    return {};
+  });
+
+  await env.page.open();
+
+  // 1. Before status is fetched and while collapsed, relang() must not throw or issue network requests.
+  env.setDict(dicts.zh);
+  assert.doesNotThrow(() => env.page.relang());
+  assert.equal(statusCalls, 0);
+  assert.equal(env.joinSummary.textContent, dicts.zh["Join family usage"]);
+  assert.equal(env.checkBtn.textContent, dicts.zh["Check account"]);
+  assert.equal(env.inviteInput.placeholder, dicts.zh["Invitation code"]);
+  assert.equal(env.inviteInput.getAttribute("aria-label"), dicts.zh["Invitation code"]);
+  assert.equal(env.serverInput.placeholder, dicts.zh["Family server"]);
+  assert.equal(env.syncBtn.textContent, dicts.zh["Sync usage now"]);
+
+  // 2. Open #artFamily to load status in zh, then switch language to ko and call relang().
+  env.join.open = true;
+  await env.join.ontoggle();
+  assert.equal(statusCalls, 1);
+  assert.match(env.identity.textContent, new RegExp(dicts.zh["AGY account verified"]));
+  assert.match(env.progress.textContent, new RegExp(dicts.zh["AGY CLI not found. Install or configure AGY CLI to read allowance."]));
+  assert.match(env.slotsBox.textContent, /活跃上报中/);
+
+  env.setDict(dicts.ko);
+  env.page.relang();
+  assert.equal(statusCalls, 1, "relang() must not trigger extra status network calls");
+  assert.match(env.identity.textContent, new RegExp(dicts.ko["AGY account verified"]));
+  assert.match(env.progress.textContent, new RegExp(dicts.ko["AGY CLI not found. Install or configure AGY CLI to read allowance."]));
+  assert.match(env.progress.textContent, new RegExp(dicts.ko["Last sent"]));
+  assert.match(env.slotsBox.textContent, /이 컴퓨터에 연결된 전송 계정 \(1\)/);
+  assert.match(env.slotsBox.textContent, new RegExp(dicts.ko["Uploading now"]));
+  assert.match(env.slotsBox.textContent, new RegExp(dicts.ko["Waiting for the first sync."]));
+  assert.match(env.slotsBox.textContent, new RegExp(dicts.ko["Unbind slot"]));
+  assert.equal(env.joinSummary.textContent, dicts.ko["Join family usage"]);
+  assert.equal(env.checkBtn.textContent, dicts.ko["Check account"]);
+  assert.equal(env.inviteInput.placeholder, dicts.ko["Invitation code"]);
+  assert.equal(env.inviteInput.getAttribute("aria-label"), dicts.ko["Invitation code"]);
+  assert.equal(env.syncBtn.textContent, dicts.ko["Sync usage now"]);
+
+  // 3. Collapsed panel with cached status: relang() does not issue network requests or throw.
+  env.join.open = false;
+  env.join.ontoggle();
+  env.setDict(null); // back to English
+  assert.doesNotThrow(() => env.page.relang());
+  assert.equal(statusCalls, 1);
+  assert.equal(env.joinSummary.textContent, "Join family usage");
+  assert.equal(env.checkBtn.textContent, "Check account");
+  assert.equal(env.inviteInput.placeholder, "Invitation code");
+
+  env.page.unmount();
+});
+
+test("plugins/library/i18n.js has complete 5-locale parity including all 52 Korean family keys", () => {
+  const dicts = loadLibraryI18n();
+  assert.deepEqual(Object.keys(dicts).sort(), ["de", "ja", "ko", "zh", "zh-TW"]);
+  const zhKeys = Object.keys(dicts.zh).sort();
+  for (const lang of ["zh-TW", "ja", "de", "ko"]) {
+    assert.deepEqual(Object.keys(dicts[lang]).sort(), zhKeys, `locale ${lang} must match zh key set`);
+  }
+  for (const key of [
+    "Family usage",
+    "Join family usage",
+    "Check account",
+    "Paste the full invitation",
+    "Refresh the AGY allowance in Usage, then sync again.",
+    "Action failed. Check the connection and retry."
+  ]) {
+    assert.ok(dicts.ko[key], `ko missing key ${key}`);
+  }
+});
+
 test("artifacts.js mountFrame uses frameMountSeq to discard stale out-of-order responses/errors and preserve loading", async () => {
   const pending = [];
   const env = bootArtifacts(endpoint => {
@@ -1170,6 +1374,7 @@ test("artifacts.js mountFrame uses frameMountSeq to discard stale out-of-order r
   });
 
   await env.page.open();
+
   const familyRow = env.artList.querySelector(".art-row");
   assert.ok(familyRow, "expected built-in family row");
 

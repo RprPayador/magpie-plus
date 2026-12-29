@@ -18,7 +18,7 @@ function artifactsPage() {
   let canJoin = false, canAdmin = false, locked = false;
   let loadSeq = 0;
   let savingCapacity = false;
-  let capacityBound = false, keydownBound = false, themeObserver = null, headObserver = null, familyPollCleanup = null;
+  let capacityBound = false, keydownBound = false, themeObserver = null, headObserver = null, familyPollCleanup = null, familyRelang = null;
   const onKeydown = (e) => {
     if (e.key !== "Escape" || !active || !main || main.hidden) return;
     if (document.querySelector("dialog[open], .row-menu, .proto-menu")) return;
@@ -1926,37 +1926,37 @@ function artifactsPage() {
       const progress = join.querySelector("#familyProgress");
       const slotsBox = join.querySelector("#familySlots");
       const states = {
-        sent: t("The server received the weekly snapshot."),
-        syncing: t("Syncing usage…"),
-        waiting: t("Waiting for the first sync."),
-        quota: t("Refresh the AGY allowance in Usage, then sync again."),
-        "quota:no_exe": t("AGY CLI not found. Install or configure AGY CLI to read allowance."),
-        "quota:timeout": t("Reading AGY allowance timed out. Magpie will retry."),
-        "quota:exec_err": t("Failed to run AGY CLI for allowance. Check AGY installation."),
-        "quota:parse_err": t("Could not parse AGY allowance output. Update AGY CLI and retry."),
-        "quota:email_mismatch": t("AGY allowance account does not match the bound account."),
-        "quota:no_reset": t("AGY allowance reset time unavailable. Refresh allowance and retry."),
-        evidence: t("Waiting for verifiable usage records."),
-        identity: t("Check the current AGY account and invitation validity."),
-        denied: t("Check the current AGY account and invitation validity."),
-        expired: t("Authorization expired. Ask the family admin for a new invitation."),
-        rejected: t("Server rejected the upload. Check authorization or client status."),
-        "proxy-env-blocked": t("Blocked by proxy environment variables. Check local proxy settings."),
-        integrity: t("Client integrity check failed. Reinstall or update the plugin."),
-        refresh: t("Could not refresh the AGY allowance. Try again in Usage."),
-        storage: t("Local authorization data is invalid. Join the family again."),
-        "view-only": t("This member does not need to report usage."),
-        offline: t("Network unavailable. Magpie will retry while running."),
-        "update-failed": t("Plugin upgrade failed. Magpie will retry later."),
-        busy: t("Syncing. Please wait."),
-        stopped: t("Uploads stopped on this device."),
-        configured: t("Permissions saved."),
-        unavailable: t("Sync failed. Magpie will retry while running."),
+        sent: () => t("The server received the weekly snapshot."),
+        syncing: () => t("Syncing usage…"),
+        waiting: () => t("Waiting for the first sync."),
+        quota: () => t("Refresh the AGY allowance in Usage, then sync again."),
+        "quota:no_exe": () => t("AGY CLI not found. Install or configure AGY CLI to read allowance."),
+        "quota:timeout": () => t("Reading AGY allowance timed out. Magpie will retry."),
+        "quota:exec_err": () => t("Failed to run AGY CLI for allowance. Check AGY installation."),
+        "quota:parse_err": () => t("Could not parse AGY allowance output. Update AGY CLI and retry."),
+        "quota:email_mismatch": () => t("AGY allowance account does not match the bound account."),
+        "quota:no_reset": () => t("AGY allowance reset time unavailable. Refresh allowance and retry."),
+        evidence: () => t("Waiting for verifiable usage records."),
+        identity: () => t("Check the current AGY account and invitation validity."),
+        denied: () => t("Check the current AGY account and invitation validity."),
+        expired: () => t("Authorization expired. Ask the family admin for a new invitation."),
+        rejected: () => t("Server rejected the upload. Check authorization or client status."),
+        "proxy-env-blocked": () => t("Blocked by proxy environment variables. Check local proxy settings."),
+        integrity: () => t("Client integrity check failed. Reinstall or update the plugin."),
+        refresh: () => t("Could not refresh the AGY allowance. Try again in Usage."),
+        storage: () => t("Local authorization data is invalid. Join the family again."),
+        "view-only": () => t("This member does not need to report usage."),
+        offline: () => t("Network unavailable. Magpie will retry while running."),
+        "update-failed": () => t("Plugin upgrade failed. Magpie will retry later."),
+        busy: () => t("Syncing. Please wait."),
+        stopped: () => t("Uploads stopped on this device."),
+        configured: () => t("Permissions saved."),
+        unavailable: () => t("Sync failed. Magpie will retry while running."),
       };
       function resolveSyncState(state) {
         if (!state) return "";
-        if (states[state]) return states[state];
-        if (String(state).startsWith("quota:")) return states.quota;
+        if (Object.prototype.hasOwnProperty.call(states, state)) return states[state]();
+        if (String(state).startsWith("quota:")) return states.quota();
         return "";
       }
       const slotStateLabels = {
@@ -2136,6 +2136,42 @@ function artifactsPage() {
         if (status?.available && tray.checked !== status.tray) result.tray = tray.checked;
         return result;
       }
+      function renderFamilyStatus(info) {
+        if (!info) return "";
+        const acctSuffix = info.activeAccount ? " · " + info.activeAccount : "";
+        identity.textContent = !info.signedIn ? t("Sign in to AGY and allow account discovery in Settings → Privacy.") :
+          !info.uploading ? t("AGY signed in. Your invitation will verify this account.") + acctSuffix :
+          info.matched ? t("AGY account verified") + acctSuffix :
+          t("Active AGY account is not bound on this device; uploads are paused.") + acctSuffix;
+        renderSlots(info);
+        const last = info.sync?.sent ? " · " + t("Last sent") + " " + new Date(info.sync.sent).toLocaleString() : "";
+        const text = resolveSyncState(info.sync?.state) || t("Waiting for the first sync.");
+        progress.textContent = text + last;
+        progress.hidden = !info.matched && !(info.uploading && info.sync?.state === "identity");
+        return text;
+      }
+      familyRelang = () => {
+        for (const node of join.querySelectorAll("[data-t]")) {
+          if (node.dataset.en === undefined) node.dataset.en = node.textContent;
+          const text = t(node.dataset.en);
+          if (node.textContent !== text) node.textContent = text;
+        }
+        for (const node of join.querySelectorAll("[data-tp]")) {
+          if (node.dataset.enPlaceholder === undefined) {
+            node.dataset.enPlaceholder = node.placeholder || node.getAttribute("placeholder") || "";
+          }
+          const placeholder = t(node.dataset.enPlaceholder);
+          if (node.placeholder !== placeholder) node.placeholder = placeholder;
+          if (node.getAttribute("aria-label") !== null) {
+            if (node.dataset.enAriaLabel === undefined) {
+              node.dataset.enAriaLabel = node.getAttribute("aria-label") || "";
+            }
+            const label = t(node.dataset.enAriaLabel);
+            if (node.getAttribute("aria-label") !== label) node.setAttribute("aria-label", label);
+          }
+        }
+        if (join.open && status) renderFamilyStatus(status);
+      };
       async function check(reset) {
         const current = ++revision;
         clearTimeout(timer);
@@ -2146,11 +2182,6 @@ function artifactsPage() {
           const info = await api("artifacts/family/manage", {action:"status"});
           if (current !== revision || !join.open) return false;
           const prevUploading = status?.uploading;
-          const acctSuffix = info.activeAccount ? " · " + info.activeAccount : "";
-          identity.textContent = !info.signedIn ? t("Sign in to AGY and allow account discovery in Settings → Privacy.") :
-            !info.uploading ? t("AGY signed in. Your invitation will verify this account.") + acctSuffix :
-            info.matched ? t("AGY account verified") + acctSuffix :
-            t("Active AGY account is not bound on this device; uploads are paused.") + acctSuffix;
           if (reset || status?.uploading !== info.uploading) {
             renewing = false;
             armedUnbind = "";
@@ -2163,15 +2194,11 @@ function artifactsPage() {
             join.querySelector("#familyOther").hidden = info.available !== false;
           }
           status = info;
-          renderSlots(info);
+          const text = renderFamilyStatus(info);
           pushLocalStatus(info);
           join.querySelector("#familyInactive").hidden = info.running !== false;
           submit.disabled = !info.signedIn;
           manage.hidden = !info.uploading;
-          const last = info.sync?.sent ? " · " + t("Last sent") + " " + new Date(info.sync.sent).toLocaleString() : "";
-          const text = resolveSyncState(info.sync?.state) || t("Waiting for the first sync.");
-          progress.textContent = text + last;
-          progress.hidden = !info.matched && !(info.uploading && info.sync?.state === "identity");
           if (message.textContent === text || message.textContent === identity.textContent) message.textContent = "";
           refreshed = prevUploading !== undefined && prevUploading !== info.uploading;
         } catch {
@@ -2251,7 +2278,7 @@ function artifactsPage() {
               showInvite(true);
               if (result?.state === "stopped") needRefresh = true;
             }
-            const text = states[result?.state] || t("Action failed. Check the connection and retry.");
+            const text = resolveSyncState(result?.state) || t("Action failed. Check the connection and retry.");
             if (action === "refresh" || action === "sync") {
               progress.textContent = text;
               progress.hidden = false;
@@ -2305,6 +2332,7 @@ function artifactsPage() {
         familyPollCleanup();
         familyPollCleanup = null;
       }
+      familyRelang = null;
       if (keydownBound) {
         document.removeEventListener("keydown", onKeydown);
         keydownBound = false;
@@ -2313,6 +2341,9 @@ function artifactsPage() {
     open() { return load(); },
     refresh() { return load(); },
     reload() { return load(); },
-    relang() { draw(); },
+    relang() {
+      draw();
+      familyRelang?.();
+    },
   };
 }
