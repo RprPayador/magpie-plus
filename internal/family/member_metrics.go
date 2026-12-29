@@ -1632,16 +1632,12 @@ func bucketTimeline(rawBuckets []UsageBucket, pool *Pool, tailAt int64, rawAmoun
 		return nil
 	}
 	minAt := cycleStart/1000 - BucketSeconds
-	if pool.earlyResetFloorMS > 0 {
-		minAt = pool.earlyResetFloorMS / 1000
-	}
-	bucketDurMS := int64(BucketSeconds) * 1000
 	filtered := make([]UsageBucket, 0, len(rawBuckets))
 	for _, b := range rawBuckets {
 		if b.At <= 0 || b.At < minAt || b.At*1000 >= pool.Reset {
 			continue
 		}
-		if pool.earlyResetFloorMS > 0 && b.At*1000+bucketDurMS <= pool.earlyResetFloorMS {
+		if isBucketBeforeEarlyResetFloor(b.At, pool.earlyResetFloorMS) {
 			continue
 		}
 		if b.USD() <= 0 && b.TotalTokens() <= 0 {

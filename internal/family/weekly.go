@@ -572,7 +572,7 @@ func clipWindowUsageSinceWithFloor(w Window, usageSince, poolFloorMS int64) (Win
 		var droppedUSD float64
 		droppedCount := 0
 		for _, b := range w.Buckets {
-			if b.At*1000+bucketDurMS <= effSince {
+			if isBucketBeforeEarlyResetFloor(b.At, poolFloorMS) || (usageSince > 0 && b.At*1000+bucketDurMS <= usageSince) {
 				droppedUSD += b.USD()
 				droppedCount++
 				continue
@@ -1149,6 +1149,117 @@ func cycleClosingEstimateWithGroup(cycle period, groupSpec *group) float64 {
 	return est
 }
 
+func sampleHasUsage(s sample) bool {
+	return s.USD() > 0 || s.TotalTokens() > 0 || s.Unpriced > 0
+}
+
+func clipArchivedSampleUsageSince(s sample, usageSince int64) (sample, bool, bool, bool) {
+	if usageSince <= 0 {
+		return s, true, false, false
+	}
+	if len(s.Buckets) > 0 {
+		cs, clipped := clipSampleUsageSince(s, usageSince)
+		if sampleHasUsage(cs) {
+			return cs, true, clipped, false
+		}
+		return sample{}, false, clipped, false
+	}
+	if !sampleHasUsage(s) {
+		return sample{}, false, false, false
+	}
+	if s.Last > 0 && s.Last < usageSince {
+		// Entire bucketless sample occurred before usageSince.
+		return sample{}, false, true, false
+	}
+	if s.CoverageFrom > 0 && s.CoverageFrom < usageSince {
+		// Explicit evidence that this bucketless sample started before
+		// usageSince without per-bucket detail to split it: safely drop
+		// the unproven cross-boundary total and mark incomplete.
+		return sample{}, false, true, true
+	}
+	// Either CoverageFrom >= usageSince or a legacy bucketless archive
+	// with omitted CoverageFrom == 0: preserve conservatively so
+	// legitimate already-clipped archived spend is never wiped.
+	return cloneSample(s), true, false, false
+}
+
+func clipArchivedMemberDevicesSince(devs map[string]sample, usageSince int64) (map[string]sample, sample, bool, bool) {
+	if usageSince <= 0 || len(devs) == 0 {
+		return devs, mergeDeviceSamples(devs), false, false
+	}
+	nextDevs := make(map[string]sample, len(devs))
+	changed := false
+	droppedUnproven := false
+	for devID, s := range devs {
+		cs, keep, devChanged, devDroppedUnproven := clipArchivedSampleUsageSince(s, usageSince)
+		if devChanged {
+			changed = true
+		}
+		if devDroppedUnproven {
+			droppedUnproven = true
+		}
+		if keep {
+			nextDevs[devID] = cs
+		}
+	}
+	if !changed {
+		return devs, mergeDeviceSamples(devs), false, false
+	}
+	var merged sample
+	if len(nextDevs) > 0 {
+		merged = mergeDeviceSamples(nextDevs)
+	}
+	if droppedUnproven {
+		merged.Incomplete = true
+	}
+	return nextDevs, merged, true, droppedUnproven
+}
+
+func recomputeArchiveEstimateAfterClip(prevEstimate, prevUsed, beforeUSD, afterUSD float64, droppedUnproven bool) float64 {
+	if math.IsNaN(prevEstimate) || math.IsInf(prevEstimate, 0) || prevEstimate < 0 {
+		prevEstimate = 0
+	}
+	if validArchivePrevUsed(prevUsed) {
+		if afterUSD > 0 {
+			return roundMoney2(afterUSD / (prevUsed / 100.0))
+		}
+		return 0
+	}
+	if prevEstimate <= 0 {
+		return 0
+	}
+	if afterUSD < beforeUSD-1e-6 {
+		if afterUSD <= 0 || droppedUnproven || beforeUSD <= 0 || prevEstimate < beforeUSD-1e-6 {
+			return 0
+		}
+		scaled := roundMoney2(prevEstimate * (afterUSD / beforeUSD))
+		if floorUSD := roundMoney2(afterUSD); scaled < floorUSD {
+			scaled = floorUSD
+		}
+		return scaled
+	}
+	return prevEstimate
+}
+
+func (past *archive) rawTotalUSD(groupSpec *group) float64 {
+	var totalUSD float64
+	if groupSpec != nil {
+		for _, m := range groupSpec.Members {
+			if m.ViewOnly {
+				continue
+			}
+			if entry, ok := past.Entries[digest(m.Name)]; ok {
+				totalUSD += entry.USD()
+			}
+		}
+		return totalUSD
+	}
+	for _, entry := range past.Entries {
+		totalUSD += entry.USD()
+	}
+	return totalUSD
+}
+
 func (past *archive) totalUSDWithGroup(groupSpec *group) float64 {
 	var totalUSD float64
 	if groupSpec != nil {
@@ -1167,20 +1278,10 @@ func (past *archive) totalUSDWithGroup(groupSpec *group) float64 {
 			}
 			if effSince > 0 && past.Start < effSince && effSince < past.End {
 				if devs := past.memberDevices(memberKey); len(devs) > 0 {
-					nextDevs := make(map[string]sample, len(devs))
-					clippedAny := false
-					for devID, s := range devs {
-						cs, clipped := clipSampleUsageSince(s, effSince)
-						if clipped {
-							clippedAny = true
-						}
-						nextDevs[devID] = cs
-					}
+					_, clippedEntry, clippedAny, _ := clipArchivedMemberDevicesSince(devs, effSince)
 					if clippedAny {
-						entry = mergeDeviceSamples(nextDevs)
+						entry = clippedEntry
 					}
-				} else if cs, clipped := clipSampleUsageSince(entry, effSince); clipped {
-					entry = cs
 				}
 			}
 			totalUSD += entry.USD()
@@ -1539,7 +1640,9 @@ func (book *ledger) scrubMemberUsageSinceWithGroup(memberKey string, usageSince 
 	}
 	for index := range book.History {
 		past := &book.History[index]
+		beforeUSD := past.rawTotalUSD(groupSpec)
 		pastChanged := false
+		droppedUnproven := false
 		if past.End <= usageSince {
 			if _, ok := past.Entries[memberKey]; ok {
 				delete(past.Entries, memberKey)
@@ -1559,38 +1662,12 @@ func (book *ledger) scrubMemberUsageSinceWithGroup(memberKey string, usageSince 
 			}
 		} else if past.Start < usageSince && usageSince < past.End {
 			if devs := past.memberDevices(memberKey); len(devs) > 0 {
-				nextDevs := make(map[string]sample, len(devs))
-				droppedUnproven := false
-				for devID, s := range devs {
-					if len(s.Buckets) > 0 {
-						cs, clipped := clipSampleUsageSince(s, usageSince)
-						if clipped {
-							pastChanged = true
-						}
-						if cs.USD() > 0 || cs.TotalTokens() > 0 || cs.Unpriced > 0 {
-							nextDevs[devID] = cs
-						} else if clipped {
-							pastChanged = true
-						}
-					} else if s.USD() > 0 || s.TotalTokens() > 0 || s.Unpriced > 0 {
-						if s.Last > 0 && s.Last < usageSince {
-							// Entire bucketless sample occurred before usageSince.
-							pastChanged = true
-						} else if s.CoverageFrom > 0 && s.CoverageFrom < usageSince {
-							// Explicit evidence that this bucketless sample started before
-							// usageSince without per-bucket detail to split it: safely drop
-							// the unproven cross-boundary total and mark incomplete.
-							droppedUnproven = true
-							pastChanged = true
-						} else {
-							// Either CoverageFrom >= usageSince or a legacy bucketless archive
-							// with omitted CoverageFrom == 0: preserve conservatively so
-							// legitimate already-clipped archived spend is never wiped.
-							nextDevs[devID] = s
-						}
+				nextDevs, merged, memberChanged, memberDroppedUnproven := clipArchivedMemberDevicesSince(devs, usageSince)
+				if memberChanged {
+					pastChanged = true
+					if memberDroppedUnproven {
+						droppedUnproven = true
 					}
-				}
-				if pastChanged {
 					if len(nextDevs) == 0 {
 						delete(past.Entries, memberKey)
 						if past.DeviceEntries != nil {
@@ -1604,10 +1681,6 @@ func (book *ledger) scrubMemberUsageSinceWithGroup(memberKey string, usageSince 
 						if past.Entries == nil {
 							past.Entries = map[string]sample{}
 						}
-						merged := mergeDeviceSamples(nextDevs)
-						if droppedUnproven {
-							merged.Incomplete = true
-						}
 						past.Entries[memberKey] = merged
 					}
 				}
@@ -1615,28 +1688,8 @@ func (book *ledger) scrubMemberUsageSinceWithGroup(memberKey string, usageSince 
 		}
 		if pastChanged {
 			changed = true
-			var totalUSD float64
-			if groupSpec != nil {
-				for _, m := range groupSpec.Members {
-					if m.ViewOnly {
-						continue
-					}
-					if entry, ok := past.Entries[digest(m.Name)]; ok {
-						totalUSD += entry.USD()
-					}
-				}
-			} else {
-				for _, entry := range past.Entries {
-					totalUSD += entry.USD()
-				}
-			}
-			if past.PrevUsed > 0 && past.PrevUsed <= 100 {
-				if totalUSD > 0 {
-					past.Estimate = roundMoney2(totalUSD / (past.PrevUsed / 100.0))
-				} else {
-					past.Estimate = 0
-				}
-			}
+			totalUSD := past.rawTotalUSD(groupSpec)
+			past.Estimate = recomputeArchiveEstimateAfterClip(past.Estimate, past.PrevUsed, beforeUSD, totalUSD, droppedUnproven)
 			if groupSpec != nil {
 				if len(past.Members) > 0 || past.Reason == earlyResetReason {
 					past.Members = buildArchiveMembers(*past, groupSpec, capX, past.Estimate)
@@ -1647,7 +1700,7 @@ func (book *ledger) scrubMemberUsageSinceWithGroup(memberKey string, usageSince 
 					key := digest(am.Name)
 					if key == memberKey {
 						entry, ok := past.Entries[key]
-						if !ok || (entry.USD() <= 0 && entry.TotalTokens() == 0 && entry.Unpriced == 0) {
+						if !ok || !sampleHasUsage(entry) {
 							continue
 						}
 						am.Amount = cloneAmount(entry.Amount)
@@ -1677,41 +1730,45 @@ func (past archive) summary(group *group) Closed {
 	specByName := make(map[string]memberSpec, len(group.Members))
 	clippedEntries := map[string]sample{}
 	anyFilteredOrClipped := false
+	anyDroppedUnproven := false
+	var beforeUSD float64
 	for _, member := range group.Members {
 		specByName[member.Name] = member
+		memberKey := digest(member.Name)
 		if member.ViewOnly {
+			if !past.Uncertain {
+				if entry, ok := past.Entries[memberKey]; ok && sampleHasUsage(entry) {
+					beforeUSD += entry.USD()
+					anyFilteredOrClipped = true
+				}
+			}
 			continue
 		}
 		effSince := memberEffectiveUsageSince(group, member)
 		if effSince > 0 && past.End <= effSince {
-			if _, existed := past.Entries[digest(member.Name)]; existed {
+			if entry, existed := past.Entries[memberKey]; existed {
+				if !past.Uncertain {
+					beforeUSD += entry.USD()
+				}
 				anyFilteredOrClipped = true
 			}
 			continue
 		}
-		memberKey := digest(member.Name)
 		entry, found := past.Entries[memberKey]
 		if !found || past.Uncertain {
 			closed.Incomplete = true
 			continue
 		}
-		if devs := past.memberDevices(memberKey); len(devs) > 1 {
+		beforeUSD += entry.USD()
+		if devs := past.memberDevices(memberKey); len(devs) > 0 {
 			deduped := dedupRevokedOverlapDevices(devs)
 			if effSince > 0 && past.Start < effSince && effSince < past.End {
-				nextDevs := make(map[string]sample, len(deduped))
-				clippedAny := false
-				for devID, s := range deduped {
-					cs, clipped := clipSampleUsageSince(s, effSince)
-					if clipped {
-						clippedAny = true
-					}
-					nextDevs[devID] = cs
-				}
+				_, clippedEntry, clippedAny, memberDroppedUnproven := clipArchivedMemberDevicesSince(deduped, effSince)
 				if clippedAny {
-					entry = mergeDeviceSamples(nextDevs)
+					entry = clippedEntry
 					clippedEntries[memberKey] = entry
 					anyFilteredOrClipped = true
-				} else {
+				} else if len(devs) > 1 {
 					remerged := mergeDeviceSamples(deduped)
 					if math.Abs(remerged.USD()-entry.USD()) > 1e-6 {
 						entry = remerged
@@ -1719,19 +1776,17 @@ func (past archive) summary(group *group) Closed {
 						anyFilteredOrClipped = true
 					}
 				}
-			} else {
+				if memberDroppedUnproven {
+					anyDroppedUnproven = true
+					closed.Incomplete = true
+				}
+			} else if len(devs) > 1 {
 				remerged := mergeDeviceSamples(deduped)
 				if math.Abs(remerged.USD()-entry.USD()) > 1e-6 {
 					entry = remerged
 					clippedEntries[memberKey] = entry
 					anyFilteredOrClipped = true
 				}
-			}
-		} else if effSince > 0 && past.Start < effSince && effSince < past.End {
-			if cs, clipped := clipSampleUsageSince(entry, effSince); clipped {
-				entry = cs
-				clippedEntries[memberKey] = entry
-				anyFilteredOrClipped = true
 			}
 		}
 		closed.add(entry.Amount)
@@ -1751,7 +1806,7 @@ func (past archive) summary(group *group) Closed {
 			}
 			key := digest(am.Name)
 			if ce, ok := clippedEntries[key]; ok {
-				if ce.USD() <= 0 && ce.TotalTokens() == 0 && ce.Unpriced == 0 {
+				if !sampleHasUsage(ce) {
 					continue
 				}
 				am.Amount = cloneAmount(ce.Amount)
@@ -1762,24 +1817,14 @@ func (past archive) summary(group *group) Closed {
 			filtered = append(filtered, am)
 		}
 		if anyFilteredOrClipped {
-			if past.PrevUsed > 0 && past.PrevUsed <= 100 {
-				if closed.USD() > 0 {
-					closed.Estimate = roundMoney2(closed.USD() / (past.PrevUsed / 100.0))
-				} else {
-					closed.Estimate = 0
-				}
-			}
+			closed.Estimate = recomputeArchiveEstimateAfterClip(closed.Estimate, past.PrevUsed, beforeUSD, closed.USD(), anyDroppedUnproven)
 			recomputeArchivedMemberPcts(filtered, closed.USD(), closed.Estimate)
 		}
 		if len(filtered) > 0 {
 			closed.Members = filtered
 		}
-	} else if anyFilteredOrClipped && past.PrevUsed > 0 && past.PrevUsed <= 100 {
-		if closed.USD() > 0 {
-			closed.Estimate = roundMoney2(closed.USD() / (past.PrevUsed / 100.0))
-		} else {
-			closed.Estimate = 0
-		}
+	} else if anyFilteredOrClipped {
+		closed.Estimate = recomputeArchiveEstimateAfterClip(closed.Estimate, past.PrevUsed, beforeUSD, closed.USD(), anyDroppedUnproven)
 	}
 	if math.IsNaN(closed.Estimate) || math.IsInf(closed.Estimate, 0) || closed.Estimate < 0 {
 		closed.Estimate = 0

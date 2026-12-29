@@ -36,6 +36,7 @@ type integrityVerdict struct {
 	Reason          string
 	ObservedHash    string
 	ObservedVersion string
+	AttestVersion   string // "", "v1" — set only when dynamic attestation succeeds
 	ShouldRecord    bool
 	ChallengeStatus string // "", "challenge-required", "challenge-expired"
 	NextChallenge   issuedChallenge
@@ -301,8 +302,26 @@ func slotHighestAgyVersion(slot deviceAccess) string {
 	return best
 }
 
+func slotRequiresAttestV1(slot deviceAccess) bool {
+	return strings.TrimSpace(slot.IntegrityAttestVersion) == attestProtocolVersion
+}
+
+func isDirectLoopbackNativeExempt(req *http.Request, hello *clientHello) bool {
+	if !requireDirectLoopback(req) {
+		return false
+	}
+	if hello != nil {
+		return hello.Client == "magpie-plus" || hello.Client == "magpie"
+	}
+	return strings.TrimSpace(req.Header.Get(hdrClientVersion)) == "" &&
+		strings.TrimSpace(req.Header.Get(hdrClientPlatform)) == "" &&
+		strings.TrimSpace(req.Header.Get(hdrClientHash)) == "" &&
+		strings.TrimSpace(req.Header.Get(hdrClientManifestHash)) == "" &&
+		strings.TrimSpace(req.Header.Get(hdrClientManifestSig)) == ""
+}
+
 func slotRequiresAgyIntegrity(slot deviceAccess) bool {
-	if slot.Client == "agy" || slot.IntegrityStatus == integrityStatusTampered {
+	if slot.Client == "agy" || slot.IntegrityStatus == integrityStatusTampered || slotRequiresAttestV1(slot) {
 		return true
 	}
 	if highest := slotHighestAgyVersion(slot); highest != "" && compareUpdateVersions(highest, minIntegrityVersion) >= 0 {
@@ -365,7 +384,31 @@ func (srv *Server) evaluateClientIntegrity(req *http.Request, hello *clientHello
 		}
 	}
 	verdict := srv.evaluateStaticClientIntegrity(req, hello, slot, policy)
-	if !verdict.Allowed || !isAttestV1Request(req) {
+	if !isAttestV1Request(req) {
+		if slotRequiresAttestV1(slot) && !isDirectLoopbackNativeExempt(req, hello) {
+			if !verdict.Allowed && verdict.Status == integrityStatusTampered {
+				return verdict
+			}
+			obsHash := verdict.ObservedHash
+			if obsHash == "" {
+				obsHash = hdrHash
+			}
+			obsVer := verdict.ObservedVersion
+			if obsVer == "" {
+				obsVer = hdrVer
+			}
+			return integrityVerdict{
+				Allowed:         false,
+				Status:          integrityStatusTampered,
+				Reason:          "该设备槽位已启用 attest-v1 动态证明，禁止剥离 X-Magpie-Attest-* 头降级为静态校验",
+				ObservedHash:    obsHash,
+				ObservedVersion: obsVer,
+				ShouldRecord:    true,
+			}
+		}
+		return verdict
+	}
+	if !verdict.Allowed {
 		return verdict
 	}
 	return srv.verifyAttestV1(req, slot, verdict, attest, hdrHash, hdrManifestHash)
@@ -581,15 +624,21 @@ func (srv *Server) evaluateStaticClientIntegrity(req *http.Request, hello *clien
 					ShouldRecord:    true,
 				}
 			}
-			if len(allowlist.byVersionPlatform) > 0 {
-				if _, known := allowlist.byVersionPlatform[effectivePlatform][effectiveVer]; !known {
-					return integrityVerdict{
-						Allowed:         false,
-						Status:          integrityStatusTampered,
-						Reason:          fmt.Sprintf("未知或非官方插件版本 v%s", effectiveVer),
-						ObservedVersion: effectiveVer,
-						ShouldRecord:    true,
-					}
+			if len(allowlist.byVersionPlatform[effectivePlatform]) == 0 {
+				return integrityVerdict{
+					Allowed:      false,
+					Status:       "",
+					Reason:       "官方发布白名单尚未就绪，请稍后重试",
+					ShouldRecord: false,
+				}
+			}
+			if _, known := allowlist.byVersionPlatform[effectivePlatform][effectiveVer]; !known {
+				return integrityVerdict{
+					Allowed:         false,
+					Status:          integrityStatusTampered,
+					Reason:          fmt.Sprintf("未知或非官方插件版本 v%s", effectiveVer),
+					ObservedVersion: effectiveVer,
+					ShouldRecord:    true,
 				}
 			}
 			return integrityVerdict{
@@ -727,15 +776,21 @@ func (srv *Server) evaluateStaticClientIntegrity(req *http.Request, hello *clien
 			ShouldRecord:    true,
 		}
 	}
-	if len(allowlist.byVersionPlatform) > 0 {
-		if _, known := allowlist.byVersionPlatform[effectivePlatform][effectiveVer]; !known {
-			return integrityVerdict{
-				Allowed:         false,
-				Status:          integrityStatusTampered,
-				Reason:          fmt.Sprintf("未知或非官方历史版本 v%s", effectiveVer),
-				ObservedVersion: effectiveVer,
-				ShouldRecord:    true,
-			}
+	if len(allowlist.byVersionPlatform[effectivePlatform]) == 0 {
+		return integrityVerdict{
+			Allowed:      false,
+			Status:       "",
+			Reason:       "官方发布白名单尚未就绪，请稍后重试",
+			ShouldRecord: false,
+		}
+	}
+	if _, known := allowlist.byVersionPlatform[effectivePlatform][effectiveVer]; !known {
+		return integrityVerdict{
+			Allowed:         false,
+			Status:          integrityStatusTampered,
+			Reason:          fmt.Sprintf("未知或非官方历史版本 v%s", effectiveVer),
+			ObservedVersion: effectiveVer,
+			ShouldRecord:    true,
 		}
 	}
 	return integrityVerdict{
@@ -782,6 +837,10 @@ func applyIntegrityToSlot(slot *deviceAccess, verdict integrityVerdict, nowMS in
 			slot.IntegrityMaxVersion = verdict.ObservedVersion
 			changed = true
 		}
+	}
+	if verdict.Allowed && verdict.AttestVersion == attestProtocolVersion && slot.IntegrityAttestVersion != attestProtocolVersion {
+		slot.IntegrityAttestVersion = attestProtocolVersion
+		changed = true
 	}
 	slot.IntegrityCheckedAt = nowMS
 	if !verdict.Allowed && verdict.Status == integrityStatusTampered {

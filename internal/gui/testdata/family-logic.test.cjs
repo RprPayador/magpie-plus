@@ -553,7 +553,7 @@ function bootFamily(initialPayload, opts = {}) {
     pollTimer,
     gentlePollTimer,
     pollAttempts,
-    maxPollAttempts,
+    maxPollAttempts: getMaxPollAttempts(),
     pollDenied,
     hostVisible,
     isEffectivelyHidden: isEffectivelyHidden(),
@@ -2915,7 +2915,7 @@ test("member mode runs gentle read-only polling (60-120s), preserves scroll on u
   assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length, 0);
 });
 
-test("admin mode switches between idle gentle polling and 4s refresh short polling (max 6 attempts) then falls back to gentle polling", () => {
+test("admin mode switches between idle gentle polling and adaptive 4s refresh short polling then falls back to gentle polling", () => {
   const idleFixture = () => {
     const f = dashboardFixture();
     for (const r of f.reports) {
@@ -2933,7 +2933,8 @@ test("admin mode switches between idle gentle polling and 4s refresh short polli
   assert.equal(env.exports.getState().admin, true);
   const { GENTLE_POLL_INTERVAL_MS, REFRESH_POLL_INTERVAL_MS, maxPollAttempts } = env.exports.getPollState();
   assert.equal(REFRESH_POLL_INTERVAL_MS, 4000);
-  assert.equal(maxPollAttempts, 6);
+  // 3 families in dashboardFixture -> Math.max(12, Math.min(30, 3 * 5)) = 15 (60s)
+  assert.equal(maxPollAttempts, 15);
 
   // Idle admin starts with gentle polling only
   assert.equal(env.exports.getPollState().pollTimer, null);
@@ -2948,7 +2949,7 @@ test("admin mode switches between idle gentle polling and 4s refresh short polli
   assert.equal(env.activeTimers().length, 1);
   assert.equal(env.activeTimers()[0].delay, 4000);
 
-  // Run all 6 short-poll attempts while report remains refreshing
+  // Run all adaptive short-poll attempts while report remains refreshing
   for (let i = 1; i <= maxPollAttempts; i++) {
     const shortTimer = env.activeTimers().find(t => t.delay === 4000);
     assert.ok(shortTimer, `expected 4s short-poll timer before attempt ${i}`);
@@ -2959,14 +2960,14 @@ test("admin mode switches between idle gentle polling and 4s refresh short polli
     env.dispatchParentMessage({ type: "family:report-update", payload: refreshingFixture(), fromPoll: true });
   }
 
-  // After 6 attempts, short poll stops, timeout warning is shown, and admin falls back to gentle polling
+  // After maxPollAttempts attempts, short poll stops, timeout warning is shown, and admin falls back to gentle polling
   assert.equal(env.exports.getPollState().pollTimer, null);
   assert.equal(env.exports.getState().refreshBanner?.state, "warn");
   assert.match(env.exports.getState().refreshBanner?.text || "", /后台仍在刷新/);
   assert.notEqual(env.exports.getPollState().gentlePollTimer, null, "must fall back to gentle polling after max short-poll attempts");
   assert.ok(env.activeTimers().some(t => t.delay === GENTLE_POLL_INTERVAL_MS));
 
-  // Starting another refresh and completing early before 6 attempts also falls back to gentle polling
+  // Starting another refresh and completing early before maxPollAttempts also falls back to gentle polling
   env.dispatchParentMessage({ type: "family:refresh-quotas-result", ok: true, refreshing: true });
   assert.equal(env.exports.getPollState().pollAttempts, 0);
   assert.notEqual(env.exports.getPollState().pollTimer, null);
@@ -2977,6 +2978,58 @@ test("admin mode switches between idle gentle polling and 4s refresh short polli
   assert.equal(env.exports.getState().refreshBanner?.state, "good");
   assert.notEqual(env.exports.getPollState().gentlePollTimer, null, "must fall back to gentle polling after refresh completes");
   assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length, 0);
+});
+
+test("adaptive short-poll budget scales with bound family count (4 families -> 20 attempts / 80s, capped at 30)", () => {
+  const makeMultiFamily = (count, refreshing = false) => {
+    const base = dashboardFixture();
+    const template = base.reports[0];
+    const reports = [];
+    for (let i = 1; i <= count; i++) {
+      reports.push({
+        ...template,
+        group: `Family-${i}`,
+        owner: `owner${i}@example.com`,
+        refreshStatus: {
+          mode: refreshing ? "refreshing" : "live-agy",
+          source: "vps-gcp-agy",
+          egress: "us-west-1",
+          refreshing,
+          updatedAt: NOW - 60_000
+        }
+      });
+    }
+    return { ...base, reports };
+  };
+
+  // 1 bound family -> minimum floor of 12 attempts (48s)
+  const env1 = bootFamily(makeMultiFamily(1, false), { now: NOW });
+  assert.equal(env1.exports.getPollState().maxPollAttempts, 12);
+
+  // 4 bound families -> 20 attempts (80s) covers serial VPS refresh beyond old 24s (6-attempt) cap
+  const env4 = bootFamily(makeMultiFamily(4, false), { now: NOW });
+  assert.equal(env4.exports.getPollState().maxPollAttempts, 20);
+  env4.dispatchParentMessage({ type: "family:refresh-quotas-result", ok: true, refreshing: true });
+  for (let i = 1; i <= 10; i++) {
+    env4.advanceTime(4000);
+    env4.flushTimers();
+    env4.dispatchParentMessage({ type: "family:report-update", payload: makeMultiFamily(4, true), fromPoll: true });
+  }
+  // At 40s (10 attempts > old 6 attempts), must still be in active 4s short-polling with no premature warning
+  assert.notEqual(env4.exports.getPollState().pollTimer, null, "4-family serial refresh must stay in short-poll past 24s");
+  assert.equal(env4.exports.getState().refreshBanner?.state, "running");
+
+  // Completing on attempt 11 transitions cleanly to good & gentle polling
+  env4.advanceTime(4000);
+  env4.flushTimers();
+  env4.dispatchParentMessage({ type: "family:report-update", payload: makeMultiFamily(4, false), fromPoll: true });
+  assert.equal(env4.exports.getPollState().pollTimer, null);
+  assert.equal(env4.exports.getState().refreshBanner?.state, "good");
+  assert.notEqual(env4.exports.getPollState().gentlePollTimer, null);
+
+  // 7 bound families -> capped at 30 attempts (120s)
+  const env7 = bootFamily(makeMultiFamily(7, false), { now: NOW });
+  assert.equal(env7.exports.getPollState().maxPollAttempts, 30);
 });
 
 test("visibilitychange pauses all timers when hidden and applies 30s throttle vs remaining-interval reschedule on return", () => {
@@ -4379,3 +4432,251 @@ test("single-family cooldown result isolates cooldown to target family without p
     "cooldown expiry must NEVER auto-trigger family:refresh-quotas"
   );
 });
+
+test("presence decoupling: zero-usage evidence badge, heartbeat bar vs area chart separation, and permanent presence indicators without innerHTML", () => {
+  const twoMinAgo = NOW - 2 * 60_000;
+  const threeHrsAgo = NOW - 3 * HOUR;
+  const payload = baseReport([{
+    name: "Gemini",
+    start: START,
+    reset: RESET,
+    read: NOW,
+    used: 24,
+    estimate: 1000,
+    total: { input: 100, output: 140, cache: 0, unpriced: 0 },
+    observations: [
+      { at: START + HOUR, used: 5, usd: 50 },
+      { at: NOW - 30 * 60_000, used: 24, usd: 240 }
+    ],
+    members: [
+      {
+        name: "active@example.invalid",
+        alias: "活跃成员",
+        at: NOW - 30 * 60_000,
+        coverage: "complete",
+        input: 100,
+        output: 140,
+        cache: 0,
+        client: "agy-usage 0.4.20",
+        online: false,
+        clientState: "offline",
+        lastSeen: threeHrsAgo,
+        timeline: [
+          { at: START + HOUR, usd: 50, deltaUsd: 50 },
+          { at: NOW - 30 * 60_000, usd: 240, deltaUsd: 190 }
+        ]
+      },
+      {
+        name: "zero-ev@example.invalid",
+        alias: "零消费待核验",
+        at: 0,
+        coverage: "waiting",
+        input: 0,
+        output: 0,
+        cache: 0,
+        client: "agy-usage 0.4.20",
+        online: true,
+        clientState: "evidence",
+        lastSeen: twoMinAgo,
+        devices: [{
+          deviceId: "dev-zero-1",
+          label: "Win-Desktop",
+          client: "agy-usage",
+          version: "0.4.20",
+          online: true,
+          state: "evidence",
+          lastSeen: twoMinAgo,
+          usd: 0
+        }]
+      }
+    ]
+  }], { now: NOW });
+
+  const env = bootFamily(payload, { now: NOW });
+
+  // Case A: zero-usage evidence member renders "无可核验调用" warn badge in exempt/passive row
+  const exemptRows = env.mainEl.querySelectorAll(".mem-exempt-row");
+  assert.equal(exemptRows.length, 1, "zero-usage member must render in passive/exempt row");
+  const evBadge = exemptRows[0].querySelectorAll(".usage-source").find(el => el.textContent === "无可核验调用");
+  assert.ok(evBadge, "zero-usage evidence member must render 无可核验调用 badge");
+  assert.ok(evBadge.className.includes("warn"), "evidence badge must have warn tone");
+
+  // Case B: heartbeat bar includes both active & zero-usage online members while area chart legend/series only includes active member
+  const hbStrip = env.mainEl.querySelector(".heartbeat-strip");
+  assert.ok(hbStrip, "heartbeat strip must render");
+  assert.match(hbStrip.querySelector(".heartbeat-head").textContent, /成员采样心跳/, "heartbeat header must reflect multi-member visibility including zero-usage online member");
+  const hbSvg = hbStrip.querySelector(".heartbeat-svg");
+  assert.ok(hbSvg, "heartbeat SVG must render");
+  const coloredRects = hbSvg.querySelectorAll("rect").filter(r => r.getAttribute("fill") && r.getAttribute("fill") !== "var(--fg)" && r.getAttribute("fill") !== "var(--tone-5)");
+  const distinctColors = new Set(coloredRects.map(r => r.getAttribute("fill")));
+  assert.equal(distinctColors.size, 2, "heartbeat strip must render colored pulses for both consumption member and zero-usage online member");
+  // Area chart legend must NOT include zero-usage member
+  const trendLegend = env.mainEl.querySelector(".trend-legend");
+  if (trendLegend) {
+    assert.doesNotMatch(trendLegend.textContent, /零消费待核验/, "area chart legend must exclude zero-usage member");
+  }
+
+  // Case C: permanent presence dots & relative time in both active panel and exempt row without relying on title hover or innerHTML
+  const activePanels = env.mainEl.querySelectorAll(".mem-panel");
+  assert.equal(activePanels.length, 1);
+  const activePresence = activePanels[0].querySelector(".presence-inline");
+  assert.ok(activePresence, "active member panel must permanently render .presence-inline");
+  assert.ok(activePresence.querySelector(".presence-dot.offline"), "offline active member must render gray .presence-dot.offline");
+  assert.match(activePresence.textContent, /离线.*3小时前/, "active member presence must show permanent offline status and 3小时前");
+
+  const exemptPresence = exemptRows[0].querySelector(".presence-inline");
+  assert.ok(exemptPresence, "passive/zero-usage member row must permanently render .presence-inline");
+  assert.ok(exemptPresence.querySelector(".presence-dot.online"), "online zero-usage member must render green .presence-dot.online");
+  assert.match(exemptPresence.textContent, /在线.*2分钟前/, "passive member presence must show permanent online status and 2分钟前");
+
+  // Verify no innerHTML is used in renderMemberPresence
+  const htmlSrc = fs.readFileSync(path.join(__dirname, "../family.html"), "utf8");
+  const presFn = htmlSrc.slice(htmlSrc.indexOf("function renderMemberPresence"), htmlSrc.indexOf("function memberColorKey"));
+  assert.equal(presFn.includes("innerHTML"), false, "renderMemberPresence must not use innerHTML");
+});
+
+test("family.html heartbeat scales stage height across 1/2/4/6/8 members, locks per-member Y lanes, renders independent obs ticks, and highlights hovered lane", () => {
+  const t0 = START;
+  const tConcurrent = START + 2 * HOUR;
+  const tSolo = START + 8 * HOUR;
+  const tObsOnly = START + 14 * HOUR;
+  const tEnd = START + 20 * HOUR;
+  const expectedHeights = new Map([
+    [1, 15],
+    [2, 22],
+    [4, 36],
+    [6, 44],
+    [8, 56]
+  ]);
+  let prevH = 0;
+
+  for (const count of [1, 2, 4, 6, 8]) {
+    const members = Array.from({ length: count }, (_, idx) => {
+      const total = (count - idx) * 20;
+      const timeline = [
+        { at: tConcurrent, usd: total * 0.5, deltaUsd: 12 }
+      ];
+      if (idx === 0 || idx === count - 1) {
+        timeline.push({ at: tSolo, usd: total, deltaUsd: 10 });
+      }
+      return {
+        name: `成员${idx + 1}`,
+        at: tEnd,
+        coverage: "complete",
+        input: total * 0.4,
+        output: total * 0.6,
+        cache: 0,
+        timeline
+      };
+    });
+    const pool = {
+      name: "Claude",
+      start: t0,
+      reset: RESET,
+      read: tEnd,
+      used: 55,
+      observations: [
+        { at: t0, used: 5, usd: 10 },
+        { at: tConcurrent, used: 20, usd: 40 },
+        { at: tObsOnly, used: 40, usd: 80 },
+        { at: tEnd, used: 55, usd: 110 }
+      ],
+      members
+    };
+
+    const env = bootFamily(baseReport([pool]));
+    const hbStage = env.mainEl.querySelector(".heartbeat-stage");
+    assert.ok(hbStage, `heartbeat stage must render for ${count} members`);
+    const wantH = expectedHeights.get(count);
+    assert.equal(hbStage.style.height, `${wantH}px`, `hbStage.style.height must be ${wantH}px for ${count} members`);
+    assert.ok(wantH > prevH, `stage height must strictly increase (${prevH} -> ${wantH})`);
+    prevH = wantH;
+
+    const hbSvg = hbStage.querySelector("svg");
+    assert.ok(hbSvg, `heartbeat SVG must render for ${count} members`);
+    assert.equal(hbSvg.getAttribute("height"), String(wantH), `SVG height must equal ${wantH} for ${count} members`);
+    assert.equal(hbSvg.getAttribute("preserveAspectRatio"), null, "heartbeat SVG must not set preserveAspectRatio=none");
+    const vbParts = hbSvg.getAttribute("viewBox").trim().split(/\s+/).map(Number);
+    assert.equal(vbParts[3], wantH, `SVG viewBox height must equal ${wantH} for ${count} members`);
+
+    // Lane guides + obs band guide + baseline + hoverLaneLine = count + 3 <line> elements
+    const lines = hbSvg.querySelectorAll("line");
+    assert.equal(lines.length, count + 3, `expected ${count + 3} <line> elements (guides + baseline + hoverLaneLine) for ${count} members`);
+
+    const rects = hbSvg.querySelectorAll("rect");
+    // Filter out hoverRect (fill === var(--fg)) and obs ticks (fill === var(--tone-5))
+    const obsRects = rects.filter(r => r.getAttribute("fill") === "var(--tone-5)");
+    const memberRects = rects.filter(r => r.getAttribute("fill") !== "var(--fg)" && r.getAttribute("fill") !== "var(--tone-5)");
+
+    // Every strong member rect must be >= 4px tall
+    assert.ok(memberRects.length >= count, `expected at least ${count} member rects, got ${memberRects.length}`);
+    for (const r of memberRects) {
+      assert.ok(Number(r.getAttribute("height")) >= 4, `member rect height must be >= 4px for ${count} members, got ${r.getAttribute("height")}`);
+    }
+
+    // Same member across concurrent bin (tConcurrent) and solo/2-member bin (tSolo) must share identical Y
+    const byX = new Map();
+    for (const r of memberRects) {
+      const x = r.getAttribute("x");
+      if (!byX.has(x)) byX.set(x, []);
+      byX.get(x).push(r);
+    }
+    const binsWithRects = [...byX.values()].sort((a, b) => Number(a[0].getAttribute("x")) - Number(b[0].getAttribute("x")));
+    assert.equal(binsWithRects.length, 2, `expected 2 active member bins for ${count} members`);
+    const concurrentBin = binsWithRects[0];
+    const soloBin = binsWithRects[1];
+    assert.equal(concurrentBin.length, count, `concurrent bin must render all ${count} members`);
+    const firstMemberConcurrentY = concurrentBin[0].getAttribute("y");
+    const firstMemberSoloY = soloBin[0].getAttribute("y");
+    assert.equal(firstMemberSoloY, firstMemberConcurrentY, `member 1 Y must remain identical across concurrency changes (${count} members)`);
+    if (count > 1) {
+      const lastMemberConcurrentY = concurrentBin[count - 1].getAttribute("y");
+      const lastMemberSoloY = soloBin[soloBin.length - 1].getAttribute("y");
+      assert.equal(lastMemberSoloY, lastMemberConcurrentY, `member ${count} Y must remain identical across concurrency changes`);
+    }
+
+    // Observation ticks must render at bottom band with opacity 0.72 in BOTH member-active (tConcurrent) AND member-empty (tObsOnly) bins
+    assert.ok(obsRects.length >= 4, `expected obs ticks in both active and empty bins for ${count} members, got ${obsRects.length}`);
+    const concurrentX = concurrentBin[0].getAttribute("x");
+    assert.ok(obsRects.some(r => r.getAttribute("x") === concurrentX), `obs tick must render independently in member-active bin (${count} members)`);
+    for (const r of obsRects) {
+      assert.equal(r.getAttribute("opacity"), "0.72");
+      assert.equal(Number(r.getAttribute("y")), wantH - 6);
+      assert.equal(Number(r.getAttribute("height")), 4);
+    }
+
+    // Lane-aware hover on 4-member case: hovering lane 0 vs lane 2 highlights matching tooltip item
+    if (count === 4) {
+      hbStage.clientHeight = wantH;
+      const clientX = Number(concurrentX) + 1;
+      // Lane 0 center: padTop(2) + 0*(5+2) + 2.5 = 4.5
+      hbStage.onpointermove({ pointerType: "mouse", clientX, clientY: 4.5 });
+      const hbTip = env.doc.querySelector(".heartbeat-tip");
+      assert.ok(hbTip && !hbTip.hidden, "heartbeat tip must be visible on hover");
+      const items0 = hbTip.querySelectorAll(".heartbeat-tip-item");
+      assert.equal(items0.length, 4, "tooltip must keep all 4 active members");
+      const hovered0 = items0.filter(el => el.classList.contains("is-hovered"));
+      assert.equal(hovered0.length, 1);
+      assert.ok(hovered0[0].textContent.includes("成员1"), `expected 成员1 highlighted, got ${hovered0[0].textContent}`);
+      assert.match(hbTip.textContent, /含系统观测采样/);
+
+      // Lane 2 center: padTop(2) + 2*(5+2) + 2.5 = 18.5
+      hbStage.onpointermove({ pointerType: "mouse", clientX, clientY: 18.5 });
+      const items2 = hbTip.querySelectorAll(".heartbeat-tip-item");
+      const hovered2 = items2.filter(el => el.classList.contains("is-hovered"));
+      assert.equal(hovered2.length, 1);
+      assert.ok(hovered2[0].textContent.includes("成员3"), `expected 成员3 highlighted, got ${hovered2[0].textContent}`);
+
+      // Obs band center: wantH - 6 + 2 = 32
+      hbStage.onpointermove({ pointerType: "mouse", clientX, clientY: wantH - 4 });
+      const obsNotes = hbTip.querySelectorAll(".heartbeat-tip-empty");
+      assert.ok(obsNotes.some(el => el.classList.contains("is-hovered")), "hovering observation band must highlight observation note");
+
+      // Keyboard navigation does not lock a specific member lane
+      hbStage.onkeydown({ key: "ArrowRight", preventDefault() {} });
+      const hoveredKey = hbTip.querySelectorAll(".heartbeat-tip-item").filter(el => el.classList.contains("is-hovered"));
+      assert.equal(hoveredKey.length, 0, "keyboard navigation must not highlight a single member lane");
+    }
+  }
+});
+

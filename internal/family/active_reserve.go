@@ -209,7 +209,6 @@ func newPoolUSDLookupFiltered(pool *Pool, memberJoinAt map[string]int64, ownerEm
 	if cycleStart > 0 && pool.earlyResetFloorMS == 0 {
 		minAt = cycleStart/1000 - BucketSeconds
 	}
-	bucketDurMS := int64(BucketSeconds) * 1000
 	ownerNorm := strings.ToLower(strings.TrimSpace(ownerEmail))
 
 	merged := map[int64]float64{}
@@ -240,7 +239,7 @@ func newPoolUSDLookupFiltered(pool *Pool, memberJoinAt map[string]int64, ownerEm
 				if b.At <= 0 || (minAt > 0 && b.At < minAt) || (pool.Reset > 0 && b.At*1000 >= pool.Reset) {
 					continue
 				}
-				if pool.earlyResetFloorMS > 0 && b.At*1000+bucketDurMS <= pool.earlyResetFloorMS {
+				if isBucketBeforeEarlyResetFloor(b.At, pool.earlyResetFloorMS) {
 					continue
 				}
 				if memberBucketFloorMS > 0 && b.At*1000 < memberBucketFloorMS {

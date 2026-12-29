@@ -725,3 +725,216 @@ func TestAlignedMemberUSDAtReadCycleLowerBound(t *testing.T) {
 		t.Fatalf("alignedMemberUSDAtRead(staleMember, pool.Reset-weekMS) = (%v, %v), want (0, true)", usd, ok)
 	}
 }
+
+func TestEnrichAdminReportZeroUsageEvidenceDeviceSynthesis(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	twoMinAgo := now.Add(-2 * time.Minute).UnixMilli()
+	threeMinAgo := now.Add(-3 * time.Minute).UnixMilli()
+
+	zeroCustomer := Customer{Email: "zero@example.invalid", Family: "Ultra-A", Alias: "零消费成员"}
+	activeCustomer := Customer{Email: "active@example.invalid", Family: "Ultra-A", Alias: "活跃成员"}
+	book := directory{
+		Name:      "Ultra-A",
+		Families:  []string{"Ultra-A"},
+		Customers: []Customer{zeroCustomer, activeCustomer},
+	}
+
+	records := map[string]authorization{
+		zeroCustomer.person().id("Ultra-A"): {
+			Devices: []deviceAccess{{
+				DeviceID: "dev-zero-1",
+				Label:    "Win-Desktop",
+				Upload:   "upload-token-1",
+				Permit:   Permit{From: now.Add(-time.Hour).UnixMilli(), Until: now.Add(24 * time.Hour).UnixMilli()},
+				Client:   "agy-usage",
+				Version:  "0.4.20",
+				State:    "evidence",
+				LastSeen: twoMinAgo,
+			}},
+		},
+		activeCustomer.person().id("Ultra-A"): {
+			Devices: []deviceAccess{
+				{
+					DeviceID: "dev-act-1",
+					Label:    "Mac-Main",
+					Upload:   "upload-token-2",
+					Permit:   Permit{From: now.Add(-time.Hour).UnixMilli(), Until: now.Add(24 * time.Hour).UnixMilli()},
+					Client:   "agy-usage",
+					Version:  "0.4.20",
+					State:    "sent",
+					LastSeen: twoMinAgo,
+				},
+				{
+					DeviceID: "dev-act-2",
+					Label:    "Laptop-Idle",
+					Upload:   "upload-token-3",
+					Permit:   Permit{From: now.Add(-time.Hour).UnixMilli(), Until: now.Add(24 * time.Hour).UnixMilli()},
+					Client:   "agy-usage",
+					Version:  "0.4.20",
+					State:    "evidence",
+					LastSeen: threeMinAgo,
+				},
+			},
+		},
+	}
+
+	rep := Report{
+		Group: "Ultra-A",
+		Now:   now.UnixMilli(),
+		Pools: []Pool{{
+			Name:  "Gemini",
+			Start: now.Add(-24 * time.Hour).UnixMilli(),
+			Reset: now.Add(6 * 24 * time.Hour).UnixMilli(),
+			Members: []Member{
+				{
+					Name:     "zero@example.invalid",
+					Coverage: "waiting",
+				},
+				{
+					Name:     "active@example.invalid",
+					At:       threeMinAgo,
+					Coverage: "complete",
+					Amount:   Amount{Input: 40, Output: 60},
+					Devices: []MemberDeviceUsage{{
+						DeviceID: "dev-act-1",
+						USD:      100,
+						amount:   Amount{Input: 40, Output: 60},
+					}},
+				},
+			},
+		}},
+	}
+
+	policy := storedPolicy{IntervalSeconds: 600, AutoUpgrade: true}
+	enrichAdminReport(&rep, book, records, policy, true, quotaRefreshState{}, now)
+
+	zeroM := rep.Pools[0].Members[0]
+	if !zeroM.Online {
+		t.Fatalf("zero-usage member Online = false, want true")
+	}
+	if zeroM.LastSeen != twoMinAgo {
+		t.Fatalf("zero-usage member LastSeen = %d, want %d", zeroM.LastSeen, twoMinAgo)
+	}
+	if zeroM.ClientState != "evidence" {
+		t.Fatalf("zero-usage member ClientState = %q, want %q", zeroM.ClientState, "evidence")
+	}
+	if len(zeroM.Devices) != 1 {
+		t.Fatalf("zero-usage member Devices len = %d, want 1", len(zeroM.Devices))
+	}
+	synDev := zeroM.Devices[0]
+	if synDev.State != "evidence" || !synDev.Online || synDev.LastSeen != twoMinAgo || synDev.USD != 0 || synDev.effectiveUSD() != 0 {
+		t.Fatalf("unexpected synthesized zero-usage device: %+v", synDev)
+	}
+
+	activeM := rep.Pools[0].Members[1]
+	if !activeM.Online || activeM.ClientState != "online" {
+		t.Fatalf("active member Online=%v ClientState=%q, want true/online", activeM.Online, activeM.ClientState)
+	}
+	if math.Abs(activeM.USD()-100) > 1e-6 {
+		t.Fatalf("active member USD = %v, want 100", activeM.USD())
+	}
+	if len(activeM.Devices) != 2 {
+		t.Fatalf("active member Devices len = %d, want 2 (1 usage + 1 zero-usage online)", len(activeM.Devices))
+	}
+	if math.Abs(activeM.Devices[0].USD-100) > 1e-6 || !activeM.Devices[0].Online || activeM.Devices[0].State != "sent" {
+		t.Fatalf("active member primary device altered: %+v", activeM.Devices[0])
+	}
+	if activeM.Devices[1].DeviceID != "dev-act-2" || activeM.Devices[1].State != "evidence" || !activeM.Devices[1].Online || activeM.Devices[1].USD != 0 {
+		t.Fatalf("active member secondary zero-usage device unexpected: %+v", activeM.Devices[1])
+	}
+}
+
+func TestEnrichAdminReportMarksRevokedAndRemovedDevicesReported(t *testing.T) {
+	manager, err := NewManaged(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+
+	group := "Family-Archived"
+	email := "member@example.invalid"
+	if _, err := manager.handle(AdminRequest{Action: "create", Name: group}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.handle(AdminRequest{
+		Action: "add", Revision: manager.book.Revision, Email: email,
+		Source: "web", Intent: "active", Family: &group,
+		Term: Term{Start: "2026-12-01", End: "2027-01-01"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manager.service.Now = func() time.Time { return now }
+
+	records, unlock, err := manager.service.lockAccess()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := manager.book.Customers[0].person().id(group)
+	permit := Permit{
+		Salt:  strings.Repeat("a", 64),
+		Code:  strings.Repeat("b", 16),
+		From:  now.Add(-time.Hour).UnixMilli(),
+		Until: now.Add(24 * time.Hour).UnixMilli(),
+	}
+	records[id] = authorization{
+		Devices: []deviceAccess{
+			{
+				DeviceID: "d-active", Label: "Workstation", Upload: "u-active", Permit: permit,
+				Client: "agy-family-usage", Version: "0.4.25", State: "restart-required", LastSeen: now.UnixMilli(),
+			},
+			{
+				DeviceID: "d-revoked", Label: "Old Laptop", Upload: "u-revoked", Permit: permit,
+				Revoked: true,
+				Client:  "agy-family-usage", Version: "0.4.20", State: "sent", LastSeen: now.UnixMilli(),
+			},
+		},
+	}
+	if err := manager.service.storeAccess(records); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	unlock()
+
+	report := Report{
+		Basis: Basis,
+		Group: group,
+		Now:   now.UnixMilli(),
+		Pools: []Pool{{
+			Name: "Gemini",
+			Members: []Member{{
+				Name: email,
+				Devices: []MemberDeviceUsage{
+					{DeviceID: "d-active"},
+					{DeviceID: "d-revoked"},
+					{DeviceID: "d-removed", Label: "Retired PC", State: "sent", Online: true},
+				},
+			}},
+		}},
+	}
+	recordsSnapshot, unlockRead, err := manager.service.lockAccess()
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrichAdminReport(&report, manager.book, recordsSnapshot, storedPolicy{IntervalSeconds: defaultSyncSeconds}, true, quotaRefreshState{}, now)
+	unlockRead()
+
+	devs := report.Pools[0].Members[0].Devices
+	if len(devs) != 3 {
+		t.Fatalf("want 3 devices, got %d", len(devs))
+	}
+
+	// Active slot passes through its real clientInfo state (restart-required) and stays online.
+	if devs[0].State != "restart-required" || !devs[0].Online || devs[0].Label != "Workstation" || devs[0].Client != "agy-family-usage" || devs[0].Version != "0.4.25" {
+		t.Fatalf("active device mismatch: %+v", devs[0])
+	}
+
+	// Revoked slot preserves historical label/client/version/lastSeen but forces State="reported" and Online=false.
+	if devs[1].State != "reported" || devs[1].Online || devs[1].Label != "Old Laptop" || devs[1].Client != "agy-family-usage" || devs[1].Version != "0.4.20" || devs[1].LastSeen != now.UnixMilli() {
+		t.Fatalf("revoked device mismatch: %+v", devs[1])
+	}
+
+	// Removed slot (missing from slotByID) preserves label and forces State="reported" and Online=false.
+	if devs[2].State != "reported" || devs[2].Online || devs[2].Label != "Retired PC" {
+		t.Fatalf("removed device mismatch: %+v", devs[2])
+	}
+}

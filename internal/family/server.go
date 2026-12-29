@@ -27,7 +27,17 @@ import (
 const (
 	hdrEstimateMeta = "X-Magpie-Family-Estimate-Meta"
 	hdrEarlyReset   = "X-Magpie-Family-Early-Reset"
+	hdrPresence     = "X-Magpie-Family-Presence"
 )
+
+func isTruthyHeader(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
 
 type group struct {
 	Name    string       `json:"name"`
@@ -135,7 +145,7 @@ func validName(name string) bool {
 func NewServer(config []byte, dir string) (*Server, error) {
 	var groups []group
 	bad := errors.New("invalid family groups or duplicate grant")
-	if decode(config, &groups) != nil || len(groups) == 0 {
+	if decodeForwardCompat(config, &groups) != nil || len(groups) == 0 {
 		return nil, bad
 	}
 	srv := &Server{dir: dir, grants: map[string]grant{}, people: map[string]grant{}, groups: map[string]*group{}, Now: time.Now, limiter: newRateLimiter(), challenges: newChallengeStore(), mu: &sync.RWMutex{}}
@@ -268,13 +278,14 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		rw.WriteHeader(http.StatusForbidden)
 		return
 	}
+	isMemberAPIRoute := req.URL.Path == "/v1/check" || req.URL.Path == "/v1/usage" || req.URL.Path == "/v1/policy"
 	if req.URL.Path == "/v1/redeem" {
-		if srv.limiter != nil && !srv.limiter.allowAndRecord("redeem", clientIP, redeemRateLimitPerMin, now) {
+		if srv.limiter != nil && !srv.limiter.allowAndRecord(rateScopeRedeem, clientIP, redeemRateLimitPerMin, now) {
 			writeRateLimited(rw)
 			return
 		}
-	} else if req.URL.Path == "/v1/check" || req.URL.Path == "/v1/usage" || req.URL.Path == "/v1/policy" {
-		if srv.limiter != nil && srv.limiter.isBlocked("member-auth", clientIP, memberAuthFailLimitPerMin, now) {
+	} else if isMemberAPIRoute {
+		if srv.limiter != nil && srv.limiter.isBlocked(rateScopeMemberAuth, clientIP, memberAuthFailLimitPerMin, now) {
 			writeRateLimited(rw)
 			return
 		}
@@ -282,12 +293,17 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 	token, status := requestToken(req)
 	if status != 0 {
 		if status == http.StatusUnauthorized && srv.limiter != nil && req.URL.Path != "/v1/redeem" && req.URL.Path != "/v1/report" {
-			srv.limiter.recordFailure("member-auth", clientIP, now)
+			srv.limiter.recordFailure(rateScopeMemberAuth, clientIP, now)
 		}
 		rw.WriteHeader(status)
 		return
 	}
-	access := srv.grants[digest(token)]
+	tokenHash := digest(token)
+	if isMemberAPIRoute && srv.limiter != nil && srv.limiter.isBlocked(rateScopeMemberAPI, tokenHash, memberAPIRateLimitPerMin, now) {
+		writeRateLimited(rw)
+		return
+	}
+	access := srv.grants[tokenHash]
 	var permit Permit
 	var reportRecords map[string]authorization
 	var activeDevs int
@@ -317,9 +333,13 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		access, accessID, deviceID, activeSlot = srv.memberAccess(records, token, now)
 		if access.group == nil {
 			if srv.limiter != nil && req.URL.Path != "/v1/redeem" && req.URL.Path != "/v1/report" {
-				srv.limiter.recordFailure("member-auth", clientIP, now)
+				srv.limiter.recordFailure(rateScopeMemberAuth, clientIP, now)
 			}
 			rw.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if isMemberAPIRoute && srv.limiter != nil && !srv.limiter.allowAndRecord(rateScopeMemberAPI, tokenHash, memberAPIRateLimitPerMin, now) {
+			writeRateLimited(rw)
 			return
 		}
 		permit = activeSlot.Permit
@@ -386,7 +406,13 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		includeDevicesJSON := metricsHeader == "2" || req.Header.Get("X-Magpie-Family-Devices") == "1"
 		includeEstimateMeta := req.Header.Get(hdrEstimateMeta) == "1"
 		includeEarlyReset := req.Header.Get(hdrEarlyReset) == "1"
-		report, myDeviceCount, err := srv.memberReportWithRecords(access, now, includeLimits && !includeMetrics, includeMetrics, includeDevicesJSON, includeEstimateMeta, includeEarlyReset, reportRecords)
+		// Gating contract for Limits + Metrics:
+		//   - (Metrics=0, Limits=0): legacy base report; omits both pool.Audit and report.Limits.
+		//   - (Metrics=0, Limits=1): legacy limits/audit report; emits pool.Audit and report.Limits without full metrics.
+		//   - (Metrics=1|2, Limits=0|1): metrics report; omits pool.Audit (includeAudit=false) and emits full metrics + report.Limits.
+		includeAudit := includeLimits && !includeMetrics
+		includePresence := includeMetrics && isTruthyHeader(req.Header.Get(hdrPresence))
+		report, myDeviceCount, err := srv.memberReportWithRecords(access, now, includeAudit, includeMetrics, includeDevicesJSON, includeEstimateMeta, includeEarlyReset, includePresence, reportRecords)
 		if err != nil {
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
@@ -461,7 +487,7 @@ func (srv *Server) read(path string) (map[string]*ledger, error) {
 		return map[string]*ledger{}, nil
 	}
 	var pools map[string]*ledger
-	if err != nil || decode(data, &pools) != nil || pools == nil {
+	if err != nil || decodeForwardCompat(data, &pools) != nil || pools == nil {
 		return nil, errors.New("unreadable family ledger")
 	}
 	for name, book := range pools {
@@ -730,7 +756,7 @@ func (srv *Server) readActiveDeviceIDs(current *group, now time.Time) map[string
 		return nil
 	}
 	var records map[string]authorization
-	if decode(raw, &records) != nil || records == nil {
+	if decodeForwardCompat(raw, &records) != nil || records == nil {
 		return nil
 	}
 	out := make(map[string]map[string]bool, len(current.Members))

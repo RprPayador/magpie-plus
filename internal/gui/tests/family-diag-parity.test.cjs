@@ -179,3 +179,73 @@ test("resolveLocalSyncText('denied') returns non-empty Chinese text and renders 
   exports.populateLocalSlotsStrip(strip);
   assert.ok(strip.textContent.includes(deniedLabel), `expected strip to render '${deniedLabel}', got: ${strip.textContent}`);
 });
+
+test("classifyClientDiag and resolveLocalSyncText handle restart-required and reported without unknown anomaly fallback", () => {
+  const { doc, exports } = loadFamilyDiagHelpers();
+
+  const restartDiag = exports.classifyClientDiag("restart-required");
+  assert.equal(restartDiag.group, "info");
+  assert.equal(restartDiag.tone, "accent");
+  assert.equal(restartDiag.rank, 1);
+  assert.equal(restartDiag.abnormal, true);
+  assert.doesNotMatch(restartDiag.short, /状态异常/);
+  assert.match(restartDiag.short, /待重启/);
+  assert.match(restartDiag.detail, /Antigravity|MCP/);
+
+  const reportedDiag = exports.classifyClientDiag("reported");
+  assert.equal(reportedDiag.group, "normal");
+  assert.equal(reportedDiag.tone, "");
+  assert.equal(reportedDiag.rank, 0);
+  assert.equal(reportedDiag.abnormal, false);
+  assert.doesNotMatch(reportedDiag.short, /状态异常/);
+  assert.match(reportedDiag.short, /历史归档/);
+  assert.match(reportedDiag.detail, /历史归档/);
+
+  const summary = exports.summarizeMemberDeviceDiags({
+    devices: [
+      { deviceId: "dev-restart", label: "MacBook", state: "restart-required", online: true },
+      { deviceId: "dev-archived", label: "OldPC", state: "reported", online: false }
+    ]
+  });
+  assert.equal(summary.grouped.danger.length, 0);
+  assert.equal(summary.grouped.warn.length, 0);
+  assert.equal(summary.grouped.info.length, 1);
+  assert.equal(summary.grouped.info[0].d.deviceId, "dev-restart");
+  assert.equal(summary.abnormal.length, 1);
+
+  const restartSyncLabel = exports.resolveLocalSyncText("restart-required");
+  const reportedSyncLabel = exports.resolveLocalSyncText("reported");
+  assert.equal(restartSyncLabel, "待重启生效");
+  assert.equal(reportedSyncLabel, "历史归档");
+
+  exports.setLocalStatus({
+    signedIn: true,
+    activeAccount: "al***@ex***.invalid",
+    uploading: false,
+    matched: true,
+    slotCount: 2,
+    slots: [
+      {
+        binding: "c".repeat(64),
+        code: "1122334455667788",
+        state: "active",
+        active: true,
+        matched: true,
+        sync: { state: "restart-required" }
+      },
+      {
+        binding: "d".repeat(64),
+        code: "8877665544332211",
+        state: "revoked",
+        active: false,
+        matched: true,
+        sync: { state: "reported" }
+      }
+    ]
+  });
+  const strip = doc.createElement("div");
+  exports.populateLocalSlotsStrip(strip);
+  assert.ok(strip.textContent.includes(restartSyncLabel), `expected strip to render '${restartSyncLabel}', got: ${strip.textContent}`);
+  assert.ok(strip.textContent.includes(reportedSyncLabel), `expected strip to render '${reportedSyncLabel}', got: ${strip.textContent}`);
+});
+

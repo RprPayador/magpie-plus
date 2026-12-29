@@ -3,6 +3,7 @@ package family
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -1026,5 +1027,259 @@ func TestVPSAutoRefreshLoopContextCancellation(t *testing.T) {
 	}
 	if info := manager.autoRefreshInfo(); info.Running {
 		t.Fatalf("expected Running=false after shutdown, got %+v", info)
+	}
+}
+
+func TestVPSRefresherDrainKeepsActiveUntilOnDoneReturns(t *testing.T) {
+	homesDir := t.TempDir()
+	owner := "block-owner@example.invalid"
+	writeFakeOwnerCred(t, homesDir, owner)
+
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	onDoneEntered := make(chan struct{})
+	releaseOnDone := make(chan struct{})
+
+	refresher := NewVPSRefresher(VPSRefresherConfig{
+		AgyBin:   "/usr/local/bin/agy",
+		HomesDir: homesDir,
+		Now:      func() time.Time { return now },
+		Sleep:    func(context.Context, time.Duration) error { return nil },
+		RunAgy: func(context.Context, string, string, string, string) ([]byte, error) {
+			return []byte(sampleVPSAgyJSON), nil
+		},
+	}, func(fam string, snaps []QuotaSnapshot, status FamilyRefreshStatus) {
+		close(onDoneEntered)
+		<-releaseOnDone
+	})
+
+	st, queued := refresher.Enqueue("Fam-Block", owner, "manual", nil)
+	if !queued || !st.Refreshing || st.Cooldown {
+		t.Fatalf("expected initial enqueue to be refreshing, got queued=%v st=%+v", queued, st)
+	}
+
+	select {
+	case <-onDoneEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for onDone to start")
+	}
+
+	// While onDone is blocked persisting to disk, concurrent Enqueue and StatusOverlay
+	// must consistently report Refreshing=true and never Cooldown=true.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			enqSt, enqQueued := refresher.Enqueue("Fam-Block", owner, "behind_usage", nil)
+			if enqQueued || !enqSt.Refreshing || enqSt.Cooldown {
+				errCh <- errors.New("concurrent Enqueue during onDone did not stay refreshing")
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			ovSt, ok := refresher.StatusOverlay("Fam-Block", owner, nil, now)
+			if !ok || !ovSt.Refreshing || ovSt.Cooldown {
+				errCh <- errors.New("concurrent StatusOverlay during onDone did not stay refreshing")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	close(releaseOnDone)
+	if err := refresher.WaitIdle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	refresher.mu.Lock()
+	activeLen := len(refresher.active)
+	refresher.mu.Unlock()
+	if activeLen != 0 {
+		t.Fatalf("expected r.active to be empty after onDone returned, got %d", activeLen)
+	}
+
+	ovAfter, ok := refresher.StatusOverlay("Fam-Block", owner, nil, now)
+	if !ok || ovAfter.Refreshing || !ovAfter.Cooldown {
+		t.Fatalf("expected cooldown overlay after onDone completed, got ok=%v st=%+v", ok, ovAfter)
+	}
+}
+
+func TestVPSRefresherSharedOwnerPassResultsIsolatesReasonAndMessage(t *testing.T) {
+	homesDir := t.TempDir()
+	owner := "shared-owner@example.invalid"
+	writeFakeOwnerCred(t, homesDir, owner)
+
+	curNow := time.Date(2026, 12, 29, 11, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var calls atomic.Int32
+	gateEntered := make(chan struct{})
+	gateRelease := make(chan struct{})
+	var gateOnce sync.Once
+
+	var doneMu sync.Mutex
+	doneStatuses := map[string]FamilyRefreshStatus{}
+
+	refresher := NewVPSRefresher(VPSRefresherConfig{
+		AgyBin:      "/usr/local/bin/agy",
+		HomesDir:    homesDir,
+		EgressLabel: "US-West",
+		Now:         getNow,
+		Sleep:       func(context.Context, time.Duration) error { return nil },
+		RunAgy: func(context.Context, string, string, string, string) ([]byte, error) {
+			calls.Add(1)
+			gateOnce.Do(func() {
+				close(gateEntered)
+				<-gateRelease
+			})
+			return []byte(sampleVPSAgyJSON), nil
+		},
+	}, func(fam string, snaps []QuotaSnapshot, status FamilyRefreshStatus) {
+		doneMu.Lock()
+		doneStatuses[fam] = status
+		doneMu.Unlock()
+	})
+
+	// Pass 1: Fam-Manual enters RunAgy first; enqueue Fam-Hourly while pass 1 is in flight
+	// so Fam-Hourly reuses passResults[owner] within the same drain pass.
+	if _, q := refresher.Enqueue("Fam-Manual", owner, "manual", nil); !q {
+		t.Fatal("expected Fam-Manual to be queued")
+	}
+	select {
+	case <-gateEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for RunAgy to start")
+	}
+	// Bypass lastRun check by advancing clock or enqueuing before RunAgy? Note lastRun was set right before RunAgy,
+	// so temporarily advance clock past UsageCooldown (15m) so Fam-Hourly & Fam-Behind can join the same pass.
+	nowMu.Lock()
+	curNow = curNow.Add(16 * time.Minute)
+	nowMu.Unlock()
+
+	if _, q := refresher.Enqueue("Fam-Hourly", owner, "auto_hourly", nil); !q {
+		t.Fatal("expected Fam-Hourly to be queued in same drain pass")
+	}
+	if _, q := refresher.Enqueue("Fam-Behind", owner, "behind_usage", nil); !q {
+		t.Fatal("expected Fam-Behind to be queued in same drain pass")
+	}
+	close(gateRelease)
+
+	if err := refresher.WaitIdle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 agy call via passResults reuse, got %d", calls.Load())
+	}
+
+	doneMu.Lock()
+	stManual := doneStatuses["Fam-Manual"]
+	stHourly := doneStatuses["Fam-Hourly"]
+	stBehind := doneStatuses["Fam-Behind"]
+	doneMu.Unlock()
+
+	wantNormalMsg := "已通过 VPS 美区出口 (US-West) 官方 AGY 直刷"
+	wantHourlyMsg := "每小时自动巡检：已通过 VPS 美区出口 (US-West) 官方 AGY 直刷"
+
+	if stManual.Mode != "live-agy" || stManual.Reason != "manual" || stManual.Message != wantNormalMsg {
+		t.Fatalf("unexpected Fam-Manual status: %+v", stManual)
+	}
+	if stHourly.Mode != "live-agy" || stHourly.Reason != "auto_hourly" || stHourly.Message != wantHourlyMsg {
+		t.Fatalf("unexpected Fam-Hourly status: %+v", stHourly)
+	}
+	if stBehind.Mode != "live-agy" || stBehind.Reason != "behind_usage" || stBehind.Message != wantNormalMsg {
+		t.Fatalf("unexpected Fam-Behind status: %+v", stBehind)
+	}
+}
+
+func TestParseVPSAgyUsageJSONContract(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	raw := []byte("\xef\xbb\xbfnotice: preamble\n" + `{
+  "status": "SUCCESS",
+  "command": {
+    "name": "usage",
+    "data": {
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "buckets": [
+            {
+              "id": "gemini-5h",
+              "window": "5h",
+              "reset_time": "2026-12-29T17:00:00Z"
+            },
+            {
+              "id": "gemini-weekly",
+              "window": "weekly",
+              "remaining_fraction": 0.9662105441093445,
+              "reset_time": "2027-01-05T00:00:00Z"
+            },
+            {
+              "id": "gemini-weekly-disabled",
+              "window": "weekly",
+              "remaining_fraction": 0.1,
+              "disabled": true
+            }
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "buckets": [
+            {
+              "id": "3p-weekly",
+              "window": "7d",
+              "remaining_fraction": 0,
+              "reset_time": "2027-01-05T00:00:00Z"
+            }
+          ]
+        },
+        {
+          "name": "Claude",
+          "buckets": [
+            {
+              "id": "claude-weekly",
+              "window": "weekly",
+              "reset_time": "2027-01-05T00:00:00Z"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}`)
+
+	snaps, err := ParseVPSAgyUsageJSON("Fam-Contract", raw, now)
+	if err != nil {
+		t.Fatalf("ParseVPSAgyUsageJSON failed: %v", err)
+	}
+	if len(snaps) != 2 {
+		t.Fatalf("want 2 pools (Claude missing remaining_fraction must be skipped), got %d: %+v", len(snaps), snaps)
+	}
+
+	gem := snaps[0]
+	if gem.Pool != "Gemini" || gem.Used == nil || *gem.Used != 3.3789 {
+		t.Fatalf("expected Gemini 4-decimal used=3.3789, got %+v", gem)
+	}
+	if gem.SessionUsed != nil {
+		t.Fatalf("expected missing remaining_fraction 5h bucket to be skipped, got SessionUsed=%v", *gem.SessionUsed)
+	}
+
+	cg := snaps[1]
+	if cg.Pool != "Claude & GPT" || cg.Used == nil || *cg.Used != 100 {
+		t.Fatalf("expected explicit remaining_fraction=0 to produce used=100, got %+v", cg)
+	}
+
+	// Payload with only disabled or omitted remaining_fraction weekly buckets must error without fabricating 100%.
+	noValid := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini","buckets":[{"id":"gemini-weekly","window":"weekly"},{"id":"gemini-disabled","window":"weekly","remaining_fraction":0.5,"disabled":true}]}]}}}`)
+	if _, err := ParseVPSAgyUsageJSON("Fam-Empty", noValid, now); !errors.Is(err, ErrNoValidAgyQuotaPools) {
+		t.Fatalf("expected ErrNoValidAgyQuotaPools, got %v", err)
 	}
 }
