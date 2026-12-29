@@ -545,7 +545,7 @@ function bootFamily(initialPayload, opts = {}) {
   collectPoolModelsDetailed,
   detailRows,
   date,
-  getState: () => ({ payload, hasValidData, admin, reports, refreshBanner, view }),
+  getState: () => ({ payload, hasValidData, admin, reports, refreshBanner, view, group, poolKey, search, page }),
   getInlineState: () => ({ pendingPollPayload, saving: !!saving, savingLimit: savingLimits.size > 0, savingLimitsSize: savingLimits.size }),
   getPollState: () => ({
     pollTimer,
@@ -3382,4 +3382,235 @@ test("artifacts.js leave()/open() bridges family:visibility and saveCapacity rep
   });
 
   page.unmount();
+});
+
+test("details search input does not filter members or models views and is preserved when returning to details", () => {
+  const pool = {
+    name: "Gemini", start: START, reset: RESET, read: NOW, used: 30, estimate: 1000,
+    total: { input: 150, output: 150, cache: 0, unpriced: 0 },
+    members: [
+      {
+        name: "lin@example.com", alias: "小林", at: NOW, coverage: "complete",
+        input: 100, output: 100, cache: 0,
+        models: [{ model: "gemini-2.5-pro", input: 100, output: 100, cache: 0, unpriced: 0 }]
+      },
+      {
+        name: "zimo@example.com", alias: "子墨", at: NOW, coverage: "complete",
+        input: 50, output: 50, cache: 0,
+        models: [{ model: "claude-sonnet-4", input: 50, output: 50, cache: 0, unpriced: 0 }]
+      }
+    ]
+  };
+  const env = bootFamily({ reports: [baseReport([pool])] }, { now: NOW });
+
+  // Switch to details view and enter a keyword matching only 小林
+  env.exports.setView("details");
+  const searchInput = env.mainEl.querySelector("input");
+  assert.ok(searchInput && searchInput.type === "search", "details view must render search input");
+  searchInput.value = "小林";
+  searchInput.oninput();
+  assert.equal(env.exports.getState().search, "小林");
+  let detailRowsEls = env.mainEl.querySelectorAll("tbody tr");
+  assert.equal(detailRowsEls.length, 1);
+  assert.match(detailRowsEls[0].textContent, /小林/);
+
+  // Switch to members view: both active member cards and summary table must show all members
+  env.exports.setView("members");
+  const memPanels = env.mainEl.querySelector(".mem-panels");
+  assert.ok(memPanels, "members view must render active member panels");
+  assert.equal(memPanels.children.length, 2, "active member cards must not be filtered by details search");
+  const memberRows = env.mainEl.querySelectorAll("tbody tr");
+  assert.equal(memberRows.length, 2, "member summary table must not be filtered by details search");
+  assert.match(env.mainEl.textContent, /小林/);
+  assert.match(env.mainEl.textContent, /子墨/);
+  assert.doesNotMatch(env.mainEl.textContent, /没有匹配的成员记录/);
+
+  // Switch to models view: bar chart and model table must both include all models
+  env.exports.setView("models");
+  assert.equal(env.mainEl.querySelectorAll(".bar-row").length, 2);
+  const modelRows = env.mainEl.querySelectorAll("tbody tr");
+  assert.equal(modelRows.length, 2, "model table must not be filtered by details search");
+  assert.match(env.mainEl.textContent, /gemini-2\.5-pro/);
+  assert.match(env.mainEl.textContent, /claude-sonnet-4/);
+  assert.doesNotMatch(env.mainEl.textContent, /当前周期暂无模型分类记录/);
+
+  // Switch back to details view: search term is preserved and still filters details
+  env.exports.setView("details");
+  const restoredInput = env.mainEl.querySelector("input");
+  assert.equal(restoredInput.value, "小林");
+  detailRowsEls = env.mainEl.querySelectorAll("tbody tr");
+  assert.equal(detailRowsEls.length, 1);
+  assert.match(detailRowsEls[0].textContent, /小林/);
+
+  // Whitespace-only input must not filter members, models, or details
+  restoredInput.value = "   ";
+  restoredInput.oninput();
+  assert.equal(env.mainEl.querySelectorAll("tbody tr").length, 2, "details view trims whitespace-only search");
+
+  env.exports.setView("members");
+  assert.equal(env.mainEl.querySelector(".mem-panels").children.length, 2);
+  assert.equal(env.mainEl.querySelectorAll("tbody tr").length, 2);
+
+  env.exports.setView("models");
+  assert.equal(env.mainEl.querySelectorAll(".bar-row").length, 2);
+  assert.equal(env.mainEl.querySelectorAll("tbody tr").length, 2);
+
+  env.exports.setView("details");
+  assert.equal(env.mainEl.querySelector("input").value, "   ");
+});
+
+test("stale admin group filter normalizes on refresh when remaining families drop to 1, >=2, or 0", () => {
+  const makePool = (name = "Gemini") => ({
+    name, start: START, reset: RESET, read: NOW, used: 20, estimate: 1000,
+    total: { input: 60, output: 40, cache: 0, unpriced: 0 },
+    members: [{ name: "a@example.com", label: "阿明", at: NOW, coverage: "complete", input: 60, output: 40, cache: 0 }]
+  });
+  const famA = baseReport([makePool()], { group: "晴空家庭" });
+  const famB = baseReport([makePool()], { group: "海风家庭" });
+  const famC = baseReport([makePool()], { group: "星河家庭" });
+
+  // 1. 2 families -> select 海风家庭 -> refresh removes 海风家庭 leaving 1 family (selector hides)
+  const env = bootFamily({ reports: [famA, famB] }, { now: NOW });
+  const famSel = env.mainEl.querySelector('[aria-label="家庭组"]');
+  assert.ok(famSel, "family selector must render when >1 families exist");
+  famSel.value = "海风家庭";
+  famSel.onchange();
+  assert.equal(env.exports.getState().group, "海风家庭");
+  assert.equal(env.mainEl.querySelectorAll(".card.family").length, 1);
+
+  env.dispatchParentMessage({ type: "family:report-update", payload: { reports: [famA] } });
+  assert.equal(env.exports.getState().group, "", "stale group must reset to empty");
+  assert.equal(env.exports.getState().poolKey, "");
+  assert.equal(env.exports.getState().page, 0);
+  assert.equal(env.mainEl.querySelector('[aria-label="家庭组"]'), null, "selector hides when <=1 family remains");
+  const cards = env.mainEl.querySelectorAll(".card.family");
+  assert.equal(cards.length, 1, "remaining family card must render instead of blank screen");
+  assert.equal(cards[0].dataset.group, "晴空家庭");
+
+  // 2. 3 families -> select 星河家庭 -> refresh removes 星河家庭 leaving 2 families -> selector syncs to ""
+  env.dispatchParentMessage({ type: "family:report-update", payload: { reports: [famA, famB, famC] } });
+  const famSel3 = env.mainEl.querySelector('[aria-label="家庭组"]');
+  famSel3.value = "星河家庭";
+  famSel3.onchange();
+  assert.equal(env.exports.getState().group, "星河家庭");
+
+  env.dispatchParentMessage({ type: "family:report-update", payload: { reports: [famA, famB] } });
+  assert.equal(env.exports.getState().group, "");
+  const famSel2 = env.mainEl.querySelector('[aria-label="家庭组"]');
+  assert.ok(famSel2);
+  assert.equal(famSel2.value, "", "family selector must sync to 全部家庭 after normalization");
+  assert.equal(env.mainEl.querySelectorAll(".card.family").length, 2);
+
+  // 3. Refresh returning empty reports -> normalizes group and renders 还没有家庭组 empty state
+  famSel2.value = "海风家庭";
+  famSel2.onchange();
+  env.dispatchParentMessage({ type: "family:report-update", payload: { reports: [] } });
+  assert.equal(env.exports.getState().group, "");
+  assert.equal(env.exports.getState().poolKey, "");
+  assert.match(env.mainEl.textContent, /还没有家庭组/);
+});
+
+test("stale poolKey normalizes on refresh for both admin and non-admin when pool count drops to 1", () => {
+  const geminiPool = {
+    name: "Gemini", start: START, reset: RESET, read: NOW, used: 25, estimate: 1000,
+    total: { input: 100, output: 50, cache: 0, unpriced: 0 },
+    members: [{ name: "a@example.com", label: "阿明", at: NOW, coverage: "complete", input: 100, output: 50, cache: 0 }]
+  };
+  const claudePool = {
+    name: "Claude & GPT", start: START, reset: RESET, read: NOW, used: 40, estimate: 1200,
+    total: { input: 80, output: 80, cache: 0, unpriced: 0 },
+    members: [{ name: "a@example.com", label: "阿明", at: NOW, coverage: "complete", input: 80, output: 80, cache: 0 }]
+  };
+
+  // Admin: select Claude & GPT -> refresh removes it leaving only Gemini
+  const adminEnv = bootFamily({ reports: [baseReport([geminiPool, claudePool])] }, { now: NOW });
+  const adminPoolSel = adminEnv.mainEl.querySelector('[aria-label="额度池"]');
+  assert.ok(adminPoolSel);
+  adminPoolSel.value = "Claude & GPT";
+  adminPoolSel.onchange();
+  assert.equal(adminEnv.exports.getState().poolKey, "Claude & GPT");
+
+  adminEnv.dispatchParentMessage({ type: "family:report-update", payload: { reports: [baseReport([geminiPool])] } });
+  assert.equal(adminEnv.exports.getState().poolKey, "", "stale admin poolKey must reset");
+  assert.equal(adminEnv.mainEl.querySelector('[aria-label="额度池"]'), null, "pool selector hides when <=1 pool remains");
+  assert.equal(adminEnv.mainEl.querySelectorAll(".card.family").length, 1);
+  assert.doesNotMatch(adminEnv.mainEl.textContent, /该家庭没有匹配的额度池/);
+
+  // Non-admin: select Claude & GPT -> refresh removes it leaving only Gemini
+  const memberEnv = bootFamily(baseReport([geminiPool, claudePool]), { now: NOW });
+  const memberPoolSel = memberEnv.mainEl.querySelector('[aria-label="额度池"]');
+  assert.ok(memberPoolSel);
+  memberPoolSel.value = "Claude & GPT";
+  memberPoolSel.onchange();
+  assert.equal(memberEnv.exports.getState().poolKey, "Claude & GPT");
+
+  memberEnv.dispatchParentMessage({ type: "family:report-update", payload: baseReport([geminiPool]) });
+  assert.equal(memberEnv.exports.getState().poolKey, "", "stale non-admin poolKey must reset");
+  assert.equal(memberEnv.mainEl.querySelector('[aria-label="额度池"]'), null);
+  assert.equal(memberEnv.mainEl.querySelectorAll(".card.family").length, 1, "non-admin board must render remaining pool");
+  assert.doesNotMatch(memberEnv.mainEl.textContent, /等待成员首次上报|等待添加成员|该家庭没有匹配的额度池/);
+});
+
+test("valid group, poolKey, and page are preserved across background refresh for admin and non-admin", () => {
+  const manyMembers = Array.from({ length: 28 }, (_, i) => ({
+    name: `m${i}@example.com`, label: `成员${i}`, at: NOW, coverage: "complete",
+    input: 10 + i, output: 5, cache: 0
+  }));
+  const makePools = (usedOffset = 0) => [
+    {
+      name: "Gemini", start: START, reset: RESET, read: NOW, used: 20 + usedOffset, estimate: 1000,
+      total: { input: 50, output: 50, cache: 0, unpriced: 0 }, members: manyMembers.slice(0, 2)
+    },
+    {
+      name: "Claude & GPT", start: START, reset: RESET, read: NOW, used: 30 + usedOffset, estimate: 1200,
+      total: { input: 200, output: 140, cache: 0, unpriced: 0 }, members: manyMembers
+    }
+  ];
+
+  // Admin: select group + poolKey + page 1 -> refresh keeps all three when still valid
+  const adminEnv = bootFamily({
+    reports: [
+      baseReport(makePools(0), { group: "晴空家庭" }),
+      baseReport(makePools(0), { group: "海风家庭" })
+    ]
+  }, { now: NOW });
+  const famSel = adminEnv.mainEl.querySelector('[aria-label="家庭组"]');
+  famSel.value = "海风家庭";
+  famSel.onchange();
+  const poolSel = adminEnv.mainEl.querySelector('[aria-label="额度池"]');
+  poolSel.value = "Claude & GPT";
+  poolSel.onchange();
+  adminEnv.exports.setView("details");
+  const nextBtn = adminEnv.mainEl.querySelectorAll(".pagination-acts button").find(b => b.textContent === "下一页");
+  assert.ok(nextBtn && !nextBtn.disabled);
+  nextBtn.click();
+  assert.equal(adminEnv.exports.getState().page, 1);
+
+  adminEnv.dispatchParentMessage({
+    type: "family:report-update",
+    fromPoll: true,
+    payload: {
+      reports: [
+        baseReport(makePools(5), { group: "晴空家庭" }),
+        baseReport(makePools(5), { group: "海风家庭" })
+      ]
+    }
+  });
+  assert.equal(adminEnv.exports.getState().group, "海风家庭");
+  assert.equal(adminEnv.exports.getState().poolKey, "Claude & GPT");
+  assert.equal(adminEnv.exports.getState().page, 1, "valid filters must not reset pagination on background refresh");
+
+  // Non-admin: valid poolKey is preserved across refresh
+  const memberEnv = bootFamily(baseReport(makePools(0)), { now: NOW });
+  const mPoolSel = memberEnv.mainEl.querySelector('[aria-label="额度池"]');
+  mPoolSel.value = "Claude & GPT";
+  mPoolSel.onchange();
+  assert.equal(memberEnv.exports.getState().poolKey, "Claude & GPT");
+
+  memberEnv.dispatchParentMessage({
+    type: "family:report-update",
+    fromPoll: true,
+    payload: baseReport(makePools(5))
+  });
+  assert.equal(memberEnv.exports.getState().poolKey, "Claude & GPT", "valid non-admin poolKey must be preserved on refresh");
 });

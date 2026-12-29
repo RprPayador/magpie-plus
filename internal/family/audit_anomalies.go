@@ -328,6 +328,23 @@ func resolveAuditBaselineAndEstimate(input QuotaInput) (baselineEst, earlyBaseli
 	return baselineEst, earlyBaseline, cleanUsed, currentEst
 }
 
+// alignedMemberUSDAtRead aligns a member's reported spend to the official quota
+// read timestamp when the official quota reading lags behind the member's
+// latest upload or when a strictly smaller aligned AtRead snapshot is present.
+func alignedMemberUSDAtRead(m Member, memberUSD float64, poolRead int64, quotaBehindUsage bool) float64 {
+	lagged := quotaBehindUsage || (poolRead > 0 && m.At > poolRead)
+	if lagged {
+		if m.AtRead > 0 {
+			return min(m.AtRead, memberUSD)
+		}
+		return 0
+	}
+	if m.AtRead > 0 && m.AtRead+quotaEpsilon < memberUSD {
+		return m.AtRead
+	}
+	return memberUSD
+}
+
 func detectPrejoinPollution(
 	members []Member,
 	poolStart, poolReset, poolRead int64,
@@ -356,6 +373,7 @@ func detectPrejoinPollution(
 		nameNorm := strings.ToLower(strings.TrimSpace(m.Name))
 		isOwner := ownerNorm != "" && nameNorm == ownerNorm
 		disp := memberPublicDisplayName(m)
+		alignedUSD := alignedMemberUSDAtRead(m, memberUSD, poolRead, quotaBehindUsage)
 
 		var reasons []string
 
@@ -363,17 +381,7 @@ func detectPrejoinPollution(
 		// Exempt the family owner (consistent with Check B/C) and align spend to official quota read
 		// time when the member's upload is newer than the official reading or quota is lagging.
 		if !isOwner && baselineEst > 0 && poolUsed != nil && *poolUsed > 0 {
-			lagged := quotaBehindUsage || (poolRead > 0 && m.At > poolRead)
-			checkAUSD := memberUSD
-			if lagged {
-				if m.AtRead > 0 {
-					checkAUSD = min(m.AtRead, memberUSD)
-				} else {
-					checkAUSD = 0
-				}
-			} else if m.AtRead > 0 && m.AtRead+quotaEpsilon < memberUSD {
-				checkAUSD = m.AtRead
-			}
+			checkAUSD := alignedUSD
 			if checkAUSD > 20 {
 				impliedPct := (checkAUSD / baselineEst) * 100.0
 				if impliedPct > *poolUsed*1.15 {
@@ -403,9 +411,13 @@ func detectPrejoinPollution(
 		}
 
 		// Check C: member holds >30% of pool spend while official used% delta since join is <1/3 of implied delta.
+		// Require an official quota reading taken after the member joined (poolRead > joinAt) and align the
+		// member's spend to poolRead so post-join consumption during an official refresh lag cannot false-positive.
+		checkCUSD := alignedUSD
 		if !isOwner && cycleStart > 0 && joinAt > cycleStart+prejoinMinJoinDelayMS &&
+			poolRead > joinAt &&
 			baselineEst > 0 && poolUsed != nil && *poolUsed > 0 && poolTotalUSD > 0 &&
-			memberUSD > 30 && memberUSD/poolTotalUSD > 0.30 {
+			checkCUSD > 30 && checkCUSD/poolTotalUSD > 0.30 {
 			var beforeTS int64
 			var usedBefore float64
 			foundBefore := false
@@ -418,9 +430,9 @@ func detectPrejoinPollution(
 			}
 			if foundBefore {
 				deltaUsed := max(0.0, *poolUsed-usedBefore)
-				impliedDelta := (memberUSD / baselineEst) * 100.0
+				impliedDelta := (checkCUSD / baselineEst) * 100.0
 				if impliedDelta > 3.0*max(deltaUsed, 0.5) {
-					reasons = append(reasons, fmt.Sprintf("占全组金额 %.0f%% 但入组后官方已用仅增 %.1f%%（折算需 %.1f%%）", (memberUSD/poolTotalUSD)*100.0, deltaUsed, impliedDelta))
+					reasons = append(reasons, fmt.Sprintf("占全组金额 %.0f%% 但入组后官方已用仅增 %.1f%%（折算需 %.1f%%）", (checkCUSD/poolTotalUSD)*100.0, deltaUsed, impliedDelta))
 				}
 			}
 		}
