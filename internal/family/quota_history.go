@@ -5,7 +5,9 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"maps"
 	"math"
 	"os"
@@ -45,17 +47,55 @@ func officialQuotaPath(dir, group, pool string) string {
 	return filepath.Join(dir, "quota-official-"+digest(group+"\x00"+pool)+".jsonl")
 }
 
-func readOfficialQuotaHistory(path string) ([]byte, error) {
+var errOfficialQuotaTruncated = errors.New("official quota history exceeded size limit")
+
+func readOfficialQuotaHistoryBounded(path string) ([]byte, bool, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, officialQuotaHistoryBytes+1))
-	if len(data) > officialQuotaHistoryBytes {
-		return nil, errUnavailable
+	if err != nil {
+		return nil, false, err
 	}
-	return data, err
+	if len(data) > officialQuotaHistoryBytes {
+		prefix := data[:officialQuotaHistoryBytes]
+		cut := bytes.LastIndexByte(prefix, '\n')
+		if cut < 0 {
+			return nil, true, errOfficialQuotaTruncated
+		}
+		return prefix[:cut+1], true, nil
+	}
+	return data, false, nil
+}
+
+func readOfficialQuotaHistory(path string) ([]byte, error) {
+	data, truncated, err := readOfficialQuotaHistoryBounded(path)
+	if err != nil {
+		return nil, err
+	}
+	if truncated {
+		return data, errOfficialQuotaTruncated
+	}
+	return data, nil
+}
+
+func readOfficialQuotaHistoryForRead(dir, group, pool, op string) []byte {
+	if dir == "" || group == "" || pool == "" {
+		return nil
+	}
+	raw, truncated, err := readOfficialQuotaHistoryBounded(officialQuotaPath(dir, group, pool))
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("family-usage: read official quota history (%s) for %s/%s failed: %v", op, group, pool, err)
+		}
+		return nil
+	}
+	if truncated {
+		log.Printf("family-usage: official quota history (%s) for %s/%s exceeded %d bytes; using bounded newest prefix", op, group, pool, officialQuotaHistoryBytes)
+	}
+	return raw
 }
 
 // recordOfficialQuota appends one bounded official live quota observation per
@@ -70,14 +110,20 @@ func recordOfficialQuota(dir string, snap QuotaSnapshot) error {
 		return nil
 	}
 	path := officialQuotaPath(dir, snap.Family, snap.Pool)
-	history, err := readOfficialQuotaHistory(path)
+	history, truncated, err := readOfficialQuotaHistoryBounded(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		history = nil
+		return fmt.Errorf("read official quota history %s/%s: %w", snap.Family, snap.Pool, err)
+	}
+	if truncated {
+		log.Printf("family-usage: official quota history for %s/%s exceeded %d bytes; trimming oldest tail", snap.Family, snap.Pool, officialQuotaHistoryBytes)
 	}
 	if len(history) > 0 {
 		line, rest, _ := bytes.Cut(history, []byte{'\n'})
 		var latest officialQuotaSample
-		if decode(line, &latest) != nil {
+		if decodeErr := decode(line, &latest); decodeErr != nil {
+			if truncated {
+				return fmt.Errorf("official quota history %s/%s truncated with invalid first line: %w", snap.Family, snap.Pool, errOfficialQuotaTruncated)
+			}
 			history = nil
 		} else if latest.Reset > 0 && snap.Reset > 0 && latest.Reset != snap.Reset {
 			history = nil
@@ -134,13 +180,17 @@ func trimOfficialHistoryLines(history []byte, maxLines int) []byte {
 	return history
 }
 
-func removeOfficialQuotaFiles(dir, group string) {
+func removeOfficialQuotaFiles(dir, group string) error {
 	if dir == "" || group == "" {
-		return
+		return nil
 	}
+	var errs []error
 	for _, pool := range []string{"Gemini", "Claude & GPT", "Claude", "GPT"} {
-		_ = os.Remove(officialQuotaPath(dir, group, pool))
+		if err := os.Remove(officialQuotaPath(dir, group, pool)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove official quota history %s/%s: %w", group, pool, err))
+		}
 	}
+	return errors.Join(errs...)
 }
 
 func mergeOfficialQuotaObservations(dir, group string, pool *Pool, memberObs []QuotaObservation) []QuotaObservation {
@@ -164,7 +214,7 @@ func mergeOfficialQuotaObservationsWithJoin(dir, group string, pool *Pool, membe
 	}
 	var raw []byte
 	if dir != "" && group != "" {
-		raw, _ = readOfficialQuotaHistory(officialQuotaPath(dir, group, pool.Name))
+		raw = readOfficialQuotaHistoryForRead(dir, group, pool.Name, "merge-observations")
 	}
 	cycleStart := pool.Start
 	if cycleStart == 0 && pool.Reset > 0 {

@@ -234,8 +234,8 @@ func detectOfficialEarlyResets(dir, groupName, poolName string, reset, afterFloo
 	if dir == "" || groupName == "" || poolName == "" || reset <= 0 {
 		return nil
 	}
-	raw, err := readOfficialQuotaHistory(officialQuotaPath(dir, groupName, poolName))
-	if err != nil || len(raw) == 0 {
+	raw := readOfficialQuotaHistoryForRead(dir, groupName, poolName, "early-reset")
+	if len(raw) == 0 {
 		return nil
 	}
 	samples := make([]officialQuotaSample, 0, 64)

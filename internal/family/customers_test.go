@@ -1,6 +1,7 @@
 package family
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -8,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
@@ -16,6 +18,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -525,5 +528,196 @@ func TestAdminReportsNonAuditPopulatesJoinContextAndMatchesAuditEstimate(t *test
 	if !strings.Contains(nonAuditPool.EstimateNote, "旧账") {
 		t.Fatalf("expected non-audit EstimateNote to report pre-join old spend via memberJoinAt Check B, got %q (auditNote=%q)",
 			nonAuditPool.EstimateNote, auditPool.EstimateNote)
+	}
+}
+
+func TestQuotaSnapshotPropagatesRecordOfficialQuotaError(t *testing.T) {
+	dir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var logs []string
+	refresher := NewVPSRefresher(VPSRefresherConfig{
+		AgyBin:   "/bin/true",
+		HomesDir: t.TempDir(),
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	}, nil)
+	manager.SetVPSRefresher(refresher)
+
+	const fam = "Fam-SnapErr"
+	if _, err := manager.handle(AdminRequest{Action: "create", Name: fam, Revision: manager.book.Revision}); err != nil {
+		t.Fatal(err)
+	}
+	// Replace the official quota history file path with a directory to force recordOfficialQuota failure.
+	badPath := officialQuotaPath(dir, fam, "Gemini")
+	if err := os.Mkdir(badPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	resetMS := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC).UnixMilli()
+	_, err = manager.handle(AdminRequest{
+		Action: "quota-snapshot",
+		QuotaSnapshots: []QuotaSnapshot{{
+			Family: fam,
+			Pool:   "Gemini",
+			Used:   new(18.5),
+			Reset:  resetMS,
+			Read:   resetMS - int64(time.Hour/time.Millisecond),
+			Source: vpsQuotaSource,
+		}},
+	})
+	if err == nil {
+		t.Fatalf("expected quota-snapshot to return error when recordOfficialQuota fails")
+	}
+	mu.Lock()
+	joined := strings.Join(logs, "\n")
+	mu.Unlock()
+	if !strings.Contains(joined, fam) || !strings.Contains(joined, "Gemini") {
+		t.Fatalf("expected warning log containing family and pool name, got %q", joined)
+	}
+}
+
+func TestOnVPSRefreshDoneLogsErrorsWithoutBlockingOtherPools(t *testing.T) {
+	dir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var logs []string
+	refresher := NewVPSRefresher(VPSRefresherConfig{
+		AgyBin:   "/bin/true",
+		HomesDir: t.TempDir(),
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	}, nil)
+	manager.SetVPSRefresher(refresher)
+
+	const fam = "Fam-DoneErr"
+	if _, err := manager.handle(AdminRequest{Action: "create", Name: fam, Revision: manager.book.Revision}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Block quota_snapshots.json, quota_refresh.json, and Gemini official history with directories,
+	// while leaving "Claude & GPT" official history writable.
+	for _, p := range []string{
+		quotaSnapshotsPath(dir),
+		quotaRefreshPath(dir),
+		officialQuotaPath(dir, fam, "Gemini"),
+	} {
+		if err := os.Mkdir(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	resetMS := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC).UnixMilli()
+	readMS := resetMS - int64(time.Hour/time.Millisecond)
+	manager.onVPSRefreshDone(fam, []QuotaSnapshot{
+		{Family: fam, Pool: "Gemini", Used: new(20.0), Reset: resetMS, Read: readMS, Source: vpsQuotaSource},
+		{Family: fam, Pool: "Claude & GPT", Used: new(35.0), Reset: resetMS, Read: readMS, Source: vpsQuotaSource},
+	}, FamilyRefreshStatus{Mode: "live-agy", Source: vpsQuotaSource})
+
+	// Claude & GPT official history must still be persisted despite Gemini and snapshot/state failures.
+	claudeRaw, err := os.ReadFile(officialQuotaPath(dir, fam, "Claude & GPT"))
+	if err != nil || len(claudeRaw) == 0 {
+		t.Fatalf("expected Claude & GPT official quota history to persist, err=%v len=%d", err, len(claudeRaw))
+	}
+
+	mu.Lock()
+	joined := strings.Join(logs, "\n")
+	mu.Unlock()
+	for _, want := range []string{
+		"read quota snapshots",
+		"record official quota history for " + fam + "/Gemini",
+		"read quota refresh state",
+		"persist vps refresh completion",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected log containing %q, got:\n%s", want, joined)
+		}
+	}
+}
+
+func TestPostCommitCleanupLogsFailuresWithoutFailingCommittedAction(t *testing.T) {
+	dir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var logs []string
+	refresher := NewVPSRefresher(VPSRefresherConfig{
+		AgyBin:   "/bin/true",
+		HomesDir: t.TempDir(),
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	}, nil)
+	manager.SetVPSRefresher(refresher)
+
+	// Create two families so we can delete one via admin handle and another via agent API.
+	for _, fam := range []string{"Fam-Del-Admin", "Fam-Del-Agent"} {
+		if _, err := manager.handle(AdminRequest{Action: "create", Name: fam, Revision: manager.book.Revision}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Make quota_snapshots.json, quota_refresh.json, and non-empty official quota dirs fail cleanup.
+	for _, p := range []string{quotaSnapshotsPath(dir), quotaRefreshPath(dir)} {
+		if err := os.Mkdir(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, fam := range []string{"Fam-Del-Admin", "Fam-Del-Agent"} {
+		d := officialQuotaPath(dir, fam, "Gemini")
+		if err := os.Mkdir(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "keep"), []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1) Admin delete family succeeds (customers.json committed) while logging cleanup warnings.
+	if _, err := manager.handle(AdminRequest{Action: "delete-family", Name: "Fam-Del-Admin", Revision: manager.book.Revision}); err != nil {
+		t.Fatalf("expected admin delete-family to succeed after commit, got %v", err)
+	}
+
+	// 2) Agent API delete family succeeds (HTTP 200) while logging cleanup warnings.
+	req := httptest.NewRequest(http.MethodDelete, "/v1/agent/families/Fam-Del-Agent", bytes.NewReader([]byte(`{}`)))
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+manager.key)
+	rw := httptest.NewRecorder()
+	manager.handleAgentDeleteFamily(rw, req, "Fam-Del-Agent")
+	if rw.Code != http.StatusOK {
+		t.Fatalf("expected agent delete family HTTP 200 after commit, got %d: %s", rw.Code, rw.Body.String())
+	}
+
+	mu.Lock()
+	joined := strings.Join(logs, "\n")
+	mu.Unlock()
+	for _, want := range []string{
+		"post-commit readQuotaSnapshots for deleted family Fam-Del-Admin",
+		"post-commit removeOfficialQuotaFiles for deleted family Fam-Del-Admin",
+		"post-commit readQuotaRefreshState for deleted family Fam-Del-Admin",
+		"agent delete family readQuotaSnapshots for family Fam-Del-Agent",
+		"agent delete family removeOfficialQuotaFiles for family Fam-Del-Agent",
+		"agent delete family readQuotaRefreshState for family Fam-Del-Agent",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected cleanup warning log %q, got:\n%s", want, joined)
+		}
 	}
 }

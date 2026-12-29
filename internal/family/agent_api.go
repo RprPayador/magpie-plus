@@ -3169,7 +3169,9 @@ func (manager *Managed) handleAgentUpsertFamily(rw http.ResponseWriter, req *htt
 				effBefore := effectiveUsageSinceFor(cust.Email, beforeOwner, cust.UsageSince, cust.Terms)
 				effAfter := customerEffectiveUsageSince(book, cust)
 				if effAfter > 0 && effAfter > effBefore {
-					_, _ = manager.service.scrubMemberUsageSince(cust.Family, cust.Email, effAfter)
+					if _, err := manager.service.scrubMemberUsageSince(cust.Family, cust.Email, effAfter); err != nil {
+						manager.logQuotaStateError(manager.logfLocked(), fmt.Sprintf("agent put family scrubMemberUsageSince for family %s failed", cust.Family), err)
+					}
 				}
 			}
 		}
@@ -3286,15 +3288,27 @@ func (manager *Managed) handleAgentDeleteFamily(rw http.ResponseWriter, req *htt
 		writeAgentError(rw, http.StatusInternalServerError, manager.book.Revision, "internal_error", "failed to delete family", nil)
 		return
 	}
-	if store, snapErr := readQuotaSnapshots(manager.dir); snapErr == nil && len(store[famName]) > 0 {
+	logf := manager.logfLocked()
+	if store, snapErr := readQuotaSnapshots(manager.dir); snapErr != nil {
+		manager.logQuotaStateError(logf, fmt.Sprintf("agent delete family readQuotaSnapshots for family %s failed", famName), snapErr)
+	} else if len(store[famName]) > 0 {
 		delete(store, famName)
-		_ = writeQuotaSnapshots(manager.dir, store)
+		if err := writeQuotaSnapshots(manager.dir, store); err != nil {
+			manager.logQuotaStateError(logf, fmt.Sprintf("agent delete family writeQuotaSnapshots for family %s failed", famName), err)
+		}
+	}
+	if err := removeOfficialQuotaFiles(manager.dir, famName); err != nil {
+		manager.logQuotaStateError(logf, fmt.Sprintf("agent delete family removeOfficialQuotaFiles for family %s failed", famName), err)
 	}
 	manager.quotaStateMu.Lock()
-	if rState, rErr := readQuotaRefreshState(manager.dir); rErr == nil && len(rState.Families) > 0 {
+	if rState, rErr := readQuotaRefreshState(manager.dir); rErr != nil {
+		manager.logQuotaStateError(logf, fmt.Sprintf("agent delete family readQuotaRefreshState for family %s failed", famName), rErr)
+	} else if len(rState.Families) > 0 {
 		if _, ok := rState.Families[famName]; ok {
 			delete(rState.Families, famName)
-			_ = writeQuotaRefreshState(manager.dir, rState)
+			if err := writeQuotaRefreshState(manager.dir, rState); err != nil {
+				manager.logQuotaStateError(logf, fmt.Sprintf("agent delete family writeQuotaRefreshState for family %s failed", famName), err)
+			}
 		}
 	}
 	manager.quotaStateMu.Unlock()
@@ -3604,7 +3618,9 @@ func (manager *Managed) handleAgentCreateCustomer(rw http.ResponseWriter, req *h
 		return
 	}
 	if effSince > 0 && newCust.Family != "" && manager.service != nil {
-		_, _ = manager.service.scrubMemberUsageSince(newCust.Family, newCust.Email, effSince)
+		if _, err := manager.service.scrubMemberUsageSince(newCust.Family, newCust.Email, effSince); err != nil {
+			manager.logQuotaStateError(manager.logfLocked(), fmt.Sprintf("agent create customer scrubMemberUsageSince for family %s failed", newCust.Family), err)
+		}
 	}
 
 	body := writeAgentOK(rw, manager.book.Revision, now, map[string]any{
@@ -3933,7 +3949,9 @@ func (manager *Managed) handleAgentPatchCustomer(rw http.ResponseWriter, req *ht
 		}
 	}
 	if scrubUsageSince > 0 && c.Family != "" && manager.service != nil {
-		if didScrub, err := manager.service.scrubMemberUsageSince(c.Family, c.Email, scrubUsageSince); err == nil && didScrub {
+		if didScrub, err := manager.service.scrubMemberUsageSince(c.Family, c.Email, scrubUsageSince); err != nil {
+			manager.logQuotaStateError(manager.logfLocked(), fmt.Sprintf("agent patch customer scrubMemberUsageSince for family %s failed", c.Family), err)
+		} else if didScrub {
 			scrubbed = true
 		}
 	}
@@ -4252,7 +4270,9 @@ func (manager *Managed) handleAgentAddOrder(rw http.ResponseWriter, req *http.Re
 	}
 	scrubbed := false
 	if effAfter > 0 && effAfter > effBefore && c.Family != "" && manager.service != nil {
-		if didScrub, err := manager.service.scrubMemberUsageSince(c.Family, c.Email, effAfter); err == nil && didScrub {
+		if didScrub, err := manager.service.scrubMemberUsageSince(c.Family, c.Email, effAfter); err != nil {
+			manager.logQuotaStateError(manager.logfLocked(), fmt.Sprintf("agent add order scrubMemberUsageSince for family %s failed", c.Family), err)
+		} else if didScrub {
 			scrubbed = true
 		}
 	}
@@ -4491,7 +4511,9 @@ func (manager *Managed) handleAgentPatchOrder(rw http.ResponseWriter, req *http.
 			return
 		}
 		if effAfter > 0 && effAfter > effBefore && c.Family != "" && manager.service != nil {
-			if didScrub, err := manager.service.scrubMemberUsageSince(c.Family, c.Email, effAfter); err == nil && didScrub {
+			if didScrub, err := manager.service.scrubMemberUsageSince(c.Family, c.Email, effAfter); err != nil {
+				manager.logQuotaStateError(manager.logfLocked(), fmt.Sprintf("agent patch order scrubMemberUsageSince for family %s failed", c.Family), err)
+			} else if didScrub {
 				scrubbed = true
 			}
 		}
