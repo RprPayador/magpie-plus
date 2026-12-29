@@ -1082,7 +1082,13 @@ type planEstimateCandidate struct {
 // applyCrossFamilyPlanEstimates applies Tier 5b (plan_history) across families
 // for pools still lacking an estimate after Tiers 1-5a, and falls back to
 // legacy prior-cycle spend totals only when no cross-family estimate exists.
+// It does not recompute member derived metrics; callers that already ran
+// enrichMemberMetrics should call applyCrossFamilyPlanEstimatesWithMetrics(..., true).
 func applyCrossFamilyPlanEstimates(reports []Report, capacities map[string]map[string]float64) {
+	applyCrossFamilyPlanEstimatesWithMetrics(reports, capacities, false)
+}
+
+func applyCrossFamilyPlanEstimatesWithMetrics(reports []Report, capacities map[string]map[string]float64, recomputeMetrics bool) {
 	var candidates []planEstimateCandidate
 	for rIdx := range reports {
 		rep := &reports[rIdx]
@@ -1178,6 +1184,9 @@ func applyCrossFamilyPlanEstimates(reports []Report, capacities map[string]map[s
 					Bias:  EstimateBiasUncertain,
 					Note:  "参考估值 · 沿用同档位历史",
 				})
+				if recomputeMetrics {
+					recomputePoolMemberEstimateMetrics(p, targetCap)
+				}
 				continue
 			}
 			// Final legacy fallback: closed cycle spend when no Estimate was stored and no plan_history exists.
@@ -1188,12 +1197,15 @@ func applyCrossFamilyPlanEstimates(reports []Report, capacities map[string]map[s
 					Bias:  EstimateBiasUncertain,
 					Note:  "历史参考 · 沿用上周期",
 				})
+				if recomputeMetrics {
+					recomputePoolMemberEstimateMetrics(p, targetCap)
+				}
 			}
 		}
 	}
 }
 
-func (srv *Server) applyPlanHistoryEstimateForPool(group string, pool *Pool, now time.Time) {
+func (srv *Server) applyPlanHistoryEstimateForPool(group string, pool *Pool, now time.Time, recomputeMetrics bool) {
 	if pool == nil || pool.Estimate > 0 {
 		return
 	}
@@ -1205,6 +1217,13 @@ func (srv *Server) applyPlanHistoryEstimateForPool(group string, pool *Pool, now
 				Bias:  EstimateBiasUncertain,
 				Note:  "历史参考 · 沿用上周期",
 			})
+			if recomputeMetrics {
+				var caps map[string]map[string]float64
+				if srv != nil {
+					caps = srv.capacities
+				}
+				recomputePoolMemberEstimateMetrics(pool, capacityForPool(group, pool, caps))
+			}
 		}
 		return
 	}
@@ -1248,10 +1267,92 @@ func (srv *Server) applyPlanHistoryEstimateForPool(group string, pool *Pool, now
 			synthetic = append(synthetic, Report{Group: otherName, Pools: matching})
 		}
 	}
-	applyCrossFamilyPlanEstimates(synthetic, srv.capacities)
+	applyCrossFamilyPlanEstimatesWithMetrics(synthetic, srv.capacities, false)
 	if synthetic[0].Pools[0].Estimate > 0 {
 		*pool = synthetic[0].Pools[0]
+		if recomputeMetrics {
+			recomputePoolMemberEstimateMetrics(pool, capacityForPool(group, pool, srv.capacities))
+		}
 	}
+}
+
+func backfillTimelineWindowPct(points []MemberPoint, fullWindowUSD float64) {
+	if fullWindowUSD <= 0 {
+		return
+	}
+	for i := range points {
+		wp := clampPercent(points[i].USD / fullWindowUSD * 100.0)
+		points[i].WindowPct = &wp
+	}
+}
+
+// recomputePoolMemberEstimateMetrics backfills estimate-dependent member and
+// timeline derived metrics purely in memory after a fallback (plan_history or
+// legacy prior_cycle) fills pool.Estimate from <= 0 to > 0.
+func recomputePoolMemberEstimateMetrics(pool *Pool, capX float64) {
+	if pool == nil || pool.Estimate <= 0 {
+		return
+	}
+	singleEst := pool.Estimate
+	fullWindowUSD := singleEst
+	_, latestArchEst, earlyCount, _, _ := sameCycleEarlyResetStats(pool)
+	if earlyCount > 0 {
+		effSingle, _, _, _ := resolveEarlyResetSinglePoolEstimate(pool, singleEst, latestArchEst)
+		if effSingle > 0 {
+			fullWindowUSD = effSingle
+		}
+	}
+	if fullWindowUSD <= 0 {
+		applyEarlyResetCycleSummary(pool, singleEst)
+		return
+	}
+
+	basis := "pool_share"
+	if pool.EstimateBasis == EstimateBasisAligned {
+		basis = "estimate"
+	}
+
+	var poolCapX float64
+	if pool.Audit != nil && pool.Audit.CapacityX != nil && *pool.Audit.CapacityX > 0 {
+		poolCapX = *pool.Audit.CapacityX
+	}
+	if poolCapX <= 0 && capX > 0 {
+		poolCapX = capX
+	}
+
+	for index := range pool.Members {
+		member := &pool.Members[index]
+		var limitPct float64
+		if member.QuotaLimitPct > 0 {
+			limitPct = clampPercent(member.QuotaLimitPct)
+			member.QuotaLimitPct = limitPct
+		} else if member.QuotaLimitX > 0 && poolCapX > 0 {
+			limitPct = clampPercent(member.QuotaLimitX / poolCapX * 100.0)
+			member.QuotaLimitPct = limitPct
+		}
+		if member.Coverage == "exempt" {
+			continue
+		}
+		memberUSD := member.Amount.USD()
+		if member.At > 0 || memberUSD > 0 {
+			pct := clampPercent(memberUSD / fullWindowUSD * 100.0)
+			member.WindowPct = &pct
+			member.WindowPctBasis = basis
+		}
+		if limitPct > 0 && member.WindowPct != nil {
+			usedOfLimit := math.Round((*member.WindowPct/limitPct)*10000) / 100
+			member.QuotaLimitUsedPct = &usedOfLimit
+			member.OverQuotaLimit = *member.WindowPct > limitPct+1e-6
+		}
+		backfillTimelineWindowPct(member.Timeline, fullWindowUSD)
+		backfillTimelineWindowPct(member.CycleTimeline, fullWindowUSD)
+	}
+
+	backfillTimelineWindowPct(pool.UsageTimeline, fullWindowUSD)
+	backfillTimelineWindowPct(pool.CycleUsageTimeline, fullWindowUSD)
+
+	// Overlay early-reset cycle total ONLY after all single-pool math finishes.
+	applyEarlyResetCycleSummary(pool, singleEst)
 }
 
 func resolveFullWindowUSD(pool *Pool) (float64, string) {

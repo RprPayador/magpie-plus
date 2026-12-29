@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -2686,6 +2687,472 @@ func TestMemberSideEarlyResetHighWatermarkAndEdgeCases(t *testing.T) {
 		if book.Current.PendingLowAt != 0 || book.Current.PendingLowMin != 0 ||
 			book.Current.PendingHighRead != 0 || book.Current.PendingHighUsed != 0 {
 			t.Fatalf("pending fields not cleared after official reconcile: %+v", book.Current)
+		}
+	})
+}
+
+func TestEarlyResetNoDuplicateOnStaggeredOfficialAndMemberReads(t *testing.T) {
+	t.Run("staggered_official_and_member_reads_ultra_jiayinli1839", func(t *testing.T) {
+		dir := t.TempDir()
+		resetMS := time.Date(2027, 1, 4, 3, 42, 4, 0, time.UTC).UnixMilli()
+		floor0530 := bjtTime(2026, 12, 29, 5, 30, 0).UnixMilli()
+
+		cfg := []group{{
+			Name:    "Ultra-jiayinli1839",
+			Owner:   "owner@example.invalid",
+			Viewers: []string{digest(strings.Repeat("v", 64))},
+			Members: []memberSpec{
+				{Name: "owner@example.invalid", Alias: "主号"},
+				{Name: "m1@example.invalid", Alias: "cf0f90c1"},
+				{Name: "m2@example.invalid", Alias: "38261499"},
+			},
+		}}
+		cfgBytes, _ := json.Marshal(cfg)
+		srv, err := NewServer(cfgBytes, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.capacities = map[string]map[string]float64{"Ultra-jiayinli1839": {"Gemini": 20}}
+		now := bjtTime(2026, 12, 29, 5, 50, 0)
+		srv.Now = func() time.Time { return now }
+
+		saveWin := func(email string, at int64, w Window) {
+			t.Helper()
+			if err := srv.save(grant{group: &cfg[0], writer: email}, Snapshot{
+				Basis: Basis, At: at, Windows: []Window{w},
+			}, resetMS-weekMS); err != nil {
+				t.Fatalf("save %s failed: %v", email, err)
+			}
+		}
+
+		preBkt := UsageBucket{At: bjtTime(2026, 12, 28, 22, 0, 0).Unix(), Input: 132.43, Output: 65.87, Cache: 71.21}
+		// Official pre-reset read at 04:38:25 (14.0171%).
+		writeOfficialSamples(t, dir, "Ultra-jiayinli1839", "Gemini", []officialQuotaSample{
+			{Pool: "Gemini", Reset: resetMS, Read: bjtTime(2026, 12, 29, 4, 38, 25).UnixMilli(), Used: 14.0171},
+		})
+		// Members upload pre-reset reads at 04:53:54 and 05:12:42 (14.05%).
+		tM1Pre := bjtTime(2026, 12, 29, 4, 53, 54).UnixMilli()
+		tM2Pre := bjtTime(2026, 12, 29, 5, 12, 42).UnixMilli()
+		saveWin("m1@example.invalid", tM1Pre, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tM1Pre, Reset: resetMS, Used: testFloatPtr(14.05),
+			Last: bjtTime(2026, 12, 28, 22, 10, 0).UnixMilli(), AtRead: 269.51, Buckets: []UsageBucket{preBkt},
+			Amount: Amount{Input: 132.43, Output: 65.87, Cache: 71.21},
+		})
+		saveWin("m2@example.invalid", tM2Pre, Window{
+			Pool: "Gemini", Codes: []string{"2222222222222222"}, Read: tM2Pre, Reset: resetMS, Used: testFloatPtr(14.05),
+		})
+
+		// Official post-reset read arrives after ~05:30 reset (05:38:25, 0%).
+		writeOfficialSamples(t, dir, "Ultra-jiayinli1839", "Gemini", []officialQuotaSample{
+			{Pool: "Gemini", Reset: resetMS, Read: bjtTime(2026, 12, 29, 5, 38, 25).UnixMilli(), Used: 0.0},
+		})
+
+		// Reconcile on report (or next upload) before members finish reporting post-reset low reads.
+		if _, err := srv.report(srv.groups["Ultra-jiayinli1839"], bjtTime(2026, 12, 29, 5, 39, 0)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Member m1 uploads post-reset low reads (05:33:37 and 05:40:00, used=0%),
+		// while stale m2 keeps uploading At=05:47:46 with stale Read=05:12:42, Used=14.05%.
+		tM1Low1 := bjtTime(2026, 12, 29, 5, 33, 37).UnixMilli()
+		tM1Low2 := bjtTime(2026, 12, 29, 5, 40, 0).UnixMilli()
+		saveWin("m1@example.invalid", bjtTime(2026, 12, 29, 5, 39, 30).UnixMilli(), Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tM1Low1, Reset: resetMS, Used: testFloatPtr(0.0),
+			Last: bjtTime(2026, 12, 28, 22, 10, 0).UnixMilli(), AtRead: 269.51, Buckets: []UsageBucket{preBkt},
+			Amount: Amount{Input: 132.43, Output: 65.87, Cache: 71.21},
+		})
+		saveWin("m1@example.invalid", tM1Low2, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tM1Low2, Reset: resetMS, Used: testFloatPtr(0.0),
+			Last: bjtTime(2026, 12, 28, 22, 10, 0).UnixMilli(), AtRead: 269.51, Buckets: []UsageBucket{preBkt},
+			Amount: Amount{Input: 132.43, Output: 65.87, Cache: 71.21},
+		})
+		saveWin("m2@example.invalid", bjtTime(2026, 12, 29, 5, 47, 46).UnixMilli(), Window{
+			Pool: "Gemini", Codes: []string{"2222222222222222"}, Read: tM2Pre, Reset: resetMS, Used: testFloatPtr(14.05),
+		})
+
+		rep, err := srv.report(srv.groups["Ultra-jiayinli1839"], now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rep.Pools) != 1 {
+			t.Fatalf("got %d pools, want 1", len(rep.Pools))
+		}
+		pool := rep.Pools[0]
+		srv.enrichMemberMetrics("Ultra-jiayinli1839", &pool)
+		if pool.EarlyResetCount != 1 {
+			t.Fatalf("EarlyResetCount=%d, want 1 (earlyResets=%v, history=%+v)", pool.EarlyResetCount, pool.EarlyResets, pool.History)
+		}
+		if len(pool.EarlyResets) != 1 || pool.EarlyResets[0] != floor0530 {
+			t.Fatalf("EarlyResets=%v, want [%d]", pool.EarlyResets, floor0530)
+		}
+		if len(pool.History) != 1 || pool.History[0].Reason != earlyResetReason {
+			t.Fatalf("len(History)=%d, want 1 early_reset archive: %+v", len(pool.History), pool.History)
+		}
+		if math.Abs(pool.History[0].USD()-269.51) > 0.02 {
+			t.Fatalf("History[0].USD()=%.4f, want 269.51", pool.History[0].USD())
+		}
+		persisted, err := srv.read(srv.path("Ultra-jiayinli1839"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		book := persisted["Gemini"]
+		if book.Current.Recovered {
+			t.Fatalf("stale pre-reset member upload falsely set Current.Recovered=true")
+		}
+		if book.Current.Used != 0.0 {
+			t.Fatalf("Current.Used=%.4f, want 0.0", book.Current.Used)
+		}
+	})
+
+	t.Run("staggered_official_and_member_reads_ultra_095", func(t *testing.T) {
+		dir := t.TempDir()
+		resetMS := time.Date(2027, 1, 3, 9, 37, 26, 0, time.UTC).UnixMilli()
+		floor0530 := bjtTime(2026, 12, 29, 5, 30, 0).UnixMilli()
+
+		cfg := []group{{
+			Name:    "Ultra-095",
+			Owner:   "owner@example.invalid",
+			Viewers: []string{digest(strings.Repeat("v", 64))},
+			Members: []memberSpec{
+				{Name: "owner@example.invalid", Alias: "主号"},
+				{Name: "m1@example.invalid", Alias: "8182bf78"},
+			},
+		}}
+		cfgBytes, _ := json.Marshal(cfg)
+		srv, err := NewServer(cfgBytes, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.capacities = map[string]map[string]float64{"Ultra-095": {"Gemini": 20}}
+		now := bjtTime(2026, 12, 29, 6, 0, 0)
+		srv.Now = func() time.Time { return now }
+
+		saveWin := func(email string, at int64, w Window) {
+			t.Helper()
+			if err := srv.save(grant{group: &cfg[0], writer: email}, Snapshot{
+				Basis: Basis, At: at, Windows: []Window{w},
+			}, resetMS-weekMS); err != nil {
+				t.Fatalf("save %s failed: %v", email, err)
+			}
+		}
+
+		bktEarly := UsageBucket{At: bjtTime(2026, 12, 28, 20, 0, 0).Unix(), Input: 500, Output: 200, Cache: 100}
+		// Spend occurring in 05:00-05:30 BEFORE the 05:30 reset (while member still saw 39.04% at 05:28:19).
+		bktBeforeReset := UsageBucket{At: bjtTime(2026, 12, 29, 5, 0, 0).Unix(), Input: 10, Output: 2, Cache: 0}
+
+		// Official pre-reset read at 04:05:11 (38.9199%).
+		writeOfficialSamples(t, dir, "Ultra-095", "Gemini", []officialQuotaSample{
+			{Pool: "Gemini", Reset: resetMS, Read: bjtTime(2026, 12, 29, 4, 5, 11).UnixMilli(), Used: 38.9199},
+		})
+		// Member uploads pre-reset reads up to 05:28:19 (39.040303%).
+		tPre := bjtTime(2026, 12, 29, 5, 28, 19).UnixMilli()
+		saveWin("m1@example.invalid", tPre, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tPre, Reset: resetMS, Used: testFloatPtr(39.040303),
+			Last: bjtTime(2026, 12, 29, 5, 10, 0).UnixMilli(), AtRead: 812, Buckets: []UsageBucket{bktEarly, bktBeforeReset},
+			Amount: Amount{Input: 510, Output: 202, Cache: 100},
+		})
+
+		// Official post-reset read at 05:35:00 (0%).
+		writeOfficialSamples(t, dir, "Ultra-095", "Gemini", []officialQuotaSample{
+			{Pool: "Gemini", Reset: resetMS, Read: bjtTime(2026, 12, 29, 5, 35, 0).UnixMilli(), Used: 0.0},
+		})
+
+		// Stale upload at 05:44:03 still carrying Read=05:28:19, Used=39.040303%,
+		// triggers reconcileLedgerEarlyResets inside srv.save first.
+		saveWin("m1@example.invalid", bjtTime(2026, 12, 29, 5, 44, 03).UnixMilli(), Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tPre, Reset: resetMS, Used: testFloatPtr(39.040303),
+			Last: bjtTime(2026, 12, 29, 5, 10, 0).UnixMilli(), AtRead: 812, Buckets: []UsageBucket{bktEarly, bktBeforeReset},
+			Amount: Amount{Input: 510, Output: 202, Cache: 100},
+		})
+		// Member then gets post-reset reads at 05:49:21 (0%) and 05:54:21 (0%).
+		tLow1 := bjtTime(2026, 12, 29, 5, 49, 21).UnixMilli()
+		tLow2 := bjtTime(2026, 12, 29, 5, 54, 21).UnixMilli()
+		for _, ts := range []int64{tLow1, tLow2} {
+			saveWin("m1@example.invalid", ts, Window{
+				Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: ts, Reset: resetMS, Used: testFloatPtr(0.0),
+				Last: bjtTime(2026, 12, 29, 5, 10, 0).UnixMilli(), AtRead: 812, Buckets: []UsageBucket{bktEarly, bktBeforeReset},
+				Amount: Amount{Input: 510, Output: 202, Cache: 100},
+			})
+		}
+
+		rep, err := srv.report(srv.groups["Ultra-095"], now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := rep.Pools[0]
+		srv.enrichMemberMetrics("Ultra-095", &pool)
+		if pool.EarlyResetCount != 1 {
+			t.Fatalf("EarlyResetCount=%d, want 1 (earlyResets=%v, history=%+v)", pool.EarlyResetCount, pool.EarlyResets, pool.History)
+		}
+		if len(pool.EarlyResets) != 1 || pool.EarlyResets[0] != floor0530 {
+			t.Fatalf("EarlyResets=%v, want [%d]", pool.EarlyResets, floor0530)
+		}
+		if len(pool.History) != 1 || math.Abs(pool.History[0].USD()-812.0) > 0.02 {
+			t.Fatalf("expected single pre-reset archive with $812 (including 05:00 bucket), got %+v", pool.History)
+		}
+		if pool.Total.USD() > 0.01 {
+			t.Fatalf("post-reset pool.Total.USD()=%.4f, want 0 (05:00 pre-reset bucket must not leak)", pool.Total.USD())
+		}
+	})
+
+	t.Run("official_reconciles_before_late_stale_member_upload", func(t *testing.T) {
+		dir := t.TempDir()
+		resetMS := time.Date(2027, 1, 3, 9, 37, 26, 0, time.UTC).UnixMilli()
+
+		cfg := []group{{
+			Name:    "Late-Stale",
+			Owner:   "owner@example.invalid",
+			Viewers: []string{digest(strings.Repeat("v", 64))},
+			Members: []memberSpec{{Name: "owner@example.invalid", Alias: "主号"}},
+		}}
+		cfgBytes, _ := json.Marshal(cfg)
+		srv, err := NewServer(cfgBytes, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.Now = func() time.Time { return bjtTime(2026, 12, 29, 6, 0, 0) }
+		saveWin := func(at int64, w Window) {
+			t.Helper()
+			if err := srv.save(grant{group: &cfg[0], writer: "owner@example.invalid"}, Snapshot{
+				Basis: Basis, At: at, Windows: []Window{w},
+			}, resetMS-weekMS); err != nil {
+				t.Fatalf("save failed: %v", err)
+			}
+		}
+
+		// Initial member upload at 04:05:11 (38.92%).
+		t0 := bjtTime(2026, 12, 29, 4, 5, 11).UnixMilli()
+		saveWin(t0, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: t0, Reset: resetMS, Used: testFloatPtr(38.92),
+			Amount: Amount{Input: 400}, Buckets: []UsageBucket{{At: bjtTime(2026, 12, 29, 3, 30, 0).Unix(), Input: 400}},
+		})
+		// Official detects reset at 05:35:00 -> reconciles with FloorMS=04:30:00, FirstRead=05:35:00.
+		writeOfficialSamples(t, dir, "Late-Stale", "Gemini", []officialQuotaSample{
+			{Pool: "Gemini", Reset: resetMS, Read: t0, Used: 38.92},
+			{Pool: "Gemini", Reset: resetMS, Read: bjtTime(2026, 12, 29, 5, 35, 0).UnixMilli(), Used: 0.0},
+		})
+		if _, err := srv.report(srv.groups["Late-Stale"], bjtTime(2026, 12, 29, 5, 36, 0)); err != nil {
+			t.Fatal(err)
+		}
+		// Late stale member upload arrives at 05:44:03 with Read=05:28:19 (inside [04:30, 05:35)!), Used=39.04%,
+		// followed by two post-reset reads at 05:49:21 and 05:54:21 (0%).
+		saveWin(bjtTime(2026, 12, 29, 5, 44, 3).UnixMilli(), Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: bjtTime(2026, 12, 29, 5, 28, 19).UnixMilli(), Reset: resetMS, Used: testFloatPtr(39.04),
+			Amount: Amount{Input: 400}, Buckets: []UsageBucket{{At: bjtTime(2026, 12, 29, 3, 30, 0).Unix(), Input: 400}},
+		})
+		for _, ts := range []int64{bjtTime(2026, 12, 29, 5, 49, 21).UnixMilli(), bjtTime(2026, 12, 29, 5, 54, 21).UnixMilli()} {
+			saveWin(ts, Window{
+				Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: ts, Reset: resetMS, Used: testFloatPtr(0.0),
+				Amount: Amount{Input: 400}, Buckets: []UsageBucket{{At: bjtTime(2026, 12, 29, 3, 30, 0).Unix(), Input: 400}},
+			})
+		}
+
+		persisted, err := srv.read(srv.path("Late-Stale"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		book := persisted["Gemini"]
+		if len(book.History) != 1 {
+			t.Fatalf("len(History)=%d, want 1 (no duplicate): %+v", len(book.History), book.History)
+		}
+		if book.Current.Recovered {
+			t.Fatalf("late pre-reset read in [CycleFloorMS, FirstLowReadMS) falsely set Current.Recovered=true")
+		}
+	})
+
+	t.Run("member_fallback_first_then_official_with_staggered_high_read", func(t *testing.T) {
+		dir := t.TempDir()
+		resetMS := time.Date(2027, 1, 3, 9, 37, 26, 0, time.UTC).UnixMilli()
+		floor0500 := bjtTime(2026, 12, 29, 5, 0, 0).UnixMilli()
+
+		cfg := []group{{
+			Name:    "Member-First",
+			Owner:   "owner@example.invalid",
+			Viewers: []string{digest(strings.Repeat("v", 64))},
+			Members: []memberSpec{{Name: "owner@example.invalid", Alias: "主号"}},
+		}}
+		cfgBytes, _ := json.Marshal(cfg)
+		srv, err := NewServer(cfgBytes, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.Now = func() time.Time { return bjtTime(2026, 12, 29, 6, 20, 0) }
+		saveWin := func(at int64, w Window) {
+			t.Helper()
+			if err := srv.save(grant{group: &cfg[0], writer: "owner@example.invalid"}, Snapshot{
+				Basis: Basis, At: at, Windows: []Window{w},
+			}, resetMS-weekMS); err != nil {
+				t.Fatalf("save failed: %v", err)
+			}
+		}
+
+		// Official had a pre-reset high read at 05:15:00 (39.04%), while member's last high read was 04:45:00 (38.9%).
+		writeOfficialSamples(t, dir, "Member-First", "Gemini", []officialQuotaSample{
+			{Pool: "Gemini", Reset: resetMS, Read: bjtTime(2026, 12, 29, 5, 15, 0).UnixMilli(), Used: 39.04},
+		})
+		tHigh := bjtTime(2026, 12, 29, 4, 45, 0).UnixMilli()
+		saveWin(tHigh, Window{
+			Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: tHigh, Reset: resetMS, Used: testFloatPtr(38.9),
+			Amount: Amount{Input: 400}, Buckets: []UsageBucket{{At: bjtTime(2026, 12, 29, 4, 0, 0).Unix(), Input: 400}},
+		})
+		// Member observes two consecutive post-reset low reads BEFORE official polls again:
+		// member-side fallback fires with FloorMS=05:00:00, FirstLowReadMS=05:33:00.
+		for _, ts := range []int64{bjtTime(2026, 12, 29, 5, 33, 0).UnixMilli(), bjtTime(2026, 12, 29, 5, 38, 0).UnixMilli()} {
+			saveWin(ts, Window{
+				Pool: "Gemini", Codes: []string{"1111111111111111"}, Read: ts, Reset: resetMS, Used: testFloatPtr(0.0),
+				Amount: Amount{Input: 400}, Buckets: []UsageBucket{{At: bjtTime(2026, 12, 29, 4, 0, 0).Unix(), Input: 400}},
+			})
+		}
+		// Official later polls 0% at 06:15:00; its earlier 05:15:00 sample (> 05:00:00 FloorMS,
+		// but < 05:33:00 FirstLowReadMS) MUST NOT fire a second early_reset!
+		writeOfficialSamples(t, dir, "Member-First", "Gemini", []officialQuotaSample{
+			{Pool: "Gemini", Reset: resetMS, Read: bjtTime(2026, 12, 29, 6, 15, 0).UnixMilli(), Used: 0.0},
+		})
+
+		rep, err := srv.report(srv.groups["Member-First"], bjtTime(2026, 12, 29, 6, 20, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := rep.Pools[0]
+		srv.enrichMemberMetrics("Member-First", &pool)
+		if pool.EarlyResetCount != 1 || len(pool.History) != 1 {
+			t.Fatalf("official post-hoc reconcile created duplicate early_reset: count=%d earlyResets=%v history=%+v",
+				pool.EarlyResetCount, pool.EarlyResets, pool.History)
+		}
+		if pool.EarlyResets[0] != floor0500 {
+			t.Fatalf("EarlyResets[0]=%d, want %d", pool.EarlyResets[0], floor0500)
+		}
+	})
+
+	t.Run("compacts_existing_duplicate_empty_early_reset_archives", func(t *testing.T) {
+		dir := t.TempDir()
+		resetMS := time.Date(2027, 1, 4, 3, 42, 4, 0, time.UTC).UnixMilli()
+		natStart := resetMS - weekMS
+		floor0500 := bjtTime(2026, 12, 29, 5, 0, 0).UnixMilli()
+		floor0530 := bjtTime(2026, 12, 29, 5, 30, 0).UnixMilli()
+
+		cfg := []group{{
+			Name:    "Prod-Heal",
+			Owner:   "owner@example.invalid",
+			Viewers: []string{digest(strings.Repeat("v", 64))},
+			Members: []memberSpec{{Name: "owner@example.invalid", Alias: "主号"}},
+		}}
+		cfgBytes, _ := json.Marshal(cfg)
+		srv, err := NewServer(cfgBytes, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := bjtTime(2026, 12, 29, 6, 0, 0)
+		srv.Now = func() time.Time { return now }
+
+		// Seed ledger matching the exact corrupted production state on Ultra-jiayinli1839.
+		ownerKey := digest("owner@example.invalid")
+		preSample := sample{
+			At: bjtTime(2026, 12, 29, 4, 53, 54).UnixMilli(),
+			Window: Window{
+				Pool:   "Gemini",
+				Reset:  resetMS,
+				Read:   bjtTime(2026, 12, 29, 4, 53, 54).UnixMilli(),
+				Used:   testFloatPtr(14.05),
+				Amount: Amount{Input: 132.43, Output: 65.87, Cache: 71.21},
+			},
+		}
+		seeded := map[string]*ledger{
+			"Gemini": {
+				Current: period{
+					Reset:        resetMS,
+					CycleFloorMS: floor0530,
+					FirstRead:    bjtTime(2026, 12, 29, 5, 33, 37).UnixMilli(),
+					Read:         bjtTime(2026, 12, 29, 5, 50, 0).UnixMilli(),
+					Used:         0.0,
+					Entries: map[string]sample{
+						ownerKey: preSample,
+					},
+				},
+				History: []archive{
+					{
+						Start:    floor0500,
+						End:      floor0530,
+						Reset:    resetMS,
+						Reason:   earlyResetReason,
+						PrevUsed: 14.05,
+						Entries:  map[string]sample{},
+					},
+					{
+						Start:    natStart,
+						End:      floor0500,
+						Reset:    resetMS,
+						Reason:   earlyResetReason,
+						PrevUsed: 14.0171,
+						Entries:  map[string]sample{ownerKey: preSample},
+						Estimate: 1922.72,
+					},
+				},
+			},
+		}
+		raw, _ := json.Marshal(seeded)
+		if err := os.WriteFile(srv.path("Prod-Heal"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := srv.report(srv.groups["Prod-Heal"], now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := rep.Pools[0]
+		srv.enrichMemberMetrics("Prod-Heal", &pool)
+		if pool.EarlyResetCount != 1 {
+			t.Fatalf("EarlyResetCount=%d, want 1 after compaction (earlyResets=%v, history=%+v)",
+				pool.EarlyResetCount, pool.EarlyResets, pool.History)
+		}
+		if len(pool.EarlyResets) != 1 || pool.EarlyResets[0] != floor0530 {
+			t.Fatalf("EarlyResets=%v, want [%d]", pool.EarlyResets, floor0530)
+		}
+		if len(pool.History) != 1 || pool.History[0].Start != natStart || pool.History[0].End != floor0530 {
+			t.Fatalf("compacted history bounds mismatch: %+v", pool.History)
+		}
+		if math.Abs(pool.History[0].USD()-269.51) > 0.02 || math.Abs(pool.History[0].Estimate-1922.72) > 0.02 {
+			t.Fatalf("compacted archive lost spend/estimate: %+v", pool.History[0])
+		}
+		// Verify compaction was persisted on disk.
+		persisted, err := srv.read(srv.path("Prod-Heal"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(persisted["Gemini"].History) != 1 {
+			t.Fatalf("compacted history not persisted: len=%d", len(persisted["Gemini"].History))
+		}
+	})
+
+	t.Run("preserves_distinct_legitimate_early_resets_during_compaction", func(t *testing.T) {
+		resetMS := time.Date(2027, 1, 4, 3, 42, 4, 0, time.UTC).UnixMilli()
+		natStart := resetMS - weekMS
+		t1 := bjtTime(2026, 12, 29, 5, 0, 0).UnixMilli()
+		t2 := bjtTime(2026, 12, 29, 6, 0, 0).UnixMilli()
+		t3 := bjtTime(2026, 12, 30, 5, 0, 0).UnixMilli()
+
+		// Two non-empty resets even within 1h must NOT be compacted.
+		nonEmpty := &ledger{
+			Current: period{Reset: resetMS, CycleFloorMS: t2},
+			History: []archive{
+				{Start: t1, End: t2, Reset: resetMS, Reason: earlyResetReason, PrevUsed: 15.0, Estimate: 500, Entries: map[string]sample{"m1": {Window: Window{Amount: Amount{Input: 75}}}}},
+				{Start: natStart, End: t1, Reset: resetMS, Reason: earlyResetReason, PrevUsed: 14.0, Estimate: 1900, Entries: map[string]sample{"m1": {Window: Window{Amount: Amount{Input: 266}}}}},
+			},
+		}
+		if nonEmpty.compactDuplicateEmptyEarlyResets() || len(nonEmpty.History) != 2 {
+			t.Fatalf("must not compact non-empty early_reset archives: len=%d", len(nonEmpty.History))
+		}
+
+		// Two empty resets separated by 24h (> 3h max gap) must NOT be compacted.
+		farApart := &ledger{
+			Current: period{Reset: resetMS, CycleFloorMS: t3},
+			History: []archive{
+				{Start: t1, End: t3, Reset: resetMS, Reason: earlyResetReason, PrevUsed: 14.05, Entries: map[string]sample{}},
+				{Start: natStart, End: t1, Reset: resetMS, Reason: earlyResetReason, PrevUsed: 14.01, Entries: map[string]sample{}},
+			},
+		}
+		if farApart.compactDuplicateEmptyEarlyResets() || len(farApart.History) != 2 {
+			t.Fatalf("must not compact empty early_reset archives separated by 24h: len=%d", len(farApart.History))
 		}
 	})
 }

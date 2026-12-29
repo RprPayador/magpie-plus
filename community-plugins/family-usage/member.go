@@ -2,57 +2,159 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
+
+	familyupdate "github.com/RprPayador/magpie-plus/community-plugins/family-update"
 )
 
 const authorizationFile = "membership.dat"
 const historyFile = "readings.dat"
+const localPrefsFile = "preferences.json"
+
+type localPrefs struct {
+	AutoUpgrade *bool `json:"autoUpgrade,omitempty"`
+}
+
+func boolPtr(v bool) *bool {
+	return &v
+}
+
+func (dirs paths) loadLocalPrefs() (localPrefs, error) {
+	if dirs.data == "" {
+		return localPrefs{}, os.ErrNotExist
+	}
+	raw, err := readFile(filepath.Join(dirs.data, localPrefsFile), 4096)
+	if err != nil {
+		return localPrefs{}, err
+	}
+	var prefs localPrefs
+	if !strict(raw, &prefs) {
+		return localPrefs{}, invalidStorage
+	}
+	return prefs, nil
+}
+
+// localAutoUpgradeEnabled reports whether silent background auto-upgrades are
+// allowed by this machine's local user preference (default ON when unset).
+func (dirs paths) localAutoUpgradeEnabled() bool {
+	prefs, err := dirs.loadLocalPrefs()
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if err != nil {
+		// Fail-safe: if a local preferences file exists but is unreadable or
+		// corrupted, avoid silently replacing the binary until rewritten cleanly.
+		return false
+	}
+	return prefs.AutoUpgrade == nil || *prefs.AutoUpgrade
+}
+
+func (dirs paths) setLocalAutoUpgrade(enabled bool) error {
+	if dirs.data == "" {
+		return invalidStorage
+	}
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		return invalidStorage
+	}
+	target := filepath.Join(dirs.data, localPrefsFile)
+	if info, err := os.Lstat(target); err == nil {
+		if !info.Mode().IsRegular() {
+			return invalidStorage
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return invalidStorage
+	}
+	data, err := json.Marshal(localPrefs{AutoUpgrade: boolPtr(enabled)})
+	if err != nil {
+		return invalidStorage
+	}
+	return writeAtomic(target, data)
+}
 
 type localHistory struct {
-	Binding  string
-	Manual   []reading
-	Desktop  evidence
-	Sent     int64
-	Interval int64
-	Update   string
-	State    string
+	Binding           string
+	Manual            []reading
+	Desktop           evidence
+	Sent              int64
+	Interval          int64
+	Update            string
+	AvailableUpdate   string
+	ManualTarget      bool
+	ServerAutoUpgrade *bool
+	State             string
+}
+
+func normalizeServerAutoUpgrade(v *bool) *bool {
+	if v != nil && !*v {
+		return boolPtr(false)
+	}
+	return nil
+}
+
+func detectAvailableUpdate(plan clientPolicy, currentVersion, pubKey string) string {
+	if plan.Update != nil && pubKey != "" && plan.Update.Trusted(clientKind, currentVersion, pubKey) {
+		return plan.Update.Version
+	}
+	if target := strings.TrimSpace(plan.TargetVersion); familyupdate.Newer(target, currentVersion) {
+		return target
+	}
+	return ""
+}
+
+func shouldAutoInstall(serverAuto, manualTarget, localAuto bool) bool {
+	return (serverAuto || manualTarget) && localAuto
 }
 
 type status struct {
-	State    string   `json:"state"`
-	Server   string   `json:"server,omitempty"`
-	Until    int64    `json:"until,omitempty"`
-	Scope    scope    `json:"scope"`
-	Sent     int64    `json:"sent,omitempty"`
-	Interval int      `json:"intervalSeconds,omitempty"`
-	Version  string   `json:"version,omitempty"`
-	Update   string   `json:"update,omitempty"`
-	Busy     bool     `json:"busy"`
-	Desktop  bool     `json:"observing"`
-	Windows  []window `json:"windows,omitempty"`
+	State             string   `json:"state"`
+	Server            string   `json:"server,omitempty"`
+	Until             int64    `json:"until,omitempty"`
+	Scope             scope    `json:"scope"`
+	Sent              int64    `json:"sent,omitempty"`
+	Interval          int      `json:"intervalSeconds,omitempty"`
+	Version           string   `json:"version,omitempty"`
+	Update            string   `json:"update,omitempty"`
+	AvailableUpdate   string   `json:"availableUpdate,omitempty"`
+	ManualTarget      bool     `json:"manualTarget,omitempty"`
+	AutoUpgrade       *bool    `json:"autoUpgrade,omitempty"`
+	ServerAutoUpgrade *bool    `json:"serverAutoUpgrade,omitempty"`
+	UpgradeResult     string   `json:"upgradeResult,omitempty"`
+	Busy              bool     `json:"busy"`
+	Desktop           bool     `json:"observing"`
+	Windows           []window `json:"windows,omitempty"`
 }
 
 type action struct {
-	Op      string `json:"op"`
-	Invite  string `json:"invite"`
-	Server  string `json:"server"`
-	Consent bool   `json:"consent"`
-	History bool   `json:"history"`
-	Scope   scope  `json:"scope"`
-	reply   chan status
+	Op          string `json:"op"`
+	Invite      string `json:"invite"`
+	Server      string `json:"server"`
+	Consent     bool   `json:"consent"`
+	History     bool   `json:"history"`
+	AutoUpgrade *bool  `json:"autoUpgrade,omitempty"`
+	Scope       scope  `json:"scope"`
+	reply       chan status
 }
 
 type result struct {
-	member   membership
-	report   snapshot
-	manual   []reading
-	interval time.Duration
-	update   string
-	err      error
+	member            membership
+	report            snapshot
+	manual            []reading
+	interval          time.Duration
+	update            string
+	availableUpdate   string
+	manualTarget      bool
+	serverAutoUpgrade *bool
+	autoUpgrade       *bool
+	upgradeResult     string
+	policyChecked     bool
+	manualUpgrade     bool
+	err               error
 }
 
 func (dirs paths) join(ctx context.Context, input action) result {
@@ -103,12 +205,25 @@ func (dirs paths) sync(ctx context.Context, member membership, history localHist
 	}
 	plan, policyErr := member.policy(ctx, clientKind, version, state)
 	if policyErr == nil {
+		out.policyChecked = true
 		out.interval = time.Duration(plan.IntervalSeconds) * time.Second
-		if plan.autoUpgradeAllowed() && plan.Update != nil && releasePublicKey != "" {
-			out.update = "failed"
-			if err := dirs.applyUpdate(ctx, member, *plan.Update); err == nil {
-				out.update = plan.Update.Version
+		serverAuto := plan.autoUpgradeAllowed()
+		localAuto := dirs.localAutoUpgradeEnabled()
+		out.serverAutoUpgrade = boolPtr(serverAuto)
+		out.autoUpgrade = boolPtr(localAuto)
+		if shouldAutoInstall(serverAuto, plan.ManualTarget, localAuto) {
+			if plan.Update != nil && releasePublicKey != "" {
+				out.update = "failed"
+				if err := dirs.applyUpdate(ctx, member, *plan.Update); err == nil {
+					out.update = plan.Update.Version
+				} else if plan.ManualTarget {
+					out.availableUpdate = detectAvailableUpdate(plan, version, releasePublicKey)
+					out.manualTarget = out.availableUpdate != ""
+				}
 			}
+		} else {
+			out.availableUpdate = detectAvailableUpdate(plan, version, releasePublicKey)
+			out.manualTarget = plan.ManualTarget && out.availableUpdate != ""
 		}
 		if !plan.UploadAllowed {
 			out.err = readOnly
@@ -181,6 +296,62 @@ func (dirs paths) sync(ctx context.Context, member membership, history localHist
 	return
 }
 
+func (dirs paths) manualUpgrade(ctx context.Context, member membership, history localHistory) (out result) {
+	out.manualUpgrade = true
+	login := dirs.login()
+	if err := dirs.guard(ctx, member, login); err != nil {
+		out.err = err
+		out.upgradeResult = err.Error()
+		return
+	}
+	state := history.State
+	if history.Update == "failed" {
+		state = "update-failed"
+	}
+	plan, policyErr := member.policy(ctx, clientKind, version, state)
+	if policyErr != nil {
+		out.err = policyErr
+		out.upgradeResult = policyErr.Error()
+		return
+	}
+	out.policyChecked = true
+	out.interval = time.Duration(plan.IntervalSeconds) * time.Second
+	out.serverAutoUpgrade = boolPtr(plan.autoUpgradeAllowed())
+	out.autoUpgrade = boolPtr(dirs.localAutoUpgradeEnabled())
+
+	switch {
+	case releasePublicKey == "":
+		out.availableUpdate = detectAvailableUpdate(plan, version, "")
+		out.manualTarget = plan.ManualTarget && out.availableUpdate != ""
+		out.upgradeResult = "unsigned"
+	case plan.Update == nil:
+		out.availableUpdate = detectAvailableUpdate(plan, version, releasePublicKey)
+		out.manualTarget = plan.ManualTarget && out.availableUpdate != ""
+		if !plan.autoUpgradeAllowed() {
+			out.upgradeResult = "server-disabled"
+		} else {
+			out.upgradeResult = "up-to-date"
+		}
+	case !familyupdate.Newer(plan.Update.Version, version):
+		out.availableUpdate = ""
+		out.manualTarget = false
+		out.upgradeResult = "up-to-date"
+	default:
+		if err := dirs.applyUpdate(ctx, member, *plan.Update); err == nil {
+			out.update = plan.Update.Version
+			out.availableUpdate = ""
+			out.manualTarget = false
+			out.upgradeResult = "installed"
+		} else {
+			out.update = "failed"
+			out.availableUpdate = detectAvailableUpdate(plan, version, releasePublicKey)
+			out.manualTarget = plan.ManualTarget && out.availableUpdate != ""
+			out.upgradeResult = "failed"
+		}
+	}
+	return
+}
+
 type controller struct {
 	dirs        paths
 	status      status
@@ -192,11 +363,16 @@ type controller struct {
 	retry       time.Duration
 	running     chan result
 	cancel      context.CancelFunc
+	prevState   string
 	restart     bool
 }
 
 func (worker *controller) restore() {
-	worker.status.State = "off"
+	worker.status = status{
+		State:       "off",
+		Version:     version,
+		AutoUpgrade: boolPtr(worker.dirs.localAutoUpgradeEnabled()),
+	}
 	var member membership
 	err := worker.dirs.load(authorizationFile, &member)
 	if errors.Is(err, os.ErrNotExist) {
@@ -212,14 +388,24 @@ func (worker *controller) restore() {
 	if worker.dirs.load(historyFile, &cached) == nil && cached.Binding == worker.history.Binding && cached.Desktop != nil {
 		worker.history = cached
 	}
-	worker.status = status{State: "waiting", Server: member.Server, Until: member.Permit.Until, Scope: member.Scope, Sent: worker.history.Sent}
+	worker.status = status{
+		State:             "waiting",
+		Server:            member.Server,
+		Until:             member.Permit.Until,
+		Scope:             member.Scope,
+		Sent:              worker.history.Sent,
+		Version:           version,
+		Update:            worker.history.Update,
+		AvailableUpdate:   worker.history.AvailableUpdate,
+		ManualTarget:      worker.history.ManualTarget,
+		AutoUpgrade:       boolPtr(worker.dirs.localAutoUpgradeEnabled()),
+		ServerAutoUpgrade: boolPtr(worker.history.ServerAutoUpgrade == nil || *worker.history.ServerAutoUpgrade),
+	}
 	worker.interval = time.Duration(worker.history.Interval) * time.Second
 	if worker.interval < time.Minute || worker.interval > time.Hour {
 		worker.interval = 5 * time.Minute
 	}
 	worker.status.Interval = int(worker.interval / time.Second)
-	worker.status.Version = version
-	worker.status.Update = worker.history.Update
 	if member.Scope == (scope{}) {
 		worker.status.State = readOnly.Error()
 	}
@@ -246,7 +432,14 @@ func (worker *controller) stop(reason string) {
 			reason = "storage"
 		}
 	}
-	*worker = controller{dirs: worker.dirs, status: status{State: reason}}
+	*worker = controller{
+		dirs: worker.dirs,
+		status: status{
+			State:       reason,
+			Version:     version,
+			AutoUpgrade: boolPtr(worker.dirs.localAutoUpgradeEnabled()),
+		},
+	}
 }
 
 func (worker *controller) begin(ctx context.Context, input action) {
@@ -261,13 +454,21 @@ func (worker *controller) begin(ctx context.Context, input action) {
 	done := make(chan result, 1)
 	worker.running, worker.cancel = done, cancel
 	worker.status.Busy = true
-	worker.status.State = "syncing"
+	worker.status.UpgradeResult = ""
+	if input.Op == "upgrade" {
+		worker.prevState = worker.status.State
+	} else {
+		worker.status.State = "syncing"
+	}
 	dirs, member, history := worker.dirs, worker.member, worker.history
 	history.Desktop = maps.Clone(history.Desktop)
 	go func() {
-		if joining {
+		switch input.Op {
+		case "join":
 			done <- dirs.join(job, input)
-		} else {
+		case "upgrade":
+			done <- dirs.manualUpgrade(job, member, history)
+		default:
 			done <- dirs.sync(job, member, history, input.Op == "refresh")
 		}
 	}()
@@ -292,18 +493,40 @@ func (worker *controller) finish(ctx context.Context, out result) {
 	}
 	if out.err == denied {
 		worker.stop("denied")
+		if out.manualUpgrade {
+			worker.status.UpgradeResult = "denied"
+		}
 		return
-	}
-	if len(out.manual) > 0 {
-		worker.history.Manual = out.manual
 	}
 	if out.interval >= time.Minute && out.interval <= time.Hour {
 		worker.interval = out.interval
 		worker.status.Interval = int(out.interval / time.Second)
 	}
-	if out.interval > 0 {
+	if out.policyChecked {
+		worker.history.ServerAutoUpgrade = normalizeServerAutoUpgrade(out.serverAutoUpgrade)
+		worker.status.ServerAutoUpgrade = out.serverAutoUpgrade
+		worker.status.AutoUpgrade = out.autoUpgrade
 		worker.history.Update = out.update
 		worker.status.Update = out.update
+		worker.history.AvailableUpdate = out.availableUpdate
+		worker.status.AvailableUpdate = out.availableUpdate
+		worker.history.ManualTarget = out.manualTarget
+		worker.status.ManualTarget = out.manualTarget
+	}
+	if out.manualUpgrade {
+		worker.status.UpgradeResult = out.upgradeResult
+		if out.err != nil && out.err != offline {
+			worker.status.State = out.err.Error()
+		} else if worker.prevState != "" {
+			worker.status.State = worker.prevState
+		}
+		worker.prevState = ""
+		worker.persist()
+		worker.restart = out.upgradeResult == "installed"
+		return
+	}
+	if len(out.manual) > 0 {
+		worker.history.Manual = out.manual
 	}
 	if worker.interval < time.Minute || worker.interval > time.Hour {
 		worker.interval = 5 * time.Minute
@@ -425,15 +648,41 @@ func (worker *controller) run(ctx context.Context, commands <-chan action) {
 				return
 			}
 		case input := <-commands:
+			reply := worker.status
 			switch input.Op {
 			case "join", "sync", "refresh":
 				worker.begin(ctx, input)
+				reply = worker.status
+			case "upgrade":
+				if worker.running != nil {
+					reply = worker.status
+					reply.UpgradeResult = "busy"
+				} else if worker.member.Upload == "" {
+					reply = worker.status
+					reply.UpgradeResult = "off"
+				} else {
+					worker.begin(ctx, input)
+					reply = worker.status
+				}
+			case "set-auto-upgrade":
+				if input.AutoUpgrade == nil {
+					reply = worker.status
+					reply.State = "invite"
+				} else if err := worker.dirs.setLocalAutoUpgrade(*input.AutoUpgrade); err != nil {
+					reply = worker.status
+					reply.State = invalidStorage.Error()
+					reply.AutoUpgrade = boolPtr(worker.dirs.localAutoUpgradeEnabled())
+				} else {
+					worker.status.AutoUpgrade = boolPtr(*input.AutoUpgrade)
+					reply = worker.status
+				}
 			case "stop":
 				if input.Consent {
 					worker.stop("off")
 				}
+				reply = worker.status
 			}
-			input.reply <- worker.status
+			input.reply <- reply
 		}
 	}
 }
