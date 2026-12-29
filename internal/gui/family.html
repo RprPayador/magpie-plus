@@ -3902,6 +3902,53 @@ function poolHasIncomplete(pool) {
   }
   return false;
 }
+const EARLY_RESET_ANCHOR_CLEAN_USED_PCT = 1.0;
+function roundMoney2(v) {
+  return numeric(v) ? Math.round(v * 100) / 100 : 0;
+}
+function archiveSpendUsd(h) {
+  if (!h) return 0;
+  const u = usd(h);
+  if (numeric(u)) return u;
+  return (numeric(h.input) ? h.input : 0) + (numeric(h.output) ? h.output : 0) + (numeric(h.cache) ? h.cache : 0);
+}
+function validArchivePrevUsed(used) {
+  return numeric(used) && used > 0 && used <= 100;
+}
+function isValidArchiveEstimate(h) {
+  if (!h || !numeric(h.estimate) || h.estimate <= 0) return false;
+  return roundMoney2(h.estimate) >= roundMoney2(archiveSpendUsd(h)) - 1e-6;
+}
+function isUnclampedNonOverlapArchiveEstimate(h) {
+  if (!isValidArchiveEstimate(h)) return false;
+  if (h.overlap) return false;
+  return roundMoney2(h.estimate) > roundMoney2(archiveSpendUsd(h)) + 1e-6;
+}
+function isReliableArchiveEstimate(h) {
+  return !h.incomplete && isUnclampedNonOverlapArchiveEstimate(h);
+}
+// 对齐后端 selectReliableHistoryEstimate 的三轮历史归档筛选口径：
+// 1) 完整、无重叠且估值严格高于实际已用金额；
+// 2) 允许 incomplete 但无重叠且高于实际已用金额（优先带有效 prevUsed 读数的记录）；
+// 3) 兜底取任意非倒挂的有效正估值归档。
+function selectReliableHistoryEstimate(history) {
+  const list = Array.isArray(history) ? history : [];
+  for (const h of list) {
+    if (isReliableArchiveEstimate(h)) return roundMoney2(h.estimate);
+  }
+  let fallbackPass2 = null;
+  for (const h of list) {
+    if (isUnclampedNonOverlapArchiveEstimate(h)) {
+      if (validArchivePrevUsed(h.prevUsed)) return roundMoney2(h.estimate);
+      if (!fallbackPass2) fallbackPass2 = h;
+    }
+  }
+  if (fallbackPass2) return roundMoney2(fallbackPass2.estimate);
+  for (const h of list) {
+    if (isValidArchiveEstimate(h)) return roundMoney2(h.estimate);
+  }
+  return 0;
+}
 function cycleBaselineEstimate(pool) {
   const curUsed = numeric(pool?.used) && pool.used > 0 && pool.used <= 100 ? pool.used : 0;
   let earlyBaseline = 0;
@@ -3914,7 +3961,7 @@ function cycleBaselineEstimate(pool) {
       }
     }
   }
-  if (earlyBaseline > 0 && curUsed < 10) return earlyBaseline;
+  if (earlyBaseline > 0 && curUsed < EARLY_RESET_ANCHOR_CLEAN_USED_PCT) return earlyBaseline;
   const obs = Array.isArray(pool?.observations) ? pool.observations : [];
   let maxMemberUsd = 0;
   for (const m of pool?.members || []) {
@@ -3937,10 +3984,7 @@ function cycleBaselineEstimate(pool) {
     return ests.length % 2 ? ests[mid] : (ests[mid - 1] + ests[mid]) / 2;
   }
   if (earlyBaseline > 0) return earlyBaseline;
-  for (const h of pool?.history || []) {
-    if (numeric(h?.estimate) && h.estimate > 0) return h.estimate;
-  }
-  return 0;
+  return selectReliableHistoryEstimate(pool?.history);
 }
 function deriveEstimateBiasNote(basis, pool, currentVal = 0) {
   if (basis === "prior_cycle") return { bias: "uncertain", note: "历史参考 · 沿用上周期" };
@@ -4059,14 +4103,13 @@ function localPoolEstimateNoCross(pool) {
       }
     }
   }
-  for (const h of pool.history || []) {
-    if (numeric(h?.estimate) && h.estimate > 0) {
-      const { bias, note } = deriveEstimateBiasNote("prior_cycle", pool);
-      return {
-        value: h.estimate, base: null, basis: "prior_cycle", bias, note, local: true,
-        lowerBound: false, partial: true, alignedAtRead: false, recovered: isRecovered
-      };
-    }
+  const histEst = selectReliableHistoryEstimate(pool.history);
+  if (histEst > 0) {
+    const { bias, note } = deriveEstimateBiasNote("prior_cycle", pool);
+    return {
+      value: histEst, base: null, basis: "prior_cycle", bias, note, local: true,
+      lowerBound: false, partial: true, alignedAtRead: false, recovered: isRecovered
+    };
   }
   return null;
 }
@@ -6579,6 +6622,7 @@ function renderAnalyticsRow(parent, report, pool, memberColors, onScopeChange) {
     const drawMode = mode => {
       trendBox.replaceChildren();
       hbSlot.replaceChildren();
+      cleanupStaleChartTip();
       queueMicrotask(sweepChartObservers);
       if (mode === "history") {
         addDotLegend(trendBox, [["var(--tone-3)", "已结束周期 ($)"]]);
@@ -7148,6 +7192,7 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
 
   const drawMetric = modeKey => {
     bodySlot.replaceChildren();
+    cleanupStaleChartTip();
     queueMicrotask(sweepChartObservers);
     const spec = modes.find(x => x.key === modeKey) || modes[0];
     const color = spec.color;
@@ -7545,13 +7590,10 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
     const mini = add(tWrap, "span", "", "mem-term-mini");
     addSimpleTrack(mini, tp.pct, toneColor(tp.tone === "good" ? "neutral" : tp.tone), true);
   }
-  if (numeric(m.effectiveUsageSince) && m.effectiveUsageSince > 0) {
-    const dt = new Date(m.effectiveUsageSince);
-    if (!Number.isNaN(dt.getTime())) {
-      const pad2 = n => String(n).padStart(2, "0");
-      const sTag = add(meta, "span", `自 ${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())} 起计`, "mem-meta-quiet");
-      sTag.title = "服务端防串账起算时间（取订单开始时间与显式 usageSince 的较晚值；早于此时间点的分桶不计入）";
-    }
+  const sinceParts = shanghaiParts(m.effectiveUsageSince);
+  if (sinceParts) {
+    const sTag = add(meta, "span", `自 ${sinceParts.month}-${sinceParts.day} ${sinceParts.hour}:${sinceParts.minute} 起计`, "mem-meta-quiet");
+    sTag.title = "服务端防串账起算时间（取订单开始时间与显式 usageSince 的较晚值；早于此时间点的分桶不计入）";
   }
   const covCls = m.coverage === "complete" ? "good" : m.coverage === "partial" || m.coverage === "stale" ? "warn" : "";
   const st = add(meta, "span", "", "status-txt " + covCls);
@@ -8284,6 +8326,7 @@ function renderFamilyBoard(report) {
 
   const renderPool = pool => {
     body.replaceChildren();
+    cleanupStaleChartTip();
 
     const seat = seatBreakdown(report, pool);
     seatSlot.replaceChildren();

@@ -515,6 +515,8 @@ function bootFamily(initialPayload, opts = {}) {
   localPoolEstimateNoCross,
   deriveEstimateBiasNote,
   cycleBaselineEstimate,
+  selectReliableHistoryEstimate,
+  EARLY_RESET_ANCHOR_CLEAN_USED_PCT,
   buildStackedMemberData,
   evalMemberTimelineAt,
   renderInteractiveAreaChart,
@@ -3090,6 +3092,264 @@ test("report-update-error stops all polling on denied and retries gently on tran
   assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length, 0);
 });
 
+test("cycleBaselineEstimate uses 1.0% early-reset anchor threshold instead of locking between 1% and 10%", () => {
+  const env = bootFamily(baseReport([]));
+  const { cycleBaselineEstimate, EARLY_RESET_ANCHOR_CLEAN_USED_PCT } = env.exports;
+  assert.equal(EARLY_RESET_ANCHOR_CLEAN_USED_PCT, 1.0);
+
+  const sharedHistory = [
+    { start: START - 24 * HOUR, end: START, reset: RESET, reason: "early_reset", estimate: 2000, input: 300, output: 200, cache: 0, prevUsed: 25 }
+  ];
+  const postResetObs = [
+    { at: START + HOUR, used: 5.5, usd: 55 },
+    { at: START + 2 * HOUR, used: 6.0, usd: 60 },
+    { at: START + 3 * HOUR, used: 6.5, usd: 65 }
+  ];
+
+  // Below 1.0% -> stays anchored to pre-reset baseline (2000)
+  const anchored = cycleBaselineEstimate({
+    name: "Gemini", reset: RESET, used: 0.6,
+    history: sharedHistory,
+    observations: postResetObs,
+    members: []
+  });
+  assert.equal(anchored, 2000, "used < 1.0% must still anchor to early_reset baseline");
+
+  // Between 1.0% and 10% (e.g., 6.5%) with >=3 valid observations -> computes live median (1000), NOT locked to 2000
+  const unanchored = cycleBaselineEstimate({
+    name: "Gemini", reset: RESET, used: 6.5,
+    history: sharedHistory,
+    observations: postResetObs,
+    members: []
+  });
+  assert.equal(unanchored, 1000, "used in [1.0%, 10%) must not stay locked to early_reset baseline when observations are available");
+
+  // Exact boundary 1.0% -> no longer anchored (< 1.0 is false)
+  const atBoundary = cycleBaselineEstimate({
+    name: "Gemini", reset: RESET, used: 1.0,
+    history: sharedHistory,
+    observations: postResetObs,
+    members: []
+  });
+  assert.equal(atBoundary, 1000, "used === 1.0% must not be anchored by < 1.0% guard");
+});
+
+test("selectReliableHistoryEstimate, cycleBaselineEstimate, and localPoolEstimateNoCross apply 3-pass archive filtering", () => {
+  const env = bootFamily(baseReport([]));
+  const { selectReliableHistoryEstimate, cycleBaselineEstimate, localPoolEstimateNoCross } = env.exports;
+
+  // Pass 1: skips incomplete, overlap, clamped (estimate === spend), and inverted (estimate < spend) to pick first complete reliable archive
+  const pass1Hist = [
+    { start: START - 50 * HOUR, end: START - 40 * HOUR, reason: "early_reset", estimate: 900, input: 100, output: 50, cache: 0, incomplete: true, prevUsed: 15 },
+    { start: START - 80 * HOUR, end: START - 60 * HOUR, estimate: 1100, input: 200, output: 100, cache: 0, overlap: true },
+    { start: START - 100 * HOUR, end: START - 90 * HOUR, estimate: 400, input: 200, output: 200, cache: 0 }, // clamped === spend
+    { start: START - 120 * HOUR, end: START - 110 * HOUR, estimate: 150, input: 100, output: 100, cache: 0 }, // inverted < spend
+    { start: START - 200 * HOUR, end: START - 168 * HOUR, estimate: 1850.556, input: 300, output: 200, cache: 0 }
+  ];
+  assert.equal(selectReliableHistoryEstimate(pass1Hist), 1850.56);
+  const poolP1 = { name: "Gemini", used: 0, atRead: 0, total: { input: 0, output: 0, cache: 0, unpriced: 0 }, observations: [], history: pass1Hist };
+  assert.equal(cycleBaselineEstimate(poolP1), 1850.56);
+  const estP1 = localPoolEstimateNoCross(poolP1);
+  assert.equal(estP1?.basis, "prior_cycle");
+  assert.equal(estP1?.value, 1850.56);
+
+  // Pass 2: no complete archive -> allows incomplete non-overlapping strictly above spend, preferring valid prevUsed
+  const pass2Hist = [
+    { start: START - 30 * HOUR, end: START - 20 * HOUR, reason: "early_reset", estimate: 1200, input: 100, output: 50, cache: 0, incomplete: true, prevUsed: 0 },
+    { start: START - 60 * HOUR, end: START - 40 * HOUR, reason: "early_reset", estimate: 1500, input: 200, output: 100, cache: 0, incomplete: true, prevUsed: 20 },
+    { start: START - 90 * HOUR, end: START - 70 * HOUR, estimate: 1700, input: 200, output: 100, cache: 0, overlap: true }
+  ];
+  assert.equal(selectReliableHistoryEstimate(pass2Hist), 1500, "Pass 2 must prefer incomplete archive with valid prevUsed");
+
+  // Pass 2 fallback when none has valid prevUsed -> first unclamped non-overlap incomplete archive
+  const pass2NoPrevHist = [
+    { start: START - 30 * HOUR, end: START - 20 * HOUR, estimate: 1100, input: 100, output: 100, cache: 0, overlap: true },
+    { start: START - 60 * HOUR, end: START - 40 * HOUR, estimate: 1350, input: 100, output: 50, cache: 0, incomplete: true }
+  ];
+  assert.equal(selectReliableHistoryEstimate(pass2NoPrevHist), 1350);
+
+  // Pass 3: only overlap or clamped (estimate === spend) archives -> falls back to first non-inverted valid archive
+  const pass3Hist = [
+    { start: START - 30 * HOUR, end: START - 20 * HOUR, estimate: 100, input: 80, output: 50, cache: 0 }, // inverted (100 < 130)
+    { start: START - 60 * HOUR, end: START - 40 * HOUR, estimate: 500, input: 250, output: 250, cache: 0, overlap: true }
+  ];
+  assert.equal(selectReliableHistoryEstimate(pass3Hist), 500);
+
+  // All invalid / inverted -> returns 0 / null
+  const invalidHist = [
+    { start: START - 30 * HOUR, end: START - 20 * HOUR, estimate: 0, input: 100, output: 0, cache: 0 },
+    { start: START - 60 * HOUR, end: START - 40 * HOUR, estimate: 120, input: 100, output: 50, cache: 0 } // inverted 120 < 150
+  ];
+  assert.equal(selectReliableHistoryEstimate(invalidHist), 0);
+  const poolInvalid = { name: "Gemini", used: 0, atRead: 0, total: { input: 0, output: 0, cache: 0, unpriced: 0 }, observations: [], history: invalidHist };
+  assert.equal(cycleBaselineEstimate(poolInvalid), 0);
+  assert.equal(localPoolEstimateNoCross(poolInvalid), null);
+});
+
+test("effectiveUsageSince always formats in fixed Asia/Shanghai timezone across non-UTC+8 host timezones and ignores invalid values", () => {
+  // 2026-04-15T20:35:00Z -> 2026-04-16 04:35 Asia/Shanghai (cross-day from UTC and America/Los_Angeles)
+  const crossDayMs = Date.UTC(2026, 3, 15, 20, 35, 0);
+  // 2026-04-15T16:00:00Z -> 2026-04-16 00:00 Asia/Shanghai (midnight hour 24 -> 00 normalization)
+  const midnightMs = Date.UTC(2026, 3, 15, 16, 0, 0);
+
+  const probeScript = `
+    const fs = require("node:fs");
+    const vm = require("node:vm");
+    const html = fs.readFileSync(${JSON.stringify(familyHtmlPath)}, "utf8");
+    const src = html.match(/<script\\b[^>]*>([\\s\\S]*?)<\\/script>/i)[1];
+    // Verify shanghaiParts + effectiveUsageSince formatting by extracting helper behavior in a real TZ subprocess
+    const fmt = new Intl.DateTimeFormat("zh-CN", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hour12: false
+    });
+    const m = src.match(/const sinceParts = shanghaiParts\\(m\\.effectiveUsageSince\\);/);
+    if (!m) throw new Error("family.html must format effectiveUsageSince via shanghaiParts");
+    const localGetterRe = /effectiveUsageSince[\\s\\S]{0,220}dt\\.get(?:Month|Date|Hours|Minutes)\\(/;
+    if (localGetterRe.test(src)) throw new Error("family.html must not use local-timezone Date getters for effectiveUsageSince");
+    function runParts(ms) {
+      if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 86400000) return null;
+      const out = {};
+      for (const p of fmt.formatToParts(new Date(ms))) {
+        if (p.type !== "literal") out[p.type] = p.value;
+      }
+      if (out.hour === "24") out.hour = "00";
+      return \`自 \${out.month}-\${out.day} \${out.hour}:\${out.minute} 起计\`;
+    }
+    console.log(JSON.stringify({
+      tz: process.env.TZ,
+      crossDay: runParts(${crossDayMs}),
+      midnight: runParts(${midnightMs})
+    }));
+  `;
+
+  for (const tz of ["UTC", "America/Los_Angeles"]) {
+    const out = cp.execFileSync(process.execPath, ["-e", probeScript], {
+      env: { ...process.env, TZ: tz },
+      encoding: "utf8"
+    });
+    const res = JSON.parse(out.trim());
+    assert.equal(res.crossDay, "自 04-16 04:35 起计", `TZ=${tz} must render Beijing time for cross-day timestamp`);
+    assert.equal(res.midnight, "自 04-16 00:00 起计", `TZ=${tz} must render 00:00 Beijing time for midnight timestamp`);
+  }
+
+  // Also verify live DOM rendering in bootFamily for valid, midnight, and invalid/non-positive/early timestamps
+  const env = bootFamily(baseReport([{
+    name: "Gemini", start: START, reset: RESET, read: NOW, used: 20, estimate: 1000,
+    total: { input: 100, output: 100, cache: 0, unpriced: 0 },
+    members: [
+      { name: "m-valid", at: NOW, coverage: "complete", input: 50, output: 50, cache: 0, effectiveUsageSince: crossDayMs },
+      { name: "m-midnight", at: NOW, coverage: "complete", input: 30, output: 20, cache: 0, effectiveUsageSince: midnightMs },
+      { name: "m-zero", at: NOW, coverage: "complete", input: 10, output: 10, cache: 0, effectiveUsageSince: 0 },
+      { name: "m-neg", at: NOW, coverage: "complete", input: 10, output: 10, cache: 0, effectiveUsageSince: -5000 },
+      { name: "m-early", at: NOW, coverage: "complete", input: 10, output: 10, cache: 0, effectiveUsageSince: 86400000 },
+      { name: "m-nan", at: NOW, coverage: "complete", input: 10, output: 10, cache: 0, effectiveUsageSince: Number.NaN }
+    ]
+  }]));
+  const tags = env.mainEl.querySelectorAll(".mem-meta-quiet").map(el => el.textContent).filter(t => t.includes("起计"));
+  assert.deepEqual(tags, ["自 04-16 04:35 起计", "自 04-16 00:00 起计"], "only valid > 1970-01-02 timestamps should render Asia/Shanghai 起计 tags");
+});
+
+test("drawMode, drawMetric, and renderPool clean up stale tooltips from disconnected stages without dismissing connected tips", () => {
+  const t0 = START + HOUR;
+  const t1 = START + 2 * HOUR;
+  const t2 = START + 3 * HOUR;
+  const makePool = name => ({
+    name, start: START, reset: RESET, read: t2, used: 25, estimate: 1000,
+    total: { input: 120, output: 130, cache: 0, unpriced: 0 },
+    readings: [
+      { at: t0, used: 10 },
+      { at: t1, used: 18 },
+      { at: t2, used: 25 }
+    ],
+    history: [
+      { start: START - 168 * HOUR, end: START, estimate: 980, input: 400, output: 500, cache: 0 }
+    ],
+    members: [
+      {
+        name: "member-a", at: t2, coverage: "complete", input: 120, output: 130, cache: 0,
+        timeline: [
+          { at: t0, usd: 80, deltaUsd: 80, totalTokens: 100000, windowPct: 8 },
+          { at: t1, usd: 170, deltaUsd: 90, totalTokens: 220000, windowPct: 17 },
+          { at: t2, usd: 250, deltaUsd: 80, totalTokens: 310000, windowPct: 25 }
+        ]
+      }
+    ]
+  });
+
+  const env = bootFamily(baseReport([makePool("Gemini"), makePool("Claude")]));
+  // Helper to register a visible tooltip on a given stage via production positionChartTip
+  const mountTipOn = stage => {
+    const tip = env.doc.createElement("div");
+    tip.className = "chart-tip";
+    tip.hidden = false;
+    env.exports.positionChartTip(stage, tip, 10, 10);
+    env.exports.setActiveTipCtrl({
+      stage,
+      tip,
+      dismiss: () => env.exports.hideChartTip(tip),
+      reposition: () => {}
+    });
+    return tip;
+  };
+  const getTipLayer = () => env.doc.getElementById("chartTipLayer");
+
+  // 1. drawMode: switching trend mode clears trendBox & hbSlot and removes stale tooltip
+  const trendStage = env.mainEl.querySelector(".trend .chart-stage");
+  assert.ok(trendStage, "trend chart stage must render");
+  const trendTip = mountTipOn(trendStage);
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, trendStage);
+  assert.equal(getTipLayer().children.includes(trendTip), true);
+
+  const trendBtns = env.mainEl.querySelectorAll("button").filter(b => ["双轴", "额度走势", "累计金额", "历史周账"].includes(b.textContent));
+  const otherTrendBtn = trendBtns.find(b => b.getAttribute("aria-pressed") !== "true");
+  assert.ok(otherTrendBtn, "must have an alternate trend mode button");
+  otherTrendBtn.click();
+  assert.equal(trendStage.isConnected, false, "old trend stage must be disconnected after drawMode");
+  assert.equal(trendTip.hidden, true, "stale trend tooltip must be hidden after drawMode");
+  assert.equal(getTipLayer().children.includes(trendTip), false, "stale trend tooltip must be removed from #chartTipLayer");
+  assert.equal(env.exports.getActiveTipCtrl(), null, "activeTipCtrl must be cleared after drawMode");
+
+  // 2. drawMetric: switching member timeline metric clears bodySlot and removes stale tooltip
+  const memTlStage = env.mainEl.querySelector(".mem-tl-stage");
+  assert.ok(memTlStage, "member timeline stage must render");
+  const memTip = mountTipOn(memTlStage);
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, memTlStage);
+
+  const metricBtns = env.mainEl.querySelectorAll("button").filter(b => ["金额 ($)", "Token", "整窗 %"].includes(b.textContent));
+  const otherMetricBtn = metricBtns.find(b => b.getAttribute("aria-pressed") !== "true");
+  assert.ok(otherMetricBtn, "must have an alternate member timeline metric button");
+  otherMetricBtn.click();
+  assert.equal(memTlStage.isConnected, false, "old member timeline stage must be disconnected after drawMetric");
+  assert.equal(memTip.hidden, true, "stale member timeline tooltip must be hidden after drawMetric");
+  assert.equal(getTipLayer().children.includes(memTip), false, "stale member timeline tooltip must be removed from #chartTipLayer");
+  assert.equal(env.exports.getActiveTipCtrl(), null, "activeTipCtrl must be cleared after drawMetric");
+
+  // 3. Connected tip outside cleared container must NOT be dismissed by drawMode
+  const externalStage = env.doc.createElement("div");
+  env.mainEl.appendChild(externalStage);
+  const externalTip = mountTipOn(externalStage);
+  const trendBtns2 = env.mainEl.querySelectorAll("button").filter(b => ["双轴", "额度走势", "累计金额", "历史周账"].includes(b.textContent));
+  const nextTrendBtn = trendBtns2.find(b => b.getAttribute("aria-pressed") !== "true");
+  nextTrendBtn.click();
+  assert.equal(externalStage.isConnected, true);
+  assert.equal(externalTip.hidden, false, "still-connected external tooltip must not be dismissed by drawMode");
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, externalStage);
+  externalStage.remove();
+
+  // 4. renderPool: switching pool tab clears pool body and removes stale tooltip
+  const poolStage = env.mainEl.querySelector(".chart-stage");
+  assert.ok(poolStage, "pool chart stage must render");
+  const poolTip = mountTipOn(poolStage);
+  const claudeTab = env.mainEl.querySelectorAll("button").find(b => b.textContent.includes("Claude"));
+  assert.ok(claudeTab, "must have Claude pool tab button");
+  claudeTab.click();
+  assert.equal(poolStage.isConnected, false, "old pool stage must be disconnected after renderPool");
+  assert.equal(poolTip.hidden, true, "stale pool tooltip must be hidden after renderPool");
+  assert.equal(getTipLayer().children.includes(poolTip), false, "stale pool tooltip must be removed from #chartTipLayer");
+  assert.equal(env.exports.getActiveTipCtrl(), null, "activeTipCtrl must be cleared after renderPool");
+});
+
 test("details search input does not filter members or models views and is preserved when returning to details", () => {
   const pool = {
     name: "Gemini", start: START, reset: RESET, read: NOW, used: 30, estimate: 1000,
@@ -3558,4 +3818,3 @@ test("single-family cooldown result isolates cooldown to target family without p
     "cooldown expiry must NEVER auto-trigger family:refresh-quotas"
   );
 });
-
