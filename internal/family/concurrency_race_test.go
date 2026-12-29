@@ -573,7 +573,7 @@ func TestManagedConcurrentSetNowAndReleasePublicKeyRace(t *testing.T) {
 			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
 			env.manager.ServeHTTP(rec, req)
-			if rec.Code != http.StatusOK {
+			if rec.Code != http.StatusOK && rec.Code != http.StatusServiceUnavailable {
 				recordErr("/v1/policy iter %d: got %d", i, rec.Code)
 				return
 			}

@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -719,6 +720,59 @@ func TestControllerSetAutoUpgradeAndUpgradeActions(test *testing.T) {
 
 	cancel()
 	<-done
+}
+
+func TestReportPresenceHeaderAndStrictDecode(test *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC).UnixMilli()
+	twoMinAgo := now - 2*60*1000
+	upload := strings.Repeat("b", 64)
+	var gotPresence string
+	payload := fmt.Sprintf(`{
+		"group":"Presence-Group",
+		"now":%d,
+		"uploadAllowed":true,
+		"pools":[{"name":"Gemini","read":%d,"reset":%d}],
+		"members":[
+			{"name":"成员甲","you":true,"online":true,"lastSeen":%d,"clientState":"online","usage":[]},
+			{"name":"成员乙","online":true,"lastSeen":%d,"clientState":"evidence","usage":[]},
+			{"name":"成员丙","online":false,"clientState":"offline","usage":[]}
+		]
+	}`, now, now, now+7*24*3600*1000, twoMinAgo, twoMinAgo)
+
+	remote := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		gotPresence = request.Header.Get("X-Magpie-Family-Presence")
+		writer.Header().Set("Content-Type", reportMediaType)
+		writer.Write([]byte(payload))
+	}))
+	defer remote.Close()
+
+	member := membership{Server: remote.URL, redemption: redemption{Upload: upload}}
+	report, err := member.report(test.Context())
+	if err != nil {
+		test.Fatalf("report() failed: %v", err)
+	}
+	if gotPresence != "1" {
+		test.Fatalf("X-Magpie-Family-Presence = %q, want 1", gotPresence)
+	}
+	var strictGot familyReport
+	if !strict([]byte(payload), &strictGot) {
+		test.Fatalf("strict() failed to decode presence memberRow payload")
+	}
+	if len(report.Members) != 3 {
+		test.Fatalf("members len = %d, want 3", len(report.Members))
+	}
+	if report.Members[1].Online == nil || !*report.Members[1].Online || report.Members[1].LastSeen != twoMinAgo || report.Members[1].ClientState != "evidence" {
+		test.Fatalf("member 1 presence lost: %+v", report.Members[1])
+	}
+	if report.Members[2].Online == nil || *report.Members[2].Online || report.Members[2].ClientState != "offline" {
+		test.Fatalf("member 2 offline presence lost: %+v", report.Members[2])
+	}
+	encoded := mustJSON(test, report)
+	for _, key := range []string{`"online"`, `"lastSeen"`, `"clientState"`} {
+		if !bytes.Contains(encoded, []byte(key)) {
+			test.Fatalf("re-encoded report lost key %s: %s", key, encoded)
+		}
+	}
 }
 
 func writeSealedRaw(test *testing.T, dirs paths, name string, plain []byte) []byte {
