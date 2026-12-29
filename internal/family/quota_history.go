@@ -789,6 +789,10 @@ func (srv *Server) quotaInput(group string, pool *Pool, capacity float64, interv
 		if srv != nil && srv.groups != nil {
 			usageSince = memberUsageSince(srv.groups[group], member.Name)
 		}
+		var preResetUSD float64
+		if member.PreReset != nil {
+			preResetUSD = member.PreReset.USD()
+		}
 		history, err := readQuotaHistory(srv.quotaPath(group, member.Name, pool.Name))
 		if err != nil {
 			exclude(member.Name, "history_missing")
@@ -811,8 +815,9 @@ func (srv *Server) quotaInput(group string, pool *Pool, capacity float64, interv
 			}
 			if entry.Read < pool.Start {
 				if pool.earlyResetFloorMS > 0 && entry.Reset == pool.Reset {
-					// Pre-reset readings in the same natural Reset are expected after an early reset.
-					break
+					// Pre-reset readings in the same natural Reset are expected after an early reset;
+					// skip them instead of breaking because multi-device writes may arrive out of order.
+					continue
 				}
 				exclude(member.Name, "history_invalid")
 				memberValid = false
@@ -821,7 +826,7 @@ func (srv *Server) quotaInput(group string, pool *Pool, capacity float64, interv
 			if entry.At > member.At {
 				continue
 			}
-			if quotaEntryExcludedByUsageSince(entry, usageSince, member.USD(), true) {
+			if quotaEntryExcludedByUsageSince(entry, usageSince, member.USD()+preResetUSD, true) {
 				continue
 			}
 			if entry.At-entry.Read > int64(2*input.IntervalSeconds)*1000 {
