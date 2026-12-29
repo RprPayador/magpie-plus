@@ -3170,6 +3170,7 @@ test("family:visibility resumes admin refresh short-polling and converges runnin
 
   // Admin starts quota refresh -> banner enters running state and 4s short poll is scheduled
   env.dispatchParentMessage({ type: "family:refresh-quotas-status", state: "running", message: "正在触发刷新…" });
+  env.dispatchParentMessage({ type: "family:refresh-quotas-result", ok: true, refreshing: true });
   env.dispatchParentMessage({ type: "family:report-update", payload: adminFixture(true), fromPoll: false });
   assert.equal(env.exports.getState().refreshBanner?.state, "running");
   assert.notEqual(env.exports.getPollState().pollTimer, null);
@@ -3613,4 +3614,242 @@ test("valid group, poolKey, and page are preserved across background refresh for
     payload: baseReport(makePools(5))
   });
   assert.equal(memberEnv.exports.getState().poolKey, "Claude & GPT", "valid non-admin poolKey must be preserved on refresh");
+});
+
+test("card-level single-family refresh dispatches family parameter, isolates running state, and works with 0 pools", () => {
+  const serverNow = NOW;
+  const payload = cooldownAdminPayload(serverNow, 0);
+  payload.reports[0].group = "Family-A";
+  payload.reports[0].owner = "owner-a@example.com";
+  payload.reports.push(
+    {
+      ...payload.reports[0],
+      group: "Family-B",
+      owner: "owner-b@example.com",
+      refreshStatus: {
+        mode: "live-agy",
+        source: "vps-gcp-agy",
+        egress: "us-west-1",
+        updatedAt: serverNow - 60_000,
+        cooldownUntil: 0
+      }
+    },
+    {
+      ...payload.reports[0],
+      group: "Family-New",
+      owner: "owner-new@example.com",
+      pools: [],
+      refreshStatus: {
+        mode: "live-agy",
+        source: "vps-gcp-agy",
+        egress: "us-west-1",
+        updatedAt: 0,
+        cooldownUntil: 0
+      }
+    },
+    {
+      ...payload.reports[0],
+      group: "Family-Unbound",
+      owner: "",
+      refreshStatus: null
+    }
+  );
+
+  const env = bootFamily(payload, { initialNow: serverNow });
+  const cardBtns = env.mainEl.querySelectorAll('[data-family-refresh-btn="1"]');
+  assert.equal(cardBtns.length, 3, "only bound families (including 0-pool Family-New) render card refresh buttons");
+  assert.deepEqual(
+    cardBtns.map(b => b.getAttribute("data-group")),
+    ["Family-A", "Family-B", "Family-New"]
+  );
+
+  // Click Family-A card refresh button -> sends family: "Family-A", disables only Family-A
+  cardBtns[0].click();
+  const refreshMsgs = () => env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas");
+  assert.equal(refreshMsgs().length, 1);
+  assert.deepEqual({ ...refreshMsgs()[0].msg }, { type: "family:refresh-quotas", family: "Family-A" });
+  assert.equal(cardBtns[0].disabled, true, "Family-A card button must be disabled while refreshing");
+  assert.equal(cardBtns[0].querySelector("span").textContent, "刷新中…");
+  assert.equal(cardBtns[1].disabled, false, "Family-B card button must stay enabled while Family-A refreshes");
+  assert.equal(cardBtns[2].disabled, false, "Family-New (0 pools) card button must stay enabled");
+
+  // Bridge confirms Family-A queued -> Family-B and Family-New remain clickable
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    family: "Family-A",
+    refreshing: true,
+    queuedFamilies: ["Family-A"],
+    serverTimeMs: serverNow,
+    message: "Family-A 正在后台优先刷新"
+  });
+  assert.equal(cardBtns[0].disabled, true);
+  assert.equal(cardBtns[1].disabled, false);
+
+  // Click Family-New (pools.length === 0) to trigger initial sync
+  cardBtns[2].click();
+  assert.equal(refreshMsgs().length, 2);
+  assert.deepEqual({ ...refreshMsgs()[1].msg }, { type: "family:refresh-quotas", family: "Family-New" });
+  assert.equal(cardBtns[2].disabled, true);
+
+  // Poll report arrives showing Family-A completed -> Family-A recovers while Family-New is still in-flight
+  const updated = JSON.parse(JSON.stringify(payload));
+  updated.serverTimeMs = serverNow + 4_000;
+  updated.reports[0].refreshStatus.refreshing = false;
+  updated.reports[0].refreshStatus.updatedAt = serverNow + 4_000;
+  env.dispatchParentMessage({ type: "family:report-update", payload: updated, fromPoll: true });
+  const afterPollBtns = env.mainEl.querySelectorAll('[data-family-refresh-btn="1"]');
+  assert.equal(afterPollBtns[0].disabled, false, "Family-A recovers once poll reports non-refreshing");
+  assert.equal(afterPollBtns[0].querySelector("span").textContent, "刷新额度");
+  assert.equal(afterPollBtns[2].disabled, true, "in-flight Family-New remains disabled until result arrives");
+});
+
+test("top toolbar refresh button follows famSel single-family filter and restores full refresh on all-families", () => {
+  const serverNow = NOW;
+  const payload = cooldownAdminPayload(serverNow, serverNow + 5_000);
+  payload.reports[0].group = "Family-A";
+  payload.reports[0].owner = "owner-a@example.com";
+  payload.reports.push({
+    ...payload.reports[0],
+    group: "Family-B",
+    owner: "owner-b@example.com",
+    refreshStatus: {
+      mode: "live-agy",
+      source: "vps-gcp-agy",
+      egress: "us-west-1",
+      updatedAt: serverNow - 60_000,
+      cooldownUntil: 0
+    }
+  });
+
+  const env = bootFamily(payload, { initialNow: serverNow });
+  const topBtn = () => env.mainEl.querySelector(".btn-refresh-all");
+  const famSel = () => env.mainEl.querySelectorAll(".ctrl-select").find(s => s.getAttribute("aria-label") === "家庭组");
+
+  // All-families view: Family-B is not in cooldown -> top button enabled with "刷新全部额度"
+  assert.equal(topBtn().disabled, false);
+  assert.equal(topBtn().querySelector("span").textContent, "刷新全部额度");
+
+  // Filter to Family-A (in 5s cooldown) -> top button shows Family-A's cooldown and is disabled
+  famSel().value = "Family-A";
+  famSel().onchange();
+  assert.equal(topBtn().disabled, true, "top button must reflect selected Family-A cooldown");
+  assert.equal(topBtn().querySelector("span").textContent, "冷却中 (5s)");
+
+  // Filter to Family-B (no cooldown) -> top button shows "刷新当前家庭" and sends family: "Family-B"
+  famSel().value = "Family-B";
+  famSel().onchange();
+  assert.equal(topBtn().disabled, false);
+  assert.equal(topBtn().querySelector("span").textContent, "刷新当前家庭");
+  topBtn().click();
+  let msgs = env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas");
+  assert.equal(msgs.length, 1);
+  assert.deepEqual({ ...msgs[0].msg }, { type: "family:refresh-quotas", family: "Family-B" });
+
+  // Complete Family-B refresh, switch back to All Families -> label restores to "刷新全部额度" and omits family
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    family: "Family-B",
+    completed: true,
+    serverTimeMs: serverNow
+  });
+  famSel().value = "";
+  famSel().onchange();
+  assert.equal(topBtn().disabled, false);
+  assert.equal(topBtn().querySelector("span").textContent, "刷新全部额度");
+  topBtn().click();
+  msgs = env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas");
+  assert.equal(msgs.length, 2);
+  assert.deepEqual({ ...msgs[1].msg }, { type: "family:refresh-quotas" });
+  assert.equal("family" in msgs[1].msg, false, "all-families refresh must omit family field");
+});
+
+test("single-family cooldown result isolates cooldown to target family without polluting activeCooldownUntil or other families", () => {
+  const serverNow = NOW;
+  const payload = cooldownAdminPayload(serverNow, 0);
+  payload.reports[0].group = "Family-A";
+  payload.reports[0].owner = "owner-a@example.com";
+  payload.reports.push({
+    ...payload.reports[0],
+    group: "Family-B",
+    owner: "owner-b@example.com",
+    refreshStatus: {
+      mode: "live-agy",
+      source: "vps-gcp-agy",
+      egress: "us-west-1",
+      updatedAt: serverNow - 60_000,
+      cooldownUntil: 0
+    }
+  });
+
+  const env = bootFamily(payload, { initialNow: serverNow });
+  const getCardBtn = grp => env.mainEl.querySelectorAll('[data-family-refresh-btn="1"]').find(b => b.getAttribute("data-group") === grp);
+  const getBadge = grp => env.mainEl.querySelectorAll('[data-vps-refresh-badge="1"]').find(b => b.getAttribute("data-group") === grp);
+
+  // Trigger single-family cooldown for Family-A (4s)
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    family: "Family-A",
+    cooldown: true,
+    cooldownUntil: serverNow + 4_000,
+    cooldownSeconds: 4,
+    serverTimeMs: serverNow
+  });
+
+  // Global activeCooldownUntil must remain 0; Family-B must remain untouched and clickable
+  assert.equal(env.exports.getCooldownState().activeCooldownUntil, 0, "single-family cooldown must NOT pollute activeCooldownUntil");
+  assert.equal(env.exports.getState().reports[1].refreshStatus.cooldownUntil, 0, "Family-B cooldownUntil must remain 0");
+  assert.equal(getCardBtn("Family-A").disabled, true);
+  assert.equal(getCardBtn("Family-A").querySelector("span").textContent, "冷却中 (4s)");
+  assert.match(getBadge("Family-A").title, /当前防风控冷却剩余 4s/);
+  assert.equal(getCardBtn("Family-B").disabled, false, "Family-B must remain clickable while Family-A is in cooldown");
+  assert.doesNotMatch(getBadge("Family-B").title, /当前防风控冷却剩余/);
+  assert.equal(env.mainEl.querySelector(".btn-refresh-all").disabled, false, "top button stays enabled in all-families view");
+  assert.equal(env.activeIntervals().length, 1, "exactly one cooldown timer for Family-A");
+
+  // Click Family-B immediately -> dispatches Family-B refresh without being blocked by Family-A
+  getCardBtn("Family-B").click();
+  const refreshMsgs = env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas");
+  assert.equal(refreshMsgs.length, 1);
+  assert.deepEqual({ ...refreshMsgs[0].msg }, { type: "family:refresh-quotas", family: "Family-B" });
+
+  // Family-B also enters 2s cooldown -> still only ONE timer ticks both cards and badges
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    family: "Family-B",
+    cooldown: true,
+    cooldownUntil: serverNow + 2_000,
+    cooldownSeconds: 2,
+    serverTimeMs: serverNow
+  });
+  assert.equal(env.activeIntervals().length, 1, "multi-family cooldowns must share a single 1s interval");
+  assert.equal(getCardBtn("Family-B").disabled, true);
+  assert.equal(getCardBtn("Family-B").querySelector("span").textContent, "冷却中 (2s)");
+
+  // Advance 2s: Family-B recovers while Family-A still has 2s remaining
+  env.advanceTime(2_000);
+  assert.equal(getCardBtn("Family-B").disabled, false, "Family-B must recover at 0s");
+  assert.equal(getCardBtn("Family-B").querySelector("span").textContent, "刷新额度");
+  assert.equal(getCardBtn("Family-A").disabled, true);
+  assert.equal(getCardBtn("Family-A").querySelector("span").textContent, "冷却中 (2s)");
+  assert.equal(env.activeIntervals().length, 1);
+
+  // Hide document -> single timer pauses
+  env.setVisibility("hidden");
+  assert.equal(env.activeIntervals().length, 0, "timer must pause when hidden");
+  env.advanceTime(3_000);
+  env.setVisibility("visible");
+
+  // Return visible after Family-A expired -> both recovered, 0 timers, 0 auto-refreshes
+  assert.equal(getCardBtn("Family-A").disabled, false);
+  assert.equal(getCardBtn("Family-A").querySelector("span").textContent, "刷新额度");
+  assert.equal(env.activeIntervals().length, 0);
+  assert.equal(
+    env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length,
+    1,
+    "cooldown expiry must NEVER auto-trigger family:refresh-quotas"
+  );
 });

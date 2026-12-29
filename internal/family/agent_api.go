@@ -480,7 +480,7 @@ func (manager *Managed) collectAgentSnapshot() (agentSnapshot, error) {
 			}
 		}
 	}
-	applyCrossFamilyPlanEstimates(reports, book.Capacities)
+	applyCrossFamilyPlanEstimatesWithMetrics(reports, book.Capacities, true)
 
 	reportMap := make(map[string]Report, len(reports))
 	order := make([]string, 0, len(reports))

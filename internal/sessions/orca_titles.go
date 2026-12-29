@@ -2,12 +2,14 @@ package sessions
 
 import (
 	"cmp"
+	"context"
 	"database/sql"
 	"errors"
 	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,7 +53,8 @@ func (n orcaName) over(custom string) string {
 // session id, read for the agents in mask.
 var orcaTitles struct {
 	sync.Mutex
-	path  string
+	path  string   // canonical joined key of paths; Reset() clears this to ""
+	paths []string // multi-instance agent-session-domain.db paths
 	stamp string
 	at    time.Time
 	mask  uint8 // the agents names were read for: orcaClaude, orcaCodex, orcaAgy
@@ -83,6 +86,9 @@ var orcaProviders = []struct{ agent, provider string }{
 // looked at again. Tests set it to 0.
 var orcaTitlesHeld = 2 * time.Second
 
+// orcaTitleDBTimeout bounds each SQLite read of agent-session-domain.db.
+var orcaTitleDBTimeout = 10 * time.Second
+
 // OrcaTitleDBPath is where Orca keeps its chats' store: its Electron
 // userData folder, appData's "orca" (the name in Orca's package.json, which
 // has no productName; its CLI's getPlatformUserDataPath reads the same), so
@@ -95,6 +101,22 @@ func OrcaTitleDBPath() string {
 		return ""
 	}
 	return filepath.Join(data, "agent-session-domain.db")
+}
+
+// orcaTitleDBPaths are all candidate agent-session-domain.db paths across
+// Orca desktop, dev, headless orcad (~/.orca, ~/.orca-dev), and environment
+// override folders, deduplicated in search order.
+func orcaTitleDBPaths() []string {
+	home, err := appdir.Home()
+	if err != nil {
+		return nil
+	}
+	dirs := appdir.OrcaDirs(home)
+	out := make([]string, 0, len(dirs))
+	for _, dir := range dirs {
+		out = append(out, filepath.Join(dir, "agent-session-domain.db"))
+	}
+	return out
 }
 
 // orcaAppData is Electron's appData folder on goos, which Orca's userData
@@ -149,24 +171,33 @@ func orcaAgentBit(agent string) uint8 {
 // read, is not Orca's, and a store that can't be read leaves the names last
 // read standing: unknown, not untitled.
 func orcaTitlesFor(keys []string) map[string]orcaName {
-	return orcaTitlesAt(OrcaTitleDBPath(), keys, orcaMask())
+	return orcaTitlesAtPaths(orcaTitleDBPaths(), keys, orcaMask())
 }
 
 // orcaTitlesAt are the names in the store at path for the keys of the
 // agents in mask.
 func orcaTitlesAt(path string, keys []string, mask uint8) map[string]orcaName {
+	if path == "" {
+		return map[string]orcaName{}
+	}
+	return orcaTitlesAtPaths([]string{path}, keys, mask)
+}
+
+// orcaTitlesAtPaths are the aggregated names across all stores in paths for
+// the keys of the agents in mask.
+func orcaTitlesAtPaths(paths []string, keys []string, mask uint8) map[string]orcaName {
 	out := map[string]orcaName{}
 	var asked uint8
 	for _, k := range keys {
 		agent, _, _ := strings.Cut(k, ":")
 		asked |= orcaAgentBit(agent)
 	}
-	if path == "" || asked&mask == 0 {
+	if len(paths) == 0 || asked&mask == 0 {
 		return out
 	}
 	orcaTitles.Lock()
 	defer orcaTitles.Unlock()
-	ensureOrcaTitles(path, mask)
+	ensureOrcaTitles(paths, mask)
 	for _, k := range keys {
 		agent, id, ok := strings.Cut(k, ":")
 		if !ok || orcaAgentBit(agent)&mask == 0 {
@@ -188,13 +219,13 @@ func orcaTitle(agent, id string) orcaName {
 	if bit == 0 || id == "" {
 		return orcaName{}
 	}
-	mask, path := orcaMask(), OrcaTitleDBPath()
-	if mask&bit == 0 || path == "" {
+	mask, paths := orcaMask(), orcaTitleDBPaths()
+	if mask&bit == 0 || len(paths) == 0 {
 		return orcaName{}
 	}
 	orcaTitles.Lock()
 	defer orcaTitles.Unlock()
-	ensureOrcaTitles(path, mask)
+	ensureOrcaTitles(paths, mask)
 	return orcaTitles.names[agent][id]
 }
 
@@ -204,16 +235,20 @@ func orcaNamesGen() uint64 {
 	mask := orcaMask()
 	orcaTitles.Lock()
 	defer orcaTitles.Unlock()
-	ensureOrcaTitles(OrcaTitleDBPath(), mask)
+	ensureOrcaTitles(orcaTitleDBPaths(), mask)
 	return orcaTitles.gen
 }
 
-// ensureOrcaTitles reads the store when the names are old, or were read
-// for other agents. The caller holds orcaTitles.
-func ensureOrcaTitles(path string, mask uint8) {
+func orcaPathsKey(paths []string) string {
+	return strings.Join(paths, "\x00")
+}
+
+// ensureOrcaTitles reads the stores when the names are old, or were read
+// for other agents or another set of paths. The caller holds orcaTitles.
+func ensureOrcaTitles(paths []string, mask uint8) {
 	if orcaTitles.names == nil || time.Since(orcaTitles.at) >= orcaTitlesHeld ||
-		orcaTitles.path != path || orcaTitles.asked != mask {
-		scanOrcaTitles(path, mask)
+		orcaTitles.path != orcaPathsKey(paths) || !slices.Equal(orcaTitles.paths, paths) || orcaTitles.asked != mask {
+		scanOrcaTitles(paths, mask)
 	}
 }
 
@@ -226,20 +261,30 @@ func setOrcaNames(names map[string]map[string]orcaName) {
 	orcaTitles.names = names
 }
 
-// scanOrcaTitles reads the names again when the store or its log changed,
+type orcaTitleKey struct{ agent, native string }
+
+type orcaTitleCandidate struct {
+	orcaName
+	updated int64
+}
+
+// scanOrcaTitles reads the names again when any store or its WAL/SHM changed,
 // or magpie may read other agents than when they were read; the caller
 // holds orcaTitles. A store that can't be read leaves the names last read
 // standing (unknown, not untitled), but for an agent magpie may no longer
-// read. A store that is gone takes its names with it. Only the agents in
+// read. Stores that are gone take their names with them. Only the agents in
 // mask are read: one store holds both Claude Code's and Codex's chats, and
 // one the user didn't allow is not read.
-func scanOrcaTitles(path string, mask uint8) {
+func scanOrcaTitles(paths []string, mask uint8) {
 	defer func() { orcaTitles.at = time.Now() }()
-	if orcaTitles.path != path {
-		// another store's names are not this one's, even before this one
-		// can be read
+	key := orcaPathsKey(paths)
+	if orcaTitles.path != key || !slices.Equal(orcaTitles.paths, paths) {
+		// another set of stores' names are not this one's, even before
+		// these can be read
 		setOrcaNames(map[string]map[string]orcaName{})
-		orcaTitles.stamp, orcaTitles.path = "", path
+		orcaTitles.stamp = ""
+		orcaTitles.path = key
+		orcaTitles.paths = slices.Clone(paths)
 	}
 	orcaTitles.asked = mask
 	if orcaTitles.names == nil {
@@ -259,27 +304,84 @@ func scanOrcaTitles(path string, mask uint8) {
 		orcaTitles.stamp = ""
 		return
 	}
-	main, err := os.Stat(path)
-	if errors.Is(err, fs.ErrNotExist) {
+	var existing []string
+	var stampBuilder strings.Builder
+	hadStatErr := false
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		main, err := os.Stat(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			hadStatErr = true
+			continue
+		}
+		existing = append(existing, p)
+		stampBuilder.WriteString(p)
+		stampBuilder.WriteByte('|')
+		stampBuilder.WriteString(main.ModTime().String())
+		stampBuilder.WriteByte('|')
+		stampBuilder.WriteString(strconv.FormatInt(main.Size(), 10))
+		for _, suffix := range []string{"-wal", "-shm"} {
+			if side, serr := os.Stat(p + suffix); serr == nil {
+				stampBuilder.WriteByte('|')
+				stampBuilder.WriteString(suffix)
+				stampBuilder.WriteByte('=')
+				stampBuilder.WriteString(side.ModTime().String())
+				stampBuilder.WriteByte('|')
+				stampBuilder.WriteString(strconv.FormatInt(side.Size(), 10))
+			}
+		}
+		stampBuilder.WriteByte('\n')
+	}
+	if len(existing) == 0 {
+		if hadStatErr {
+			return
+		}
 		setOrcaNames(map[string]map[string]orcaName{})
 		orcaTitles.stamp, orcaTitles.mask = "", mask
 		return
-	} else if err != nil {
-		return
 	}
-	stamp := main.ModTime().String() + "|" + strconv.FormatInt(main.Size(), 10)
-	if wal, err := os.Stat(path + "-wal"); err == nil {
-		stamp += "|" + wal.ModTime().String() + "|" + strconv.FormatInt(wal.Size(), 10)
-	}
+	stamp := stampBuilder.String()
 	if orcaTitles.names != nil && stamp == orcaTitles.stamp && orcaTitles.mask == mask {
 		return
 	}
-	names, ok := readOrcaTitles(path, mask)
-	if !ok {
+	merged := map[orcaTitleKey]orcaTitleCandidate{}
+	anyOK, allOK := false, true
+	for _, p := range existing {
+		cands, ok := readOrcaTitleCandidates(p, mask)
+		if !ok {
+			allOK = false
+			continue
+		}
+		anyOK = true
+		for k, c := range cands {
+			old, seen := merged[k]
+			if !seen || c.user && !old.user || c.user == old.user && c.updated >= old.updated {
+				merged[k] = c
+			}
+		}
+	}
+	if !anyOK {
 		return
 	}
+	names := make(map[string]map[string]orcaName, 2)
+	for k, c := range merged {
+		if names[k.agent] == nil {
+			names[k.agent] = make(map[string]orcaName)
+		}
+		names[k.agent][k.native] = c.orcaName
+	}
 	setOrcaNames(names)
-	orcaTitles.stamp, orcaTitles.mask = stamp, mask
+	if allOK {
+		orcaTitles.stamp = stamp
+	} else {
+		orcaTitles.stamp = ""
+	}
+	orcaTitles.mask = mask
 }
 
 // orcaTitleName is one name of Orca's, as its own store keeps it: the
@@ -340,6 +442,28 @@ func cutOrcaTitleName(s string) string {
 // the store can't be read: the names last read stand then, which is
 // unknown, not untitled.
 func readOrcaTitles(path string, mask uint8) (map[string]map[string]orcaName, bool) {
+	cands, ok := readOrcaTitleCandidates(path, mask)
+	if !ok {
+		return nil, false
+	}
+	out := make(map[string]map[string]orcaName, 2)
+	for k, c := range cands {
+		if out[k.agent] == nil {
+			out[k.agent] = make(map[string]orcaName)
+		}
+		out[k.agent][k.native] = c.orcaName
+	}
+	return out, true
+}
+
+func readOrcaTitleCandidates(path string, mask uint8) (map[orcaTitleKey]orcaTitleCandidate, bool) {
+	ctx := context.Background()
+	var cancel context.CancelFunc = func() {}
+	if orcaTitleDBTimeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, orcaTitleDBTimeout)
+	}
+	defer cancel()
+
 	db, done, err := sqlitedb.OpenReadOnly(path, sqlitedb.WALState(path))
 	if err != nil {
 		return nil, false
@@ -347,7 +471,7 @@ func readOrcaTitles(path string, mask uint8) (map[string]map[string]orcaName, bo
 	defer done()
 	orcaTitles.scans++
 	tables := map[string]bool{}
-	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('agent_session_records', 'agent_session_store_meta')`)
+	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('agent_session_records', 'agent_session_store_meta')`)
 	if err != nil {
 		return nil, false
 	}
@@ -362,9 +486,9 @@ func readOrcaTitles(path string, mask uint8) (map[string]map[string]orcaName, bo
 	if err := rows.Close(); err != nil || rows.Err() != nil {
 		return nil, false
 	}
-	out := make(map[string]map[string]orcaName, 2)
+	found := map[orcaTitleKey]orcaTitleCandidate{}
 	if !tables["agent_session_records"] {
-		return out, true
+		return found, true
 	}
 	var args []any
 	agentOf := map[string]string{}
@@ -378,7 +502,7 @@ func readOrcaTitles(path string, mask uint8) (map[string]map[string]orcaName, bo
 	if tables["agent_session_store_meta"] {
 		forgotten = `AND NOT EXISTS (SELECT 1 FROM agent_session_store_meta AS m WHERE m.key = 'journal.forgotten-chat:' || r.session_id)`
 	}
-	rows, err = db.Query(`SELECT json_extract(r.record_json, '$.provider'), r.adopted_native_id,
+	rows, err = db.QueryContext(ctx, `SELECT json_extract(r.record_json, '$.provider'), r.adopted_native_id,
 		json_extract(r.record_json, '$.conversationName'), json_extract(r.record_json, '$.conversationNameSource'),
 		CAST(json_extract(r.record_json, '$.updatedAt') AS INTEGER)
 		FROM agent_session_records AS r
@@ -390,12 +514,6 @@ func readOrcaTitles(path string, mask uint8) (map[string]map[string]orcaName, bo
 		return nil, false
 	}
 	defer rows.Close()
-	type candidate struct {
-		orcaName
-		updated int64
-	}
-	type key struct{ agent, native string }
-	found := map[key]candidate{}
 	for rows.Next() {
 		var provider, native, name, source sql.NullString
 		var updated sql.NullInt64
@@ -410,8 +528,8 @@ func readOrcaTitles(path string, mask uint8) (map[string]map[string]orcaName, bo
 		if n == "" {
 			continue
 		}
-		k := key{agent, native.String}
-		c := candidate{orcaName{name: n, user: source.String == "user"}, updated.Int64}
+		k := orcaTitleKey{agent, native.String}
+		c := orcaTitleCandidate{orcaName: orcaName{name: n, user: source.String == "user"}, updated: updated.Int64}
 		old, seen := found[k]
 		if !seen || c.user && !old.user || c.user == old.user && c.updated >= old.updated {
 			found[k] = c
@@ -420,11 +538,5 @@ func readOrcaTitles(path string, mask uint8) (map[string]map[string]orcaName, bo
 	if rows.Err() != nil {
 		return nil, false
 	}
-	for k, c := range found {
-		if out[k.agent] == nil {
-			out[k.agent] = make(map[string]orcaName)
-		}
-		out[k.agent][k.native] = c.orcaName
-	}
-	return out, true
+	return found, true
 }
