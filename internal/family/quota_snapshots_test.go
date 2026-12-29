@@ -725,3 +725,122 @@ func TestAlignedMemberUSDAtReadCycleLowerBound(t *testing.T) {
 		t.Fatalf("alignedMemberUSDAtRead(staleMember, pool.Reset-weekMS) = (%v, %v), want (0, true)", usd, ok)
 	}
 }
+
+func TestEnrichAdminReportZeroUsageEvidenceDeviceSynthesis(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	twoMinAgo := now.Add(-2 * time.Minute).UnixMilli()
+	threeMinAgo := now.Add(-3 * time.Minute).UnixMilli()
+
+	zeroCustomer := Customer{Email: "zero@example.invalid", Family: "Ultra-A", Alias: "零消费成员"}
+	activeCustomer := Customer{Email: "active@example.invalid", Family: "Ultra-A", Alias: "活跃成员"}
+	book := directory{
+		Name:      "Ultra-A",
+		Families:  []string{"Ultra-A"},
+		Customers: []Customer{zeroCustomer, activeCustomer},
+	}
+
+	records := map[string]authorization{
+		zeroCustomer.person().id("Ultra-A"): {
+			Devices: []deviceAccess{{
+				DeviceID: "dev-zero-1",
+				Label:    "Win-Desktop",
+				Upload:   "upload-token-1",
+				Permit:   Permit{From: now.Add(-time.Hour).UnixMilli(), Until: now.Add(24 * time.Hour).UnixMilli()},
+				Client:   "agy-usage",
+				Version:  "0.4.20",
+				State:    "evidence",
+				LastSeen: twoMinAgo,
+			}},
+		},
+		activeCustomer.person().id("Ultra-A"): {
+			Devices: []deviceAccess{
+				{
+					DeviceID: "dev-act-1",
+					Label:    "Mac-Main",
+					Upload:   "upload-token-2",
+					Permit:   Permit{From: now.Add(-time.Hour).UnixMilli(), Until: now.Add(24 * time.Hour).UnixMilli()},
+					Client:   "agy-usage",
+					Version:  "0.4.20",
+					State:    "sent",
+					LastSeen: twoMinAgo,
+				},
+				{
+					DeviceID: "dev-act-2",
+					Label:    "Laptop-Idle",
+					Upload:   "upload-token-3",
+					Permit:   Permit{From: now.Add(-time.Hour).UnixMilli(), Until: now.Add(24 * time.Hour).UnixMilli()},
+					Client:   "agy-usage",
+					Version:  "0.4.20",
+					State:    "evidence",
+					LastSeen: threeMinAgo,
+				},
+			},
+		},
+	}
+
+	rep := Report{
+		Group: "Ultra-A",
+		Now:   now.UnixMilli(),
+		Pools: []Pool{{
+			Name:  "Gemini",
+			Start: now.Add(-24 * time.Hour).UnixMilli(),
+			Reset: now.Add(6 * 24 * time.Hour).UnixMilli(),
+			Members: []Member{
+				{
+					Name:     "zero@example.invalid",
+					Coverage: "waiting",
+				},
+				{
+					Name:     "active@example.invalid",
+					At:       threeMinAgo,
+					Coverage: "complete",
+					Amount:   Amount{Input: 40, Output: 60},
+					Devices: []MemberDeviceUsage{{
+						DeviceID: "dev-act-1",
+						USD:      100,
+						amount:   Amount{Input: 40, Output: 60},
+					}},
+				},
+			},
+		}},
+	}
+
+	policy := storedPolicy{IntervalSeconds: 600, AutoUpgrade: true}
+	enrichAdminReport(&rep, book, records, policy, true, quotaRefreshState{}, now)
+
+	zeroM := rep.Pools[0].Members[0]
+	if !zeroM.Online {
+		t.Fatalf("zero-usage member Online = false, want true")
+	}
+	if zeroM.LastSeen != twoMinAgo {
+		t.Fatalf("zero-usage member LastSeen = %d, want %d", zeroM.LastSeen, twoMinAgo)
+	}
+	if zeroM.ClientState != "evidence" {
+		t.Fatalf("zero-usage member ClientState = %q, want %q", zeroM.ClientState, "evidence")
+	}
+	if len(zeroM.Devices) != 1 {
+		t.Fatalf("zero-usage member Devices len = %d, want 1", len(zeroM.Devices))
+	}
+	synDev := zeroM.Devices[0]
+	if synDev.State != "evidence" || !synDev.Online || synDev.LastSeen != twoMinAgo || synDev.USD != 0 || synDev.effectiveUSD() != 0 {
+		t.Fatalf("unexpected synthesized zero-usage device: %+v", synDev)
+	}
+
+	activeM := rep.Pools[0].Members[1]
+	if !activeM.Online || activeM.ClientState != "online" {
+		t.Fatalf("active member Online=%v ClientState=%q, want true/online", activeM.Online, activeM.ClientState)
+	}
+	if math.Abs(activeM.USD()-100) > 1e-6 {
+		t.Fatalf("active member USD = %v, want 100", activeM.USD())
+	}
+	if len(activeM.Devices) != 2 {
+		t.Fatalf("active member Devices len = %d, want 2 (1 usage + 1 zero-usage online)", len(activeM.Devices))
+	}
+	if math.Abs(activeM.Devices[0].USD-100) > 1e-6 || !activeM.Devices[0].Online || activeM.Devices[0].State != "sent" {
+		t.Fatalf("active member primary device altered: %+v", activeM.Devices[0])
+	}
+	if activeM.Devices[1].DeviceID != "dev-act-2" || activeM.Devices[1].State != "evidence" || !activeM.Devices[1].Online || activeM.Devices[1].USD != 0 {
+		t.Fatalf("active member secondary zero-usage device unexpected: %+v", activeM.Devices[1])
+	}
+}
+

@@ -3219,3 +3219,101 @@ test("host.mjs clearStaleEndpoint removes stale endpoint, closes lock fd in fina
     assert.equal(closedFd, 77, `lock descriptor must still be closed in finally on ${code}`);
   }
 });
+
+test("panel.html decouples zero-usage online heartbeat from area chart and renders permanent presence indicators on member cards", async () => {
+  const env = bootPanel(async () => okJson({ state: "off", server: "" }));
+  await new Promise(r => setImmediate(r));
+
+  const now = Date.UTC(2026, 11, 28, 12, 0, 0);
+  const start = now - 24 * HOUR;
+  const reset = start + 7 * 24 * HOUR;
+  const twoMinAgo = now - 2 * 60_000;
+  const threeHrsAgo = now - 3 * HOUR;
+
+  env.exports.renderFamilyReport({
+    group: "在线心跳家庭",
+    now,
+    uploadAllowed: true,
+    pools: [{
+      name: "Gemini",
+      start,
+      reset,
+      read: now,
+      used: 20,
+      estimate: 1000,
+      observations: [
+        { at: start + HOUR, used: 5, usd: 50 },
+        { at: now - 30 * 60_000, used: 20, usd: 200 }
+      ]
+    }],
+    members: [
+      {
+        name: "消费成员",
+        you: true,
+        online: true,
+        lastSeen: twoMinAgo,
+        clientState: "online",
+        usage: [{
+          pool: "Gemini",
+          at: now - 30 * 60_000,
+          input: 80,
+          output: 120,
+          cache: 0,
+          timeline: [
+            { at: start + HOUR, usd: 50, deltaUsd: 50 },
+            { at: now - 30 * 60_000, usd: 200, deltaUsd: 150 }
+          ]
+        }]
+      },
+      {
+        name: "在线待核验",
+        online: true,
+        lastSeen: twoMinAgo,
+        clientState: "evidence",
+        usage: []
+      },
+      {
+        name: "离线零消费",
+        online: false,
+        lastSeen: threeHrsAgo,
+        clientState: "offline",
+        usage: []
+      }
+    ]
+  });
+
+  // Case D: area chart excludes zero-usage members (no "2 人堆叠"/"3 人堆叠" tag), while heartbeat strip renders multi-member pulses
+  const trendHost = env.byId.get("familyTrend");
+  const stackTag = trendHost.querySelectorAll(".tag").find(t => t.textContent.includes("人堆叠"));
+  assert.equal(stackTag, undefined, "area chart must exclude zero-usage members from stacked series");
+  const hbStrip = trendHost.querySelector(".heartbeat-strip");
+  assert.ok(hbStrip, "heartbeat strip must render");
+  assert.match(hbStrip.querySelector(".heartbeat-head").textContent, /成员采样心跳/, "heartbeat header must reflect multiple heartbeat members");
+  const hbSvg = hbStrip.querySelector(".heartbeat-svg");
+  assert.ok(hbSvg, "heartbeat SVG must render");
+  const coloredRects = hbSvg.querySelectorAll("rect").filter(r => r.getAttribute("fill") && r.getAttribute("fill") !== "var(--fg)" && r.getAttribute("fill") !== "var(--tone-5)");
+  const distinctColors = new Set(coloredRects.map(r => r.getAttribute("fill")));
+  assert.ok(distinctColors.size >= 2, `heartbeat strip must include zero-usage member pulse alongside consumption member, got ${distinctColors.size} colors`);
+
+  // Case E: member cards permanently show presence dot, relative time, and evidence/online copy instead of "本周暂无上报"
+  const cards = env.byId.get("familyMembers").querySelectorAll(".mem-card");
+  assert.equal(cards.length, 3);
+
+  // Card 0: online consumption member -> green dot + 2分钟前 + .mem-dot preserved
+  assert.ok(cards[0].querySelector(".mem-dot"), "existing .mem-dot color swatch must be preserved");
+  assert.ok(cards[0].querySelector(".presence-dot.online"), "online member must render green .presence-dot.online");
+  assert.match(cards[0].querySelector(".mem-presence").textContent, /在线.*2分钟前/);
+
+  // Card 1: online zero-usage evidence member -> orange warn dot + 2分钟前 + "已在线 · 待核验" (not "本周暂无上报")
+  assert.ok(cards[1].querySelector(".mem-dot"), "existing .mem-dot must be preserved on zero-usage member");
+  assert.ok(cards[1].querySelector(".presence-dot.warn"), "evidence member must render orange .presence-dot.warn");
+  assert.match(cards[1].querySelector(".mem-presence").textContent, /在线 · 待核验.*2分钟前/);
+  assert.match(cards[1].textContent, /已在线 · 待核验/);
+  assert.doesNotMatch(cards[1].textContent, /本周暂无上报/);
+
+  // Card 2: offline zero-usage member -> gray offline dot + 3小时前 + "本周暂无上报"
+  assert.ok(cards[2].querySelector(".presence-dot.offline"), "offline member must render gray .presence-dot.offline");
+  assert.match(cards[2].querySelector(".mem-presence").textContent, /离线.*3小时前/);
+  assert.match(cards[2].textContent, /本周暂无上报/);
+});
+

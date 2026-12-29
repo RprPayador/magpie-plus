@@ -286,6 +286,9 @@ type memberRow struct {
 	ViewOnly      bool        `json:"viewOnly,omitempty"`
 	QuotaLimitX   float64     `json:"quotaLimitX,omitempty"`
 	QuotaLimitPct float64     `json:"quotaLimitPct,omitempty"`
+	Online        *bool       `json:"online,omitempty"`
+	LastSeen      int64       `json:"lastSeen,omitempty"`
+	ClientState   string      `json:"clientState,omitempty"`
 	Usage         []memberUse `json:"usage"`
 }
 
@@ -427,6 +430,7 @@ func (member membership) request(ctx context.Context, path, token string, report
 		headers["X-Magpie-Family-Metrics"] = "1"
 		headers["X-Magpie-Family-Estimate-Meta"] = "1"
 		headers["X-Magpie-Family-Early-Reset"] = "1"
+		headers["X-Magpie-Family-Presence"] = "1"
 	}
 	if report != nil {
 		headers["Content-Type"] = "application/json"

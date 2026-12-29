@@ -363,6 +363,11 @@ label.switch-row input[type=checkbox] { margin: 0; accent-color: var(--accent); 
 .mem-card { background: var(--card-2); border: 1px solid var(--line); border-radius: 9px; padding: 10px 11px; display: grid; gap: 7px; min-width: 0 }
 .mem-card.is-you { border-color: color-mix(in srgb, var(--accent) 42%, var(--line)) }
 .mem-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none }
+.mem-presence { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); white-space: nowrap }
+.presence-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex: none; background: var(--faint) }
+.presence-dot.online { background: var(--good) }
+.presence-dot.warn { background: var(--warn) }
+.presence-dot.offline { background: var(--faint) }
 .mem-win-bar { display: grid; gap: 4px; min-width: 0 }
 .mem-win-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; font-size: 11px; color: var(--muted) }
 .mem-win-track-wrap { position: relative; padding-top: 0 }
@@ -956,6 +961,16 @@ const shortDay = (t, includeYear = false) => {
   if (!p) return "—";
   return (includeYear ? `${p.year}/` : "") + `${p.month}/${p.day}`;
 };
+const relAgo = (ms, now) => {
+  if (!numeric(ms) || ms <= 0 || !numeric(now)) return "";
+  const diff = Math.max(0, now - ms);
+  const mins = Math.floor(diff / 60000);
+  if (mins < 1) return "刚刚";
+  if (mins < 60) return `${mins}分钟前`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 48) return `${hrs}小时前`;
+  return `${Math.floor(hrs / 24)}天前`;
+};
 const money = v => numeric(v) && v >= 0 ? (v > 0 && v < .0001 ? "<$0.0001" : "$" + v.toFixed(v && v < .01 ? 4 : 2)) : "—";
 const moneyAxis = (v, maxRef = null) => {
   if (!numeric(v)) return "—";
@@ -1340,10 +1355,36 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
     const postMinAt = validTime(pool?.start) ? pool.start : (hasEarly && earlyResetMarkersAll.length ? earlyResetMarkersAll.at(-1) : 0);
     const minAt = useFull ? (validTime(pool?.cycleStart) ? pool.cycleStart : 0) : postMinAt;
     const members = [];
-    for (const m of list(report.members)) {
+    const heartbeatMembers = [];
+    const rawMembers = list(report.members);
+    for (let rawIdx = 0; rawIdx < rawMembers.length; rawIdx++) {
+      const m = rawMembers[rawIdx];
       if (m.viewOnly) continue;
       const use = list(m.usage).find(u => u.pool === pool.name);
-      if (!use) continue;
+      const key = memberColorKey(m, rawIdx);
+      const displayName = m.name + (m.you ? " (我)" : "");
+      const color = resolveMemberColor(colorMap, m, rawIdx);
+      const lastSeen = numeric(m.lastSeen) && m.lastSeen > 0 ? m.lastSeen : 0;
+      const clientState = typeof m.clientState === "string" ? m.clientState : "";
+      const hasPresenceHeartbeat = m.online === true || lastSeen > 0 || clientState.toLowerCase() === "evidence";
+      if (!use) {
+        if (hasPresenceHeartbeat) {
+          heartbeatMembers.push({
+            key,
+            name: displayName,
+            color,
+            totalUsd: 0,
+            isBuckets: false,
+            hasNative: false,
+            pts: [],
+            at: 0,
+            online: m.online,
+            lastSeen,
+            clientState
+          });
+        }
+        continue;
+      }
       const rawSrc = useFull && Array.isArray(use.cycleTimeline) && use.cycleTimeline.length > 0
         ? use.cycleTimeline
         : list(use.timeline);
@@ -1356,19 +1397,42 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
       const baseUsd = useUsd(use);
       const preUsd = useFull ? useUsd(use.preReset) : 0;
       const totalUsd = useFull ? Math.max(baseUsd + preUsd, rawPts.length ? rawPts.at(-1).usd : 0) : baseUsd;
-      if (totalUsd <= 0 && !rawPts.length) continue;
-      members.push({
-        key: memberColorKey(m, members.length),
-        name: m.name + (m.you ? " (我)" : ""),
-        color: resolveMemberColor(colorMap, m, members.length),
+      if (totalUsd <= 0 && !rawPts.length) {
+        if (hasPresenceHeartbeat) {
+          heartbeatMembers.push({
+            key,
+            name: displayName,
+            color,
+            totalUsd: 0,
+            isBuckets: false,
+            hasNative: false,
+            pts: [],
+            at: use.at || 0,
+            online: m.online,
+            lastSeen,
+            clientState
+          });
+        }
+        continue;
+      }
+      const entry = {
+        key,
+        name: displayName,
+        color,
         totalUsd,
         isBuckets: useFull && Array.isArray(use.cycleTimeline) && use.cycleTimeline.length > 0 ? true : use.timelineSource === "buckets",
         hasNative: rawPts.length >= 1,
         pts: rawPts,
-        at: use.at || 0
-      });
+        at: use.at || 0,
+        online: m.online,
+        lastSeen,
+        clientState
+      };
+      members.push(entry);
+      heartbeatMembers.push(entry);
     }
     members.sort((a, b) => b.totalUsd - a.totalUsd);
+    heartbeatMembers.sort((a, b) => b.totalUsd - a.totalUsd);
     const srcObs = useFull && Array.isArray(pool.cycleObservations) && pool.cycleObservations.length > 0
       ? pool.cycleObservations
       : list(pool.observations);
@@ -1410,7 +1474,7 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
     const isSleep = grid.map((g, i) => i > 0 && g.at - grid[i - 1].at > SLEEP_GAP_MS);
     const usedPts = obs.filter(r => numeric(r.used)).map(r => ({ at: r.at, val: r.used }));
     const hasUsed = usedPts.length >= 1, hasUsd = members.length > 0 && grid.some(g => g.total > 0);
-    return { useFull, members, obs, times, grid, isSleep, usedPts, hasUsed, hasUsd };
+    return { useFull, members, heartbeatMembers, obs, times, grid, isSleep, usedPts, hasUsed, hasUsd };
   };
 
   const initFull = hasEarly ? buildScopeData("full") : null;
@@ -1437,7 +1501,7 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
     queueMicrotask(sweepChartObservers);
 
     const data = buildScopeData(sc);
-    const { useFull, members, obs, grid, isSleep, usedPts, hasUsed, hasUsd } = data;
+    const { useFull, members, heartbeatMembers, obs, grid, isSleep, usedPts, hasUsed, hasUsd } = data;
     if (members.length > 1 && hasUsd) title.append(mk("span", `${members.length} 人堆叠`, "tag"));
 
     if (hasEarly) {
@@ -1729,8 +1793,10 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
 
       // Colored Member Heartbeat Strip
       const cycleStart = validTime(pool.start) ? pool.start : (validTime(pool.reset) ? pool.reset - week : 0);
+      const hbMembers = Array.isArray(heartbeatMembers) ? heartbeatMembers : members;
       const events = [];
-      for (const m of members) {
+      for (const m of hbMembers) {
+        const seenAt = new Set();
         for (let i = 0; i < m.pts.length; i++) {
           const p = m.pts[i], delta = numeric(p.deltaUsd) ? p.deltaUsd : (i > 0 ? Math.max(0, p.usd - m.pts[i - 1].usd) : 0);
           if (m.isBuckets) {
@@ -1738,18 +1804,28 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
           } else if (i === 0 && m.pts.length > 1 && p.usd === 0 && cycleStart > 0 && Math.abs(p.at - cycleStart) < minute) {
             continue;
           }
-          events.push({ key: m.key, label: m.name, at: p.at, color: m.color, strong: delta > 0.5 });
+          seenAt.add(p.at);
+          events.push({ key: m.key, label: m.name, at: p.at, color: m.color, strong: delta > 0.5, source: "usage" });
         }
-        if (!m.pts.length && validTime(m.at)) events.push({ key: m.key, label: m.name, at: m.at, color: m.color, strong: m.totalUsd > 0.5 });
+        if (!m.pts.length && validTime(m.at)) {
+          seenAt.add(m.at);
+          events.push({ key: m.key, label: m.name, at: m.at, color: m.color, strong: m.totalUsd > 0.5, source: "usage" });
+        }
+        if (validTime(m.lastSeen) && !seenAt.has(m.lastSeen)) {
+          seenAt.add(m.lastSeen);
+          const stateLow = String(m.clientState || "").toLowerCase();
+          const stateLabel = stateLow === "evidence" ? "待核验" : (m.online === true ? "在线" : "离线");
+          events.push({ key: m.key, label: m.name, at: m.lastSeen, color: m.color, strong: false, source: "heartbeat", stateLabel });
+        }
       }
       if (events.length || obs.length) {
         const hb = mk("div", "", "heartbeat-strip"), hbH = mk("div", "", "heartbeat-head");
-        hbH.append(mk("span", members.length > 1 ? "成员采样心跳（留白 = 休眠无新采样）" : "采样心跳（留白 = 休眠无新采样）"), mk("span", grid.length === 1 ? shortDate(first, false, crossYear) : `${shortDate(first, false, crossYear)} → ${shortDate(last, false, crossYear)}`));
+        hbH.append(mk("span", hbMembers.length > 1 ? "成员采样心跳（留白 = 休眠无新采样）" : "采样心跳（留白 = 休眠无新采样）"), mk("span", grid.length === 1 ? shortDate(first, false, crossYear) : `${shortDate(first, false, crossYear)} → ${shortDate(last, false, crossYear)}`));
         hb.append(hbH);
         const hbStage = mk("div", "", "heartbeat-stage");
         hbStage.tabIndex = 0;
         hbStage.setAttribute("role", "slider");
-        hbStage.setAttribute("aria-label", members.length > 1 ? "查看成员采样心跳" : "查看采样心跳");
+        hbStage.setAttribute("aria-label", hbMembers.length > 1 ? "查看成员采样心跳" : "查看采样心跳");
         hbStage.setAttribute("aria-valuemin", 1);
         const hbTip = mk("div", "", "chart-tip heartbeat-tip"); hbTip.hidden = true;
         hb.append(hbStage);
@@ -1777,10 +1853,10 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
             : Math.floor(BINS / 2);
           for (const r of obs) if (r.at >= first && r.at <= last) bins[binOf(r.at)].hasObs = true;
           for (const ev of events) {
-            if (ev.at >= first && ev.at <= last) {
-              const b = bins[binOf(ev.at)];
+            if (ev.at >= first && (ev.source === "heartbeat" || ev.at <= last)) {
+              const b = bins[binOf(Math.min(ev.at, last))];
               const prev = b.members.get(ev.key);
-              if (!prev || ev.strong) b.members.set(ev.key, ev);
+              if (!prev || ev.strong || (prev.source === "heartbeat" && ev.source !== "heartbeat")) b.members.set(ev.key, ev);
             }
           }
           const slotW = plotW / BINS, barW = Math.max(1.6, Math.min(2.6, slotW * 0.62));
@@ -1859,9 +1935,12 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
             for (const it of bin.members.values()) {
               const chip = mk("span", "", "heartbeat-tip-item"), d = mk("i");
               d.style.background = it.color;
-              chip.append(d, it.label);
+              const display = it.source === "heartbeat"
+                ? `${it.label}（最近心跳${it.stateLabel ? " · " + it.stateLabel : ""}）`
+                : it.label;
+              chip.append(d, display);
               wrap.append(chip);
-              names.push(it.label);
+              names.push(display);
             }
             hbTip.append(wrap);
             summaryText = names.join("、");
@@ -2277,6 +2356,22 @@ function renderSelectedPoolView(report, pools, members, now) {
       if (!member.viewOnly) { const d = mk("i", "", "mem-dot"); d.style.background = col; idL.append(d); }
       idL.append(mk("strong", member.name));
       if (member.you) idL.append(mk("span", "我", "tag"));
+      const presenceState = typeof member.clientState === "string" ? member.clientState.trim().toLowerCase() : "";
+      const hasPresence = !member.viewOnly && (typeof member.online === "boolean" || (numeric(member.lastSeen) && member.lastSeen > 0) || Boolean(presenceState));
+      const isOnline = member.online === true;
+      const isEvidence = presenceState === "evidence";
+      if (hasPresence) {
+        const pres = mk("span", "", "mem-presence");
+        const dotCls = "presence-dot " + (isOnline ? (isEvidence ? "warn" : "online") : "offline");
+        pres.append(mk("i", "", dotCls));
+        const ago = numeric(member.lastSeen) && member.lastSeen > 0 ? relAgo(member.lastSeen, now) : "";
+        const stateText = isOnline ? (isEvidence ? "在线 · 待核验" : "在线") : "离线";
+        pres.append(mk("span", ago ? `${stateText} · ${ago}` : stateText));
+        if (numeric(member.lastSeen) && member.lastSeen > 0) {
+          pres.title = `${stateText} · 最后心跳 ${date(member.lastSeen)}${ago ? ` (${ago})` : ""}`;
+        }
+        idL.append(pres);
+      }
       if (softLimit) {
         idL.append(mk("span", softLimit.over ? `超限 · ${softLimit.shortTag}` : softLimit.shortTag, "tag " + (softLimit.over ? "danger" : "warning")));
       }
@@ -2319,7 +2414,9 @@ function renderSelectedPoolView(report, pools, members, now) {
         ? "无需上报"
         : focusUse
           ? money(displayUsd)
-          : (usage.length ? (pools.length > 1 ? "本池暂无消耗" : money(totalUsd)) : "本周暂无上报");
+          : (usage.length
+            ? (pools.length > 1 ? "本池暂无消耗" : money(totalUsd))
+            : (isEvidence ? "已在线 · 待核验" : (isOnline ? "已在线 · 本周暂无消费" : "本周暂无上报")));
       const idR = mk("span", "", "row");
       idR.append(mk("strong", statusText));
       if (focusUse && displayTokens > 0) idR.append(mk("small", `${formatTok(displayTokens, displayEstimatedTokens)} tok`));
