@@ -370,6 +370,13 @@ func decodeResponse(data []byte, target any) bool {
 	return decoder.Decode(target) == nil && decoder.Decode(new(any)) == io.EOF
 }
 
+// decodeStorage decodes local persisted JSON files forward-compatibly by
+// ignoring unknown future fields while still enforcing a single JSON value.
+func decodeStorage(data []byte, target any) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	return decoder.Decode(target) == nil && decoder.Decode(new(any)) == io.EOF
+}
+
 func (member membership) transport() (*http.Transport, error) {
 	base, err := url.Parse(member.Server)
 	if err != nil || !hostName.MatchString(base.Hostname()) || base.User != nil ||

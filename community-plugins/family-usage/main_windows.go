@@ -8,6 +8,7 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -98,8 +99,13 @@ func panel(address, key string, dirs paths, commands chan<- action) http.Handler
 			headers.Set("Content-Type", "application/json")
 			var member membership
 			login := dirs.login()
-			if dirs.load(authorizationFile, &member) != nil {
+			err := dirs.load(authorizationFile, &member)
+			if errors.Is(err, os.ErrNotExist) {
 				json.NewEncoder(writer).Encode(map[string]string{"state": "off"})
+				return
+			}
+			if err != nil || !isHex(member.Upload, 64) {
+				json.NewEncoder(writer).Encode(map[string]string{"state": "storage"})
 				return
 			}
 			ctx, cancel := context.WithTimeout(request.Context(), 8*time.Second)
