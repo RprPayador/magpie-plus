@@ -99,68 +99,6 @@ func protect(data []byte, encrypt bool) ([]byte, error) {
 	return bytes.Clone(unsafe.Slice(output.Data, output.Size)), nil
 }
 
-const localPrefsFile = "preferences.json"
-
-type localPrefs struct {
-	AutoUpgrade *bool `json:"autoUpgrade,omitempty"`
-}
-
-func boolPtr(v bool) *bool {
-	return &v
-}
-
-func (dirs paths) loadLocalPrefs() (localPrefs, error) {
-	if dirs.data == "" {
-		return localPrefs{}, os.ErrNotExist
-	}
-	raw, err := readFile(filepath.Join(dirs.data, localPrefsFile), 4096)
-	if err != nil {
-		return localPrefs{}, err
-	}
-	var prefs localPrefs
-	if !strict(raw, &prefs) {
-		return localPrefs{}, invalidStorage
-	}
-	return prefs, nil
-}
-
-// localAutoUpgradeEnabled reports whether silent background auto-upgrades are
-// allowed by this machine's local user preference (default ON when unset).
-func (dirs paths) localAutoUpgradeEnabled() bool {
-	prefs, err := dirs.loadLocalPrefs()
-	if errors.Is(err, os.ErrNotExist) {
-		return true
-	}
-	if err != nil {
-		// Fail-safe: if a local preferences file exists but is unreadable or
-		// corrupted, avoid silently replacing the binary until rewritten cleanly.
-		return false
-	}
-	return prefs.AutoUpgrade == nil || *prefs.AutoUpgrade
-}
-
-func (dirs paths) setLocalAutoUpgrade(enabled bool) error {
-	if dirs.data == "" {
-		return invalidStorage
-	}
-	if err := os.MkdirAll(dirs.data, 0700); err != nil {
-		return invalidStorage
-	}
-	target := filepath.Join(dirs.data, localPrefsFile)
-	if info, err := os.Lstat(target); err == nil {
-		if !info.Mode().IsRegular() {
-			return invalidStorage
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return invalidStorage
-	}
-	data, err := json.Marshal(localPrefs{AutoUpgrade: boolPtr(enabled)})
-	if err != nil {
-		return invalidStorage
-	}
-	return writeAtomic(target, data)
-}
-
 func (dirs paths) save(name string, value any) error {
 	data, err := json.Marshal(value)
 	if err != nil {

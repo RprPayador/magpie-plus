@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"math/big"
@@ -631,7 +632,7 @@ func TestShouldAutoInstallQuadrantsAndDetectAvailable(test *testing.T) {
 	if err != nil {
 		test.Fatal(err)
 	}
-	pubEnc := base64.StdEncoding.EncodeToString(pub)
+	pubEnc := hex.EncodeToString(pub)
 	rel, err := familyupdate.Describe(clientKind, "1.2.8", bytes.NewReader([]byte("binary-payload")), priv)
 	if err != nil {
 		test.Fatal(err)

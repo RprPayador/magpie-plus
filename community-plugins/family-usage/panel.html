@@ -425,9 +425,9 @@ label.switch-row input[type=checkbox] { margin: 0; accent-color: var(--accent); 
 @media (max-width: 460px) {
   .pool-hero { grid-template-columns: minmax(0, 1fr); gap: 8px }
   .pool-stat + .pool-stat { border-left: 0; padding-left: 0; border-top: 1px solid var(--line-2); padding-top: 8px }
-  .mem-tl-plot { grid-template-columns: 28px minmax(0, 1fr); gap: 4px }
-  .mem-tl-yaxis { font-size: 9px }
-  .mem-tl-xwrap { padding-left: 32px }
+  .mem-tl-plot { grid-template-columns: 46px minmax(0, 1fr); gap: 4px }
+  .mem-tl-yaxis { font-size: 9.5px; font-variant-numeric: tabular-nums }
+  .mem-tl-xwrap { padding-left: 50px }
 }
 </style>
 <main>
@@ -845,7 +845,8 @@ const messages = {
   integrity: "客户端完整性校验未通过（疑似修改或非官方构建）。请前往 https://github.com/RprPayador/agy-family-usage 重新安装官方签名版本，如需功能改进欢迎提交 Issue 或 PR。",
   busy: "插件正在同步，请稍后刷新。"
 };
-const expiredSessionMessage = "当前面板会话令牌已失效（本机插件可能已重启）。请从 Magpie 重新打开家庭组面板以获取新的会话令牌。";
+const expiredSessionMessage = "当前面板会话令牌已失效（本机插件可能已重启），正在尝试自动重连…如未自动恢复请从 Magpie 重新打开面板。";
+const disconnectedSessionMessage = "与本机插件的连接已中断（插件可能正在重启），正在尝试自动重连…如未自动恢复请从 Magpie 重新打开面板。";
 const skipReasonLabels = {
   "unverified-conversation": "未核验会话",
   "db-timeout": "数据库超时",
@@ -1006,7 +1007,8 @@ const formatCountdown = (reset, now) => {
 };
 const useUsd = u => u && parts.every(k => numeric(u[k])) ? u.input + u.output + u.cache : 0;
 
-let busy = false, polling = false, writing = false, actionSeq = 0, pendingJoin = false, readingFamily = false, reportSeq = 0, activeServer = "", reportLoaded = false, hasRenderedReport = false, reportAllowed = true, pollTimer = null, sessionExpired = false, lastSeenSent = 0, lastReportFetchAt = 0;
+let busy = false, polling = false, writing = false, actionSeq = 0, pendingJoin = false, readingFamily = false, reportSeq = 0, activeServer = "", reportLoaded = false, hasRenderedReport = false, reportAllowed = true, pollTimer = null, sessionExpired = false, reconnectRequested = false, consecutiveNetworkErrors = 0, lastSeenSent = 0, lastReportFetchAt = 0;
+const NETWORK_RECONNECT_THRESHOLD = 3;
 const trendModeByPool = new Map();
 const cycleScopeByPool = new Map();
 const memberMetricByKey = new Map();
@@ -1054,7 +1056,14 @@ function clearPinnedError() {
   pinnedErrorUntil = 0;
 }
 
-function markSessionExpired() {
+function requestHostReconnect(reason = "token-expired") {
+  if (reconnectRequested) return false;
+  reconnectRequested = true;
+  postToHost({ type: "reconnect", reason });
+  return true;
+}
+
+function markSessionExpired(reason = "token-expired") {
   sessionExpired = true;
   if (pollTimer !== null) {
     clearInterval(pollTimer);
@@ -1063,12 +1072,18 @@ function markSessionExpired() {
   const st = get("state");
   st.dataset.ok = "false";
   st.dataset.err = "true";
-  st.textContent = expiredSessionMessage;
+  const isNetwork = reason === "network-disconnected";
+  st.textContent = isNetwork ? disconnectedSessionMessage : expiredSessionMessage;
   if (get("familyState")) {
     get("familyState").textContent = hasRenderedReport
-      ? "会话令牌已失效（暂保留上次数据），请从 Magpie 重新打开面板。"
-      : "会话令牌已失效，请从 Magpie 重新打开面板。";
+      ? (isNetwork
+        ? "与本机插件的连接已中断（暂保留上次数据），正在尝试自动重连…"
+        : "会话令牌已失效（暂保留上次数据），正在尝试自动重连…")
+      : (isNetwork
+        ? "与本机插件的连接已中断，正在尝试自动重连…"
+        : "会话令牌已失效，正在尝试自动重连…");
   }
+  requestHostReconnect(reason);
 }
 
 function knownAmount(part) {
@@ -1947,6 +1962,7 @@ function renderMemberTimeline(host, use, pool, color, softLimit, now, memberKey 
   const rawSrc = useFull && Array.isArray(use?.cycleTimeline) && use.cycleTimeline.length > 0
     ? use.cycleTimeline
     : list(use?.timeline);
+  const isBuckets = use?.timelineSource === "buckets" || (useFull && Array.isArray(use?.cycleTimeline) && use.cycleTimeline.length > 0);
   const pts = rawSrc
     .filter(p => validTime(p.at) && (!minAt || p.at >= minAt))
     .sort((a, b) => a.at - b.at)
@@ -1965,7 +1981,7 @@ function renderMemberTimeline(host, use, pool, color, softLimit, now, memberKey 
   if (pts.some(p => (p.totalTokens || 0) > 0)) modes.push({ key: "tok", label: "Token", col: "var(--member-1)" });
   if (pts.some(p => numeric(p.windowPct))) modes.push({ key: "pct", label: "整窗 %", col: "var(--member-3)" });
   const wrap = mk("div", "", "mem-tl"), head = mk("div", "", "row"), seg = mk("div", "", "seg");
-  head.append(mk("small", use.timelineSource === "buckets" || (useFull && Array.isArray(use?.cycleTimeline) && use.cycleTimeline.length > 0) ? "本周期 30m 分桶时序" : "本周期消耗时序"), seg);
+  head.append(mk("small", isBuckets ? "本周期 30m 分桶时序" : "本周期消耗时序"), seg);
   const slot = mk("div");
   wrap.append(head, slot);
   const draw = key => {
@@ -2111,7 +2127,7 @@ function renderMemberTimeline(host, use, pool, color, softLimit, now, memberKey 
       layoutEarlyResetBadges(stage.clientWidth || W, badgeItems);
 
       const seriesPts = pts.map(p => ({ at: p.at, val: valOf(p) }));
-      const p = continuousLine(seriesPts, xOf, yOf, padT + plotH, use.timelineSource === "buckets" ? Infinity : SLEEP_GAP_MS);
+      const p = continuousLine(seriesPts, xOf, yOf, padT + plotH, isBuckets ? Infinity : SLEEP_GAP_MS);
       if (p.area) svgEl(svg, "path", { d: p.area, fill: col, "fill-opacity": ".12", stroke: "none" });
       if (p.gap) svgEl(svg, "path", { d: p.gap, fill: "none", stroke: col, "stroke-width": 1.25, "stroke-dasharray": "3 3", "stroke-opacity": ".48" });
       if (p.solid) svgEl(svg, "path", { d: p.solid, fill: "none", stroke: col, "stroke-width": 1.7, "stroke-linecap": "round", "stroke-linejoin": "round" });
@@ -2264,24 +2280,37 @@ function renderSelectedPoolView(report, pools, members, now) {
       if (softLimit) {
         idL.append(mk("span", softLimit.over ? `超限 · ${softLimit.shortTag}` : softLimit.shortTag, "tag " + (softLimit.over ? "danger" : "warning")));
       }
-      if (focusUse && (focusUse.unpriced || 0) > 0) {
-        const upModels = list(focusUse.models).filter(m => (m.unpriced || 0) > 0).map(m => `${m.model} ×${m.unpriced}`);
-        const upTip = upModels.length ? `未定价：${upModels.join("、")}` : `未定价 ${focusUse.unpriced} 笔（未上报模型名）`;
-        const ut = mk("span", `未定价 ×${focusUse.unpriced}`, "tag warning");
+      const preUse = useFull ? focusUse?.preReset : null;
+      const unpricedTotal = focusUse
+        ? (numeric(focusUse.unpriced) && focusUse.unpriced > 0 ? focusUse.unpriced : 0) +
+          (numeric(preUse?.unpriced) && preUse.unpriced > 0 ? preUse.unpriced : 0)
+        : 0;
+      if (unpricedTotal > 0) {
+        const upMap = new Map();
+        for (const src of [focusUse, preUse]) {
+          for (const m of list(src?.models)) {
+            if (m?.model && numeric(m.unpriced) && m.unpriced > 0) {
+              upMap.set(m.model, (upMap.get(m.model) || 0) + m.unpriced);
+            }
+          }
+        }
+        const upModels = [...upMap.entries()].map(([model, count]) => `${model} ×${count}`);
+        const upTip = upModels.length ? `未定价：${upModels.join("、")}` : `未定价 ${unpricedTotal} 笔（未上报模型名）`;
+        const ut = mk("span", `未定价 ×${unpricedTotal}`, "tag warning");
         ut.title = upTip;
         idL.append(ut);
       }
-      if (focusUse && focusUse.incomplete) {
+      if (focusUse && (focusUse.incomplete || preUse?.incomplete)) {
         const inc = mk("span", "部分覆盖", "tag warning");
         inc.title = "本周期内仅覆盖部分时段或数据不完整";
         idL.append(inc);
       }
-      if (focusUse && focusUse.overlap) {
+      if (focusUse && (focusUse.overlap || preUse?.overlap)) {
         const ov = mk("span", "可能重叠", "tag warning");
         ov.title = "存在多端或同周期重叠时段记录";
         idL.append(ov);
       }
-      if (focusUse && focusUse.retained) {
+      if (focusUse && (focusUse.retained || preUse?.retained)) {
         const ret = mk("span", "保留较高记录", "tag");
         ret.title = "服务端保留了同周期内较高的已核验记录";
         idL.append(ret);
@@ -2299,7 +2328,12 @@ function renderSelectedPoolView(report, pools, members, now) {
       card.append(top);
 
       if (!member.viewOnly && focusUse && (numeric(focusUse.windowPct) || softLimit)) {
-        const mUsd = useUsd(focusUse);
+        const partSums = { input: 0, output: 0, cache: 0 };
+        for (const src of [focusUse, preUse]) {
+          if (!src || !parts.every(k => numeric(src[k]))) continue;
+          for (const k of parts) partSums[k] += src[k];
+        }
+        const mUsd = partSums.input + partSums.output + partSums.cache;
         const barPct = numeric(focusUse.windowPct)
           ? Math.max(0, Math.min(100, focusUse.windowPct))
           : (numeric(focusUse.sharePct) ? Math.max(0, Math.min(100, focusUse.sharePct)) : 0);
@@ -2318,8 +2352,8 @@ function renderSelectedPoolView(report, pools, members, now) {
         const fi = mk("div", "", "mem-win-fill"); fi.style.width = barPct.toFixed(2) + "%";
         if (mUsd > 0) {
           for (const k of parts) {
-            if (!(focusUse[k] > 0)) continue;
-            const s = mk("i"); s.style.width = ((focusUse[k] / mUsd) * 100).toFixed(2) + "%"; s.style.background = `var(--${k})`; fi.append(s);
+            if (!(partSums[k] > 0)) continue;
+            const s = mk("i"); s.style.width = ((partSums[k] / mUsd) * 100).toFixed(2) + "%"; s.style.background = `var(--${k})`; fi.append(s);
           }
         }
         clip.append(fi); tr.append(clip);
@@ -2793,13 +2827,16 @@ async function readFamily() {
   btn.disabled = true;
   btn.textContent = "刷新中…";
   get("familyState").textContent = "正在读取…";
+  let fetched = false;
   try {
     const response = await fetch("/member", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: '{"op":"report"}', credentials: "omit", redirect: "error" });
+    fetched = true;
     if (reqReportSeq !== reportSeq || !activeServer) return;
     if (response.status === 403) {
-      markSessionExpired();
+      markSessionExpired("token-expired");
       return;
     }
+    consecutiveNetworkErrors = 0;
     if (response.status === 503) {
       get("familyState").textContent = hasRenderedReport
         ? `更新失败（暂保留上次数据）· ${messages.busy}`
@@ -2830,6 +2867,13 @@ async function readFamily() {
     if (lastLocalStatus) renderUpdateControls(lastLocalStatus, lastFamilyReport);
   } catch {
     if (reqReportSeq !== reportSeq || !activeServer) return;
+    if (!fetched) {
+      consecutiveNetworkErrors += 1;
+      if (consecutiveNetworkErrors >= NETWORK_RECONNECT_THRESHOLD) {
+        markSessionExpired("network-disconnected");
+        return;
+      }
+    }
     get("familyState").textContent = hasRenderedReport ? "更新失败（暂保留上次数据），请稍后重试。" : "暂时无法读取家庭报表。";
   } finally {
     if (reqReportSeq === reportSeq) {
@@ -2879,14 +2923,17 @@ async function act(op, extra = {}, fromPoll = false) {
       checkUpgradeBtn.textContent = "检查中…";
     }
   }
+  let fetched = false;
   try {
     const response = await fetch("/member", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: JSON.stringify({ op, ...extra }), credentials: "omit", redirect: "error" });
+    fetched = true;
     if (isStatus && reqSeq !== actionSeq) return null;
     if (response.status === 403) {
       rollbackAutoToggle();
-      markSessionExpired();
+      markSessionExpired("token-expired");
       return null;
     }
+    consecutiveNetworkErrors = 0;
     if (response.status === 503) {
       rollbackAutoToggle();
       if (!isStatus) {
@@ -2901,6 +2948,7 @@ async function act(op, extra = {}, fromPoll = false) {
     const data = await response.json();
     if (isStatus && reqSeq !== actionSeq) return null;
     sessionExpired = false;
+    reconnectRequested = false;
     if (op === "join") {
       pendingJoin = true;
       if (data.server) resetFamilyReportState();
@@ -2943,6 +2991,13 @@ async function act(op, extra = {}, fromPoll = false) {
   } catch {
     if (isStatus && reqSeq !== actionSeq) return null;
     rollbackAutoToggle();
+    if (!fetched) {
+      consecutiveNetworkErrors += 1;
+      if (consecutiveNetworkErrors >= NETWORK_RECONNECT_THRESHOLD) {
+        markSessionExpired("network-disconnected");
+        return null;
+      }
+    }
     if (!fromPoll || !(pinnedError && Date.now() < pinnedErrorUntil)) {
       showErrorState("无法连接本机插件。请确认插件已启用并重新打开本页。");
     }
@@ -3056,15 +3111,40 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
+function isBenignRuntimeError(message) {
+  return /ResizeObserver loop/i.test(String(message || ""));
+}
+
+function isFatalFrontendError(err) {
+  return !!(err && typeof err === "object" && err.fatal === true);
+}
+
+function handleRuntimeError(source, err, fallbackMessage = "页面发生未知异常") {
+  const message = String(err?.message || fallbackMessage || "页面发生未知异常");
+  if (isBenignRuntimeError(message)) return;
+  if (typeof console !== "undefined" && typeof console.error === "function") {
+    console.error(`[family-panel:${source}]`, message, err);
+  }
+  if (isFatalFrontendError(err)) {
+    postToHost({ type: "error", fatal: true, message });
+    return;
+  }
+  if (!sessionExpired) {
+    showErrorState("页面遇到临时异常，已自动隔离；可继续操作或点击刷新报表。");
+  }
+}
+
 window.addEventListener("error", event => {
-  const message = event?.error?.message || event?.message || "The page hit an error";
-  postToHost({ type: "error", message: String(message) });
+  const err = event?.error || null;
+  const message = err?.message || event?.message || "页面脚本执行异常";
+  handleRuntimeError("error", err, message);
 });
 
 window.addEventListener("unhandledrejection", event => {
+  if (typeof event?.preventDefault === "function") event.preventDefault();
   const reason = event?.reason;
-  const message = reason?.message || String(reason || "The page hit an error");
-  postToHost({ type: "error", message: String(message) });
+  const message = reason?.message || String(reason || "异步操作异常");
+  handleRuntimeError("unhandledrejection", reason, message);
 });
 
 get("setup").oninput = () => {

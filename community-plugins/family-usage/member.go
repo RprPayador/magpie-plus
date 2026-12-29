@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"os"
@@ -14,6 +15,67 @@ import (
 
 const authorizationFile = "membership.dat"
 const historyFile = "readings.dat"
+const localPrefsFile = "preferences.json"
+
+type localPrefs struct {
+	AutoUpgrade *bool `json:"autoUpgrade,omitempty"`
+}
+
+func boolPtr(v bool) *bool {
+	return &v
+}
+
+func (dirs paths) loadLocalPrefs() (localPrefs, error) {
+	if dirs.data == "" {
+		return localPrefs{}, os.ErrNotExist
+	}
+	raw, err := readFile(filepath.Join(dirs.data, localPrefsFile), 4096)
+	if err != nil {
+		return localPrefs{}, err
+	}
+	var prefs localPrefs
+	if !strict(raw, &prefs) {
+		return localPrefs{}, invalidStorage
+	}
+	return prefs, nil
+}
+
+// localAutoUpgradeEnabled reports whether silent background auto-upgrades are
+// allowed by this machine's local user preference (default ON when unset).
+func (dirs paths) localAutoUpgradeEnabled() bool {
+	prefs, err := dirs.loadLocalPrefs()
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if err != nil {
+		// Fail-safe: if a local preferences file exists but is unreadable or
+		// corrupted, avoid silently replacing the binary until rewritten cleanly.
+		return false
+	}
+	return prefs.AutoUpgrade == nil || *prefs.AutoUpgrade
+}
+
+func (dirs paths) setLocalAutoUpgrade(enabled bool) error {
+	if dirs.data == "" {
+		return invalidStorage
+	}
+	if err := os.MkdirAll(dirs.data, 0700); err != nil {
+		return invalidStorage
+	}
+	target := filepath.Join(dirs.data, localPrefsFile)
+	if info, err := os.Lstat(target); err == nil {
+		if !info.Mode().IsRegular() {
+			return invalidStorage
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return invalidStorage
+	}
+	data, err := json.Marshal(localPrefs{AutoUpgrade: boolPtr(enabled)})
+	if err != nil {
+		return invalidStorage
+	}
+	return writeAtomic(target, data)
+}
 
 type localHistory struct {
 	Binding           string
@@ -152,7 +214,7 @@ func (dirs paths) sync(ctx context.Context, member membership, history localHist
 		if shouldAutoInstall(serverAuto, plan.ManualTarget, localAuto) {
 			if plan.Update != nil && releasePublicKey != "" {
 				out.update = "failed"
-				if err := member.installUpdate(ctx, dirs.engine(), *plan.Update); err == nil {
+				if err := dirs.applyUpdate(ctx, member, *plan.Update); err == nil {
 					out.update = plan.Update.Version
 				} else if plan.ManualTarget {
 					out.availableUpdate = detectAvailableUpdate(plan, version, releasePublicKey)
@@ -275,7 +337,7 @@ func (dirs paths) manualUpgrade(ctx context.Context, member membership, history 
 		out.manualTarget = false
 		out.upgradeResult = "up-to-date"
 	default:
-		if err := member.installUpdate(ctx, dirs.engine(), *plan.Update); err == nil {
+		if err := dirs.applyUpdate(ctx, member, *plan.Update); err == nil {
 			out.update = plan.Update.Version
 			out.availableUpdate = ""
 			out.manualTarget = false
@@ -295,7 +357,7 @@ type controller struct {
 	status      status
 	member      membership
 	history     localHistory
-	watch       desktopWatch
+	watches     map[string]*desktopWatch
 	next, saved time.Time
 	interval    time.Duration
 	retry       time.Duration
@@ -519,7 +581,7 @@ func (worker *controller) sample(ctx context.Context, now time.Time) {
 		if worker.cancel != nil {
 			worker.cancel()
 		}
-		worker.watch = desktopWatch{}
+		worker.watches = nil
 		worker.status.State, worker.status.Desktop, worker.status.Windows = "identity", false, nil
 		worker.next = time.Time{}
 		return
@@ -532,9 +594,28 @@ func (worker *controller) sample(ctx context.Context, now time.Time) {
 		return
 	}
 	if member.Scope.Desktop && worker.status.State != readOnly.Error() {
-		added := worker.watch.sample(filepath.Join(worker.dirs.roaming, "Antigravity"), login, now, worker.history.Desktop)
-		worker.status.Desktop = worker.watch.file != nil
-		if added || len(worker.watch.pending) > 0 && now.Sub(worker.saved) >= 30*time.Second {
+		if worker.watches == nil {
+			worker.watches = map[string]*desktopWatch{}
+		}
+		var added, observing, hasPending bool
+		for _, src := range worker.dirs.desktopSources() {
+			watch := worker.watches[src.root]
+			if watch == nil {
+				watch = &desktopWatch{}
+				worker.watches[src.root] = watch
+			}
+			if watch.sample(src.root, login, now, worker.history.Desktop) {
+				added = true
+			}
+			if watch.file != nil {
+				observing = true
+			}
+			if len(watch.pending) > 0 {
+				hasPending = true
+			}
+		}
+		worker.status.Desktop = observing
+		if added || hasPending && now.Sub(worker.saved) >= 30*time.Second {
 			worker.persist()
 		}
 	}

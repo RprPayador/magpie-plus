@@ -16,6 +16,7 @@ function artifactsPage() {
   let active = null, frameURL = "";
   const family = { id: "builtin:family", versions: [] };
   let canJoin = false, canAdmin = false, locked = false;
+  let loadSeq = 0;
   let savingCapacity = false;
   let capacityBound = false, keydownBound = false, themeObserver = null, headObserver = null, familyPollCleanup = null;
   const onKeydown = (e) => {
@@ -92,6 +93,8 @@ function artifactsPage() {
 
   function closePreview() {
     if (!active) return;
+    frameMountSeq++;
+    lastAppearance = "";
     active = null;
     frameURL = "";
     const stage = main?.querySelector("#artStage");
@@ -102,6 +105,9 @@ function artifactsPage() {
   let refreshingQuotas = false;
   let familyPollFlight = null;
   let familyReportSeq = 0;
+  let frameMountSeq = 0;
+  let lastAppearance = "";
+  const appearanceKey = (a) => `${a.theme}|${a.contrast}|${a.colorblind}`;
 
   const isValidFamilyReport = (r) =>
     !!r && typeof r === "object" && !r.error && (Array.isArray(r.reports) || Array.isArray(r.pools));
@@ -317,12 +323,13 @@ function artifactsPage() {
     if (!stage) return;
     const src = previewSrc(a);
     if (!force && src === frameURL && stage.querySelector("iframe.art-frame")) return;
+    const mountSeq = ++frameMountSeq;
     if (a === family) {
       const existing = stage.querySelector("#artFrame[sandbox][srcdoc]");
       if (force && existing && existing.dataset.loaded === "1" && existing.dataset.hasError !== "1") {
         stage.classList.add("loading");
         softUpdateFamilyReport(existing, { force: true, fromPoll: false }).finally(() => {
-          stage.classList.remove("loading");
+          if (mountSeq === frameMountSeq) stage.classList.remove("loading");
         });
         return;
       }
@@ -336,7 +343,7 @@ function artifactsPage() {
       stage.classList.add("loading");
       if (!existing) stage.replaceChildren(bar, f);
       api("artifacts/family").then((page) => {
-        if (!stage.isConnected || activeItem() !== family) return;
+        if (mountSeq !== frameMountSeq || !stage.isConnected || activeItem() !== family) return;
         if (!page?.html) throw new Error();
         const hasValid = isValidFamilyReport(page?.report);
         if (existing && !hasValid && existing.dataset.loaded === "1" && existing.dataset.hasError !== "1") {
@@ -350,7 +357,9 @@ function artifactsPage() {
         const target = existing || f;
         target.dataset.hasError = hasValid ? "" : "1";
         target.dataset.loaded = "1";
-        const { theme, contrast, colorblind } = familyAppearance();
+        const appearance = familyAppearance();
+        const { theme, contrast, colorblind } = appearance;
+        lastAppearance = appearanceKey(appearance);
         const rootAttrs = [
           theme === "dark" || theme === "light" ? `data-theme="${theme}"` : "",
           contrast === "more" || contrast === "normal" ? `data-contrast="${contrast}"` : "",
@@ -361,7 +370,7 @@ function artifactsPage() {
           : page.html;
         if (!existing) stage.replaceChildren(bar, target);
       }).catch(() => {
-        if (!stage.isConnected || activeItem() !== family) return;
+        if (mountSeq !== frameMountSeq || !stage.isConnected || activeItem() !== family) return;
         if (existing && existing.dataset.loaded === "1" && existing.dataset.hasError !== "1") {
           existing.contentWindow?.postMessage({
             type: "family:report-update-error",
@@ -372,7 +381,7 @@ function artifactsPage() {
         }
         stage.replaceChildren(el("div", "empty-state", t("Family report unavailable. Check viewing access and refresh.")));
       }).finally(() => {
-        stage.classList.remove("loading");
+        if (mountSeq === frameMountSeq) stage.classList.remove("loading");
       });
       return;
     }
@@ -383,8 +392,8 @@ function artifactsPage() {
     f.title = a.title || t("Artifacts");
     f.setAttribute("allow", "autoplay; clipboard-write; fullscreen; microphone");
     f.setAttribute("referrerpolicy", "no-referrer");
-    f.onload = () => stage.classList.remove("loading");
-    f.onerror = () => stage.classList.remove("loading");
+    f.onload = () => { if (mountSeq === frameMountSeq) stage.classList.remove("loading"); };
+    f.onerror = () => { if (mountSeq === frameMountSeq) stage.classList.remove("loading"); };
     stage.classList.add("loading");
     f.src = src;
     stage.replaceChildren(bar, f);
@@ -581,6 +590,8 @@ function artifactsPage() {
       await api("artifacts/delete", { id: a.id });
       list = list.filter((x) => x.id !== a.id);
       if (active?.id === a.id) {
+        frameMountSeq++;
+        lastAppearance = "";
         active = null;
         frameURL = "";
         main?.querySelector("#artStage")?.replaceChildren();
@@ -599,6 +610,8 @@ function artifactsPage() {
     const view = main.querySelector("#artView");
     const cur = activeItem();
     if (active && !cur) {
+      frameMountSeq++;
+      lastAppearance = "";
       active = null;
       frameURL = "";
       main.querySelector("#artStage")?.replaceChildren();
@@ -684,8 +697,10 @@ function artifactsPage() {
   }
 
   async function load() {
+    const seq = ++loadSeq;
     try {
       const r = await api("artifacts");
+      if (seq !== loadSeq || !main?.isConnected) return;
       canJoin = r?.familyJoin === true;
       canAdmin = r?.familyAdmin === true;
       locked = r?.familyLocked === true;
@@ -699,7 +714,9 @@ function artifactsPage() {
         setup = false;
         main.querySelector("#artFamily").open = true;
       }
-    } catch (e) { statusErr(e); }
+    } catch (e) {
+      if (seq === loadSeq && main?.isConnected) statusErr(e);
+    }
   }
 
   function familyOffice() {
@@ -1377,7 +1394,7 @@ function artifactsPage() {
         } else find(".fd-code").value = "";
         render();
         if (auth.key) load();
-        if (activeItem() === family && ["create","add","delete-family","family-owner","profile","set-member-limit","set-member-auto-upgrade"].includes(request.action)) mountFrame(family, true);
+        if (activeItem() === family && ["create","add","edit","renew","delete-family","family-owner","profile","set-member-limit","set-member-auto-upgrade","invite","revoke","policy","upgrade","cancel-upgrade"].includes(request.action)) mountFrame(family, true);
         return true;
       } catch (err) {
         if (!book && canJoin) connection.hidden = false;
@@ -1837,11 +1854,14 @@ function artifactsPage() {
         headObserver = null;
       }
       if (typeof MutationObserver === "function") {
-        let lastAppearance = "";
+        lastAppearance = "";
         const syncAppearance = () => {
-          if (!main?.isConnected || main.hidden || activeItem() !== family) return;
+          if (!main?.isConnected || main.hidden || activeItem() !== family) {
+            lastAppearance = "";
+            return;
+          }
           const next = familyAppearance();
-          const key = `${next.theme}|${next.contrast}|${next.colorblind}`;
+          const key = appearanceKey(next);
           if (key === lastAppearance) return;
           lastAppearance = key;
           const frame = main.querySelector("#artStage > #artFrame[sandbox][srcdoc]");
@@ -2102,10 +2122,12 @@ function artifactsPage() {
         const current = ++revision;
         clearTimeout(timer);
         timer = null;
-        if (!join.open || busy) return;
+        if (!join.open || busy) return false;
+        let refreshed = false;
         try {
           const info = await api("artifacts/family/manage", {action:"status"});
-          if (current !== revision || !join.open) return;
+          if (current !== revision || !join.open) return false;
+          const prevUploading = status?.uploading;
           const acctSuffix = info.activeAccount ? " · " + info.activeAccount : "";
           identity.textContent = !info.signedIn ? t("Sign in to AGY and allow account discovery in Settings → Privacy.") :
             !info.uploading ? t("AGY signed in. Your invitation will verify this account.") + acctSuffix :
@@ -2133,6 +2155,7 @@ function artifactsPage() {
           progress.textContent = text + last;
           progress.hidden = !info.matched && !(info.uploading && info.sync?.state === "identity");
           if (message.textContent === text || message.textContent === identity.textContent) message.textContent = "";
+          refreshed = prevUploading !== undefined && prevUploading !== info.uploading;
         } catch {
           if (current === revision) {
             identity.textContent = t("Action failed. Check the connection and retry.");
@@ -2146,6 +2169,8 @@ function artifactsPage() {
             stopPoll();
           }
         }
+        if (refreshed) await load();
+        return refreshed;
       }
       join.querySelector("#familyCheck").onclick = () => check(false);
       join.ontoggle = () => {
@@ -2181,6 +2206,7 @@ function artifactsPage() {
         join.querySelectorAll("button").forEach(button => { button.disabled = true; });
         message.textContent = "";
         let reset = false;
+        let needRefresh = false;
         try {
           if (action === "join") {
             const payload = { server: server.value.trim(), invite: invite.value.trim(), consent: consent.checked, options: options() };
@@ -2189,12 +2215,14 @@ function artifactsPage() {
             invite.value = "";
             consent.checked = false;
             reset = true;
+            needRefresh = true;
             message.textContent = result.configured ? t("Uploads enabled for the verified AGY account.") :
               t("Invitation redeemed. Check account and permissions, then save again.");
           } else if (action === "stop-slot") {
             const result = await api("artifacts/family/manage", {action: "stop", binding: targetBinding});
             if (result?.state !== "stopped") throw new Error("stop-slot failed");
             reset = true;
+            needRefresh = true;
             message.textContent = t("Account slot unbound.");
           } else {
             const result = await api("artifacts/family/manage", action === "configure" ? {action, options: options()} : {action});
@@ -2203,6 +2231,7 @@ function artifactsPage() {
               manage.hidden = true;
               manage.querySelector("details").open = false;
               showInvite(true);
+              if (result?.state === "stopped") needRefresh = true;
             }
             const text = states[result?.state] || t("Action failed. Check the connection and retry.");
             if (action === "refresh" || action === "sync") {
@@ -2219,7 +2248,8 @@ function artifactsPage() {
           busy = false;
           join.querySelectorAll("button").forEach(button => { button.disabled = false; });
           submit.disabled = true;
-          await check(reset);
+          const refreshed = await check(reset);
+          if (needRefresh && !refreshed) await load();
         }
       }
       manage.onclick = event => {
@@ -2238,6 +2268,9 @@ function artifactsPage() {
       }
     },
     unmount() {
+      ++loadSeq;
+      frameMountSeq++;
+      lastAppearance = "";
       if (themeObserver) {
         themeObserver.disconnect();
         themeObserver = null;
