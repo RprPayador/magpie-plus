@@ -1303,7 +1303,8 @@ function artifactsPage() {
         autoInput.title = memberEffectiveAuto
           ? "已开启插件静默自动升级；取消勾选可仅对该成员关闭"
           : "已关闭插件静默自动升级；勾选可为该成员重新开启";
-        autoInput.onchange = () => {
+        autoInput.onchange = async () => {
+          const prevChecked = !autoInput.checked;
           const nextChecked = autoInput.checked;
           const payload = { action: "set-member-auto-upgrade", email };
           if (nextChecked) {
@@ -1313,7 +1314,8 @@ function artifactsPage() {
             if (!globalAuto) payload.clearAutoUpgrade = true;
             else payload.autoUpgrade = false;
           }
-          send(payload);
+          const ok = await send(payload);
+          if (!ok) autoInput.checked = prevChecked;
         };
         autoLabel.append(autoInput, el("span", "", "静默升级"));
         actions.append(autoLabel);
@@ -1364,7 +1366,7 @@ function artifactsPage() {
       }
     }
     async function send(request, auth = {}) {
-      if (busy) return;
+      if (busy) return false;
       busy = true;
       find(".fd-body").inert = true;
       setNotice("正在连接…");
@@ -1411,6 +1413,7 @@ function artifactsPage() {
         render();
         if (auth.key) load();
         if (activeItem() === family && ["create","add","edit","renew","delete-family","family-owner","profile","set-member-limit","set-member-auto-upgrade","invite","revoke","policy","upgrade","cancel-upgrade"].includes(request.action)) mountFrame(family, true);
+        return true;
       } catch (err) {
         if (!book && canJoin) connection.hidden = false;
         const fallback = book
@@ -1422,7 +1425,9 @@ function artifactsPage() {
               : "首次使用请连接家庭统计服务。管理密钥仅限管理员。";
         const errText = err?.message || fallback;
         const useErrorTone = !!(book || auth.key || !canJoin || (err?.code && err.code !== "denied"));
+        if (book) render();
         setNotice(errText, useErrorTone ? "error" : "");
+        return false;
       } finally {
         busy = false;
         find(".fd-body").inert = false;
