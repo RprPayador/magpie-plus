@@ -555,6 +555,8 @@ function bootFamily(initialPayload, opts = {}) {
     pollAttempts,
     maxPollAttempts,
     pollDenied,
+    hostVisible,
+    isEffectivelyHidden: isEffectivelyHidden(),
     lastReportSyncAt,
     REFRESH_POLL_INTERVAL_MS,
     GENTLE_POLL_INTERVAL_MS,
@@ -3090,6 +3092,299 @@ test("report-update-error stops all polling on denied and retries gently on tran
   env.flushTimers();
   assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 2, "denied state must never emit further polls");
   assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length, 0);
+});
+
+test("family:visibility pauses polling/cooldown on host leave, applies 30s throttle vs remaining-interval on return, and ignores redundant open()", () => {
+  const memberPayload = baseReport([{
+    name: "Gemini", start: START, reset: RESET, read: NOW, used: 20, estimate: 1000,
+    total: { input: 100, output: 100, cache: 0, unpriced: 0 },
+    members: []
+  }], {
+    refreshStatus: { refreshing: false, cooldownUntil: NOW + 120_000 }
+  });
+  const env = bootFamily(memberPayload, { now: NOW });
+  const { GENTLE_POLL_INTERVAL_MS, VISIBILITY_RESYNC_THROTTLE_MS } = env.exports.getPollState();
+  assert.equal(VISIBILITY_RESYNC_THROTTLE_MS, 30_000);
+  assert.equal(env.exports.getPollState().hostVisible, true);
+  assert.equal(env.exports.getPollState().isEffectivelyHidden, false);
+  assert.equal(env.activeTimers().length, 1);
+  assert.equal(env.activeIntervals().length, 1, "cooldown countdown interval should be active while visible");
+
+  // 1. Duplicate open() while already visible with active timer must not trigger redundant poll
+  env.advanceTime(10_000);
+  env.dispatchParentMessage({ type: "family:visibility", visible: true });
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 0, "redundant visible:true must not emit extra poll");
+  assert.equal(env.activeTimers().length, 1);
+
+  // 2. Host leave (family:visibility false) pauses polling & cooldown even though document.hidden stays false
+  env.dispatchParentMessage({ type: "family:visibility", visible: false });
+  assert.equal(env.doc.hidden, false);
+  assert.equal(env.exports.getPollState().hostVisible, false);
+  assert.equal(env.exports.getPollState().isEffectivelyHidden, true);
+  assert.equal(env.exports.getPollState().gentlePollTimer, null);
+  assert.equal(env.exports.getPollState().pollTimer, null);
+  assert.equal(env.activeTimers().length, 0, "all polling timers must be cleared while host is hidden");
+  assert.equal(env.activeIntervals().length, 0, "cooldown countdown must pause while host is hidden");
+  env.advanceTime(15_000); // total 25s since lastReportSyncAt (< 30s)
+  env.flushTimers();
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 0, "zero polls while host is hidden");
+
+  // 3. Return before 30s elapsed (25s < 30s) -> no immediate poll, rescheduled for remaining interval (90s - 25s = 65s)
+  env.dispatchParentMessage({ type: "family:visibility", visible: true });
+  assert.equal(env.exports.getPollState().hostVisible, true);
+  assert.equal(env.exports.getPollState().isEffectivelyHidden, false);
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 0, "must not immediately poll when < 30s elapsed");
+  const remainingTimers = env.activeTimers();
+  assert.equal(remainingTimers.length, 1);
+  assert.equal(remainingTimers[0].delay, GENTLE_POLL_INTERVAL_MS - 25_000);
+  assert.equal(env.activeIntervals().length, 1, "cooldown countdown must resume on return");
+
+  // 4. Leave again and stay away past 30s (total 40s >= 30s) -> immediate read-only catch-up poll & reset gentle cycle
+  env.dispatchParentMessage({ type: "family:visibility", visible: false });
+  assert.equal(env.activeTimers().length, 0);
+  env.advanceTime(15_000); // total 40s elapsed
+  env.dispatchParentMessage({ type: "family:visibility", visible: true });
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 1, "must immediately catch up when >= 30s elapsed");
+  const resetTimers = env.activeTimers();
+  assert.equal(resetTimers.length, 1);
+  assert.equal(resetTimers[0].delay, GENTLE_POLL_INTERVAL_MS);
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length, 0);
+});
+
+test("family:visibility resumes admin refresh short-polling and converges running banner after host tab switch", () => {
+  const adminFixture = refreshing => ({
+    admin: true,
+    now: NOW,
+    reports: [
+      baseReport([{
+        name: "Gemini", start: START, reset: RESET, read: NOW, used: 20, estimate: 1000,
+        total: { input: 100, output: 100, cache: 0, unpriced: 0 },
+        members: []
+      }], {
+        owner: "owner@example.invalid",
+        refreshStatus: { refreshing, mode: refreshing ? "refreshing" : "idle" }
+      })
+    ]
+  });
+
+  const env = bootFamily(adminFixture(false), { now: NOW });
+  const { REFRESH_POLL_INTERVAL_MS } = env.exports.getPollState();
+
+  // Admin starts quota refresh -> banner enters running state and 4s short poll is scheduled
+  env.dispatchParentMessage({ type: "family:refresh-quotas-status", state: "running", message: "正在触发刷新…" });
+  env.dispatchParentMessage({ type: "family:refresh-quotas-result", ok: true, refreshing: true });
+  env.dispatchParentMessage({ type: "family:report-update", payload: adminFixture(true), fromPoll: false });
+  assert.equal(env.exports.getState().refreshBanner?.state, "running");
+  assert.notEqual(env.exports.getPollState().pollTimer, null);
+
+  // Simulate race: short poll fires (pollTimer becomes null), host was already hidden and replies family:visibility: false
+  env.advanceTime(REFRESH_POLL_INTERVAL_MS);
+  env.flushTimers();
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 1);
+  assert.equal(env.exports.getPollState().pollTimer, null);
+  env.dispatchParentMessage({ type: "family:visibility", visible: false });
+  assert.equal(env.exports.getPollState().hostVisible, false);
+  assert.equal(env.activeTimers().length, 0);
+
+  // Return after 35s (>= 30s) -> immediate catch-up poll, then idle report converges banner to good & falls back to gentle polling
+  env.advanceTime(35_000);
+  env.dispatchParentMessage({ type: "family:visibility", visible: true });
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 2, "must immediately poll to converge running banner");
+
+  env.dispatchParentMessage({ type: "family:report-update", payload: adminFixture(false), fromPoll: true });
+  assert.equal(env.exports.getState().refreshBanner?.state, "good", "running banner must converge to good after recovery poll");
+  assert.equal(env.exports.getPollState().pollTimer, null);
+  assert.notEqual(env.exports.getPollState().gentlePollTimer, null, "must fall back to gentle polling after refresh converges");
+});
+
+test("family:visibility respects pollDenied and combined browser + host hidden states", () => {
+  const memberPayload = baseReport([{
+    name: "Gemini", start: START, reset: RESET, read: NOW, used: 20, estimate: 1000,
+    total: { input: 100, output: 100, cache: 0, unpriced: 0 },
+    members: []
+  }], {
+    refreshStatus: { refreshing: false, cooldownUntil: NOW + 120_000 }
+  });
+  const env = bootFamily(memberPayload, { now: NOW });
+
+  // 1. Both browser and host hidden -> restoring only one must NOT resume polling or cooldown
+  env.setVisibility(true);
+  env.dispatchParentMessage({ type: "family:visibility", visible: false });
+  assert.equal(env.exports.getPollState().isEffectivelyHidden, true);
+  assert.equal(env.activeTimers().length, 0);
+  assert.equal(env.activeIntervals().length, 0);
+
+  env.advanceTime(35_000);
+  // Restore host only while browser is still hidden -> stays paused
+  env.dispatchParentMessage({ type: "family:visibility", visible: true });
+  assert.equal(env.exports.getPollState().hostVisible, true);
+  assert.equal(env.exports.getPollState().isEffectivelyHidden, true);
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 0);
+  assert.equal(env.activeTimers().length, 0);
+  assert.equal(env.activeIntervals().length, 0);
+
+  // Hide host again, then restore browser only -> still paused
+  env.dispatchParentMessage({ type: "family:visibility", visible: false });
+  env.setVisibility(false);
+  assert.equal(env.doc.hidden, false);
+  assert.equal(env.exports.getPollState().hostVisible, false);
+  assert.equal(env.exports.getPollState().isEffectivelyHidden, true);
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 0);
+  assert.equal(env.activeTimers().length, 0);
+  assert.equal(env.activeIntervals().length, 0);
+
+  // Now restore host too -> both visible -> resumes with immediate catch-up poll & cooldown
+  env.dispatchParentMessage({ type: "family:visibility", visible: true });
+  assert.equal(env.exports.getPollState().isEffectivelyHidden, false);
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 1);
+  assert.equal(env.activeTimers().length, 1);
+  assert.equal(env.activeIntervals().length, 1);
+
+  // 2. Enter pollDenied -> host leave & return must NEVER resume polling
+  env.dispatchParentMessage({ type: "family:report-update-error", error: "denied", fromPoll: true });
+  assert.equal(env.exports.getPollState().pollDenied, true);
+  assert.equal(env.activeTimers().length, 0);
+
+  env.dispatchParentMessage({ type: "family:visibility", visible: false });
+  env.advanceTime(60_000);
+  env.dispatchParentMessage({ type: "family:visibility", visible: true });
+  env.flushTimers();
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 1, "pollDenied must permanently block host visibility recovery");
+  assert.equal(env.activeTimers().length, 0);
+});
+
+test("artifacts.js leave()/open() bridges family:visibility and saveCapacity replies visibility:false to raced hidden polls without API calls", async () => {
+  const artifactsPath = path.join(__dirname, "../assets/plugins/library/artifacts.js");
+  const artifactsSource = fs.readFileSync(artifactsPath, "utf8");
+  const winListeners = new Map();
+  const posted = [];
+  const apiCalls = [];
+
+  const frameWin = {
+    postMessage(msg, targetOrigin) {
+      posted.push({ msg, targetOrigin });
+    }
+  };
+  const fakeFrame = {
+    isConnected: true,
+    dataset: { loaded: "1", hasError: "" },
+    contentWindow: frameWin
+  };
+
+  const makeEl = () => {
+    const fieldCache = new Map();
+    const elements = new Proxy({}, {
+      get(_, key) {
+        if (!fieldCache.has(key)) {
+          fieldCache.set(key, {
+            value: "", checked: false, disabled: false,
+            validity: { valid: true }, oninput: null, onchange: null
+          });
+        }
+        return fieldCache.get(key);
+      }
+    });
+    return {
+      hidden: false, disabled: false, checked: false, value: "",
+      textContent: "", innerHTML: "", dataset: {}, isConnected: true, elements,
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      querySelector(sel) {
+        if (sel === "#artStage > #artFrame[sandbox][srcdoc]") return fakeFrame;
+        return makeEl();
+      },
+      querySelectorAll() { return []; },
+      append() {}, replaceChildren() {}, addEventListener() {}, removeEventListener() {}
+    };
+  };
+
+  const doc = {
+    documentElement: makeEl(),
+    head: makeEl(),
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector() { return null; }
+  };
+
+  const sandbox = {
+    console,
+    Math, Date, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error, URL, URLSearchParams,
+    document: doc,
+    location: { search: "", origin: "http://127.0.0.1", pathname: "/", hash: "" },
+    web: false,
+    remotePage: false,
+    t: s => s,
+    api: (ep, body) => {
+      apiCalls.push({ ep, body });
+      if (ep === "artifacts") return Promise.resolve({ family: true, familyAdmin: true, artifacts: [] });
+      return Promise.resolve({});
+    },
+    statusErr: () => {},
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { winListeners.get(type)?.delete(fn); }
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  const instrumented = artifactsSource.replace(
+    "const family = { id: \"builtin:family\", versions: [] };",
+    "const family = { id: \"builtin:family\", versions: [] }; globalThis.__activateFamily = () => { if (!list.includes(family)) list.unshift(family); active = { id: family.id, version: 0 }; };"
+  );
+  const ctx = vm.createContext(sandbox);
+  new vm.Script(instrumented + "\n;globalThis.__page = artifactsPage();", { filename: "artifacts.js" }).runInContext(ctx);
+
+  const page = sandbox.__page;
+  const main = makeEl();
+  page.mount(main);
+  sandbox.__activateFamily();
+
+  const dispatchMsg = async (ev) => {
+    for (const fn of [...(winListeners.get("message") || [])]) {
+      await fn(ev);
+    }
+  };
+
+  // 1. leave() notifies family iframe visible: false
+  page.leave();
+  assert.deepEqual(JSON.parse(JSON.stringify(posted[posted.length - 1])), {
+    msg: { type: "family:visibility", visible: false },
+    targetOrigin: "*"
+  });
+
+  // 2. While main.hidden === true, raced family:poll-report from valid iframe receives visibility: false without API call
+  main.hidden = true;
+  const apiBeforeHidden = apiCalls.length;
+  await dispatchMsg({ origin: "null", source: frameWin, data: { type: "family:poll-report" } });
+  assert.equal(apiCalls.length, apiBeforeHidden, "hidden poll-report must not trigger api(artifacts/family)");
+  assert.deepEqual(JSON.parse(JSON.stringify(posted[posted.length - 1])), {
+    msg: { type: "family:visibility", visible: false },
+    targetOrigin: "*"
+  });
+
+  // 3. While main.hidden === true, non-poll messages (e.g. family:refresh / family:refresh-quotas) and untrusted origins are silently ignored
+  const postedBeforeIgnored = posted.length;
+  await dispatchMsg({ origin: "null", source: frameWin, data: { type: "family:refresh" } });
+  await dispatchMsg({ origin: "null", source: frameWin, data: { type: "family:refresh-quotas" } });
+  await dispatchMsg({ origin: "http://evil.invalid", source: frameWin, data: { type: "family:poll-report" } });
+  await dispatchMsg({ origin: "null", source: {}, data: { type: "family:poll-report" } });
+  assert.equal(posted.length, postedBeforeIgnored, "non-poll or untrusted hidden messages must not produce replies");
+  assert.equal(apiCalls.length, apiBeforeHidden, "non-poll hidden messages must not trigger API calls");
+
+  // 4. open() while main.hidden === true does not notify visible: true
+  await page.open();
+  assert.equal(posted.length, postedBeforeIgnored, "open() while container hidden must not emit visible: true");
+
+  // 5. open() after main.hidden becomes false notifies visible: true
+  main.hidden = false;
+  await page.open();
+  assert.deepEqual(JSON.parse(JSON.stringify(posted[posted.length - 1])), {
+    msg: { type: "family:visibility", visible: true },
+    targetOrigin: "*"
+  });
+
+  page.unmount();
 });
 
 test("cycleBaselineEstimate uses 1.0% early-reset anchor threshold instead of locking between 1% and 10%", () => {

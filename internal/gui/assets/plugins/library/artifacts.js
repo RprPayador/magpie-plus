@@ -177,10 +177,22 @@ function artifactsPage() {
     return ok;
   }
 
+  function notifyFamilyVisibility(visible) {
+    if (!main?.isConnected || activeItem() !== family) return;
+    const frame = main.querySelector("#artStage > #artFrame[sandbox][srcdoc]");
+    frame?.contentWindow?.postMessage({ type: "family:visibility", visible: Boolean(visible) }, "*");
+  }
+
   async function saveCapacity(event) {
-    if (!main?.isConnected || main.hidden || event.origin !== "null" || activeItem() !== family) return;
+    if (!main?.isConnected || event.origin !== "null" || activeItem() !== family) return;
     const frame = main.querySelector("#artStage > #artFrame[sandbox][srcdoc]");
     if (!frame || frame.contentWindow !== event.source) return;
+    if (main.hidden) {
+      if (event.data?.type === "family:poll-report") {
+        frame.contentWindow?.postMessage({ type: "family:visibility", visible: false }, "*");
+      }
+      return;
+    }
     if (event.data?.type === "family:copy") {
       const { id, text } = event.data;
       const reply = (ok) => {
@@ -2338,7 +2350,11 @@ function artifactsPage() {
         keydownBound = false;
       }
     },
-    open() { return load(); },
+    leave() { notifyFamilyVisibility(false); },
+    open() {
+      if (main && !main.hidden) notifyFamilyVisibility(true);
+      return load();
+    },
     refresh() { return load(); },
     reload() { return load(); },
     relang() {

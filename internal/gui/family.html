@@ -4174,6 +4174,7 @@ const GENTLE_POLL_INTERVAL_MS = 90000;
 const VISIBILITY_RESYNC_THROTTLE_MS = 30000;
 let gentlePollTimer = null;
 let pollDenied = false;
+let hostVisible = true;
 let lastReportSyncAt = hasValidData ? Date.now() : 0;
 let scrollLockRaf = 0;
 let clearScrollLockListeners = null;
@@ -4907,6 +4908,9 @@ function isDocumentHidden() {
   }
   return Boolean(document.hidden);
 }
+function isEffectivelyHidden() {
+  return isDocumentHidden() || !hostVisible;
+}
 function stopCooldownTimer() {
   if (cooldownTimer !== null) {
     clearInterval(cooldownTimer);
@@ -4914,7 +4918,7 @@ function stopCooldownTimer() {
   }
 }
 function syncCooldownTimer() {
-  if (!hasValidData || isDocumentHidden() || !hasAnyActiveCooldown()) {
+  if (!hasValidData || isEffectivelyHidden() || !hasAnyActiveCooldown()) {
     stopCooldownTimer();
     return;
   }
@@ -4946,19 +4950,19 @@ function sendReadOnlyPoll() {
 }
 function scheduleGentlePoll(delayMs = GENTLE_POLL_INTERVAL_MS) {
   stopGentlePoll();
-  if (!hasValidData || pollDenied || document.hidden) return;
+  if (!hasValidData || pollDenied || isEffectivelyHidden()) return;
   if (pollTimer) return;
   const waitMs = Math.max(0, Number.isFinite(delayMs) ? delayMs : GENTLE_POLL_INTERVAL_MS);
   gentlePollTimer = setTimeout(() => {
     gentlePollTimer = null;
-    if (!hasValidData || pollDenied || document.hidden || pollTimer) return;
+    if (!hasValidData || pollDenied || isEffectivelyHidden() || pollTimer) return;
     sendReadOnlyPoll();
   }, waitMs);
 }
 function scheduleRefreshPoll(resetCounter = false) {
   if (resetCounter) pollAttempts = 0;
   stopRefreshPoll();
-  if (!hasValidData || pollDenied || document.hidden) {
+  if (!hasValidData || pollDenied || isEffectivelyHidden()) {
     stopGentlePoll();
     return;
   }
@@ -4979,7 +4983,7 @@ function scheduleRefreshPoll(resetCounter = false) {
   stopGentlePoll();
   pollTimer = setTimeout(() => {
     pollTimer = null;
-    if (!hasValidData || pollDenied || document.hidden) return;
+    if (!hasValidData || pollDenied || isEffectivelyHidden()) return;
     if (!isShortPollNeeded()) {
       scheduleGentlePoll();
       return;
@@ -4989,7 +4993,7 @@ function scheduleRefreshPoll(resetCounter = false) {
   }, REFRESH_POLL_INTERVAL_MS);
 }
 function handleVisibilityChange() {
-  if (isDocumentHidden()) {
+  if (isEffectivelyHidden()) {
     stopAllPolling();
     stopCooldownTimer();
     return;
@@ -5085,6 +5089,15 @@ window.addEventListener("message", event => {
       scheduleRefreshPoll(false);
     } else {
       scheduleGentlePoll();
+    }
+    return;
+  }
+  if (event.data.type === "family:visibility") {
+    const wasHidden = isEffectivelyHidden();
+    hostVisible = event.data.visible !== false;
+    const nowHidden = isEffectivelyHidden();
+    if (wasHidden !== nowHidden || (!nowHidden && hasValidData && !pollDenied && !pollTimer && !gentlePollTimer)) {
+      handleVisibilityChange();
     }
     return;
   }
