@@ -655,9 +655,14 @@ func enrichAdminReport(report *Report, book directory, records map[string]author
 						clientName, version, st, lastSeen, online := slot.clientInfo(now, interval)
 						dev.Client = clientName
 						dev.Version = version
-						dev.State = st
+						if slot.Revoked {
+							dev.State = "reported"
+							dev.Online = false
+						} else {
+							dev.State = st
+							dev.Online = online
+						}
 						dev.LastSeen = lastSeen
-						dev.Online = online
 						dev.IntegrityStatus = slot.IntegrityStatus
 						dev.IntegrityReason = slot.IntegrityReason
 						dev.IntegrityHash = slot.IntegrityHash
@@ -665,6 +670,8 @@ func enrichAdminReport(report *Report, book directory, records map[string]author
 						dev.Audit = slices.Clone(slot.Audit)
 					} else {
 						dev.Label = displayDeviceLabel(dev.DeviceID, dev.Label)
+						dev.State = "reported"
+						dev.Online = false
 					}
 				}
 			}

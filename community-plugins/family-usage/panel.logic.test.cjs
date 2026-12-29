@@ -3219,3 +3219,34 @@ test("host.mjs clearStaleEndpoint removes stale endpoint, closes lock fd in fina
     assert.equal(closedFd, 77, `lock descriptor must still be closed in finally on ${code}`);
   }
 });
+
+test("panel.html handles restart-required with Chinese guidance, hides #setup and #stopBox when unenrolled, and does not style as error", async () => {
+  const env = bootPanel(async () => okJson({ state: "restart-required", server: "", busy: false }));
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(env.exports.isErrorState("restart-required"), false);
+  const msg = env.exports.resolveStateMessage("restart-required");
+  assert.ok(msg.trim().length > 0, "restart-required message must not be empty");
+  assert.doesNotMatch(msg, /状态未知/);
+  assert.match(msg, /自动升级/);
+  assert.match(msg, /重启 Antigravity|重载 MCP 插件/);
+  assert.match(msg, /无需重新输入邀请码/);
+
+  const stateEl = env.byId.get("state");
+  assert.equal(stateEl.textContent, msg);
+  assert.equal(stateEl.dataset.err, "false");
+  assert.equal(stateEl.dataset.ok, "false");
+  assert.equal(env.byId.get("setup").hidden, true, "#setup must stay hidden during restart-required");
+  assert.equal(env.byId.get("stopBox").hidden, true, "#stopBox must stay hidden during restart-required when server is empty");
+
+  // Also verify restart-required with an active server keeps #setup hidden and non-error state
+  const envEnrolled = bootPanel(async url => {
+    if (String(url).includes("/member")) return okJson({ state: "waiting" });
+    return okJson({ state: "restart-required", server: "https://family.example.invalid", busy: false });
+  });
+  await new Promise(r => setImmediate(r));
+  assert.equal(envEnrolled.byId.get("state").textContent, msg);
+  assert.equal(envEnrolled.byId.get("state").dataset.err, "false");
+  assert.equal(envEnrolled.byId.get("setup").hidden, true);
+});
+
