@@ -99,7 +99,9 @@ function artifactsPage() {
     draw();
   }
 
-  let refreshingQuotas = false;
+  const MAX_FAMILY_NAME_LEN = 128;
+  const REFRESH_ALL_TARGET = "__all__";
+  const refreshingTargets = new Set();
   let familyPollFlight = null;
   let familyReportSeq = 0;
 
@@ -210,16 +212,30 @@ function artifactsPage() {
       return;
     }
     if (event.data?.type === "family:refresh-quotas" && canAdmin) {
-      if (refreshingQuotas) return;
-      refreshingQuotas = true;
-      frame.contentWindow?.postMessage({
+      const rawFamily = event.data.family;
+      let reqFamily = "";
+      if (rawFamily !== undefined && rawFamily !== null && rawFamily !== "") {
+        if (typeof rawFamily !== "string") return;
+        reqFamily = rawFamily.trim();
+        if (reqFamily.length > MAX_FAMILY_NAME_LEN) return;
+      }
+      const targetKey = reqFamily || REFRESH_ALL_TARGET;
+      if (refreshingTargets.has(targetKey)) return;
+      refreshingTargets.add(targetKey);
+      const statusMsg = {
         type: "family:refresh-quotas-status",
         state: "running",
-        message: "正在触发 VPS 美区官方 AGY 额度刷新…",
-      }, "*");
+        message: reqFamily
+          ? `正在触发 ${reqFamily} 的 VPS 美区官方 AGY 额度刷新…`
+          : "正在触发 VPS 美区官方 AGY 额度刷新…",
+      };
+      if (reqFamily) statusMsg.family = reqFamily;
+      frame.contentWindow?.postMessage(statusMsg, "*");
       try {
-        const result = await api("artifacts/family/refresh-all-quotas", {});
-        frame.contentWindow?.postMessage({ type: "family:refresh-quotas-result", ...(result || { ok: false }) }, "*");
+        const result = await api("artifacts/family/refresh-all-quotas", reqFamily ? { family: reqFamily } : {});
+        const resMsg = { type: "family:refresh-quotas-result", ...(result || { ok: false }) };
+        if (reqFamily) resMsg.family = reqFamily;
+        frame.contentWindow?.postMessage(resMsg, "*");
         if (result?.ok && (result.completed || (!result.remote && !result.cooldown && !result.refreshing)) && frame.isConnected && activeItem() === family) {
           setTimeout(() => {
             if (!frame.isConnected || activeItem() !== family) return;
@@ -227,13 +243,15 @@ function artifactsPage() {
           }, 350);
         }
       } catch {
-        frame.contentWindow?.postMessage({
+        const errMsg = {
           type: "family:refresh-quotas-result",
           ok: false,
           message: "刷新失败，请检查服务连接后重试",
-        }, "*");
+        };
+        if (reqFamily) errMsg.family = reqFamily;
+        frame.contentWindow?.postMessage(errMsg, "*");
       } finally {
-        refreshingQuotas = false;
+        refreshingTargets.delete(targetKey);
       }
       return;
     }
