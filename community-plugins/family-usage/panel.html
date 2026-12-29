@@ -2251,24 +2251,37 @@ function renderSelectedPoolView(report, pools, members, now) {
       if (softLimit) {
         idL.append(mk("span", softLimit.over ? `超限 · ${softLimit.shortTag}` : softLimit.shortTag, "tag " + (softLimit.over ? "danger" : "warning")));
       }
-      if (focusUse && (focusUse.unpriced || 0) > 0) {
-        const upModels = list(focusUse.models).filter(m => (m.unpriced || 0) > 0).map(m => `${m.model} ×${m.unpriced}`);
-        const upTip = upModels.length ? `未定价：${upModels.join("、")}` : `未定价 ${focusUse.unpriced} 笔（未上报模型名）`;
-        const ut = mk("span", `未定价 ×${focusUse.unpriced}`, "tag warning");
+      const preUse = useFull ? focusUse?.preReset : null;
+      const unpricedTotal = focusUse
+        ? (numeric(focusUse.unpriced) && focusUse.unpriced > 0 ? focusUse.unpriced : 0) +
+          (numeric(preUse?.unpriced) && preUse.unpriced > 0 ? preUse.unpriced : 0)
+        : 0;
+      if (unpricedTotal > 0) {
+        const upMap = new Map();
+        for (const src of [focusUse, preUse]) {
+          for (const m of list(src?.models)) {
+            if (m?.model && numeric(m.unpriced) && m.unpriced > 0) {
+              upMap.set(m.model, (upMap.get(m.model) || 0) + m.unpriced);
+            }
+          }
+        }
+        const upModels = [...upMap.entries()].map(([model, count]) => `${model} ×${count}`);
+        const upTip = upModels.length ? `未定价：${upModels.join("、")}` : `未定价 ${unpricedTotal} 笔（未上报模型名）`;
+        const ut = mk("span", `未定价 ×${unpricedTotal}`, "tag warning");
         ut.title = upTip;
         idL.append(ut);
       }
-      if (focusUse && focusUse.incomplete) {
+      if (focusUse && (focusUse.incomplete || preUse?.incomplete)) {
         const inc = mk("span", "部分覆盖", "tag warning");
         inc.title = "本周期内仅覆盖部分时段或数据不完整";
         idL.append(inc);
       }
-      if (focusUse && focusUse.overlap) {
+      if (focusUse && (focusUse.overlap || preUse?.overlap)) {
         const ov = mk("span", "可能重叠", "tag warning");
         ov.title = "存在多端或同周期重叠时段记录";
         idL.append(ov);
       }
-      if (focusUse && focusUse.retained) {
+      if (focusUse && (focusUse.retained || preUse?.retained)) {
         const ret = mk("span", "保留较高记录", "tag");
         ret.title = "服务端保留了同周期内较高的已核验记录";
         idL.append(ret);
@@ -2286,7 +2299,12 @@ function renderSelectedPoolView(report, pools, members, now) {
       card.append(top);
 
       if (!member.viewOnly && focusUse && (numeric(focusUse.windowPct) || softLimit)) {
-        const mUsd = useUsd(focusUse);
+        const partSums = { input: 0, output: 0, cache: 0 };
+        for (const src of [focusUse, preUse]) {
+          if (!src || !parts.every(k => numeric(src[k]))) continue;
+          for (const k of parts) partSums[k] += src[k];
+        }
+        const mUsd = partSums.input + partSums.output + partSums.cache;
         const barPct = numeric(focusUse.windowPct)
           ? Math.max(0, Math.min(100, focusUse.windowPct))
           : (numeric(focusUse.sharePct) ? Math.max(0, Math.min(100, focusUse.sharePct)) : 0);
@@ -2305,8 +2323,8 @@ function renderSelectedPoolView(report, pools, members, now) {
         const fi = mk("div", "", "mem-win-fill"); fi.style.width = barPct.toFixed(2) + "%";
         if (mUsd > 0) {
           for (const k of parts) {
-            if (!(focusUse[k] > 0)) continue;
-            const s = mk("i"); s.style.width = ((focusUse[k] / mUsd) * 100).toFixed(2) + "%"; s.style.background = `var(--${k})`; fi.append(s);
+            if (!(partSums[k] > 0)) continue;
+            const s = mk("i"); s.style.width = ((partSums[k] / mUsd) * 100).toFixed(2) + "%"; s.style.background = `var(--${k})`; fi.append(s);
           }
         }
         clip.append(fi); tr.append(clip);
