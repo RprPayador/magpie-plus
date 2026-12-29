@@ -2176,6 +2176,622 @@ test("artifacts.js load() discards stale out-of-order responses, preserves activ
   assert.equal(env.statusErrors.length, 0, "post-unmount load() error must be ignored");
 });
 
+test("artifacts.js saveCapacity enforces canAdmin, parameter bounds, savingCapacity concurrency lock, and revision rollback", async () => {
+  // 1. Non-admin (canAdmin === false) must silently ignore member-limit, capacity, and refresh-quotas messages
+  const nonAdminCalls = [];
+  const nonAdminEnv = bootArtifacts((endpoint, body) => {
+    nonAdminCalls.push({ endpoint, body });
+    if (endpoint === "artifacts") {
+      return { family: true, familyAdmin: false, familyJoin: true, artifacts: [] };
+    }
+    if (endpoint === "artifacts/family") {
+      return { html: "<html><body>member</body></html>", report: { group: "晴空家庭", pools: [] } };
+    }
+    return {};
+  });
+  await nonAdminEnv.page.open();
+  nonAdminEnv.artList.querySelector(".art-row").click();
+  await flushMicrotasks();
+  const nonAdminFrame = nonAdminEnv.artStage.querySelector("#artFrame[sandbox][srcdoc]");
+  const nonAdminWin = nonAdminFrame.contentWindow;
+  const beforeNonAdminCalls = nonAdminCalls.length;
+  await nonAdminEnv.dispatchWindowMessage({ origin: "null", source: nonAdminWin, data: { type: "family:member-limit", email: "a@example.invalid", quotaLimitX: 10, revision: 1 } });
+  await nonAdminEnv.dispatchWindowMessage({ origin: "null", source: nonAdminWin, data: { type: "family:capacity", name: "晴空家庭", pool: "Gemini", capacityX: 50, revision: 1 } });
+  await nonAdminEnv.dispatchWindowMessage({ origin: "null", source: nonAdminWin, data: { type: "family:refresh-quotas" } });
+  assert.equal(nonAdminCalls.length, beforeNonAdminCalls, "non-admin must not issue admin or refresh-quotas API calls");
+  assert.equal(nonAdminFrame._posted.length, 0, "non-admin write/refresh messages must be ignored");
+  nonAdminEnv.page.unmount();
+
+  // 2. Admin: parameter validation, savingCapacity lock, revision mismatch rollback, and success soft refresh
+  const adminCalls = [];
+  let pendingAdmin = null;
+  let nextAdminResult = null;
+  let reportFetchCount = 0;
+  const env = bootArtifacts((endpoint, body) => {
+    if (endpoint === "artifacts") {
+      return { family: true, familyAdmin: true, familyJoin: true, artifacts: [] };
+    }
+    if (endpoint === "artifacts/family") {
+      reportFetchCount++;
+      return { html: "<html><body>admin</body></html>", report: { revision: 8, reports: [{ group: "晴空家庭", pools: [] }] } };
+    }
+    if (endpoint === "artifacts/family/admin") {
+      adminCalls.push(body?.request);
+      if (pendingAdmin) return pendingAdmin.promise;
+      if (typeof nextAdminResult === "function") return nextAdminResult(body?.request);
+      return nextAdminResult;
+    }
+    return {};
+  });
+
+  await env.page.open();
+  env.artList.querySelector(".art-row").click();
+  await flushMicrotasks();
+  const frame = env.artStage.querySelector("#artFrame[sandbox][srcdoc]");
+  frame.dataset.loaded = "1";
+  const frameWin = frame.contentWindow;
+  const initialReportFetches = reportFetchCount;
+
+  // Invalid family:member-limit payloads -> rejected locally without API call
+  const invalidMemberLimits = [
+    { email: "", quotaLimitX: 10, revision: 1 },
+    { email: "x".repeat(81), quotaLimitX: 10, revision: 1 },
+    { email: "a@b.c", quotaLimitX: -1, revision: 1 },
+    { email: "a@b.c", quotaLimitX: 10001, revision: 1 },
+    { email: "a@b.c", quotaLimitX: NaN, revision: 1 },
+    { email: "a@b.c", quotaLimitPct: -0.1, revision: 1 },
+    { email: "a@b.c", quotaLimitPct: 100.1, revision: 1 },
+    { email: "a@b.c", revision: 1 },
+    { email: "a@b.c", quotaLimitX: 10, cycleQuotaLimitUntil: -5, revision: 1 },
+    { email: "a@b.c", quotaLimitX: 10, revision: 0 },
+    { email: "a@b.c", quotaLimitX: 10, revision: 1.5 }
+  ];
+  for (const data of invalidMemberLimits) {
+    await env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:member-limit", ...data } });
+    assert.deepEqual({ ...frame._posted.at(-1).msg }, { type: "family:member-limit-result", ok: false, email: data.email });
+  }
+  assert.equal(adminCalls.length, 0, "invalid member-limit payloads must not call admin API");
+
+  // Invalid family:capacity payloads -> rejected locally without API call
+  const invalidCapacities = [
+    { name: "", pool: "Gemini", capacityX: 10, revision: 1 },
+    { name: "g".repeat(81), pool: "Gemini", capacityX: 10, revision: 1 },
+    { name: "晴空家庭", pool: "", capacityX: 10, revision: 1 },
+    { name: "晴空家庭", pool: "p".repeat(17), capacityX: 10, revision: 1 },
+    { name: "晴空家庭", pool: "Gemini", capacityX: -1, revision: 1 },
+    { name: "晴空家庭", pool: "Gemini", capacityX: 10001, revision: 1 },
+    { name: "晴空家庭", pool: "Gemini", capacityX: NaN, revision: 1 },
+    { name: "晴空家庭", pool: "Gemini", capacityX: 10, revision: 0 }
+  ];
+  for (const data of invalidCapacities) {
+    await env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:capacity", ...data } });
+    assert.deepEqual({ ...frame._posted.at(-1).msg }, { type: "family:capacity-result", ok: false });
+  }
+  assert.equal(adminCalls.length, 0, "invalid capacity payloads must not call admin API");
+
+  // Concurrency lock (savingCapacity) & revision mismatch rollback
+  pendingAdmin = deferred();
+  const capFlight = env.dispatchWindowMessage({
+    origin: "null",
+    source: frameWin,
+    data: { type: "family:capacity", name: "晴空家庭", pool: "Gemini", capacityX: 96.5, revision: 5 }
+  });
+  assert.equal(adminCalls.length, 1);
+
+  // Concurrent capacity & member-limit while first is in-flight must be rejected immediately
+  await env.dispatchWindowMessage({
+    origin: "null",
+    source: frameWin,
+    data: { type: "family:capacity", name: "晴空家庭", pool: "Gemini", capacityX: 80, revision: 5 }
+  });
+  assert.deepEqual({ ...frame._posted.at(-1).msg }, { type: "family:capacity-result", ok: false });
+
+  await env.dispatchWindowMessage({
+    origin: "null",
+    source: frameWin,
+    data: { type: "family:member-limit", email: "alice@example.invalid", quotaLimitX: 12, revision: 5 }
+  });
+  assert.deepEqual({ ...frame._posted.at(-1).msg }, { type: "family:member-limit-result", ok: false, email: "alice@example.invalid" });
+  assert.equal(adminCalls.length, 1, "savingCapacity lock must prevent concurrent admin writes");
+
+  // Resolve first request with stale/mismatched revision (5 instead of 6) -> rollback (ok: false, no soft refresh)
+  pendingAdmin.resolve({ revision: 5 });
+  await capFlight;
+  pendingAdmin = null;
+  assert.deepEqual({ ...frame._posted.at(-1).msg }, { type: "family:capacity-result", ok: false });
+  assert.equal(reportFetchCount, initialReportFetches, "revision mismatch must not trigger soft refresh");
+
+  // Lock released: member-limit with revision mismatch rejects, then matching revision succeeds and soft-refreshes
+  nextAdminResult = { revision: 5 };
+  await env.dispatchWindowMessage({
+    origin: "null",
+    source: frameWin,
+    data: { type: "family:member-limit", email: "alice@example.invalid", quotaLimitPct: 25, revision: 5 }
+  });
+  assert.deepEqual({ ...frame._posted.at(-1).msg }, { type: "family:member-limit-result", ok: false, email: "alice@example.invalid" });
+  assert.equal(reportFetchCount, initialReportFetches);
+
+  nextAdminResult = { revision: 6 };
+  const postedBeforeMemberOk = frame._posted.length;
+  await env.dispatchWindowMessage({
+    origin: "null",
+    source: frameWin,
+    data: {
+      type: "family:member-limit",
+      email: "alice@example.invalid",
+      quotaLimitX: 20,
+      quotaLimitPct: 0,
+      cycleOnly: true,
+      cycleQuotaLimitUntil: 1798000000000,
+      revision: 5
+    }
+  });
+  assert.deepEqual({ ...adminCalls.at(-1) }, {
+    action: "set-member-limit",
+    ledgerOnly: true,
+    email: "alice@example.invalid",
+    revision: 5,
+    quotaLimitX: 20,
+    quotaLimitPct: 0,
+    cycleOnly: true,
+    cycleQuotaLimitUntil: 1798000000000
+  });
+  const memberOkMsgs = frame._posted.slice(postedBeforeMemberOk).map(x => ({ ...x.msg }));
+  assert.deepEqual(memberOkMsgs[0], { type: "family:member-limit-result", ok: true, email: "alice@example.invalid" });
+  assert.equal(memberOkMsgs[1]?.type, "family:report-update");
+  assert.equal(memberOkMsgs[1]?.fromPoll, false);
+
+  // Valid family:capacity with matching revision -> ok: true + forced soft refresh
+  nextAdminResult = { revision: 7 };
+  const postedBeforeCapOk = frame._posted.length;
+  await env.dispatchWindowMessage({
+    origin: "null",
+    source: frameWin,
+    data: { type: "family:capacity", name: "晴空家庭", pool: "Gemini", capacityX: 96.5, revision: 6 }
+  });
+  assert.deepEqual({ ...adminCalls.at(-1) }, {
+    action: "capacity",
+    ledgerOnly: true,
+    name: "晴空家庭",
+    pool: "Gemini",
+    capacityX: 96.5,
+    revision: 6
+  });
+  const capOkMsgs = frame._posted.slice(postedBeforeCapOk).map(x => ({ ...x.msg }));
+  assert.deepEqual(capOkMsgs[0], { type: "family:capacity-result", ok: true });
+  assert.equal(capOkMsgs[1]?.type, "family:report-update");
+
+  // Network error during capacity save -> ok: false and releases lock
+  nextAdminResult = () => Promise.reject(new Error("boom"));
+  await env.dispatchWindowMessage({
+    origin: "null",
+    source: frameWin,
+    data: { type: "family:capacity", name: "晴空家庭", pool: "Gemini", capacityX: 100, revision: 7 }
+  });
+  assert.deepEqual({ ...frame._posted.at(-1).msg }, { type: "family:capacity-result", ok: false });
+
+  env.page.unmount();
+});
+
+test("artifacts.js family:refresh-quotas enforces re-entrancy lock, delayed 350ms soft refresh, and error recovery", async () => {
+  let refreshCalls = 0;
+  let reportCalls = 0;
+  let refreshResponder = () => ({ ok: true, completed: true });
+
+  const env = bootArtifacts(endpoint => {
+    if (endpoint === "artifacts") {
+      return { family: true, familyAdmin: true, familyJoin: true, artifacts: [] };
+    }
+    if (endpoint === "artifacts/family") {
+      reportCalls++;
+      return { html: "<html><body>admin</body></html>", report: { revision: 3, reports: [{ group: "晴空家庭", pools: [] }] } };
+    }
+    if (endpoint === "artifacts/family/refresh-all-quotas") {
+      refreshCalls++;
+      return refreshResponder();
+    }
+    return {};
+  });
+
+  await env.page.open();
+  env.artList.querySelector(".art-row").click();
+  await flushMicrotasks();
+  const frame = env.artStage.querySelector("#artFrame[sandbox][srcdoc]");
+  const frameWin = frame.contentWindow;
+  const baseReportCalls = reportCalls;
+
+  // 1. Re-entrancy lock: second message while in-flight is ignored
+  const flight = deferred();
+  refreshResponder = () => flight.promise;
+  const p1 = env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:refresh-quotas" } });
+  await env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:refresh-quotas" } });
+  assert.equal(refreshCalls, 1, "refreshingQuotas lock must ignore re-entrant refresh-quotas");
+  assert.equal(frame._posted.filter(m => m.msg.type === "family:refresh-quotas-status").length, 1);
+
+  flight.resolve({ ok: true, completed: true, message: "刷新完成" });
+  await p1;
+  assert.equal(frame._posted.at(-1).msg.type, "family:refresh-quotas-result");
+  assert.equal(frame._posted.at(-1).msg.ok, true);
+
+  // Completed refresh schedules 350ms delayed softUpdateFamilyReport
+  const delayTimer = env.timers.findLast(t => !t.cleared && t.delay === 350);
+  assert.ok(delayTimer, "expected 350ms delayed soft refresh timer after completed quota refresh");
+  await delayTimer.fn();
+  await flushMicrotasks();
+  assert.equal(reportCalls, baseReportCalls + 1);
+  assert.equal(frame._posted.at(-1).msg.type, "family:report-update");
+
+  // 2. Cooldown / async refreshing results must NOT schedule 350ms delayed refresh
+  const timersBeforeCool = env.timers.length;
+  refreshResponder = () => ({ ok: true, cooldown: true, cooldownSeconds: 45 });
+  await env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:refresh-quotas" } });
+  assert.equal(env.timers.slice(timersBeforeCool).filter(t => t.delay === 350).length, 0, "cooldown must not schedule 350ms refresh");
+
+  const timersBeforeAsync = env.timers.length;
+  refreshResponder = () => ({ ok: true, remote: true, refreshing: true });
+  await env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:refresh-quotas" } });
+  assert.equal(env.timers.slice(timersBeforeAsync).filter(t => t.delay === 350).length, 0, "async refreshing must not schedule 350ms refresh");
+
+  // 3. API rejection posts failure result and releases lock
+  refreshResponder = () => Promise.reject(new Error("network down"));
+  await env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:refresh-quotas" } });
+  assert.equal(frame._posted.at(-1).msg.type, "family:refresh-quotas-result");
+  assert.equal(frame._posted.at(-1).msg.ok, false);
+  assert.match(frame._posted.at(-1).msg.message, /刷新失败/);
+
+  refreshResponder = () => ({ ok: true, completed: true });
+  await env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:refresh-quotas" } });
+  assert.equal(refreshCalls, 5, "lock must be released after error");
+
+  env.page.unmount();
+});
+
+test("artifacts.js softUpdateFamilyReport deduplicates family:poll-report, drops out-of-order responses, and posts errors", async () => {
+  let familyFetchSeq = 0;
+  let fetchResponder = () => ({ html: "<html><body>ok</body></html>", report: { group: "晴空家庭", pools: [] } });
+
+  const env = bootArtifacts(endpoint => {
+    if (endpoint === "artifacts") {
+      return { family: true, familyAdmin: true, familyJoin: true, artifacts: [] };
+    }
+    if (endpoint === "artifacts/family") {
+      familyFetchSeq++;
+      return fetchResponder(familyFetchSeq);
+    }
+    return {};
+  });
+
+  await env.page.open();
+  env.artList.querySelector(".art-row").click();
+  await flushMicrotasks();
+  const frame = env.artStage.querySelector("#artFrame[sandbox][srcdoc]");
+  frame.dataset.loaded = "1";
+  const frameWin = frame.contentWindow;
+  const baseSeq = familyFetchSeq;
+
+  // 1. Two concurrent family:poll-report messages coalesce onto a single familyPollFlight
+  const poll1 = deferred();
+  const force2 = deferred();
+  fetchResponder = seq => (seq === baseSeq + 1 ? poll1.promise : force2.promise);
+
+  const pollA = env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:poll-report" } });
+  const pollB = env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:poll-report" } });
+  assert.equal(familyFetchSeq, baseSeq + 1, "concurrent family:poll-report must share single familyPollFlight");
+
+  // 2. Forced family:refresh increments familyReportSeq; if it resolves first, stale poll1 is discarded
+  const forced = env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:refresh" } });
+  assert.equal(familyFetchSeq, baseSeq + 2, "forced family:refresh must bypass familyPollFlight");
+
+  const postedBeforeSeq = frame._posted.length;
+  force2.resolve({ report: { group: "晴空家庭", pools: [{ name: "NewerPool" }] }, localStatus: { active: true } });
+  await forced;
+  const newerMsg = frame._posted.at(-1).msg;
+  assert.equal(newerMsg.type, "family:report-update");
+  assert.equal(newerMsg.payload.pools[0].name, "NewerPool");
+  assert.equal(newerMsg.fromPoll, false);
+
+  poll1.resolve({ report: { group: "晴空家庭", pools: [{ name: "StalePool" }] } });
+  await Promise.all([pollA, pollB]);
+  assert.equal(frame._posted.length, postedBeforeSeq + 1, "stale out-of-order poll response must be discarded by familyReportSeq");
+
+  // 3. Error report ({ report: { error: 'denied' } }) posts family:report-update-error with denied
+  fetchResponder = () => ({ report: { error: "denied" } });
+  await env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:poll-report" } });
+  assert.deepEqual({ ...frame._posted.at(-1).msg }, { type: "family:report-update-error", error: "denied", fromPoll: true });
+
+  // 4. Network exception posts family:report-update-error with unavailable
+  fetchResponder = () => Promise.reject(new Error("offline"));
+  await env.dispatchWindowMessage({ origin: "null", source: frameWin, data: { type: "family:poll-report" } });
+  assert.deepEqual({ ...frame._posted.at(-1).msg }, { type: "family:report-update-error", error: "unavailable", fromPoll: true });
+
+  env.page.unmount();
+});
+
+test("artifacts.js #familyDesk covers connect, CRUD, order sorting/grouping/search, policy save, and authorization revoke", async () => {
+  const adminCalls = [];
+  let connected = false;
+  let revision = 1;
+  const stateBook = {
+    revision,
+    families: ["晴空家庭"],
+    owners: { "晴空家庭": "owner@example.invalid" },
+    policy: {
+      intervalSeconds: 300,
+      autoUpgrade: true,
+      latest: { agy: "0.5.0", magpie: "1.2.0" },
+      releases: { agy: ["0.5.0", "0.4.9"], magpie: ["1.2.0"] },
+      selected: { agy: "", magpie: "" }
+    },
+    customers: [
+      {
+        email: "alice@example.invalid",
+        salutation: "小林",
+        contact: "wx-alice",
+        family: "晴空家庭",
+        source: "闲鱼",
+        intent: "续费意向强",
+        terms: [
+          { start: "2026-12-01", end: "2027-01-01", fen: 9990, product: "AGY 家庭组" },
+          { start: "2027-01-01", end: "2027-02-01", fen: 8800, product: "AGY 家庭组" }
+        ]
+      },
+      {
+        email: "bob@example.invalid",
+        salutation: "阿澄",
+        contact: "wx-bob",
+        family: "晴空家庭",
+        source: "微信",
+        intent: "待跟进",
+        terms: [
+          { start: "2026-12-15", end: "2027-01-15", fen: 12000, product: "仅网页" }
+        ]
+      }
+    ],
+    access: { "alice@example.invalid": "active" },
+    devices: {
+      "alice@example.invalid": [
+        { deviceId: "dev-1", label: "公司电脑", state: "active", client: "agy", version: "0.5.0", online: true }
+      ]
+    }
+  };
+
+  const env = bootArtifacts((endpoint, body) => {
+    if (endpoint === "artifacts") {
+      return { family: true, familyAdmin: true, familyJoin: true, artifacts: [] };
+    }
+    if (endpoint === "artifacts/family/admin") {
+      adminCalls.push(body);
+      const req = body?.request || {};
+      if (!connected) {
+        if (body?.key) {
+          connected = true;
+          return JSON.parse(JSON.stringify(stateBook));
+        }
+        return { failed: true, error: "denied" };
+      }
+      if (req.action === "create") {
+        stateBook.families.push(req.name);
+        if (req.ownerEmail) stateBook.owners[req.name] = req.ownerEmail;
+        stateBook.revision = ++revision;
+      } else if (req.action === "family-owner") {
+        stateBook.owners[req.name] = req.ownerEmail;
+        stateBook.revision = ++revision;
+      } else if (req.action === "delete-family") {
+        stateBook.families = stateBook.families.filter(f => f !== req.name);
+        delete stateBook.owners[req.name];
+        stateBook.revision = ++revision;
+      } else if (req.action === "add") {
+        stateBook.customers.push({
+          email: req.email,
+          salutation: req.salutation,
+          contact: req.contact,
+          family: req.family,
+          source: req.source,
+          intent: req.intent,
+          terms: [req.term]
+        });
+        stateBook.revision = ++revision;
+      } else if (req.action === "profile") {
+        const cust = stateBook.customers.find(c => c.email === req.email);
+        if (cust) cust.salutation = req.salutation;
+        stateBook.revision = ++revision;
+      } else if (req.action === "renew") {
+        const cust = stateBook.customers.find(c => c.email === req.email);
+        if (cust) cust.terms.push(req.term);
+        stateBook.revision = ++revision;
+      } else if (req.action === "policy") {
+        stateBook.policy.intervalSeconds = req.intervalSeconds;
+        stateBook.policy.autoUpgrade = req.autoUpgrade;
+        stateBook.policy.selected = req.selections || {};
+        stateBook.revision = ++revision;
+      } else if (req.action === "revoke") {
+        if (req.deviceId) {
+          stateBook.devices[req.email] = (stateBook.devices[req.email] || []).filter(d => d.deviceId !== req.deviceId);
+        } else {
+          delete stateBook.access[req.email];
+          delete stateBook.devices[req.email];
+        }
+        stateBook.revision = ++revision;
+      }
+      return JSON.parse(JSON.stringify(stateBook));
+    }
+    return {};
+  });
+
+  // Wire tab buttons inside .fd-tabs and .fd-owner-title inside .fd-owner-editor so FakeElement queries succeed
+  const tabsEl = env.desk.querySelector(".fd-tabs");
+  const ordersTab = env.doc.createElement("button");
+  ordersTab.setAttribute("data-mode", "orders");
+  const customersTab = env.doc.createElement("button");
+  customersTab.setAttribute("data-mode", "customers");
+  tabsEl.append(ordersTab, customersTab);
+  const ownerTitle = env.doc.createElement("span");
+  ownerTitle.className = "fd-owner-title";
+  env.desk.querySelector(".fd-owner-editor").append(ownerTitle);
+
+  await env.page.open();
+
+  // 1. Open desk while disconnected -> shows connect form; submitting clears key and loads book
+  env.officeBtn.click();
+  await flushMicrotasks();
+  const connectForm = env.desk.querySelector(".fd-connect");
+  assert.equal(connectForm.hidden, false);
+  connectForm.elements.server.value = "https://usage.example.org";
+  connectForm.elements.key.value = "k".repeat(64);
+  connectForm.onsubmit({ preventDefault() {} });
+  assert.equal(connectForm.elements.key.value, "", "connect submit must clear admin key input immediately");
+  await flushMicrotasks();
+  assert.equal(connectForm.hidden, true);
+  assert.equal(adminCalls.at(-1).server, "https://usage.example.org");
+  assert.equal(adminCalls.at(-1).key, "k".repeat(64));
+
+  // 2. Order view sorting (priceLow / priceHigh), grouping (product), and search filtering
+  const tbody = env.desk.querySelector("tbody");
+  const orderSort = env.desk.querySelector(".fd-order-sort");
+  const orderGroup = env.desk.querySelector(".fd-order-group");
+  const searchInput = env.desk.querySelector("[type=search]");
+
+  orderSort.value = "priceLow";
+  orderSort.onchange();
+  assert.match(tbody.children[0].textContent, /¥88\.00/);
+
+  orderSort.value = "priceHigh";
+  orderSort.onchange();
+  assert.match(tbody.children[0].textContent, /¥120\.00/);
+
+  orderGroup.value = "product";
+  orderGroup.onchange();
+  const groupRows = tbody.querySelectorAll(".fd-group-row");
+  assert.equal(groupRows.length, 2);
+  assert.ok(groupRows.some(r => r.textContent === "AGY 家庭组 · 2 笔"));
+  assert.ok(groupRows.some(r => r.textContent === "仅网页 · 1 笔"));
+
+  searchInput.value = "alice@example.invalid";
+  searchInput.oninput();
+  assert.equal(tbody.querySelectorAll(".fd-group-row").length, 1);
+  assert.equal(tbody.children.length, 3, "1 group header + 2 Alice orders");
+  searchInput.value = "";
+  orderGroup.value = "";
+  searchInput.oninput();
+
+  // 3. Switch to customers view -> create empty family, bind owner, delete empty family
+  tabsEl.onclick({ target: customersTab });
+  const createForm = env.desk.querySelector(".fd-create");
+  createForm.elements.group.value = "海风家庭";
+  createForm.elements.ownerEmail.value = "sea@example.invalid";
+  createForm.onsubmit({ preventDefault() {}, target: createForm });
+  await flushMicrotasks();
+  assert.deepEqual({ ...adminCalls.at(-1).request }, {
+    revision: 1,
+    ledgerOnly: true,
+    action: "create",
+    name: "海风家庭",
+    ownerEmail: "sea@example.invalid"
+  });
+
+  // Update owner on 海风家庭 via .fd-families chip button
+  const familyBar = env.desk.querySelector(".fd-families");
+  const editOwnerBtns = familyBar.querySelectorAll("button").filter(b => b.textContent === "改主号");
+  assert.ok(editOwnerBtns.length >= 2);
+  editOwnerBtns[1].click();
+  const ownerForm = env.desk.querySelector(".fd-owner-editor");
+  assert.equal(ownerForm.dataset.family, "海风家庭");
+  ownerForm.elements.ownerEmail.value = "sea2@example.invalid";
+  ownerForm.onsubmit({ preventDefault() {}, target: ownerForm });
+  await flushMicrotasks();
+  assert.equal(adminCalls.at(-1).request.action, "family-owner");
+  assert.equal(adminCalls.at(-1).request.ownerEmail, "sea2@example.invalid");
+
+  // Delete empty family 海风家庭
+  const delEmptyBtn = familyBar.querySelectorAll("button").find(b => b.textContent === "删除空组");
+  assert.ok(delEmptyBtn, "empty family chip must offer 删除空组 button");
+  delEmptyBtn.click();
+  assert.match(env.desk.querySelector(".fd-warning").textContent, /海风家庭/);
+  env.desk.querySelector(".fd-yes").click();
+  await flushMicrotasks();
+  assert.equal(adminCalls.at(-1).request.action, "delete-family");
+  assert.equal(adminCalls.at(-1).request.name, "海风家庭");
+
+  // Reset familyFilter back to all families so existing customers render
+  const familyFilter = env.desk.querySelector(".fd-family-filter");
+  familyFilter.dataset.value = "";
+  env.desk.querySelector(".fd-refresh").click();
+  await flushMicrotasks();
+
+  // 4. Add customer, edit profile, and renew order
+  env.desk.querySelector(".fd-add").click();
+  const editor = env.desk.querySelector(".fd-editor");
+  editor.elements.email.value = "carol@example.invalid";
+  editor.elements.salutation.value = "小禾";
+  editor.elements.contact.value = "wx-carol";
+  editor.elements.product.value = "AGY 家庭组";
+  editor.elements.price.value = "50";
+  editor.elements.start.value = "2026-12-20";
+  editor.elements.end.value = "2027-01-19";
+  editor.onsubmit({ preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(adminCalls.at(-1).request.action, "add");
+  assert.equal(adminCalls.at(-1).request.email, "carol@example.invalid");
+  assert.equal(adminCalls.at(-1).request.term.fen, 5000);
+
+  const editProfileBtn = tbody.querySelectorAll("button").find(b => b.textContent === "编辑客户");
+  editProfileBtn.click();
+  editor.elements.salutation.value = "小林Pro";
+  editor.onsubmit({ preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(adminCalls.at(-1).request.action, "profile");
+  assert.equal(adminCalls.at(-1).request.salutation, "小林Pro");
+
+  const renewBtn = tbody.querySelectorAll("button").find(b => b.textContent === "登记续费");
+  renewBtn.click();
+  editor.elements.price.value = "66";
+  editor.onsubmit({ preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(adminCalls.at(-1).request.action, "renew");
+  assert.equal(adminCalls.at(-1).request.term.fen, 6600);
+
+  // 5. Switch to plugins mode -> save policy & revoke single device + full authorization
+  env.desk.close();
+  env.memberSettingsBtn.click();
+  await flushMicrotasks();
+
+  const policyForm = env.desk.querySelector(".fd-policy");
+  const intervalInput = env.desk.querySelector(".fd-interval");
+  const autoUpgrade = env.desk.querySelector(".fd-auto-upgrade");
+  intervalInput.value = "2";
+  autoUpgrade.checked = false;
+  policyForm.onsubmit({ preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(adminCalls.at(-1).request.action, "policy");
+  assert.equal(adminCalls.at(-1).request.intervalSeconds, 120);
+  assert.equal(adminCalls.at(-1).request.autoUpgrade, false);
+  assert.deepEqual({ ...adminCalls.at(-1).request.selections }, { agy: "", magpie: "" });
+
+  // Single-device revoke
+  const devRevokeBtn = tbody.querySelectorAll("button").find(b => b.textContent === "撤销此设备");
+  assert.ok(devRevokeBtn, "expected single-device revoke button");
+  devRevokeBtn.click();
+  assert.match(env.desk.querySelector(".fd-warning").textContent, /公司电脑/);
+  env.desk.querySelector(".fd-yes").click();
+  await flushMicrotasks();
+  assert.equal(adminCalls.at(-1).request.action, "revoke");
+  assert.equal(adminCalls.at(-1).request.email, "alice@example.invalid");
+  assert.equal(adminCalls.at(-1).request.deviceId, "dev-1");
+
+  // Full member authorization revoke
+  const fullRevokeBtn = tbody.querySelectorAll("button").find(b => b.textContent === "撤销");
+  assert.ok(fullRevokeBtn, "expected full member revoke button");
+  fullRevokeBtn.click();
+  assert.match(env.desk.querySelector(".fd-warning").textContent, /撤销全部设备/);
+  env.desk.querySelector(".fd-yes").click();
+  await flushMicrotasks();
+  assert.equal(adminCalls.at(-1).request.action, "revoke");
+  assert.equal(adminCalls.at(-1).request.email, "alice@example.invalid");
+  assert.equal("deviceId" in adminCalls.at(-1).request, false);
+
+  env.page.unmount();
+});
+
 test("artifacts.js saveCapacity passes family param, isolates per-family locks, debounces duplicates, and echoes family in status/result", async () => {
   const refreshCalls = [];
   const gates = new Map();

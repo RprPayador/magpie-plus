@@ -54,7 +54,8 @@ class FakeElement {
     this.style = {
       _props: new Map(),
       setProperty(k, v) { this._props.set(k, String(v)); },
-      getPropertyValue(k) { return this._props.get(k) || ""; }
+      getPropertyValue(k) { return this._props.get(k) || ""; },
+      removeProperty(k) { this._props.delete(k); }
     };
     this.classList = new FakeClassList(this);
     this._text = "";
@@ -179,6 +180,14 @@ class FakeElement {
     if (k === "id") return this.id || null;
     if (k === "class") return this.className || null;
     return this.attributes.has(k) ? this.attributes.get(k) : null;
+  }
+
+  toggleAttribute(k, force) {
+    const has = this.attributes.has(k);
+    const next = force === undefined ? !has : Boolean(force);
+    if (next) this.attributes.set(k, "");
+    else this.attributes.delete(k);
+    return next;
   }
 
   click() {
@@ -2847,5 +2856,366 @@ test("page/boot.js handles reconnect with origin checks, stale-endpoint skipping
   } finally {
     process.off("unhandledRejection", onUnhandled);
     console.error = origConsoleError;
+  }
+});
+
+test("panel.html parses server#invite, clears invite input after successful join, and preserves input on failure", async () => {
+  let joinResponder = () => okJson({ state: "sent", server: "https://family.example.org", sent: NOW, until: RESET });
+  const env = bootPanel(async body => {
+    if (body.op === "status") return okJson({ state: "off", server: "" });
+    if (body.op === "join") return joinResponder(body);
+    if (body.op === "report") return okJson({ group: "晴空家庭", now: NOW, pools: [], members: [] });
+    return okJson({});
+  });
+  await new Promise(r => setImmediate(r));
+
+  const inviteEl = env.byId.get("invite");
+  const serverEl = env.byId.get("server");
+  const joinBtn = env.byId.get("join");
+  const setupEl = env.byId.get("setup");
+  const hex80 = "a".repeat(80);
+
+  // Invalid inputs keep join disabled
+  for (const bad of ["", "https://family.example.org", "http://evil.example#" + hex80, "https://family.example.org#short"]) {
+    inviteEl.value = bad;
+    setupEl.oninput();
+    assert.equal(joinBtn.disabled, true, `expected join disabled for invalid invite: ${bad}`);
+    assert.match(serverEl.textContent, /请粘贴完整邀请/);
+  }
+
+  // Valid loopback URL with certificate suffix enables join and previews server
+  inviteEl.value = `http://127.0.0.1:8443/#${hex80}.cert-pin_1`;
+  setupEl.oninput();
+  assert.equal(joinBtn.disabled, false);
+  assert.match(serverEl.textContent, /上报至 http:\/\/127\.0\.0\.1:8443/);
+  assert.match(serverEl.textContent, /邀请内含指定证书/);
+
+  // Join failure (denied without server) keeps invite value for user correction and shows error
+  const validInvite = `https://family.example.org/#${hex80}`;
+  inviteEl.value = validInvite;
+  setupEl.oninput();
+  joinResponder = () => okJson({ state: "denied", server: "" });
+  await joinBtn.onclick();
+  assert.equal(inviteEl.value, validInvite, "failed join must preserve invite input");
+  assert.equal(env.byId.get("state").dataset.err, "true");
+
+  // Join success clears sensitive invite input immediately and sends trimmed server + invite
+  joinResponder = () => okJson({ state: "sent", server: "https://family.example.org", sent: NOW, until: RESET });
+  await joinBtn.onclick();
+  const lastJoin = env.fetchCalls.filter(c => c.body.op === "join").at(-1);
+  assert.equal(lastJoin.body.server, "https://family.example.org");
+  assert.equal(lastJoin.body.invite, validInvite);
+  assert.equal(inviteEl.value, "", "successful join must clear sensitive invite input");
+  assert.equal(joinBtn.disabled, true);
+  assert.equal(env.byId.get("setup").hidden, true);
+  assert.equal(env.byId.get("member").hidden, false);
+});
+
+test("panel.html handles sync/stop UI flow and /member HTTP 403/503 responses while preserving rendered report", async () => {
+  let syncResp = okJson({ state: "sent", server: "https://family.example.org", sent: NOW + 1000, until: RESET });
+  let stopResp = okJson({ state: "off", server: "" });
+  let statusResp = okJson({ state: "sent", server: "https://family.example.org", sent: NOW, until: RESET, scope: { cli: true } });
+  let reportResp = okJson({
+    group: "晴空家庭",
+    now: NOW,
+    uploadAllowed: true,
+    pools: [{ name: "Gemini", start: START, reset: RESET, read: NOW, used: 30, estimate: 1000 }],
+    members: [{ name: "小林", you: true, usage: [{ pool: "Gemini", input: 50, output: 100, cache: 0 }] }]
+  });
+
+  const env = bootPanel(async body => {
+    if (body.op === "status") return statusResp;
+    if (body.op === "report") return reportResp;
+    if (body.op === "sync") return syncResp;
+    if (body.op === "stop") return stopResp;
+    return okJson({});
+  });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(env.exports.getFlags().hasRenderedReport, true);
+  assert.equal(env.byId.get("familyPools").querySelectorAll(".pool-card").length, 1);
+
+  // 1. Sync button triggers /member op="sync", restores label, and handles HTTP 503 busy
+  syncResp = { ok: false, status: 503, async json() { return {}; } };
+  await env.byId.get("syncBtn").onclick();
+  assert.equal(env.byId.get("syncBtn").disabled, false);
+  assert.equal(env.byId.get("syncBtn").textContent, "立即同步");
+  assert.match(env.byId.get("state").textContent, /正在同步|稍后/);
+  assert.equal(env.byId.get("familyPools").querySelectorAll(".pool-card").length, 1, "503 on sync must preserve rendered pools");
+
+  // 2. HTTP 503 on /member report preserves previously rendered report
+  reportResp = { ok: false, status: 503, async json() { return {}; } };
+  await env.exports.readFamily();
+  assert.equal(env.exports.getFlags().hasRenderedReport, true);
+  assert.equal(env.byId.get("familyPools").querySelectorAll(".pool-card").length, 1);
+  assert.match(env.byId.get("familyState").textContent, /暂保留上次数据/);
+
+  // 3. Stop flow: stop -> confirm -> cancel -> stop -> remove calls op="stop" with consent:true
+  const stopBtn = env.byId.get("stop");
+  const confirmBox = env.byId.get("confirm");
+  const cancelBtn = env.byId.get("cancel");
+  const removeBtn = env.byId.get("remove");
+
+  stopBtn.onclick();
+  assert.equal(stopBtn.hidden, true);
+  assert.equal(confirmBox.hidden, false);
+  cancelBtn.onclick();
+  assert.equal(stopBtn.hidden, false);
+  assert.equal(confirmBox.hidden, true);
+
+  stopBtn.onclick();
+  await removeBtn.onclick();
+  const stopCall = env.fetchCalls.find(c => c.body.op === "stop");
+  assert.ok(stopCall, "remove click must call /member with op=stop");
+  assert.equal(stopCall.body.consent, true);
+  assert.equal(stopBtn.hidden, false);
+  assert.equal(confirmBox.hidden, true);
+  assert.equal(removeBtn.disabled, false);
+  assert.equal(env.byId.get("setup").hidden, false);
+  assert.equal(env.byId.get("member").hidden, true);
+
+  // 4. HTTP 403 on /member marks session expired, clears polling interval, and preserves report if rendered
+  statusResp = okJson({ state: "sent", server: "https://family.example.org", sent: NOW, until: RESET });
+  reportResp = okJson({
+    group: "晴空家庭",
+    now: NOW,
+    uploadAllowed: true,
+    pools: [{ name: "Gemini", start: START, reset: RESET, read: NOW, used: 30, estimate: 1000 }],
+    members: []
+  });
+  await env.exports.act("status");
+  await new Promise(r => setImmediate(r));
+  assert.equal(env.exports.getFlags().hasRenderedReport, true);
+
+  reportResp = { ok: false, status: 403, async json() { return {}; } };
+  await env.exports.readFamily();
+  assert.equal(env.exports.getFlags().sessionExpired, true);
+  assert.equal(env.intervals[0].cleared, true, "403 must stop polling interval");
+  assert.match(env.byId.get("state").textContent, /会话令牌已失效/);
+  assert.match(env.byId.get("familyState").textContent, /暂保留上次数据/);
+  assert.equal(env.byId.get("familyPools").querySelectorAll(".pool-card").length, 1);
+});
+
+test("page/boot.js and panel.html bridge messages sync theme, visibility, family:theme, and applyHostTheme with origin/source checks", async () => {
+  // Part A: boot.js forwards onTheme/onVisibility and responds to ready handshake
+  const postedToFrame = [];
+  let themeCb = null;
+  let visCb = null;
+  const bootWinListeners = new Map();
+  const frameStub = {
+    src: "",
+    hidden: true,
+    onload: null,
+    contentWindow: {
+      postMessage(msg, targetOrigin) { postedToFrame.push({ msg, targetOrigin }); }
+    }
+  };
+  const validUrl = `http://127.0.0.1:4321/#${"b".repeat(64)}`;
+  const bootSandbox = {
+    Date, RegExp, Promise, Set, URL,
+    origin: "http://127.0.0.1:7863",
+    setTimeout: fn => { queueMicrotask(fn); return 1; },
+    addEventListener(type, fn) {
+      if (!bootWinListeners.has(type)) bootWinListeners.set(type, new Set());
+      bootWinListeners.get(type).add(fn);
+    },
+    navigator: { platform: "Win32", userAgent: "Windows" },
+    magpie: {
+      ready: Promise.resolve({ dark: true, wall: true }),
+      onTheme(fn) { themeCb = fn; },
+      onVisibility(fn) { visCb = fn; },
+      visible: true,
+      service: ""
+    },
+    location: { hostname: "127.0.0.1", href: "http://127.0.0.1/" },
+    document: {
+      head: {
+        appendChild(script) {
+          bootSandbox.familyPanel = validUrl;
+          queueMicrotask(() => script.onload && script.onload());
+        }
+      },
+      getElementById(id) {
+        if (id === "shell-status") return { hidden: false };
+        if (id === "notice") return { textContent: "" };
+        if (id === "panel-frame") return frameStub;
+        if (id === "retry") return { onclick: null, disabled: false, textContent: "" };
+        return null;
+      },
+      createElement() { return { src: "", onload: null, onerror: null, remove() {} }; }
+    }
+  };
+  bootSandbox.window = bootSandbox;
+  bootSandbox.globalThis = bootSandbox;
+  new vm.Script(bootJs, { filename: "community-plugins/family-usage/page/boot.js" }).runInContext(vm.createContext(bootSandbox));
+  for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r));
+
+  assert.equal(frameStub.src, validUrl);
+  const dispatchBootMsg = ev => {
+    for (const fn of [...(bootWinListeners.get("message") || [])]) fn(ev);
+  };
+  // Untrusted origin/source ignored
+  dispatchBootMsg({ source: {}, origin: "http://127.0.0.1:4321", data: { familyBridge: 1, type: "ready" } });
+  dispatchBootMsg({ source: frameStub.contentWindow, origin: "https://evil.example", data: { familyBridge: 1, type: "ready" } });
+  assert.equal(postedToFrame.length, 0);
+
+  // Valid ready handshake pushes current theme and visibility
+  dispatchBootMsg({ source: frameStub.contentWindow, origin: "http://127.0.0.1:4321", data: { familyBridge: 1, type: "ready" } });
+  assert.equal(postedToFrame.length, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(postedToFrame[0].msg)), { familyBridge: 1, type: "theme", theme: { dark: true, wall: true } });
+  assert.deepEqual(JSON.parse(JSON.stringify(postedToFrame[1].msg)), { familyBridge: 1, type: "visibility", visible: true });
+
+  // onTheme and onVisibility push updates to panel
+  themeCb({ dark: false, wall: false, tokens: { accent: "#0055ff" } });
+  visCb(false);
+  assert.deepEqual(JSON.parse(JSON.stringify(postedToFrame[2].msg)), { familyBridge: 1, type: "theme", theme: { dark: false, wall: false, tokens: { accent: "#0055ff" } } });
+  assert.deepEqual(JSON.parse(JSON.stringify(postedToFrame[3].msg)), { familyBridge: 1, type: "visibility", visible: false });
+
+  // Part B: panel.html handles bridge theme/visibility, family:theme, and applyHostTheme
+  const hostPosted = [];
+  const parentWin = { postMessage(msg, targetOrigin) { hostPosted.push({ msg, targetOrigin }); } };
+  const env = bootPanel(async body => {
+    if (body.op === "status") return okJson({ state: "sent", server: "https://family.example.org", sent: NOW, until: RESET });
+    if (body.op === "report") return okJson({ group: "晴空家庭", now: NOW, pools: [], members: [] });
+    return okJson({});
+  }, { parentWindow: parentWin });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  // Initial ready handshake posted to parent
+  assert.ok(hostPosted.some(m => m.msg?.familyBridge === 1 && m.msg?.type === "ready"));
+
+  const rootEl = env.doc.documentElement;
+  // Untrusted origin ignored
+  env.emitWindow("message", {
+    source: parentWin,
+    origin: "https://evil.example",
+    data: { familyBridge: 1, type: "theme", theme: { dark: true, wall: true } }
+  });
+  assert.equal(rootEl.dataset.theme, undefined);
+
+  // Valid familyBridge theme calls applyHostTheme: sets dark, colorScheme, wall attr, valid --magpie-* tokens, ignores bad keys
+  env.emitWindow("message", {
+    source: parentWin,
+    origin: "http://127.0.0.1:4321",
+    data: {
+      familyBridge: 1,
+      type: "theme",
+      theme: { dark: true, wall: true, tokens: { bg: " #121212 ", "bad key!": "x", accent: "#3b82f6" } }
+    }
+  });
+  assert.equal(rootEl.dataset.theme, "dark");
+  assert.equal(rootEl.style.colorScheme, "dark");
+  assert.equal(rootEl.getAttribute("data-magpie-wall"), "");
+  assert.equal(rootEl.style.getPropertyValue("--magpie-bg"), "#121212");
+  assert.equal(rootEl.style.getPropertyValue("--magpie-accent"), "#3b82f6");
+  assert.equal(rootEl.style.getPropertyValue("--magpie-bad key!"), "");
+
+  // Clearing token + switching to light + wall=false
+  env.emitWindow("message", {
+    source: parentWin,
+    origin: "http://wails.localhost",
+    data: { familyBridge: 1, type: "theme", theme: { dark: false, wall: false, tokens: { accent: "" } } }
+  });
+  assert.equal(rootEl.dataset.theme, "light");
+  assert.equal(rootEl.style.colorScheme, "light only");
+  assert.equal(rootEl.getAttribute("data-magpie-wall"), null);
+  assert.equal(rootEl.style.getPropertyValue("--magpie-accent"), "");
+
+  // family:theme message syncs theme, contrast, colorblind
+  env.emitWindow("message", {
+    source: parentWin,
+    origin: "null",
+    data: { type: "family:theme", theme: "dark", contrast: "more", colorblind: "1" }
+  });
+  assert.equal(rootEl.dataset.theme, "dark");
+  assert.equal(rootEl.dataset.contrast, "more");
+  assert.equal(rootEl.dataset.colorblind, "1");
+
+  // visibility false pauses interval polling; visibility true triggers immediate status poll
+  const callsBeforeVis = env.fetchCalls.length;
+  env.emitWindow("message", { source: parentWin, origin: "http://127.0.0.1:4321", data: { familyBridge: 1, type: "visibility", visible: false } });
+  env.intervals[0].fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(env.fetchCalls.length, callsBeforeVis, "hostVisible=false must pause interval polling");
+
+  env.emitWindow("message", { source: parentWin, origin: "http://127.0.0.1:4321", data: { familyBridge: 1, type: "visibility", visible: true } });
+  await new Promise(r => setImmediate(r));
+  assert.ok(env.fetchCalls.length > callsBeforeVis, "returning to hostVisible=true must trigger status poll");
+});
+
+test("host.mjs clearStaleEndpoint removes stale endpoint, closes lock fd in finally, and enforces error code whitelist", () => {
+  const hostSource = fs.readFileSync(path.join(pluginDir, "host.mjs"), "utf8");
+  const loadClearStaleEndpoint = ({ baseDir, fsMock }) => {
+    const transformed = hostSource
+      .replace(/^import\s+.*$/gm, "")
+      .replace(/import\.meta\.dir/g, "__metaDir")
+      .replace(/export\s+default\s+async\s+function\s+family/, "async function family") +
+      "\n;globalThis.__clearStaleEndpoint = clearStaleEndpoint;";
+    const sandbox = {
+      join: path.join,
+      closeSync: fsMock.closeSync,
+      existsSync: fsMock.existsSync,
+      openSync: fsMock.openSync,
+      unlinkSync: fsMock.unlinkSync,
+      __metaDir: baseDir,
+      process,
+      Error
+    };
+    sandbox.globalThis = sandbox;
+    new vm.Script(transformed, { filename: "community-plugins/family-usage/host.mjs" }).runInContext(vm.createContext(sandbox));
+    return sandbox.__clearStaleEndpoint;
+  };
+
+  // 1. Happy path: active.lock exists -> opens lock, unlinks page/endpoint.js, closes descriptor in finally
+  const events = [];
+  const clearHappy = loadClearStaleEndpoint({
+    baseDir: "/plugin-root",
+    fsMock: {
+      existsSync(p) { events.push(["exists", p]); return true; },
+      openSync(p, mode) { events.push(["open", p, mode]); return 42; },
+      unlinkSync(p) { events.push(["unlink", p]); },
+      closeSync(fd) { events.push(["close", fd]); }
+    }
+  });
+  clearHappy("/data-dir");
+  assert.deepEqual(events, [
+    ["exists", path.join("/data-dir", "family-member", "active.lock")],
+    ["open", path.join("/data-dir", "family-member", "active.lock"), "r"],
+    ["unlink", path.join("/plugin-root", "page", "endpoint.js")],
+    ["close", 42]
+  ]);
+
+  // 2. Whitelisted error codes (ENOENT, EBUSY, EPERM, EACCES, UNKNOWN) are swallowed and fd is still closed
+  for (const code of ["ENOENT", "EBUSY", "EPERM", "EACCES", "UNKNOWN"]) {
+    let closedFd = null;
+    const clearAllowed = loadClearStaleEndpoint({
+      baseDir: "/plugin-root",
+      fsMock: {
+        existsSync: () => true,
+        openSync: () => 99,
+        unlinkSync: () => { const err = new Error(code); err.code = code; throw err; },
+        closeSync: fd => { closedFd = fd; }
+      }
+    });
+    assert.doesNotThrow(() => clearAllowed("/data-dir"), `whitelisted code ${code} must be swallowed`);
+    assert.equal(closedFd, 99, `lock descriptor must be closed in finally for ${code}`);
+  }
+
+  // 3. Non-whitelisted error codes (e.g. EIO, EISDIR) are rethrown and fd is still closed
+  for (const code of ["EIO", "EISDIR"]) {
+    let closedFd = null;
+    const clearDisallowed = loadClearStaleEndpoint({
+      baseDir: "/plugin-root",
+      fsMock: {
+        existsSync: () => true,
+        openSync: () => 77,
+        unlinkSync: () => { const err = new Error(code); err.code = code; throw err; },
+        closeSync: fd => { closedFd = fd; }
+      }
+    });
+    assert.throws(() => clearDisallowed("/data-dir"), err => err.code === code, `non-whitelisted code ${code} must be rethrown`);
+    assert.equal(closedFd, 77, `lock descriptor must still be closed in finally on ${code}`);
   }
 });

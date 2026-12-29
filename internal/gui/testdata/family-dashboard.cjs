@@ -110,7 +110,7 @@ async function dashboard(page,frame,snapshot) {
     await button(first,"历史周账").click();
     assert.equal(await trend.getByRole("button",{name:/已计价/}).count(),4);
     await trend.getByRole("button",{name:/\$79\.00/}).focus();
-    await trend.getByText(/已计价 +\$79\.00/).waitFor();
+    await frame.locator("#chartTipLayer").getByText(/已计价\s+\$79\.00/).waitFor();
     await button(first,"双轴").click();
     assert.match(await first.innerText(),/claude-opus-4-6/);
     assert.match(await second.innerText(),/未分类/);
@@ -122,7 +122,7 @@ async function dashboard(page,frame,snapshot) {
     await page.setViewportSize({width:1440,height:1000});
     await first.getByRole("button",{name:/反代一致性核查/}).click();
     await first.getByText(/该时段的额度变化/).waitFor();
-    await first.getByText(/不能据此认定反代/).waitFor();
+    await first.getByText(/可能产生异常差额/).waitFor();
     assert.match(await first.innerText(),/1\.314/);
     await first.locator(".drawer-body").evaluate(element=>element.scrollIntoView());
     await snapshot("admin-audit");
@@ -172,19 +172,19 @@ async function dashboard(page,frame,snapshot) {
     await first.getByText(/保存失败/).waitFor();
     assert.equal(await input.inputValue(),"96.5");
     await save.click();
-    await first.getByText("120×",{exact:true}).waitFor();
-    await button(first,"Gemini").click();
+    await first.getByText("96.5×",{exact:true}).first().waitFor();
+    assert.equal(await button(first,"Gemini").getAttribute("aria-pressed"),"true");
     assert.equal(await first.getByText("96.5×",{exact:true}).count(),2);
     await edit();
     await input.fill("0");
     await save.click();
-    await first.getByText("120×",{exact:true}).waitFor();
+    await first.getByText("96.5×",{exact:true}).first().waitFor({state:"hidden"});
+    assert.equal(await button(first,"Gemini").getAttribute("aria-pressed"),"true");
     assert.deepEqual(requests.map(({action,name,pool,revision,capacityX})=>[action,name,pool,revision,capacityX]),[
       ["capacity","晴空家庭","Gemini",17,96.5],
       ["capacity","晴空家庭","Gemini",17,96.5],
       ["capacity","晴空家庭","Gemini",18,0]
     ]);
-    await button(first,"Gemini").click();
     assert.doesNotMatch(await first.innerText(),/96\.5×/);
     await button(first,"设置整窗倍数").click();
     assert.equal(await input.inputValue(),"");

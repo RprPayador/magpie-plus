@@ -3581,6 +3581,272 @@ test("valid group, poolKey, and page are preserved across background refresh for
   assert.equal(memberEnv.exports.getState().poolKey, "Claude & GPT", "valid non-admin poolKey must be preserved on refresh");
 });
 
+test("VPS quota refresh state machine and updateRefreshControls cover all 5 branches (cooldown, refreshing, ok, unauthenticated/pending, failure retry)", () => {
+  const adminPayload = {
+    revision: 12,
+    now: NOW,
+    reports: [
+      {
+        group: "晴空家庭",
+        owner: "owner@example.invalid",
+        now: NOW,
+        refreshStatus: { mode: "idle" },
+        pools: [{
+          name: "Gemini", start: START, reset: RESET, read: NOW, used: 25, estimate: 1000,
+          total: { input: 100, output: 150, cache: 0, unpriced: 0 },
+          members: []
+        }]
+      }
+    ]
+  };
+  const env = bootFamily(adminPayload, { now: NOW });
+  const getRefreshBtn = () => env.mainEl.querySelector(".btn-refresh-all");
+  const getToast = () => env.mainEl.querySelector("#refreshToast");
+
+  assert.ok(getRefreshBtn(), "admin view must render .btn-refresh-all");
+  assert.ok(getToast(), "admin view must render #refreshToast");
+
+  // 1. Branch: cooldown -> disables button with countdown, warn toast without retry button
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    cooldown: true,
+    cooldownSeconds: 45,
+    serverNow: NOW
+  });
+  assert.equal(getRefreshBtn().disabled, true);
+  assert.match(getRefreshBtn().textContent, /冷却中 \(45s\)/);
+  assert.equal(getToast().hidden, false);
+  assert.equal(getToast().classList.contains("warn"), true);
+  assert.equal(getToast().querySelector("button"), null);
+
+  // 2. Branch: refreshing -> disables button with .spinning, schedules short poll
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    refreshing: true,
+    message: "VPS 美区出口正在后台串行刷新"
+  });
+  assert.equal(getRefreshBtn().disabled, true);
+  assert.equal(getRefreshBtn().classList.contains("spinning"), true);
+  assert.match(getRefreshBtn().textContent, /正在刷新额度/);
+  assert.equal(getToast().hidden, false);
+  assert.match(getToast().textContent, /后台串行刷新/);
+  assert.notEqual(env.exports.getPollState().pollTimer, null, "refreshing branch must schedule short poll");
+
+  // 3. Branch: ok (after cooldown window expires) -> enables button, good toast
+  env.advanceTime(46_000);
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    completed: true,
+    message: "已同步最新额度"
+  });
+  assert.equal(getRefreshBtn().disabled, false);
+  assert.equal(getRefreshBtn().classList.contains("spinning"), false);
+  assert.match(getRefreshBtn().textContent, /刷新全部额度/);
+  assert.equal(getToast().hidden, false);
+  assert.equal(getToast().classList.contains("good"), true);
+  assert.match(getToast().textContent, /已同步最新额度/);
+  assert.equal(getToast().querySelector("button"), null);
+
+  // 4a. Branch: unauthenticated -> warn toast without retry button, button stays enabled
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: false,
+    unauthenticated: true
+  });
+  assert.equal(getRefreshBtn().disabled, false);
+  assert.equal(getToast().classList.contains("warn"), true);
+  assert.match(getToast().textContent, /尚未在 VPS 授权/);
+  assert.equal(getToast().querySelector("button"), null);
+
+  // 4b. Branch: pending -> warn toast without retry button
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    pending: true,
+    message: "主号授权等待确认"
+  });
+  assert.equal(getToast().classList.contains("warn"), true);
+  assert.match(getToast().textContent, /主号授权等待确认/);
+  assert.equal(getToast().querySelector("button"), null);
+
+  // 5. Branch: failure -> warn toast WITH retry button that posts family:refresh on click
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: false,
+    message: "刷新失败，请重试"
+  });
+  assert.equal(getRefreshBtn().disabled, false);
+  assert.equal(getToast().classList.contains("warn"), true);
+  assert.match(getToast().textContent, /刷新失败/);
+  const retryBtn = getToast().querySelector("button");
+  assert.ok(retryBtn, "failure branch must render retry button in #refreshToast");
+  assert.equal(retryBtn.textContent, "重试");
+
+  const postedBeforeRetry = env.postedMessages.length;
+  retryBtn.click();
+  assert.equal(retryBtn.disabled, true);
+  assert.equal(retryBtn.textContent, "重试中…");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(env.postedMessages.slice(postedBeforeRetry).map(m => m.msg))),
+    [{ type: "family:refresh" }]
+  );
+});
+
+test("family:theme synchronizes theme, contrast, and colorblind datasets on documentElement", () => {
+  const env = bootFamily(baseReport([]), { now: NOW });
+  const rootEl = env.doc.documentElement;
+
+  // Set dark + more contrast + colorblind=1
+  env.dispatchParentMessage({ type: "family:theme", theme: "dark", contrast: "more", colorblind: "1" });
+  assert.equal(rootEl.dataset.theme, "dark");
+  assert.equal(rootEl.dataset.contrast, "more");
+  assert.equal(rootEl.dataset.colorblind, "1");
+
+  // Switch to light without contrast/colorblind keys -> preserves existing contrast & colorblind
+  env.dispatchParentMessage({ type: "family:theme", theme: "light" });
+  assert.equal(rootEl.dataset.theme, "light");
+  assert.equal(rootEl.dataset.contrast, "more");
+  assert.equal(rootEl.dataset.colorblind, "1");
+
+  // Explicit normal contrast and boolean true colorblind
+  env.dispatchParentMessage({ type: "family:theme", theme: "light", contrast: "normal", colorblind: true });
+  assert.equal(rootEl.dataset.contrast, "normal");
+  assert.equal(rootEl.dataset.colorblind, "1");
+
+  // Invalid / empty values clear datasets
+  env.dispatchParentMessage({ type: "family:theme", theme: "auto", contrast: "", colorblind: false });
+  assert.equal("theme" in rootEl.dataset, false);
+  assert.equal("contrast" in rootEl.dataset, false);
+  assert.equal("colorblind" in rootEl.dataset, false);
+});
+
+test("top-level members, models, and details views support switching, search filtering, and pagination", () => {
+  // Build 27 members across 2 families to exercise details pagination (> pageSize=25) and cross-view filtering
+  const membersA = Array.from({ length: 26 }, (_, i) => ({
+    name: `m${String(i + 1).padStart(2, "0")}@example.invalid`,
+    salutation: i === 0 ? "小林" : `成员${String(i + 1).padStart(2, "0")}`,
+    at: NOW - (i + 1) * 60_000,
+    coverage: i % 2 === 0 ? "complete" : "partial",
+    input: 10 + (26 - i),
+    output: 20 + (26 - i),
+    cache: 2,
+    unpriced: i === 0 ? 3 : 0,
+    models: [
+      { model: i === 0 ? "claude-opus-4-6" : "gpt-5.4", input: 10 + (26 - i), output: 20 + (26 - i), cache: 2, unpriced: i === 0 ? 3 : 0 }
+    ]
+  }));
+  const membersB = [
+    {
+      name: "sea-member@example.invalid",
+      salutation: "阿澄",
+      at: NOW - 120_000,
+      coverage: "complete",
+      input: 5,
+      output: 8,
+      cache: 1,
+      unpriced: 0,
+      models: [{ model: "gemini-2.5-pro", input: 5, output: 8, cache: 1, unpriced: 0 }]
+    }
+  ];
+  const payload = {
+    revision: 5,
+    now: NOW,
+    reports: [
+      {
+        group: "晴空家庭",
+        now: NOW,
+        pools: [{
+          name: "Claude & GPT", start: START, reset: RESET, read: NOW, used: 60, estimate: 2000,
+          total: { input: 300, output: 500, cache: 44, unpriced: 3 },
+          members: membersA,
+          history: [{ start: START - 168 * HOUR, end: START, input: 10, output: 20, cache: 5, unpriced: 0 }]
+        }]
+      },
+      {
+        group: "海风家庭",
+        now: NOW,
+        pools: [{
+          name: "Gemini", start: START, reset: RESET, read: NOW, used: 15, estimate: 500,
+          total: { input: 5, output: 8, cache: 1, unpriced: 0 },
+          members: membersB,
+          history: []
+        }]
+      }
+    ]
+  };
+
+  const env = bootFamily(payload, { now: NOW });
+
+  // 1. Switch to models view -> verifies "模型汇总" heading, model bars, unpriced summary, and table rows
+  env.exports.setView("models");
+  assert.equal(env.exports.getState().view, "models");
+  const modelHeadings = env.mainEl.querySelectorAll("h3").map(h => h.textContent);
+  assert.ok(modelHeadings.includes("模型汇总"));
+  assert.match(env.mainEl.textContent, /claude-opus-4-6/);
+  assert.match(env.mainEl.textContent, /gemini-2\.5-pro/);
+  assert.match(env.mainEl.textContent, /未定价调用分布/);
+
+  // 2. Switch to members view -> verifies "活跃成员周期详情" & "全部成员汇总表" headings and all 27 summary rows
+  env.exports.setView("members");
+  assert.equal(env.exports.getState().view, "members");
+  const memberHeadings = env.mainEl.querySelectorAll("h3").map(h => h.textContent);
+  assert.ok(memberHeadings.includes("活跃成员周期详情"));
+  assert.ok(memberHeadings.includes("全部成员汇总表"));
+  const memberTableRows = env.mainEl.querySelectorAll("tbody tr");
+  assert.equal(memberTableRows.length, 27);
+
+  // 3. Switch to details view -> verifies pagination (pageSize=25 -> 25 rows on page 1, 2 rows on page 2)
+  env.exports.setView("details");
+  assert.equal(env.exports.getState().view, "details");
+  assert.ok(env.mainEl.querySelectorAll("h3").some(h => h.textContent === "用量明细"));
+  assert.equal(env.mainEl.querySelectorAll("tbody tr").length, 25, "page 1 must show first 25 rows");
+  assert.match(env.mainEl.querySelector(".pagination").textContent, /第 1–25 条，共 27 条/);
+
+  const page1Btns = env.mainEl.querySelectorAll(".pagination-acts button");
+  assert.equal(page1Btns.length, 2);
+  assert.equal(page1Btns[0].disabled, true, "上一页 must be disabled on page 1");
+  assert.equal(page1Btns[1].disabled, false, "下一页 must be enabled on page 1");
+
+  // Click 下一页 -> page 2 shows remaining 2 rows
+  page1Btns[1].click();
+  assert.equal(env.mainEl.querySelectorAll("tbody tr").length, 2, "page 2 must show remaining 2 rows");
+  assert.match(env.mainEl.querySelector(".pagination").textContent, /第 26–27 条，共 27 条/);
+  const page2Btns = env.mainEl.querySelectorAll(".pagination-acts button");
+  assert.equal(page2Btns[0].disabled, false, "上一页 must be enabled on page 2");
+  assert.equal(page2Btns[1].disabled, true, "下一页 must be disabled on last page");
+
+  // Search filter in details view resets pagination to page 0 and matches by name/group
+  const searchBox = env.mainEl.querySelectorAll("input").find(i => i.type === "search");
+  assert.ok(searchBox, "details view must render search input");
+  searchBox.value = "阿澄";
+  searchBox.oninput();
+  assert.equal(env.mainEl.querySelectorAll("tbody tr").length, 1);
+  assert.match(env.mainEl.querySelector("tbody tr").textContent, /阿澄/);
+  assert.match(env.mainEl.querySelector(".pagination").textContent, /第 1–1 条，共 1 条/);
+
+  // Clear search and switch cycle range to "past" -> shows archived history row ("家庭合计")
+  searchBox.value = "";
+  searchBox.oninput();
+  const selects = env.mainEl.querySelectorAll("select");
+  const periodSelect = selects.find(s => s.getAttribute("aria-label") === "周期");
+  const statusSelect = selects.find(s => s.getAttribute("aria-label") === "状态");
+  assert.ok(periodSelect && statusSelect);
+  periodSelect.value = "past";
+  periodSelect.onchange();
+  assert.equal(env.mainEl.querySelectorAll("tbody tr").length, 1);
+  assert.match(env.mainEl.querySelector("tbody tr").textContent, /家庭合计/);
+
+  // Back to current + filter by partial status -> 13 partial members
+  periodSelect.value = "current";
+  periodSelect.onchange();
+  statusSelect.value = "partial";
+  statusSelect.onchange();
+  assert.equal(env.mainEl.querySelectorAll("tbody tr").length, 13);
+});
+
 test("card-level single-family refresh dispatches family parameter, isolates running state, and works with 0 pools", () => {
   const serverNow = NOW;
   const payload = cooldownAdminPayload(serverNow, 0);
