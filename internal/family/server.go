@@ -431,7 +431,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		for index := range report.Pools {
 			srv.enrichMemberMetrics(report.Group, &report.Pools[index])
 			if report.Pools[index].Estimate <= 0 {
-				srv.applyPlanHistoryEstimateForPool(report.Group, &report.Pools[index], now)
+				srv.applyPlanHistoryEstimateForPool(report.Group, &report.Pools[index], now, true)
 			}
 		}
 		rw.Header().Set("Content-Type", "application/json")
