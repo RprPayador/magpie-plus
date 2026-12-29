@@ -180,12 +180,9 @@ type quotaObservation struct {
 }
 
 type memberLimit struct {
-	Reset         int64   `json:"reset"`
-	CapacityX     float64 `json:"capacityX,omitempty"`
-	Estimate      float64 `json:"estimate,omitempty"`
-	EstimateBasis string  `json:"estimateBasis,omitempty"`
-	EstimateBias  string  `json:"estimateBias,omitempty"`
-	EstimateNote  string  `json:"estimateNote,omitempty"`
+	Reset     int64   `json:"reset"`
+	CapacityX float64 `json:"capacityX,omitempty"`
+	Estimate  float64 `json:"estimate,omitempty"`
 }
 
 type memberPool struct {
@@ -286,6 +283,9 @@ type memberRow struct {
 	ViewOnly      bool        `json:"viewOnly,omitempty"`
 	QuotaLimitX   float64     `json:"quotaLimitX,omitempty"`
 	QuotaLimitPct float64     `json:"quotaLimitPct,omitempty"`
+	Online        *bool       `json:"online,omitempty"`
+	LastSeen      int64       `json:"lastSeen,omitempty"`
+	ClientState   string      `json:"clientState,omitempty"`
 	Usage         []memberUse `json:"usage"`
 }
 
@@ -370,6 +370,13 @@ func decodeResponse(data []byte, target any) bool {
 	return decoder.Decode(target) == nil && decoder.Decode(new(any)) == io.EOF
 }
 
+// decodeStorage decodes local persisted JSON files forward-compatibly by
+// ignoring unknown future fields while still enforcing a single JSON value.
+func decodeStorage(data []byte, target any) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	return decoder.Decode(target) == nil && decoder.Decode(new(any)) == io.EOF
+}
+
 func (member membership) transport() (*http.Transport, error) {
 	base, err := url.Parse(member.Server)
 	if err != nil || !hostName.MatchString(base.Hostname()) || base.User != nil ||
@@ -427,6 +434,7 @@ func (member membership) request(ctx context.Context, path, token string, report
 		headers["X-Magpie-Family-Metrics"] = "1"
 		headers["X-Magpie-Family-Estimate-Meta"] = "1"
 		headers["X-Magpie-Family-Early-Reset"] = "1"
+		headers["X-Magpie-Family-Presence"] = "1"
 	}
 	if report != nil {
 		headers["Content-Type"] = "application/json"

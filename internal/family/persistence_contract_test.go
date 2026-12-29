@@ -437,7 +437,8 @@ func TestProtocolContracts(t *testing.T) {
 	})
 
 	t.Run("/v1/policy content-type and 4096B body cap", func(t *testing.T) {
-		manager, _, token, _ := setupContractServer(t)
+		manager, env, token, _ := setupContractServer(t)
+		seedRaceReleases(t, manager, env.dir, "0.4.5")
 
 		// Valid /v1/policy request
 		validBody := `{"client":"agy","version":"0.4.5","state":"sent"}`
@@ -621,6 +622,7 @@ func TestLegacyAndMultiDeviceMixedLedgerRegression(t *testing.T) {
 		From:  now.UnixMilli(),
 		Until: now.Add(30 * 24 * time.Hour).UnixMilli(),
 	}
+	seedRaceReleases(t, env.manager, env.dir, "0.4.4")
 	records, unlock, err := env.manager.service.lockAccess()
 	if err != nil {
 		t.Fatal(err)

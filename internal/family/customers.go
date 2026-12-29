@@ -230,6 +230,7 @@ type AdminReports struct {
 type Managed struct {
 	mu               sync.RWMutex
 	quotaStateMu     sync.Mutex
+	lastDoneSeq      map[string]uint64 // guarded by quotaStateMu
 	dir, key         string
 	book             directory
 	service          *Server
@@ -299,7 +300,7 @@ func NewManaged(dir string) (*Managed, error) {
 		return nil, errUnavailable
 	}
 	var stored directory
-	if decode(raw, &stored) != nil {
+	if decodeForwardCompat(raw, &stored) != nil {
 		return nil, errUnavailable
 	}
 	if stored.Families == nil {
@@ -418,6 +419,9 @@ func (manager *Managed) SetVPSRefresher(refresher *VPSRefresher) {
 	if refresher != nil && refresher.cfg.OnQueued == nil {
 		refresher.cfg.OnQueued = manager.onVPSRefreshQueued
 	}
+	manager.quotaStateMu.Lock()
+	manager.lastDoneSeq = nil
+	manager.quotaStateMu.Unlock()
 	manager.refresher = refresher
 }
 
@@ -577,6 +581,10 @@ func (manager *Managed) onVPSRefreshAttempt(owner string, attemptAt time.Time) {
 }
 
 func (manager *Managed) onVPSRefreshQueued(familyName string, status FamilyRefreshStatus, requestedAtMS int64) {
+	_, _ = manager.onVPSRefreshQueuedStatus(familyName, status, requestedAtMS)
+}
+
+func (manager *Managed) onVPSRefreshQueuedStatus(familyName string, status FamilyRefreshStatus, requestedAtMS int64) (FamilyRefreshStatus, bool) {
 	manager.mu.RLock()
 	hasFamily := slices.Contains(manager.book.Families, familyName)
 	dir := manager.dir
@@ -586,11 +594,12 @@ func (manager *Managed) onVPSRefreshQueued(familyName string, status FamilyRefre
 	}
 	manager.mu.RUnlock()
 	if !hasFamily {
-		return
+		return status, false
 	}
 	if requestedAtMS <= 0 {
 		requestedAtMS = manager.now().UnixMilli()
 	}
+	seq := status.refreshSeq
 	manager.quotaStateMu.Lock()
 	defer manager.quotaStateMu.Unlock()
 	state, err := readQuotaRefreshState(dir)
@@ -601,6 +610,12 @@ func (manager *Managed) onVPSRefreshQueued(familyName string, status FamilyRefre
 		state.Families = map[string]FamilyRefreshStatus{}
 	}
 	prev := state.Families[familyName]
+	// Guard against out-of-order queued callbacks arriving after a fast drain
+	// completion (shared-owner passResults hit, missing creds, or same-ms finish).
+	if (seq > 0 && manager.lastDoneSeq[familyName] >= seq) ||
+		(prev.CompletedAt >= requestedAtMS && !prev.Refreshing && prev.Mode != "refreshing") {
+		return prev, true
+	}
 	next := prev
 	if norm, ok := normalizeRefreshStatus(status); ok {
 		next = norm
@@ -610,10 +625,13 @@ func (manager *Managed) onVPSRefreshQueued(familyName string, status FamilyRefre
 	}
 	next.RequestedAt = requestedAtMS
 	state.Families[familyName] = next
-	state.RequestedAt = requestedAtMS
+	if requestedAtMS > state.RequestedAt {
+		state.RequestedAt = requestedAtMS
+	}
 	if writeErr := writeQuotaRefreshState(dir, state); writeErr != nil {
 		manager.logQuotaStateError(logf, "persist vps refresh queued state failed", writeErr)
 	}
+	return next, false
 }
 
 func (manager *Managed) onVPSRefreshDone(familyName string, snaps []QuotaSnapshot, status FamilyRefreshStatus) {
@@ -647,9 +665,22 @@ func (manager *Managed) onVPSRefreshDone(familyName string, snaps []QuotaSnapsho
 			}
 		}
 	}
-	nowMS := manager.now().UnixMilli()
+	now := manager.now()
+	if manager.service != nil && manager.service.Now != nil {
+		now = manager.service.Now()
+	}
+	nowMS := now.UnixMilli()
+	seq := status.refreshSeq
 	manager.quotaStateMu.Lock()
 	defer manager.quotaStateMu.Unlock()
+	if seq > 0 {
+		if manager.lastDoneSeq == nil {
+			manager.lastDoneSeq = map[string]uint64{}
+		}
+		if seq > manager.lastDoneSeq[familyName] {
+			manager.lastDoneSeq[familyName] = seq
+		}
+	}
 	state, err := readQuotaRefreshState(manager.dir)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -668,7 +699,14 @@ func (manager *Managed) onVPSRefreshDone(familyName string, snaps []QuotaSnapsho
 		if norm.RequestedAt == 0 {
 			norm.RequestedAt = prev.RequestedAt
 		}
-		norm.CompletedAt = nowMS
+		completedAt := nowMS
+		if prev.CompletedAt > completedAt {
+			completedAt = prev.CompletedAt
+		}
+		if norm.CompletedAt > completedAt {
+			completedAt = norm.CompletedAt
+		}
+		norm.CompletedAt = completedAt
 		state.Families[familyName] = norm
 	}
 	if owner := strings.ToLower(strings.TrimSpace(manager.book.Owners[familyName])); owner != "" {
@@ -686,7 +724,12 @@ func (manager *Managed) onVPSRefreshDone(familyName string, snaps []QuotaSnapsho
 		}
 		updateOwnerLastRun(&state, owner, runMS)
 	}
-	state.CompletedAt = nowMS
+	if nowMS > state.CompletedAt {
+		state.CompletedAt = nowMS
+	}
+	if famCompleted := state.Families[familyName].CompletedAt; famCompleted > state.CompletedAt {
+		state.CompletedAt = famCompleted
+	}
 	if writeErr := writeQuotaRefreshState(manager.dir, state); writeErr != nil {
 		manager.logQuotaStateError(logf, fmt.Sprintf("persist vps refresh completion for family %s failed", familyName), writeErr)
 	}
@@ -698,6 +741,7 @@ func (manager *Managed) onUsageSaved(familyName string, deltaUSD float64, lastUs
 	}
 	manager.mu.RLock()
 	refresher := manager.refresher
+	service := manager.service
 	owner := strings.ToLower(strings.TrimSpace(manager.book.Owners[familyName]))
 	snaps, snapErr := readQuotaSnapshots(manager.dir)
 	rState, rErr := readQuotaRefreshState(manager.dir)
@@ -725,7 +769,11 @@ func (manager *Managed) onUsageSaved(familyName string, deltaUSD float64, lastUs
 		}
 	}
 	if st, queued := refresher.Enqueue(familyName, owner, "usage_event", existing); queued {
-		manager.onVPSRefreshQueued(familyName, st, manager.now().UnixMilli())
+		now := manager.now()
+		if service != nil && service.Now != nil {
+			now = service.Now()
+		}
+		manager.onVPSRefreshQueued(familyName, st, now.UnixMilli())
 	}
 }
 
@@ -909,8 +957,19 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 							if queued {
 								reqAt := now.UnixMilli()
 								st.RequestedAt = reqAt
-								report.RefreshRequestedAt = reqAt
-								manager.onVPSRefreshQueued(report.Group, st, reqAt)
+								effective, superseded := manager.onVPSRefreshQueuedStatus(report.Group, st, reqAt)
+								if superseded {
+									st = effective
+									if effective.RequestedAt > 0 {
+										report.RefreshRequestedAt = effective.RequestedAt
+									}
+									if effective.CompletedAt > 0 {
+										report.RefreshCompletedAt = effective.CompletedAt
+									}
+								} else {
+									st = effective
+									report.RefreshRequestedAt = reqAt
+								}
 							}
 							report.RefreshStatus = &st
 						} else if overlay, ok := refresher.StatusOverlay(report.Group, owner, report.RefreshStatus, now); ok {
@@ -2002,7 +2061,7 @@ func Admin(ctx context.Context, address, key string, input AdminRequest) (AdminR
 	}
 	defer res.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(res.Body, (4<<20)+1))
-	if err != nil || len(raw) > 4<<20 || res.StatusCode != 200 || decodeResponse(raw, &result) != nil {
+	if err != nil || len(raw) > 4<<20 || res.StatusCode != 200 || decodeForwardCompat(raw, &result) != nil {
 		return result, errUnavailable
 	}
 	if connect {

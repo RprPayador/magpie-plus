@@ -3,6 +3,7 @@ package family
 import (
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -65,7 +66,30 @@ type memberRow struct {
 	QuotaLimitX   float64       `json:"quotaLimitX,omitempty"`
 	QuotaLimitPct float64       `json:"quotaLimitPct,omitempty"`
 	DeviceCount   int           `json:"deviceCount,omitempty"`
+	Online        *bool         `json:"online,omitempty"`
+	LastSeen      int64         `json:"lastSeen,omitempty"`
+	ClientState   string        `json:"clientState,omitempty"`
 	Usage         []memberUsage `json:"usage"`
+}
+
+func sanitizeMemberClientState(raw string, online bool) string {
+	if !online {
+		return "offline"
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "evidence":
+		return "evidence"
+	case "refresh":
+		return "refresh"
+	case "waiting":
+		return "waiting"
+	case "uninstalled":
+		return "uninstalled"
+	case "offline":
+		return "offline"
+	default:
+		return "online"
+	}
 }
 
 type memberReport struct {
@@ -124,10 +148,10 @@ func (srv *Server) memberReportWithDeviceOption(access grant, now time.Time, inc
 }
 
 func (srv *Server) memberReportWithAllOptions(access grant, now time.Time, includeAudit, includeMetrics, includeDevicesJSON, includeEstimateMeta bool) (memberReport, int, error) {
-	return srv.memberReportWithRecords(access, now, includeAudit, includeMetrics, includeDevicesJSON, includeEstimateMeta, false, nil)
+	return srv.memberReportWithRecords(access, now, includeAudit, includeMetrics, includeDevicesJSON, includeEstimateMeta, false, false, nil)
 }
 
-func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeAudit, includeMetrics, includeDevicesJSON, includeEstimateMeta, includeEarlyReset bool, records map[string]authorization) (memberReport, int, error) {
+func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeAudit, includeMetrics, includeDevicesJSON, includeEstimateMeta, includeEarlyReset, includePresence bool, records map[string]authorization) (memberReport, int, error) {
 	full, err := srv.report(access.group, now)
 	if err != nil {
 		return memberReport{}, 0, err
@@ -261,6 +285,31 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 			row.QuotaLimitX = effX
 			row.QuotaLimitPct = effPct
 		}
+		if includePresence {
+			effInterval := interval
+			if effInterval <= 0 {
+				effInterval = defaultSyncSeconds
+			}
+			onlineVal := false
+			stateVal := "uninstalled"
+			var lastSeenVal int64
+			if records != nil {
+				rec := records[person.id(full.Group)]
+				if primary := rec.primaryClientSlot(now, effInterval); primary != nil {
+					_, _, st, lastSeen, online := primary.clientInfo(now, effInterval)
+					onlineVal = online
+					lastSeenVal = lastSeen
+					stateVal = sanitizeMemberClientState(st, online)
+				} else if summarySt, _ := rec.summaryState(now); summarySt == "pending" {
+					stateVal = "waiting"
+				} else if summarySt == "active" || summarySt == "expired" {
+					stateVal = "offline"
+				}
+			}
+			row.Online = &onlineVal
+			row.LastSeen = lastSeenVal
+			row.ClientState = stateVal
+		}
 		report.Members = append(report.Members, row)
 	}
 	for _, pool := range full.Pools {
@@ -329,7 +378,7 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 					row.QuotaLimitPct = person.QuotaLimitPct
 				}
 			}
-			if includeDevicesJSON && person.DeviceCount > row.DeviceCount {
+			if includeMetrics && includeDevicesJSON && person.DeviceCount > row.DeviceCount {
 				row.DeviceCount = person.DeviceCount
 			}
 			if person.At > 0 || (includeMetrics && len(person.Timeline) > 0) ||
