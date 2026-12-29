@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"maps"
 	"mime"
 	"net/http"
@@ -101,7 +103,15 @@ type Server struct {
 	limiter          *rateLimiter
 	challenges       *challengeStore
 	attestClockSkew  time.Duration
+	writeLedger      func(path string, data []byte, perm os.FileMode) error
 	mu               *sync.RWMutex
+}
+
+func (srv *Server) writeLedgerFile(path string, data []byte, perm os.FileMode) error {
+	if srv != nil && srv.writeLedger != nil {
+		return srv.writeLedger(path, data, perm)
+	}
+	return steady.WriteFile(path, data, perm)
 }
 
 func (srv *Server) ledgerLock() *sync.RWMutex {
@@ -619,7 +629,9 @@ func (srv *Server) scrubMemberUsageSince(groupName, memberName string, usageSinc
 }
 
 func (srv *Server) report(current *group, now time.Time) (Report, error) {
-	srv.reconcileGroupEarlyResets(current)
+	if err := srv.reconcileGroupEarlyResets(current); err != nil {
+		log.Printf("family-usage: reconcile early resets for family %s failed: %v", current.Name, err)
+	}
 	mu := srv.ledgerLock()
 	mu.RLock()
 	defer mu.RUnlock()
@@ -638,36 +650,44 @@ func (srv *Server) report(current *group, now time.Time) (Report, error) {
 	return report, nil
 }
 
-func (srv *Server) reconcileGroupEarlyResets(current *group) {
+func (srv *Server) reconcileGroupEarlyResets(current *group) error {
 	if srv == nil || current == nil || srv.dir == "" {
-		return
+		return nil
 	}
 	path := srv.path(current.Name)
 	needsWrite := false
 	mu := srv.ledgerLock()
 	mu.RLock()
 	pools, err := srv.read(path)
-	if err == nil {
-		for poolName, book := range pools {
-			if book == nil || book.Current.Reset <= 0 {
-				continue
-			}
-			if book.hasDuplicateEmptyEarlyReset() ||
-				len(detectOfficialEarlyResets(srv.dir, current.Name, poolName, book.Current.Reset, earlyResetReadFloor(book.Current))) > 0 {
-				needsWrite = true
-				break
-			}
+	if err != nil {
+		mu.RUnlock()
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("reconcile early resets read ledger %s: %w", current.Name, err)
+	}
+	for poolName, book := range pools {
+		if book == nil || book.Current.Reset <= 0 {
+			continue
+		}
+		if book.hasDuplicateEmptyEarlyReset() ||
+			len(detectOfficialEarlyResets(srv.dir, current.Name, poolName, book.Current.Reset, earlyResetReadFloor(book.Current))) > 0 {
+			needsWrite = true
+			break
 		}
 	}
 	mu.RUnlock()
 	if !needsWrite {
-		return
+		return nil
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	pools, err = srv.read(path)
 	if err != nil {
-		return
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("reconcile early resets reload ledger %s: %w", current.Name, err)
 	}
 	changed := false
 	for poolName, book := range pools {
@@ -676,8 +696,13 @@ func (srv *Server) reconcileGroupEarlyResets(current *group) {
 		}
 	}
 	if changed {
-		if data, mErr := json.Marshal(pools); mErr == nil {
-			_ = steady.WriteFile(path, data, 0600)
+		data, err := json.Marshal(pools)
+		if err != nil {
+			return fmt.Errorf("reconcile early resets marshal ledger %s: %w", current.Name, err)
+		}
+		if err := srv.writeLedgerFile(path, data, 0600); err != nil {
+			return fmt.Errorf("reconcile early resets write ledger %s: %w", current.Name, err)
 		}
 	}
+	return nil
 }

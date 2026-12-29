@@ -533,6 +533,13 @@ func (manager *Managed) now() time.Time {
 	return time.Now()
 }
 
+func (manager *Managed) logfLocked() func(string, ...any) {
+	if manager != nil && manager.refresher != nil && manager.refresher.cfg.Logf != nil {
+		return manager.refresher.cfg.Logf
+	}
+	return log.Printf
+}
+
 func (manager *Managed) logQuotaStateError(logf func(string, ...any), op string, err error) {
 	if err == nil {
 		return
@@ -615,6 +622,7 @@ func (manager *Managed) onVPSRefreshDone(familyName string, snaps []QuotaSnapsho
 	if !slices.Contains(manager.book.Families, familyName) {
 		return
 	}
+	logf := manager.logfLocked()
 	if len(snaps) > 0 {
 		normalized := make([]QuotaSnapshot, 0, len(snaps))
 		for _, rawSnap := range snaps {
@@ -623,24 +631,30 @@ func (manager *Managed) onVPSRefreshDone(familyName string, snaps []QuotaSnapsho
 			}
 		}
 		if len(normalized) > 0 {
-			if store, err := readQuotaSnapshots(manager.dir); err == nil {
+			store, err := readQuotaSnapshots(manager.dir)
+			if err != nil {
+				manager.logQuotaStateError(logf, fmt.Sprintf("read quota snapshots for family %s failed", familyName), err)
+			} else {
 				store = mergeQuotaSnapshots(store, normalized)
-				_ = writeQuotaSnapshots(manager.dir, store)
+				if err := writeQuotaSnapshots(manager.dir, store); err != nil {
+					manager.logQuotaStateError(logf, fmt.Sprintf("write quota snapshots for family %s failed", familyName), err)
+				}
 			}
 			for _, snap := range normalized {
-				_ = recordOfficialQuota(manager.dir, snap)
+				if err := recordOfficialQuota(manager.dir, snap); err != nil {
+					manager.logQuotaStateError(logf, fmt.Sprintf("record official quota history for %s/%s failed", snap.Family, snap.Pool), err)
+				}
 			}
 		}
 	}
 	nowMS := manager.now().UnixMilli()
-	var logf func(string, ...any)
-	if manager.refresher != nil {
-		logf = manager.refresher.cfg.Logf
-	}
 	manager.quotaStateMu.Lock()
 	defer manager.quotaStateMu.Unlock()
 	state, err := readQuotaRefreshState(manager.dir)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			manager.logQuotaStateError(logf, fmt.Sprintf("read quota refresh state for family %s failed", familyName), err)
+		}
 		state = quotaRefreshState{}
 	}
 	if state.Families == nil {
@@ -674,7 +688,7 @@ func (manager *Managed) onVPSRefreshDone(familyName string, snaps []QuotaSnapsho
 	}
 	state.CompletedAt = nowMS
 	if writeErr := writeQuotaRefreshState(manager.dir, state); writeErr != nil {
-		manager.logQuotaStateError(logf, "persist vps refresh completion failed", writeErr)
+		manager.logQuotaStateError(logf, fmt.Sprintf("persist vps refresh completion for family %s failed", familyName), writeErr)
 	}
 }
 
@@ -1228,7 +1242,10 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 				return result, err
 			}
 			for _, snap := range normalized {
-				_ = recordOfficialQuota(manager.dir, snap)
+				if err := recordOfficialQuota(manager.dir, snap); err != nil {
+					manager.logQuotaStateError(manager.logfLocked(), fmt.Sprintf("record official quota history for %s/%s failed", snap.Family, snap.Pool), err)
+					return result, err
+				}
 			}
 		}
 		nowMS := time.Now().UnixMilli()
@@ -1693,9 +1710,12 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			return result, errUnavailable
 		}
 		manager.book, manager.service = book, service
+		logf := manager.logfLocked()
 		if manager.service != nil {
 			for _, st := range scrubTargets {
-				_, _ = manager.service.scrubMemberUsageSince(st.family, st.email, st.usageSince)
+				if _, err := manager.service.scrubMemberUsageSince(st.family, st.email, st.usageSince); err != nil {
+					manager.logQuotaStateError(logf, fmt.Sprintf("post-commit scrubMemberUsageSince for family %s failed", st.family), err)
+				}
 			}
 		}
 		if revokedOldPersonID != "" {
@@ -1706,16 +1726,26 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			}
 		}
 		if deletedFamily != "" {
-			if store, snapErr := readQuotaSnapshots(manager.dir); snapErr == nil && len(store[deletedFamily]) > 0 {
+			if store, snapErr := readQuotaSnapshots(manager.dir); snapErr != nil {
+				manager.logQuotaStateError(logf, fmt.Sprintf("post-commit readQuotaSnapshots for deleted family %s failed", deletedFamily), snapErr)
+			} else if len(store[deletedFamily]) > 0 {
 				delete(store, deletedFamily)
-				_ = writeQuotaSnapshots(manager.dir, store)
+				if err := writeQuotaSnapshots(manager.dir, store); err != nil {
+					manager.logQuotaStateError(logf, fmt.Sprintf("post-commit writeQuotaSnapshots for deleted family %s failed", deletedFamily), err)
+				}
 			}
-			removeOfficialQuotaFiles(manager.dir, deletedFamily)
+			if err := removeOfficialQuotaFiles(manager.dir, deletedFamily); err != nil {
+				manager.logQuotaStateError(logf, fmt.Sprintf("post-commit removeOfficialQuotaFiles for deleted family %s failed", deletedFamily), err)
+			}
 			manager.quotaStateMu.Lock()
-			if rState, rErr := readQuotaRefreshState(manager.dir); rErr == nil && len(rState.Families) > 0 {
+			if rState, rErr := readQuotaRefreshState(manager.dir); rErr != nil {
+				manager.logQuotaStateError(logf, fmt.Sprintf("post-commit readQuotaRefreshState for deleted family %s failed", deletedFamily), rErr)
+			} else if len(rState.Families) > 0 {
 				if _, ok := rState.Families[deletedFamily]; ok {
 					delete(rState.Families, deletedFamily)
-					_ = writeQuotaRefreshState(manager.dir, rState)
+					if err := writeQuotaRefreshState(manager.dir, rState); err != nil {
+						manager.logQuotaStateError(logf, fmt.Sprintf("post-commit writeQuotaRefreshState for deleted family %s failed", deletedFamily), err)
+					}
 				}
 			}
 			manager.quotaStateMu.Unlock()

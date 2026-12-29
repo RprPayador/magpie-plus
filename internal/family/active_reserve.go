@@ -1696,8 +1696,8 @@ func annotateActiveReserveFiltered(dir, group string, pool *Pool, memberJoinAt m
 	if !supportsActiveReserveModel(pool.Name) || dir == "" || group == "" || pool.Used == nil || pool.Reset <= 0 {
 		return
 	}
-	raw, err := readOfficialQuotaHistory(officialQuotaPath(dir, group, pool.Name))
-	if err != nil || len(raw) == 0 {
+	raw := readOfficialQuotaHistoryForRead(dir, group, pool.Name, "active-reserve")
+	if len(raw) == 0 {
 		return
 	}
 	var samples []officialQuotaSample

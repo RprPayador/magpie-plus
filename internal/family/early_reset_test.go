@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -3155,4 +3156,129 @@ func TestEarlyResetNoDuplicateOnStaggeredOfficialAndMemberReads(t *testing.T) {
 			t.Fatalf("must not compact empty early_reset archives separated by 24h: len=%d", len(farApart.History))
 		}
 	})
+}
+
+func TestDetectOfficialEarlyResetsOnOversizedHistory(t *testing.T) {
+	dir := t.TempDir()
+	const groupName = "Fam-Oversized-ER"
+	const poolName = "Gemini"
+	resetMS := bjtTime(2026, 12, 30, 12, 0, 0).UnixMilli()
+	path := officialQuotaPath(dir, groupName, poolName)
+
+	// Newest-first: recent drop from 25% -> 2% near the top, followed by >256KiB of older samples.
+	var buf bytes.Buffer
+	writeSample := func(readMS int64, used float64) {
+		enc, err := json.Marshal(officialQuotaSample{
+			Pool:   poolName,
+			Reset:  resetMS,
+			Read:   readMS,
+			Used:   used,
+			Source: vpsQuotaSource,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf.Write(enc)
+		buf.WriteByte('\n')
+	}
+	dropAt := bjtTime(2026, 12, 28, 10, 0, 0).UnixMilli()
+	highAt := bjtTime(2026, 12, 28, 9, 0, 0).UnixMilli()
+	writeSample(dropAt, 2.0)
+	writeSample(highAt, 25.0)
+	for i := 1; i <= 3200; i++ {
+		writeSample(highAt-int64(i)*60_000, 15.0)
+	}
+	if buf.Len() <= officialQuotaHistoryBytes {
+		t.Fatalf("fixture too small: %d", buf.Len())
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var events []earlyResetEvent
+	logs := captureFamilyLogs(t, func() {
+		events = detectOfficialEarlyResets(dir, groupName, poolName, resetMS, 0)
+	})
+	if len(events) != 1 {
+		t.Fatalf("expected 1 early reset event from bounded prefix of oversized file, got %d", len(events))
+	}
+	if events[0].PrevUsed != 25.0 || events[0].FirstLowUsed != 2.0 {
+		t.Fatalf("unexpected early reset event: %+v", events[0])
+	}
+	if !strings.Contains(logs, "exceeded") || !strings.Contains(logs, groupName) {
+		t.Fatalf("expected warning log for oversized official history in early reset detection, got %q", logs)
+	}
+}
+
+func TestReconcileGroupEarlyResetsWriteErrorPropagatedAndLoggedByReport(t *testing.T) {
+	dir := t.TempDir()
+	const groupName = "Fam-Reconcile-Err"
+	const poolName = "Gemini"
+	resetMS := bjtTime(2026, 12, 30, 12, 0, 0).UnixMilli()
+	highAt := bjtTime(2026, 12, 28, 9, 0, 0).UnixMilli()
+	dropAt := bjtTime(2026, 12, 28, 10, 0, 0).UnixMilli()
+
+	writeOfficialSamples(t, dir, groupName, poolName, []officialQuotaSample{
+		{Pool: poolName, Reset: resetMS, Read: highAt, Used: 30.0},
+		{Pool: poolName, Reset: resetMS, Read: dropAt, Used: 1.0},
+	})
+
+	writeErr := errors.New("injected ledger write failure")
+	writeCalls := 0
+	grp := &group{
+		Name:    groupName,
+		Owner:   "owner@example.invalid",
+		Viewers: []string{digest(strings.Repeat("v", 64))},
+		Members: []memberSpec{{Name: "owner@example.invalid"}},
+	}
+	srv := &Server{
+		dir:    dir,
+		groups: map[string]*group{groupName: grp},
+		Now:    func() time.Time { return bjtTime(2026, 12, 28, 11, 0, 0) },
+		writeLedger: func(string, []byte, os.FileMode) error {
+			writeCalls++
+			return writeErr
+		},
+	}
+	// Seed a ledger file for the family so reconcileGroupEarlyResets detects the early reset and attempts writeback.
+	pools := map[string]*ledger{
+		poolName: {
+			Current: period{
+				Reset:   resetMS,
+				Entries: map[string]sample{digest("owner@example.invalid"): {At: highAt, Window: Window{Pool: poolName, Reset: resetMS, Read: highAt, Used: testFloatPtr(30.0)}}},
+			},
+		},
+	}
+	raw, err := json.Marshal(pools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srv.path(groupName), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := srv.reconcileGroupEarlyResets(grp); !errors.Is(err, writeErr) {
+		t.Fatalf("expected reconcileGroupEarlyResets to return wrapped %v, got %v", writeErr, err)
+	}
+	if writeCalls != 1 {
+		t.Fatalf("expected 1 ledger write attempt from reconcileGroupEarlyResets, got %d", writeCalls)
+	}
+
+	var rep Report
+	var repErr error
+	logs := captureFamilyLogs(t, func() {
+		rep, repErr = srv.report(grp, bjtTime(2026, 12, 28, 11, 0, 0))
+	})
+	if repErr != nil {
+		t.Fatalf("expected report to succeed even when early-reset writeback fails, got %v", repErr)
+	}
+	if writeCalls != 2 {
+		t.Fatalf("expected report to trigger ledger writeback attempt, got %d total calls", writeCalls)
+	}
+	if rep.Group != groupName {
+		t.Fatalf("unexpected report group: %q", rep.Group)
+	}
+	if !strings.Contains(logs, "reconcile early resets") || !strings.Contains(logs, groupName) || !strings.Contains(logs, writeErr.Error()) {
+		t.Fatalf("expected warning log from report when reconcileGroupEarlyResets fails, got %q", logs)
+	}
 }
