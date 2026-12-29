@@ -476,3 +476,384 @@ func TestFamilyRecoveredDoesNotTrapRetainedPermanently(t *testing.T) {
 		t.Fatalf("unexpected pool state after clearing retained: %+v", pool3)
 	}
 }
+
+func TestArchiveCrossBoundaryBucketlessClipAndLegacyEstimateRecompute(t *testing.T) {
+	startMS := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC).UnixMilli()
+	joinMS := time.Date(2026, 12, 23, 4, 0, 0, 0, time.UTC).UnixMilli()
+	endMS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC).UnixMilli()
+	nextResetMS := endMS + weekMS
+
+	owner := "owner@example.invalid"
+	newbie := "newbie@example.invalid"
+	ownerKey := digest(owner)
+	newbieKey := digest(newbie)
+
+	groupSpec := &group{
+		Name:  "Ultra-Archive-Clip",
+		Owner: owner,
+		Members: []memberSpec{
+			{Name: owner, Alias: "主号"},
+			{Name: newbie, Alias: "新成员", OrderStartMS: joinMS},
+		},
+	}
+	unclippedGroup := &group{
+		Name:  "Ultra-Archive-Clip",
+		Owner: owner,
+		Members: []memberSpec{
+			{Name: owner, Alias: "主号"},
+			{Name: newbie, Alias: "新成员"},
+		},
+	}
+
+	t.Run("read_path_drops_cross_boundary_bucketless_and_matches_write_path", func(t *testing.T) {
+		baseArchive := func() archive {
+			past := archive{
+				Start:    startMS,
+				End:      endMS,
+				Reset:    endMS,
+				PrevUsed: 50,
+				Estimate: 360,
+				Entries: map[string]sample{
+					ownerKey: {At: endMS - 1000, Window: Window{Reset: endMS, Last: endMS - 1000, Amount: Amount{Input: 100}}},
+					newbieKey: {At: endMS - 1000, Window: Window{
+						Reset:        endMS,
+						CoverageFrom: startMS,
+						Last:         endMS - 1000, // Last >= joinMS, CoverageFrom < joinMS
+						Amount:       Amount{Input: 80},
+					}},
+				},
+			}
+			past.Members = buildArchiveMembers(past, unclippedGroup, 20, past.Estimate)
+			return past
+		}
+
+		readPast := baseArchive()
+		if got := readPast.totalUSDWithGroup(groupSpec); math.Abs(got-100) > 1e-6 {
+			t.Fatalf("read totalUSDWithGroup = %.2f, want 100", got)
+		}
+		readClosed := readPast.summary(groupSpec)
+		if !readClosed.Incomplete {
+			t.Fatalf("read summary expected Incomplete=true after dropping unproven cross-boundary bucketless sample")
+		}
+		if math.Abs(readClosed.USD()-100) > 1e-6 {
+			t.Fatalf("read summary USD = %.2f, want 100", readClosed.USD())
+		}
+		if math.Abs(readClosed.Estimate-200) > 1e-6 {
+			t.Fatalf("read summary Estimate = %.2f, want 200", readClosed.Estimate)
+		}
+		if len(readClosed.Members) != 1 || readClosed.Members[0].Name != owner {
+			t.Fatalf("read summary Members = %+v, want only owner", readClosed.Members)
+		}
+		if readClosed.Members[0].WindowPct == nil || math.Abs(*readClosed.Members[0].WindowPct-50) > 1e-4 {
+			t.Fatalf("read summary owner WindowPct = %v, want 50", readClosed.Members[0].WindowPct)
+		}
+
+		// Write path must produce the exact same summary as read path.
+		book := ledger{Current: newPeriod(nextResetMS), History: []archive{baseArchive()}}
+		if !book.scrubMemberUsageSinceWithGroup(newbieKey, joinMS, groupSpec, 20) {
+			t.Fatalf("expected write scrub to drop unproven cross-boundary bucketless sample")
+		}
+		writeClosed := book.History[0].summary(groupSpec)
+		if writeClosed.Incomplete != readClosed.Incomplete ||
+			math.Abs(writeClosed.USD()-readClosed.USD()) > 1e-6 ||
+			math.Abs(writeClosed.Estimate-readClosed.Estimate) > 1e-6 ||
+			len(writeClosed.Members) != len(readClosed.Members) {
+			t.Fatalf("read/write mismatch: read=%+v write=%+v", readClosed, writeClosed)
+		}
+
+		// Multi-device case: bucketed dev-a ($12 pre + $8 post) + bucketless dev-b ($30, CoverageFrom < joinMS <= Last).
+		preB := UsageBucket{At: time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC).Unix(), Input: 12}
+		postB := UsageBucket{At: time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC).Unix(), Input: 8}
+		multiPast := archive{
+			Start:    startMS,
+			End:      endMS,
+			Reset:    endMS,
+			PrevUsed: 50,
+			Estimate: 300,
+			Entries: map[string]sample{
+				ownerKey:  {At: endMS - 1000, Window: Window{Reset: endMS, Amount: Amount{Input: 100}}},
+				newbieKey: {At: endMS - 1000, Window: Window{Reset: endMS, CoverageFrom: startMS, Last: endMS - 1000, Amount: Amount{Input: 50}}},
+			},
+			DeviceEntries: map[string]map[string]sample{
+				ownerKey: {"dev-o": {At: endMS - 1000, Window: Window{Reset: endMS, Amount: Amount{Input: 100}}}},
+				newbieKey: {
+					"dev-a": {At: endMS - 1000, Window: Window{Reset: endMS, Amount: Amount{Input: 20}, Buckets: []UsageBucket{preB, postB}}},
+					"dev-b": {At: endMS - 1000, Window: Window{Reset: endMS, CoverageFrom: startMS, Last: endMS - 1000, Amount: Amount{Input: 30}}},
+				},
+			},
+		}
+		multiPast.Members = buildArchiveMembers(multiPast, unclippedGroup, 20, multiPast.Estimate)
+		if got := multiPast.totalUSDWithGroup(groupSpec); math.Abs(got-108) > 1e-6 {
+			t.Fatalf("multi-device totalUSDWithGroup = %.2f, want 108", got)
+		}
+		multiClosed := multiPast.summary(groupSpec)
+		if !multiClosed.Incomplete {
+			t.Fatalf("multi-device read summary expected Incomplete=true")
+		}
+		if math.Abs(multiClosed.USD()-108) > 1e-6 {
+			t.Fatalf("multi-device read summary USD = %.2f, want 108", multiClosed.USD())
+		}
+		if math.Abs(multiClosed.Estimate-216) > 1e-6 {
+			t.Fatalf("multi-device read summary Estimate = %.2f, want 216", multiClosed.Estimate)
+		}
+		if len(multiClosed.Members) != 2 || math.Abs(multiClosed.Members[1].USD()-8) > 1e-6 {
+			t.Fatalf("multi-device read summary Members = %+v, want newbie=$8", multiClosed.Members)
+		}
+	})
+
+	t.Run("legacy_bucketless_coverage_from_zero_preserved_conservatively", func(t *testing.T) {
+		past := archive{
+			Start:    startMS,
+			End:      endMS,
+			Reset:    endMS,
+			PrevUsed: 50,
+			Estimate: 300,
+			Entries: map[string]sample{
+				ownerKey:  {At: endMS - 1000, Window: Window{Reset: endMS, Last: endMS - 1000, Amount: Amount{Input: 100}}},
+				newbieKey: {At: endMS - 1000, Window: Window{Reset: endMS, CoverageFrom: 0, Last: endMS - 1000, Amount: Amount{Input: 50}}},
+			},
+		}
+		if got := past.totalUSDWithGroup(groupSpec); math.Abs(got-150) > 1e-6 {
+			t.Fatalf("legacy CoverageFrom=0 totalUSDWithGroup = %.2f, want 150", got)
+		}
+		closed := past.summary(groupSpec)
+		if closed.Incomplete {
+			t.Fatalf("legacy CoverageFrom=0 archive must not be marked Incomplete")
+		}
+		if math.Abs(closed.USD()-150) > 1e-6 || math.Abs(closed.Estimate-300) > 1e-6 {
+			t.Fatalf("legacy CoverageFrom=0 summary = (usd=%.2f est=%.2f), want (150, 300)", closed.USD(), closed.Estimate)
+		}
+		book := ledger{Current: newPeriod(nextResetMS), History: []archive{past}}
+		if book.scrubMemberUsageSinceWithGroup(newbieKey, joinMS, groupSpec, 20) {
+			t.Fatalf("legacy CoverageFrom=0 archive must not be modified by write scrub")
+		}
+	})
+
+	t.Run("legacy_zero_prev_used_recomputes_proportionally_on_bucketed_clip_and_member_exclusion", func(t *testing.T) {
+		preB := UsageBucket{At: time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC).Unix(), Input: 80}
+		postB := UsageBucket{At: time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC).Unix(), Input: 20}
+
+		makeBucketedLegacy := func() archive {
+			past := archive{
+				Start:    startMS,
+				End:      endMS,
+				Reset:    endMS,
+				PrevUsed: 0, // Legacy persisted natural archive without PrevUsed.
+				Estimate: 400,
+				Entries: map[string]sample{
+					ownerKey:  {At: endMS - 1000, Window: Window{Reset: endMS, Amount: Amount{Input: 100}}},
+					newbieKey: {At: endMS - 1000, Window: Window{Reset: endMS, Amount: Amount{Input: 100}, Buckets: []UsageBucket{preB, postB}}},
+				},
+				DeviceEntries: map[string]map[string]sample{
+					ownerKey:  {"dev-o": {At: endMS - 1000, Window: Window{Reset: endMS, Amount: Amount{Input: 100}}}},
+					newbieKey: {"dev-n": {At: endMS - 1000, Window: Window{Reset: endMS, Amount: Amount{Input: 100}, Buckets: []UsageBucket{preB, postB}}}},
+				},
+			}
+			past.Members = buildArchiveMembers(past, unclippedGroup, 20, past.Estimate)
+			for i := range past.Members {
+				past.Members[i].QuotaLimitPct = 50
+			}
+			return past
+		}
+
+		// Read path: beforeUSD=200, afterUSD=120 => 400 * (120/200) = 240.
+		readClosed := makeBucketedLegacy().summary(groupSpec)
+		if math.Abs(readClosed.USD()-120) > 1e-6 {
+			t.Fatalf("bucketed legacy read USD = %.2f, want 120", readClosed.USD())
+		}
+		if math.Abs(readClosed.Estimate-240) > 1e-6 {
+			t.Fatalf("bucketed legacy read Estimate = %.2f, want 240", readClosed.Estimate)
+		}
+		if len(readClosed.Members) != 2 {
+			t.Fatalf("bucketed legacy read Members len = %d, want 2", len(readClosed.Members))
+		}
+		memberByName := map[string]ArchivedMember{}
+		for _, m := range readClosed.Members {
+			memberByName[m.Name] = m
+		}
+		wantOwnerWP := clampPercent(100.0 / 240.0 * 100.0)
+		wantNewbieWP := clampPercent(20.0 / 240.0 * 100.0)
+		ownerM := memberByName[owner]
+		newbieM := memberByName[newbie]
+		if ownerM.WindowPct == nil || math.Abs(*ownerM.WindowPct-wantOwnerWP) > 1e-4 {
+			t.Fatalf("owner WindowPct = %v, want %.4f", ownerM.WindowPct, wantOwnerWP)
+		}
+		if newbieM.WindowPct == nil || math.Abs(*newbieM.WindowPct-wantNewbieWP) > 1e-4 {
+			t.Fatalf("newbie WindowPct = %v, want %.4f", newbieM.WindowPct, wantNewbieWP)
+		}
+		wantOwnerLim := math.Round((wantOwnerWP/50.0)*10000) / 100
+		if ownerM.QuotaLimitUsedPct == nil || math.Abs(*ownerM.QuotaLimitUsedPct-wantOwnerLim) > 1e-4 {
+			t.Fatalf("owner QuotaLimitUsedPct = %v, want %.2f", ownerM.QuotaLimitUsedPct, wantOwnerLim)
+		}
+
+		// Write path + idempotency on subsequent read.
+		book := ledger{Current: newPeriod(nextResetMS), History: []archive{makeBucketedLegacy()}}
+		if !book.scrubMemberUsageSinceWithGroup(newbieKey, joinMS, groupSpec, 20) {
+			t.Fatalf("expected write scrub to clip bucketed legacy archive")
+		}
+		if math.Abs(book.History[0].Estimate-240) > 1e-6 {
+			t.Fatalf("write scrub Estimate = %.2f, want 240", book.History[0].Estimate)
+		}
+		afterWriteClosed := book.History[0].summary(groupSpec)
+		if math.Abs(afterWriteClosed.Estimate-240) > 1e-6 {
+			t.Fatalf("post-scrub read Estimate = %.2f, want idempotent 240 (no double scaling)", afterWriteClosed.Estimate)
+		}
+
+		// Member exclusion (past.End <= effSince): beforeUSD=150, afterUSD=100 => 300 * (100/150) = 200.
+		exclGroup := &group{
+			Name:  "Ultra-Archive-Clip",
+			Owner: owner,
+			Members: []memberSpec{
+				{Name: owner, Alias: "主号"},
+				{Name: newbie, Alias: "新成员", OrderStartMS: endMS},
+			},
+		}
+		makeExclLegacy := func() archive {
+			past := archive{
+				Start:    startMS,
+				End:      endMS,
+				Reset:    endMS,
+				PrevUsed: 0,
+				Estimate: 300,
+				Entries: map[string]sample{
+					ownerKey:  {At: endMS - 1000, Window: Window{Reset: endMS, Amount: Amount{Input: 100}}},
+					newbieKey: {At: endMS - 1000, Window: Window{Reset: endMS, Amount: Amount{Input: 50}}},
+				},
+			}
+			past.Members = buildArchiveMembers(past, unclippedGroup, 20, past.Estimate)
+			return past
+		}
+		exclRead := makeExclLegacy().summary(exclGroup)
+		if math.Abs(exclRead.USD()-100) > 1e-6 || math.Abs(exclRead.Estimate-200) > 1e-6 {
+			t.Fatalf("excluded-member legacy read = (usd=%.2f est=%.2f), want (100, 200)", exclRead.USD(), exclRead.Estimate)
+		}
+		if len(exclRead.Members) != 1 || exclRead.Members[0].WindowPct == nil || math.Abs(*exclRead.Members[0].WindowPct-50) > 1e-4 {
+			t.Fatalf("excluded-member legacy read Members = %+v, want owner WindowPct=50", exclRead.Members)
+		}
+		exclBook := ledger{Current: newPeriod(nextResetMS), History: []archive{makeExclLegacy()}}
+		if !exclBook.scrubMemberUsageSinceWithGroup(newbieKey, endMS, exclGroup, 20) {
+			t.Fatalf("expected write scrub to exclude newbie from archive")
+		}
+		if math.Abs(exclBook.History[0].Estimate-200) > 1e-6 {
+			t.Fatalf("excluded-member write scrub Estimate = %.2f, want 200", exclBook.History[0].Estimate)
+		}
+		if postRead := exclBook.History[0].summary(exclGroup); math.Abs(postRead.Estimate-200) > 1e-6 {
+			t.Fatalf("excluded-member post-scrub read Estimate = %.2f, want idempotent 200", postRead.Estimate)
+		}
+	})
+
+	t.Run("legacy_zero_prev_used_invalidates_estimate_and_does_not_pollute_prior_cycle", func(t *testing.T) {
+		olderReliable := Closed{
+			Start:    startMS - weekMS,
+			End:      startMS,
+			Reset:    startMS,
+			Estimate: 500,
+			Amount:   Amount{Input: 250},
+		}
+
+		// Case A: all spend cleared (afterUSD == 0) -> Estimate becomes 0.
+		soloGroup := &group{
+			Name:    "Ultra-Solo",
+			Owner:   owner,
+			Members: []memberSpec{{Name: newbie, Alias: "新成员", OrderStartMS: endMS}},
+		}
+		clearedPast := archive{
+			Start:    startMS,
+			End:      endMS,
+			Reset:    endMS,
+			PrevUsed: 0,
+			Estimate: 300,
+			Entries: map[string]sample{
+				newbieKey: {At: endMS - 1000, Window: Window{Reset: endMS, Amount: Amount{Input: 50}}},
+			},
+		}
+		clearedPast.Members = buildArchiveMembers(clearedPast, &group{
+			Name:    "Ultra-Solo",
+			Owner:   owner,
+			Members: []memberSpec{{Name: newbie, Alias: "新成员"}},
+		}, 20, clearedPast.Estimate)
+
+		clearedRead := clearedPast.summary(soloGroup)
+		if clearedRead.USD() != 0 || clearedRead.Estimate != 0 || len(clearedRead.Members) != 0 {
+			t.Fatalf("cleared legacy read = %+v, want USD=0 Estimate=0 Members=empty", clearedRead)
+		}
+		if got := priorCycleEstimate(&Pool{History: []Closed{clearedRead, olderReliable}}, false); math.Abs(got-500) > 1e-6 {
+			t.Fatalf("priorCycleEstimate with cleared archive = %.2f, want fallback 500", got)
+		}
+
+		clearedBook := ledger{Current: newPeriod(nextResetMS), History: []archive{clearedPast}}
+		if !clearedBook.scrubMemberUsageSinceWithGroup(newbieKey, endMS, soloGroup, 20) {
+			t.Fatalf("expected write scrub to clear solo legacy archive")
+		}
+		if clearedBook.History[0].Estimate != 0 {
+			t.Fatalf("cleared legacy write Estimate = %.2f, want 0", clearedBook.History[0].Estimate)
+		}
+
+		// Case B: unproven cross-boundary bucketless sample dropped -> Estimate invalidated to 0.
+		makeDroppedLegacy := func() archive {
+			past := archive{
+				Start:    startMS,
+				End:      endMS,
+				Reset:    endMS,
+				PrevUsed: 0,
+				Estimate: 360,
+				Entries: map[string]sample{
+					ownerKey: {At: endMS - 1000, Window: Window{Reset: endMS, Amount: Amount{Input: 100}}},
+					newbieKey: {At: endMS - 1000, Window: Window{
+						Reset:        endMS,
+						CoverageFrom: startMS,
+						Last:         endMS - 1000,
+						Amount:       Amount{Input: 80},
+					}},
+				},
+			}
+			past.Members = buildArchiveMembers(past, unclippedGroup, 20, past.Estimate)
+			past.Members[0].QuotaLimitPct = 50
+			return past
+		}
+
+		droppedRead := makeDroppedLegacy().summary(groupSpec)
+		if !droppedRead.Incomplete || math.Abs(droppedRead.USD()-100) > 1e-6 || droppedRead.Estimate != 0 {
+			t.Fatalf("dropped-unproven legacy read = %+v, want Incomplete=true USD=100 Estimate=0", droppedRead)
+		}
+		if len(droppedRead.Members) != 1 || droppedRead.Members[0].WindowPct != nil || droppedRead.Members[0].QuotaLimitUsedPct != nil {
+			t.Fatalf("dropped-unproven legacy read Members = %+v, want WindowPct=nil QuotaLimitUsedPct=nil", droppedRead.Members)
+		}
+		if got := priorCycleEstimate(&Pool{History: []Closed{droppedRead, olderReliable}}, false); math.Abs(got-500) > 1e-6 {
+			t.Fatalf("priorCycleEstimate with dropped-unproven archive = %.2f, want fallback 500", got)
+		}
+		if got := priorCycleEstimate(&Pool{History: []Closed{droppedRead}}, false); got != 0 {
+			t.Fatalf("priorCycleEstimate with only invalidated archive = %.2f, want 0", got)
+		}
+
+		droppedBook := ledger{Current: newPeriod(nextResetMS), History: []archive{makeDroppedLegacy()}}
+		if !droppedBook.scrubMemberUsageSinceWithGroup(newbieKey, joinMS, groupSpec, 20) {
+			t.Fatalf("expected write scrub to drop unproven sample on legacy archive")
+		}
+		if droppedBook.History[0].Estimate != 0 {
+			t.Fatalf("dropped-unproven legacy write Estimate = %.2f, want 0", droppedBook.History[0].Estimate)
+		}
+		if len(droppedBook.History[0].Members) != 1 || droppedBook.History[0].Members[0].WindowPct != nil {
+			t.Fatalf("dropped-unproven legacy write Members = %+v, want owner WindowPct=nil", droppedBook.History[0].Members)
+		}
+
+		// Case C: pre-existing invalid estimate (prevEstimate < beforeUSD) clipped down -> Estimate invalidated to 0.
+		preB := UsageBucket{At: time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC).Unix(), Input: 30}
+		postB := UsageBucket{At: time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC).Unix(), Input: 20}
+		invertedPast := archive{
+			Start:    startMS,
+			End:      endMS,
+			Reset:    endMS,
+			PrevUsed: 0,
+			Estimate: 120, // < beforeUSD (150)
+			Entries: map[string]sample{
+				ownerKey:  {At: endMS - 1000, Window: Window{Reset: endMS, Amount: Amount{Input: 100}}},
+				newbieKey: {At: endMS - 1000, Window: Window{Reset: endMS, Amount: Amount{Input: 50}, Buckets: []UsageBucket{preB, postB}}},
+			},
+		}
+		invertedRead := invertedPast.summary(groupSpec)
+		if math.Abs(invertedRead.USD()-120) > 1e-6 || invertedRead.Estimate != 0 {
+			t.Fatalf("inverted legacy read after clip = (usd=%.2f est=%.2f), want (120, 0)", invertedRead.USD(), invertedRead.Estimate)
+		}
+	})
+}
