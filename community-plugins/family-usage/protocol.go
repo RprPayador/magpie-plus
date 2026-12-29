@@ -180,12 +180,9 @@ type quotaObservation struct {
 }
 
 type memberLimit struct {
-	Reset         int64   `json:"reset"`
-	CapacityX     float64 `json:"capacityX,omitempty"`
-	Estimate      float64 `json:"estimate,omitempty"`
-	EstimateBasis string  `json:"estimateBasis,omitempty"`
-	EstimateBias  string  `json:"estimateBias,omitempty"`
-	EstimateNote  string  `json:"estimateNote,omitempty"`
+	Reset     int64   `json:"reset"`
+	CapacityX float64 `json:"capacityX,omitempty"`
+	Estimate  float64 `json:"estimate,omitempty"`
 }
 
 type memberPool struct {
@@ -369,6 +366,13 @@ func strict(data []byte, target any) bool {
 // decodeResponse decodes server HTTP JSON responses forward-compatibly by
 // ignoring unknown future fields while still enforcing a single JSON value.
 func decodeResponse(data []byte, target any) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	return decoder.Decode(target) == nil && decoder.Decode(new(any)) == io.EOF
+}
+
+// decodeStorage decodes local persisted JSON files forward-compatibly by
+// ignoring unknown future fields while still enforcing a single JSON value.
+func decodeStorage(data []byte, target any) bool {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	return decoder.Decode(target) == nil && decoder.Decode(new(any)) == io.EOF
 }

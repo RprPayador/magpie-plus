@@ -1,11 +1,14 @@
 package family
 
 import (
+	"archive/zip"
 	"cmp"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -17,15 +20,18 @@ import (
 )
 
 const (
-	defaultSyncSeconds     = 300
-	minSyncSeconds         = 60
-	maxSyncSeconds         = 3600
-	maxUpdateSize          = 64 << 20
-	defaultUpdatePlatform  = "windows-amd64"
-	maxClientAuditEntries  = 16
-	maxClientAuditEntryLen = 96
-	hdrManualUpgrade       = "X-Magpie-Manual-Upgrade"
-	hdrManualTarget        = "X-Magpie-Manual-Target"
+	defaultSyncSeconds      = 300
+	minSyncSeconds          = 60
+	maxSyncSeconds          = 3600
+	maxUpdateSize           = 64 << 20
+	maxBundleManifestBytes  = 32 << 10
+	defaultUpdatePlatform   = "windows-amd64"
+	manifestV2BridgeVersion = "0.4.22"
+	manifestSchemaV2        = "agy-family-usage/manifest/v2"
+	maxClientAuditEntries   = 16
+	maxClientAuditEntryLen  = 96
+	hdrManualUpgrade        = "X-Magpie-Manual-Upgrade"
+	hdrManualTarget         = "X-Magpie-Manual-Target"
 )
 
 var validUpdatePlatforms = []string{
@@ -330,6 +336,8 @@ type storedPolicy struct {
 	Targets            map[string]policyTarget `json:"targets"`
 	releases           map[string][]updateRelease
 	releasesByPlatform map[string]map[string][]updateRelease
+	bundlePresent      map[string]bool
+	bundleIsV2         map[string]bool
 }
 
 func validUpdateClient(client string) bool {
@@ -373,6 +381,57 @@ func updateSize(path string) int64 {
 	return info.Size()
 }
 
+func bundleMetaKey(client, platform, version string) string {
+	return client + "\x00" + effectiveUpdatePlatform(platform) + "\x00" + version
+}
+
+func bundleHasManifestV2(r io.ReaderAt, size int64) bool {
+	if r == nil || size <= 0 || size > maxUpdateSize {
+		return false
+	}
+	zr, err := zip.NewReader(r, size)
+	if err != nil {
+		return false
+	}
+	for _, f := range zr.File {
+		cleaned := path.Clean(strings.TrimPrefix(strings.ReplaceAll(f.Name, "\\", "/"), "./"))
+		if cleaned != "manifest.json" {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return false
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(rc, maxBundleManifestBytes+1))
+		_ = rc.Close()
+		if readErr != nil || int64(len(raw)) > maxBundleManifestBytes {
+			return false
+		}
+		var meta struct {
+			Schema string `json:"schema"`
+		}
+		if json.Unmarshal(raw, &meta) != nil {
+			return false
+		}
+		schema := strings.TrimSpace(meta.Schema)
+		return schema == manifestSchemaV2 || schema == "v2"
+	}
+	return false
+}
+
+func bundleFileHasManifestV2(bundlePath string) bool {
+	file, err := os.Open(bundlePath)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxUpdateSize {
+		return false
+	}
+	return bundleHasManifestV2(file, info.Size())
+}
+
 func (srv *Server) readPolicy() (storedPolicy, error) {
 	policy := storedPolicy{
 		IntervalSeconds:    defaultSyncSeconds,
@@ -381,9 +440,11 @@ func (srv *Server) readPolicy() (storedPolicy, error) {
 		Targets:            map[string]policyTarget{},
 		releases:           map[string][]updateRelease{},
 		releasesByPlatform: map[string]map[string][]updateRelease{},
+		bundlePresent:      map[string]bool{},
+		bundleIsV2:         map[string]bool{},
 	}
 	raw, err := os.ReadFile(filepath.Join(srv.dir, "policy.json"))
-	if !errors.Is(err, os.ErrNotExist) && (err != nil || decode(raw, &policy) != nil) {
+	if !errors.Is(err, os.ErrNotExist) && (err != nil || decodeForwardCompat(raw, &policy) != nil) {
 		return policy, errUnavailable
 	}
 	if policy.IntervalSeconds < minSyncSeconds || policy.IntervalSeconds > maxSyncSeconds ||
@@ -412,7 +473,7 @@ func (srv *Server) readPolicy() (storedPolicy, error) {
 			}
 			data, err := os.ReadFile(path)
 			var release updateRelease
-			if err != nil || decode(data, &release) != nil || release.Client != client || release.Version != version {
+			if err != nil || decodeForwardCompat(data, &release) != nil || release.Client != client || release.Version != version {
 				continue
 			}
 			if platform == defaultUpdatePlatform {
@@ -432,6 +493,14 @@ func (srv *Server) readPolicy() (storedPolicy, error) {
 			}
 			seenPlatVer[key] = true
 			byPlat[platform] = append(byPlat[platform], release)
+			bundlePath := filepath.Join(dir, updateBundleFile(version, platform))
+			if bSize := updateSize(bundlePath); bSize > 0 && bSize <= maxUpdateSize {
+				bKey := bundleMetaKey(client, platform, version)
+				policy.bundlePresent[bKey] = true
+				if bundleFileHasManifestV2(bundlePath) {
+					policy.bundleIsV2[bKey] = true
+				}
+			}
 		}
 		for plat := range byPlat {
 			slices.SortFunc(byPlat[plat], func(left, right updateRelease) int {
@@ -537,15 +606,58 @@ func (policy storedPolicy) manualSlot(id string, slot deviceAccess) bool {
 		policy.releaseFor(target.Client, slot.effectivePlatform(), target.Version) != nil
 }
 
+func (policy storedPolicy) hasBundle(client, platform, version string) bool {
+	return policy.bundlePresent[bundleMetaKey(client, platform, version)]
+}
+
+func (policy storedPolicy) isBundleV2(client, platform, version string) bool {
+	return policy.bundleIsV2[bundleMetaKey(client, platform, version)]
+}
+
+func isPreBridgeAgyClient(slot deviceAccess) bool {
+	return slot.Client == "agy" && validUpdateVersion(slot.Version) &&
+		compareUpdateVersions(slot.Version, manifestV2BridgeVersion) < 0
+}
+
+// bridgeTargetFor enforces the 0.4.22 (manifest/v1) stepping-stone bridge for
+// legacy (< 0.4.22) agy clients upgrading to >= 0.4.23 (manifest/v2).
+func (policy storedPolicy) bridgeTargetFor(slot deviceAccess, target string) (string, bool) {
+	if !isPreBridgeAgyClient(slot) || !validUpdateVersion(target) {
+		return target, true
+	}
+	platform := slot.effectivePlatform()
+	if compareUpdateVersions(target, minManifestV2Version) < 0 {
+		if policy.isBundleV2(slot.Client, platform, target) {
+			return "", false
+		}
+		return target, true
+	}
+	if policy.releaseFor(slot.Client, platform, manifestV2BridgeVersion) != nil &&
+		!policy.isBundleV2(slot.Client, platform, manifestV2BridgeVersion) {
+		return manifestV2BridgeVersion, true
+	}
+	if compareUpdateVersions(slot.Version, minIntegrityVersion) >= 0 ||
+		policy.hasBundle(slot.Client, platform, target) {
+		return "", false
+	}
+	return target, true
+}
+
 func (policy storedPolicy) targetSlotFor(id string, slot deviceAccess, memberOverride *bool) string {
+	var target string
 	if policy.manualSlot(id, slot) {
-		target := policy.Targets[id]
-		return target.Version
+		target = policy.Targets[id].Version
+	} else if policy.autoUpgradeFor(memberOverride) {
+		target = policy.selected(slot.Client)
 	}
-	if policy.autoUpgradeFor(memberOverride) {
-		return policy.selected(slot.Client)
+	if target == "" {
+		return ""
 	}
-	return ""
+	bridged, ok := policy.bridgeTargetFor(slot, target)
+	if !ok {
+		return ""
+	}
+	return bridged
 }
 
 func (policy storedPolicy) offerSlotFor(id string, slot deviceAccess, memberOverride *bool) *updateRelease {
@@ -560,8 +672,8 @@ func (policy storedPolicy) availableSlot(slot deviceAccess) string {
 	if !validUpdateVersion(slot.Version) {
 		return ""
 	}
-	target := policy.selected(slot.Client)
-	if compareUpdateVersions(target, slot.Version) <= 0 {
+	target, ok := policy.bridgeTargetFor(slot, policy.selected(slot.Client))
+	if !ok || compareUpdateVersions(target, slot.Version) <= 0 {
 		return ""
 	}
 	if policy.releaseFor(slot.Client, slot.effectivePlatform(), target) == nil {
@@ -784,11 +896,26 @@ func (srv *Server) openUpdate(rw http.ResponseWriter, req *http.Request) (*os.Fi
 		return nil, time.Time{}, ""
 	}
 	if offer := policy.offerSlotFor(id, slot, access.autoUpgrade); offer != nil {
-		if strings.Contains(req.Header.Get("Accept"), "application/zip") {
-			bundlePath := filepath.Join(srv.dir, "updates", offer.Client, updateBundleFile(offer.Version, platform))
+		preBridge := isPreBridgeAgyClient(slot)
+		acceptsZip := strings.Contains(req.Header.Get("Accept"), "application/zip")
+		bundlePath := filepath.Join(srv.dir, "updates", offer.Client, updateBundleFile(offer.Version, platform))
+		// Never deliver a >= 0.4.23 release (or any manifest/v2 zip) to a < 0.4.22
+		// client, and never fall back to raw binary to bypass a blocked v2 zip.
+		if preBridge && compareUpdateVersions(offer.Version, minManifestV2Version) >= 0 &&
+			(acceptsZip || updateSize(bundlePath) > 0) {
+			rw.WriteHeader(http.StatusNotFound)
+			return nil, time.Time{}, ""
+		}
+		if acceptsZip {
 			if file, err := os.Open(bundlePath); err == nil {
 				info, err := file.Stat()
 				if err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxUpdateSize {
+					if preBridge && bundleHasManifestV2(file, info.Size()) {
+						file.Close()
+						rw.WriteHeader(http.StatusNotFound)
+						return nil, time.Time{}, ""
+					}
+					_, _ = file.Seek(0, io.SeekStart)
 					rw.Header().Set("X-Magpie-Update-Version", offer.Version)
 					rw.Header().Set("Content-Type", "application/zip")
 					return file, info.ModTime(), updateBundleFilename(offer.Version, platform)
@@ -796,8 +923,8 @@ func (srv *Server) openUpdate(rw http.ResponseWriter, req *http.Request) (*os.Fi
 				file.Close()
 			}
 		}
-		path := filepath.Join(srv.dir, "updates", offer.Client, updateBinaryFile(offer.Version, platform))
-		if file, err := os.Open(path); err == nil {
+		binPath := filepath.Join(srv.dir, "updates", offer.Client, updateBinaryFile(offer.Version, platform))
+		if file, err := os.Open(binPath); err == nil {
 			info, err := file.Stat()
 			if err == nil && info.Mode().IsRegular() && info.Size() == offer.Size {
 				rw.Header().Set("X-Magpie-Update-Version", offer.Version)

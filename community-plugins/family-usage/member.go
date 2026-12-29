@@ -34,7 +34,7 @@ func (dirs paths) loadLocalPrefs() (localPrefs, error) {
 		return localPrefs{}, err
 	}
 	var prefs localPrefs
-	if !strict(raw, &prefs) {
+	if !decodeStorage(raw, &prefs) {
 		return localPrefs{}, invalidStorage
 	}
 	return prefs, nil
@@ -353,21 +353,23 @@ func (dirs paths) manualUpgrade(ctx context.Context, member membership, history 
 }
 
 type controller struct {
-	dirs        paths
-	status      status
-	member      membership
-	history     localHistory
-	watches     map[string]*desktopWatch
-	next, saved time.Time
-	interval    time.Duration
-	retry       time.Duration
-	running     chan result
-	cancel      context.CancelFunc
-	prevState   string
-	restart     bool
+	dirs            paths
+	status          status
+	member          membership
+	history         localHistory
+	historyReadOnly bool
+	watches         map[string]*desktopWatch
+	next, saved     time.Time
+	interval        time.Duration
+	retry           time.Duration
+	running         chan result
+	cancel          context.CancelFunc
+	prevState       string
+	restart         bool
 }
 
 func (worker *controller) restore() {
+	worker.historyReadOnly = false
 	worker.status = status{
 		State:       "off",
 		Version:     version,
@@ -385,8 +387,25 @@ func (worker *controller) restore() {
 	worker.member = member
 	worker.history = localHistory{Binding: digest(member.Upload), Desktop: evidence{}}
 	var cached localHistory
-	if worker.dirs.load(historyFile, &cached) == nil && cached.Binding == worker.history.Binding && cached.Desktop != nil {
+	err = worker.dirs.load(historyFile, &cached)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		// First run: keep fresh empty history and allow persisting.
+	case err != nil:
+		// Existing readings.dat failed to decrypt or decode: preserve the on-disk
+		// file until explicit stop() instead of silently overwriting it.
+		worker.historyReadOnly = true
+	case cached.Binding == worker.history.Binding:
+		if cached.Desktop == nil {
+			cached.Desktop = evidence{}
+		}
 		worker.history = cached
+	case !isHex(cached.Binding, 64):
+		// Unrecognized/corrupt binding: do not overwrite on-disk history.
+		worker.historyReadOnly = true
+	default:
+		// Valid history from a different enrollment binding: start fresh for
+		// the current member without leaking cross-member data.
 	}
 	worker.status = status{
 		State:             "waiting",
@@ -412,7 +431,7 @@ func (worker *controller) restore() {
 }
 
 func (worker *controller) persist() {
-	if worker.member.Upload == "" {
+	if worker.member.Upload == "" || worker.historyReadOnly {
 		return
 	}
 	worker.history.Interval = int64(worker.interval / time.Second)

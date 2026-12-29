@@ -3282,3 +3282,525 @@ func TestReconcileGroupEarlyResetsWriteErrorPropagatedAndLoggedByReport(t *testi
 		t.Fatalf("expected warning log from report when reconcileGroupEarlyResets fails, got %q", logs)
 	}
 }
+
+func TestSameBucketEarlyResetUnifiesPredicateAcrossAllPaths(t *testing.T) {
+	resetMS := bjtTime(2026, 12, 27, 18, 0, 0).UnixMilli()
+	// Both lastHighRead and firstLowRead fall inside the [07:00, 07:30) bucket.
+	lastHighRead := bjtTime(2026, 12, 25, 7, 5, 0).UnixMilli()
+	firstLowRead := bjtTime(2026, 12, 25, 7, 20, 0).UnixMilli()
+	floorMS := computeEarlyResetFloorMS(lastHighRead, firstLowRead)
+	if floorMS != firstLowRead {
+		t.Fatalf("computeEarlyResetFloorMS(%d, %d) = %d, want unaligned firstLowRead %d", lastHighRead, firstLowRead, floorMS, firstLowRead)
+	}
+
+	bPre := UsageBucket{
+		At:           bjtTime(2026, 12, 25, 6, 30, 0).Unix(),
+		Input:        40,
+		Output:       20,
+		Cache:        5,
+		InputTokens:  100000,
+		OutputTokens: 20000,
+		CacheTokens:  50000,
+	}
+	bStraddle := UsageBucket{
+		At:           bjtTime(2026, 12, 25, 7, 0, 0).Unix(),
+		Input:        60,
+		Output:       30,
+		Cache:        10,
+		InputTokens:  150000,
+		OutputTokens: 30000,
+		CacheTokens:  75000,
+	}
+	bPost := UsageBucket{
+		At:           bjtTime(2026, 12, 25, 7, 30, 0).Unix(),
+		Input:        3,
+		Output:       1.5,
+		Cache:        0.5,
+		InputTokens:  8000,
+		OutputTokens: 2000,
+		CacheTokens:  4000,
+	}
+	allBuckets := []UsageBucket{bPre, bStraddle, bPost}
+	postAt := bjtTime(2026, 12, 25, 7, 55, 0).UnixMilli()
+
+	// 1. Predicate directly classifies both pre and straddling buckets as pre-reset.
+	if !isBucketBeforeEarlyResetFloor(bPre.At, floorMS) {
+		t.Fatalf("expected earlier bucket to be before floor")
+	}
+	if !isBucketBeforeEarlyResetFloor(bStraddle.At, floorMS) {
+		t.Fatalf("expected straddling bucket to be before unaligned floor")
+	}
+	if isBucketBeforeEarlyResetFloor(bPost.At, floorMS) {
+		t.Fatalf("expected post-reset bucket not to be before floor")
+	}
+
+	// 2. splitSampleAtFloor assigns the straddling bucket completely to pre.
+	fullSample := sample{
+		At: postAt,
+		Window: Window{
+			Pool:    "Gemini",
+			Reset:   resetMS,
+			Read:    postAt,
+			Used:    testFloatPtr(2.0),
+			Buckets: allBuckets,
+			Amount:  sumBucketsAmount(allBuckets),
+		},
+	}
+	preSplit, postSplit := splitSampleAtFloor(fullSample, floorMS, nil, 0, false)
+	if math.Abs(preSplit.USD()-(bPre.USD()+bStraddle.USD())) > 1e-6 {
+		t.Fatalf("splitSampleAtFloor pre USD = %.4f, want %.4f", preSplit.USD(), bPre.USD()+bStraddle.USD())
+	}
+	if math.Abs(postSplit.USD()-bPost.USD()) > 1e-6 {
+		t.Fatalf("splitSampleAtFloor post USD = %.4f, want %.4f", postSplit.USD(), bPost.USD())
+	}
+	if len(preSplit.Buckets) != 2 || len(postSplit.Buckets) != 1 || postSplit.Buckets[0].At != bPost.At {
+		t.Fatalf("unexpected bucket split: pre=%v post=%v", preSplit.Buckets, postSplit.Buckets)
+	}
+
+	// 3. clipWindowUsageSinceWithFloor drops the straddling bucket for poolFloorMS,
+	//    while preserving the straddling bucket for a normal join-time usageSince.
+	clippedFloor, wasClipped := clipWindowUsageSinceWithFloor(fullSample.Window, 0, floorMS)
+	if !wasClipped {
+		t.Fatalf("expected clipWindowUsageSinceWithFloor with poolFloorMS to clip")
+	}
+	if math.Abs(clippedFloor.USD()-bPost.USD()) > 1e-6 || len(clippedFloor.Buckets) != 1 || clippedFloor.Buckets[0].At != bPost.At {
+		t.Fatalf("clipWindowUsageSinceWithFloor(poolFloorMS) got USD=%.4f buckets=%v, want USD=%.4f [bPost]", clippedFloor.USD(), clippedFloor.Buckets, bPost.USD())
+	}
+
+	clippedJoin, wasJoinClipped := clipWindowUsageSinceWithFloor(fullSample.Window, floorMS, 0)
+	if !wasJoinClipped {
+		t.Fatalf("expected clipWindowUsageSinceWithFloor with usageSince to clip bPre")
+	}
+	if math.Abs(clippedJoin.USD()-(bStraddle.USD()+bPost.USD())) > 1e-6 || len(clippedJoin.Buckets) != 2 {
+		t.Fatalf("clipWindowUsageSinceWithFloor(usageSince) must keep join-straddling bucket: got USD=%.4f buckets=%v", clippedJoin.USD(), clippedJoin.Buckets)
+	}
+
+	// 4. bucketTimeline keeps only bPost and matches postSplit.Amount with no tail jump.
+	pool := &Pool{
+		Name:              "Gemini",
+		Start:             floorMS,
+		CycleStart:        resetMS - weekMS,
+		Reset:             resetMS,
+		Read:              postAt,
+		earlyResetFloorMS: floorMS,
+		Total:             postSplit.Amount,
+		Members: []Member{{
+			Name:    "owner@example.invalid",
+			At:      postAt,
+			Amount:  postSplit.Amount,
+			buckets: allBuckets,
+		}},
+	}
+	tl := bucketTimeline(allBuckets, pool, postAt, postSplit.Amount, 0)
+	if len(tl) == 0 {
+		t.Fatalf("expected non-empty bucketTimeline")
+	}
+	lastPt := tl[len(tl)-1]
+	if math.Abs(lastPt.USD-postSplit.USD()) > 0.005 {
+		t.Fatalf("bucketTimeline tail USD = %.4f, want %.4f (diff <= 0.005)", lastPt.USD, postSplit.USD())
+	}
+	// Verify no tail-backfill step was appended: the point reaching bPost.USD() must have DeltaUSD == bPost.USD().
+	if math.Abs(lastPt.DeltaUSD-bPost.USD()) > 0.005 {
+		t.Fatalf("bucketTimeline tail DeltaUSD = %.4f, want %.4f (no backfill jump)", lastPt.DeltaUSD, bPost.USD())
+	}
+
+	// 5. newPoolUSDLookupFiltered agrees with the exact same post-reset bucket set.
+	lookup := newPoolUSDLookupFiltered(pool, nil, "")
+	if !lookup.fromBuckets {
+		t.Fatalf("expected newPoolUSDLookupFiltered to build from buckets")
+	}
+	gotUSD, ok := lookup.at(postAt)
+	if !ok {
+		t.Fatalf("expected lookup.at(postAt) to succeed")
+	}
+	if math.Abs(gotUSD-bPost.USD()) > 0.005 {
+		t.Fatalf("newPoolUSDLookupFiltered usdAt(postAt) = %.4f, want %.4f", gotUSD, bPost.USD())
+	}
+
+	// 6. End-to-end report verification: pool.Total, UsageTimeline tail, PreReset, and CycleTotal align.
+	dir := t.TempDir()
+	memberName := "owner@example.invalid"
+	cfg := []group{{
+		Name:    "SameBucketFam",
+		Owner:   memberName,
+		Viewers: []string{digest(strings.Repeat("v", 64))},
+		Members: []memberSpec{{Name: memberName, Alias: "Owner"}},
+	}}
+	cfgBytes, _ := json.Marshal(cfg)
+	srv, err := NewServer(cfgBytes, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.capacities = map[string]map[string]float64{"SameBucketFam": {"Gemini": 20}}
+	srv.Now = func() time.Time { return time.UnixMilli(postAt) }
+
+	preAmt := sumBucketsAmount([]UsageBucket{bPre, bStraddle})
+	if err := srv.save(grant{group: &cfg[0], writer: memberName}, Snapshot{
+		Basis: Basis,
+		At:    lastHighRead,
+		Windows: []Window{{
+			Pool:    "Gemini",
+			Codes:   []string{"1111111111111111"},
+			Read:    lastHighRead,
+			Reset:   resetMS,
+			Used:    testFloatPtr(40.0),
+			Last:    lastHighRead,
+			AtRead:  preAmt.USD(),
+			Buckets: []UsageBucket{bPre, bStraddle},
+			Amount:  preAmt,
+		}},
+	}, resetMS-weekMS); err != nil {
+		t.Fatal(err)
+	}
+	writeOfficialSamples(t, dir, "SameBucketFam", "Gemini", []officialQuotaSample{
+		{Pool: "Gemini", Reset: resetMS, Read: lastHighRead, Used: 40.0},
+		{Pool: "Gemini", Reset: resetMS, Read: firstLowRead, Used: 1.0},
+	})
+	if err := srv.save(grant{group: &cfg[0], writer: memberName}, Snapshot{
+		Basis: Basis,
+		At:    postAt,
+		Windows: []Window{{
+			Pool:    "Gemini",
+			Codes:   []string{"1111111111111111"},
+			Read:    postAt,
+			Reset:   resetMS,
+			Used:    testFloatPtr(2.0),
+			Last:    postAt,
+			AtRead:  fullSample.USD(),
+			Buckets: allBuckets,
+			Amount:  fullSample.Amount,
+		}},
+	}, resetMS-weekMS); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := srv.report(&cfg[0], time.UnixMilli(postAt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gemPool *Pool
+	for i := range rep.Pools {
+		if rep.Pools[i].Name == "Gemini" {
+			gemPool = &rep.Pools[i]
+			break
+		}
+	}
+	if gemPool == nil {
+		t.Fatalf("Gemini pool missing from report")
+	}
+	srv.enrichMemberMetrics("SameBucketFam", gemPool)
+	if math.Abs(gemPool.Total.USD()-bPost.USD()) > 0.005 {
+		t.Fatalf("report pool.Total = %.4f, want %.4f (straddling bucket must not leak)", gemPool.Total.USD(), bPost.USD())
+	}
+	if math.Abs(gemPool.ArchivedPreResetUSD-(bPre.USD()+bStraddle.USD())) > 0.005 {
+		t.Fatalf("report ArchivedPreResetUSD = %.4f, want %.4f", gemPool.ArchivedPreResetUSD, bPre.USD()+bStraddle.USD())
+	}
+	if math.Abs(gemPool.CycleTotal.USD()-fullSample.USD()) > 0.005 {
+		t.Fatalf("report CycleTotal = %.4f, want %.4f", gemPool.CycleTotal.USD(), fullSample.USD())
+	}
+	if len(gemPool.UsageTimeline) == 0 {
+		t.Fatalf("expected non-empty pool UsageTimeline")
+	}
+	poolTail := gemPool.UsageTimeline[len(gemPool.UsageTimeline)-1]
+	if math.Abs(poolTail.USD-gemPool.Total.USD()) > 0.005 {
+		t.Fatalf("pool UsageTimeline tail %.4f != pool.Total %.4f", poolTail.USD, gemPool.Total.USD())
+	}
+	if math.Abs(poolTail.DeltaUSD-bPost.USD()) > 0.005 {
+		t.Fatalf("pool UsageTimeline tail DeltaUSD %.4f != bPost %.4f (unexpected backfill step)", poolTail.DeltaUSD, bPost.USD())
+	}
+}
+
+func TestCrossBucketAlignedEarlyResetZeroRegression(t *testing.T) {
+	resetMS := bjtTime(2026, 12, 27, 18, 0, 0).UnixMilli()
+	lastHighRead := bjtTime(2026, 12, 25, 7, 20, 0).UnixMilli()
+	firstLowRead := bjtTime(2026, 12, 25, 7, 40, 0).UnixMilli()
+	snapped := bjtTime(2026, 12, 25, 7, 30, 0).UnixMilli()
+
+	floorMS := computeEarlyResetFloorMS(lastHighRead, firstLowRead)
+	if floorMS != snapped {
+		t.Fatalf("computeEarlyResetFloorMS = %d, want snapped %d", floorMS, snapped)
+	}
+
+	bPre := UsageBucket{
+		At:           bjtTime(2026, 12, 25, 7, 0, 0).Unix(),
+		Input:        80,
+		Output:       20,
+		InputTokens:  200000,
+		OutputTokens: 40000,
+	}
+	bPost := UsageBucket{
+		At:           bjtTime(2026, 12, 25, 7, 30, 0).Unix(),
+		Input:        12,
+		Output:       3,
+		InputTokens:  30000,
+		OutputTokens: 6000,
+	}
+	// Verify exact equivalence at aligned boundary.
+	for _, b := range []UsageBucket{bPre, bPost} {
+		oldPred := b.At*1000+earlyResetBucketMS <= floorMS
+		newPred := isBucketBeforeEarlyResetFloor(b.At, floorMS)
+		if oldPred != newPred {
+			t.Fatalf("aligned floor predicate mismatch for bucket %d: old=%v new=%v", b.At, oldPred, newPred)
+		}
+	}
+
+	postAt := bjtTime(2026, 12, 25, 7, 55, 0).UnixMilli()
+	preModels := []ModelAmount{{Model: "gemini-2.5-pro", Amount: Amount{Input: 80, Output: 20}}}
+	fullModels := []ModelAmount{
+		{Model: "gemini-2.5-pro", Amount: Amount{Input: 92, Output: 23}},
+	}
+	allBuckets := []UsageBucket{bPre, bPost}
+	amt := sumBucketsAmount(allBuckets)
+	amt.Models = fullModels
+	s := sample{
+		At: postAt,
+		Window: Window{
+			Pool:    "Gemini",
+			Reset:   resetMS,
+			Read:    postAt,
+			Used:    testFloatPtr(3.0),
+			Buckets: allBuckets,
+			Amount:  amt,
+		},
+	}
+
+	preS, postS := splitSampleAtFloor(s, floorMS, preModels, 0, true)
+	if math.Abs(preS.USD()-100.0) > 1e-6 || math.Abs(postS.USD()-15.0) > 1e-6 {
+		t.Fatalf("aligned split USD mismatch: pre=%.4f post=%.4f", preS.USD(), postS.USD())
+	}
+	if len(preS.Models) != 1 || math.Abs(preS.Models[0].USD()-100.0) > 1e-6 {
+		t.Fatalf("aligned pre models mismatch: %+v", preS.Models)
+	}
+	if postS.Models != nil {
+		t.Fatalf("splitSampleAtFloor must leave post.Models nil for derivation, got %+v", postS.Models)
+	}
+	// Verify buildMemberPostResetView derives post-reset model breakdown cleanly.
+	memberKey := digest("owner@example.invalid")
+	book := &ledger{
+		Current: period{
+			Reset:        resetMS,
+			CycleFloorMS: floorMS,
+		},
+		History: []archive{{
+			Reason: earlyResetReason,
+			Reset:  resetMS,
+			End:    floorMS,
+			Entries: map[string]sample{
+				memberKey: preS,
+			},
+			DeviceEntries: map[string]map[string]sample{
+				memberKey: {"dev1": preS},
+			},
+		}},
+	}
+	_, postView, preViewAmt, hasPre := book.buildMemberPostResetView(memberKey, map[string]sample{"dev1": s}, s, 0, postAt)
+	if !hasPre || math.Abs(preViewAmt.USD()-100.0) > 1e-6 {
+		t.Fatalf("buildMemberPostResetView pre mismatch: hasPre=%v usd=%.4f", hasPre, preViewAmt.USD())
+	}
+	if math.Abs(postView.USD()-15.0) > 1e-6 {
+		t.Fatalf("buildMemberPostResetView post USD = %.4f, want 15.0", postView.USD())
+	}
+	if len(postView.Models) != 1 || math.Abs(postView.Models[0].USD()-15.0) > 1e-6 {
+		t.Fatalf("buildMemberPostResetView post models mismatch: %+v", postView.Models)
+	}
+
+	pool := &Pool{
+		Name:              "Gemini",
+		Start:             floorMS,
+		CycleStart:        resetMS - weekMS,
+		Reset:             resetMS,
+		Read:              postAt,
+		earlyResetFloorMS: floorMS,
+		Total:             postS.Amount,
+		Members: []Member{{
+			Name:    "owner@example.invalid",
+			At:      postAt,
+			Amount:  postS.Amount,
+			buckets: allBuckets,
+		}},
+	}
+	tl := bucketTimeline(allBuckets, pool, postAt, postS.Amount, 0)
+	if len(tl) == 0 || math.Abs(tl[len(tl)-1].USD-15.0) > 0.005 {
+		t.Fatalf("aligned bucketTimeline mismatch: %+v", tl)
+	}
+	lookup := newPoolUSDLookupFiltered(pool, nil, "")
+	if u, ok := lookup.at(postAt); !ok || math.Abs(u-15.0) > 0.005 {
+		t.Fatalf("aligned newPoolUSDLookupFiltered mismatch: u=%.4f ok=%v", u, ok)
+	}
+}
+
+func TestQuotaInputSkipsOutOfOrderPreResetReadingsWithoutBreaking(t *testing.T) {
+	dir := t.TempDir()
+	const groupName = "OutOfOrderFam"
+	const poolName = "Gemini"
+	const memberName = "alice@example.invalid"
+
+	resetMS := bjtTime(2026, 12, 27, 18, 0, 0).UnixMilli()
+	floorMS := bjtTime(2026, 12, 25, 7, 30, 0).UnixMilli()
+
+	grp := &group{
+		Name:    groupName,
+		Owner:   memberName,
+		Viewers: []string{digest(strings.Repeat("v", 64))},
+		Members: []memberSpec{{Name: memberName}},
+	}
+	srv := &Server{
+		dir:    dir,
+		groups: map[string]*group{groupName: grp},
+	}
+
+	tPre1 := bjtTime(2026, 12, 25, 7, 10, 0).UnixMilli()
+	tPre2 := bjtTime(2026, 12, 25, 7, 25, 0).UnixMilli()
+	tPost1 := bjtTime(2026, 12, 25, 7, 45, 0).UnixMilli()
+	tPost2 := bjtTime(2026, 12, 25, 8, 15, 0).UnixMilli()
+	tPost3 := bjtTime(2026, 12, 25, 8, 45, 0).UnixMilli()
+
+	mkLine := func(at, read int64, used, usd float64) []byte {
+		b, err := json.Marshal(sample{
+			At: at,
+			Window: Window{
+				Pool:   poolName,
+				Reset:  resetMS,
+				Read:   read,
+				Used:   testFloatPtr(used),
+				AtRead: usd,
+				Amount: Amount{Input: usd},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return append(b, '\n')
+	}
+
+	// Simulate multi-device out-of-order writes in newest-first quota-*.jsonl:
+	// a lagging device wrote a pre-reset entry at the very top AND another between post-reset entries.
+	var raw bytes.Buffer
+	raw.Write(mkLine(tPost3+1000, tPre2, 42.0, 120.0)) // stale pre-reset read at line 1
+	raw.Write(mkLine(tPost3, tPost3, 6.0, 15.0))       // latest valid post-reset read (matches member.At)
+	raw.Write(mkLine(tPost2+500, tPre1, 38.0, 100.0))  // interleaved pre-reset read
+	raw.Write(mkLine(tPost2, tPost2, 4.0, 10.0))       // earlier valid post-reset read
+	raw.Write(mkLine(tPost1, tPost1, 2.0, 5.0))        // earliest valid post-reset read
+
+	qPath := srv.quotaPath(groupName, memberName, poolName)
+	if err := os.WriteFile(qPath, raw.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	pool := &Pool{
+		Name:              poolName,
+		Start:             floorMS,
+		Reset:             resetMS,
+		Read:              tPost3,
+		Used:              testFloatPtr(6.0),
+		earlyResetFloorMS: floorMS,
+		Total:             Amount{Input: 15.0},
+		Members: []Member{{
+			Name:   memberName,
+			At:     tPost3,
+			Amount: Amount{Input: 15.0},
+		}},
+	}
+
+	qi := srv.quotaInput(groupName, pool, 20, 300)
+	if reason, excluded := qi.Excluded[memberName]; excluded {
+		t.Fatalf("expected member not to be excluded, got excluded=%q", reason)
+	}
+	if len(qi.Points) != 3 {
+		t.Fatalf("expected all 3 valid post-reset points, got %d: %+v", len(qi.Points), qi.Points)
+	}
+	wantAts := []int64{tPost1, tPost2, tPost3}
+	for i, want := range wantAts {
+		if qi.Points[i].At != want {
+			t.Fatalf("point[%d].At = %d, want %d", i, qi.Points[i].At, want)
+		}
+	}
+}
+
+func TestQuotaInputUsageSinceIncludesPreResetUSD(t *testing.T) {
+	dir := t.TempDir()
+	const groupName = "UsageSincePreResetFam"
+	const poolName = "Gemini"
+	const memberName = "bob@example.invalid"
+
+	resetMS := bjtTime(2026, 12, 27, 18, 0, 0).UnixMilli()
+	usageSince := bjtTime(2026, 12, 22, 10, 0, 0).UnixMilli()
+	floorMS := bjtTime(2026, 12, 25, 7, 30, 0).UnixMilli()
+
+	grp := &group{
+		Name:    groupName,
+		Owner:   "owner@example.invalid",
+		Viewers: []string{digest(strings.Repeat("v", 64))},
+		Members: []memberSpec{{
+			Name:       memberName,
+			UsageSince: usageSince,
+		}},
+	}
+	srv := &Server{
+		dir:    dir,
+		groups: map[string]*group{groupName: grp},
+	}
+
+	tPost1 := bjtTime(2026, 12, 25, 8, 0, 0).UnixMilli()
+	tPost2 := bjtTime(2026, 12, 25, 8, 30, 0).UnixMilli()
+	tOverCap := bjtTime(2026, 12, 25, 8, 15, 0).UnixMilli()
+
+	mkLine := func(at, read int64, used, usd float64) []byte {
+		b, err := json.Marshal(sample{
+			At: at,
+			Window: Window{
+				Pool:   poolName,
+				Reset:  resetMS,
+				Read:   read,
+				Used:   testFloatPtr(used),
+				AtRead: usd,
+				Amount: Amount{Input: usd},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return append(b, '\n')
+	}
+
+	// Post-reset member.USD() = 15, member.PreReset.USD() = 100 => allowed cap = 115.
+	// Raw quota-*.jsonl entries carry natural-cycle cumulative USD (115 and 105),
+	// which exceed member.USD() (15) but are <= member.USD() + preResetUSD (115).
+	var raw bytes.Buffer
+	raw.Write(mkLine(tPost2, tPost2, 5.0, 115.0))     // valid: matches member.At, within 15+100
+	raw.Write(mkLine(tOverCap, tOverCap, 4.0, 180.0)) // invalid: exceeds 15+100 (pre-join leakage)
+	raw.Write(mkLine(tPost1, tPost1, 2.0, 105.0))     // valid: within 15+100
+
+	qPath := srv.quotaPath(groupName, memberName, poolName)
+	if err := os.WriteFile(qPath, raw.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	preReset := Amount{Input: 100.0}
+	pool := &Pool{
+		Name:              poolName,
+		Start:             floorMS,
+		Reset:             resetMS,
+		Read:              tPost2,
+		Used:              testFloatPtr(5.0),
+		earlyResetFloorMS: floorMS,
+		Total:             Amount{Input: 15.0},
+		Members: []Member{{
+			Name:     memberName,
+			At:       tPost2,
+			Amount:   Amount{Input: 15.0},
+			PreReset: &preReset,
+		}},
+	}
+
+	qi := srv.quotaInput(groupName, pool, 20, 300)
+	if reason, excluded := qi.Excluded[memberName]; excluded {
+		t.Fatalf("expected member not to be excluded when preResetUSD is included, got excluded=%q", reason)
+	}
+	if len(qi.Points) != 2 {
+		t.Fatalf("expected 2 valid post-reset points (excluding over-cap entry), got %d: %+v", len(qi.Points), qi.Points)
+	}
+	if qi.Points[0].At != tPost1 || qi.Points[1].At != tPost2 {
+		t.Fatalf("unexpected points: %+v", qi.Points)
+	}
+}

@@ -378,7 +378,7 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 					row.QuotaLimitPct = person.QuotaLimitPct
 				}
 			}
-			if includeDevicesJSON && person.DeviceCount > row.DeviceCount {
+			if includeMetrics && includeDevicesJSON && person.DeviceCount > row.DeviceCount {
 				row.DeviceCount = person.DeviceCount
 			}
 			if person.At > 0 || (includeMetrics && len(person.Timeline) > 0) ||

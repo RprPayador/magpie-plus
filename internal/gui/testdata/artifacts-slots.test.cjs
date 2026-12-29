@@ -2880,3 +2880,75 @@ test("artifacts.js saveCapacity passes family param, isolates per-family locks, 
 
   env.page.unmount();
 });
+
+test("artifacts.js mountFrame syncs family:visibility on target.onload when tab is hidden mid-fetch and ignores stale loads", async () => {
+  const pending = [];
+  const env = bootArtifacts(endpoint => {
+    if (endpoint === "artifacts") {
+      return { family: true, familyAdmin: true, familyJoin: true, artifacts: [] };
+    }
+    if (endpoint === "artifacts/family") {
+      const d = deferred();
+      pending.push(d);
+      return d.promise;
+    }
+    return {};
+  });
+
+  await env.page.open();
+  const familyRow = env.artList.querySelector(".art-row");
+  assert.ok(familyRow, "expected built-in family row");
+
+  // 1. User opens family preview, then switches tabs (leave + main.hidden = true) before api("artifacts/family") resolves
+  familyRow.click();
+  assert.equal(pending.length, 1);
+  env.page.leave();
+  env.main.hidden = true;
+
+  pending[0].resolve({
+    html: '<html lang="zh-CN"><body>mounted-while-hidden</body></html>',
+    report: { group: "晴空家庭", pools: [] }
+  });
+  await flushMicrotasks();
+
+  const hiddenFrame = env.artStage.querySelector("#artFrame[sandbox][srcdoc]");
+  assert.ok(hiddenFrame, "expected mounted iframe");
+  assert.equal(typeof hiddenFrame.onload, "function", "mountFrame must wire target.onload before srcdoc loads");
+
+  // Simulate iframe load completing while tab is still hidden -> immediately syncs visible: false
+  hiddenFrame.onload();
+  assert.deepEqual(
+    { ...hiddenFrame._posted.at(-1)?.msg },
+    { type: "family:visibility", visible: false },
+    "onload while main.hidden === true must post family:visibility visible: false"
+  );
+
+  // 2. Normal visible mount -> onload posts visible: true
+  env.artBar.querySelector(".art-back").click();
+  env.main.hidden = false;
+  familyRow.click();
+  assert.equal(pending.length, 2);
+  pending[1].resolve({
+    html: '<html lang="zh-CN"><body>mounted-visible</body></html>',
+    report: { group: "晴空家庭", pools: [] }
+  });
+  await flushMicrotasks();
+
+  const visibleFrame = env.artStage.querySelector("#artFrame[sandbox][srcdoc]");
+  assert.ok(visibleFrame);
+  visibleFrame.onload();
+  assert.deepEqual(
+    { ...visibleFrame._posted.at(-1)?.msg },
+    { type: "family:visibility", visible: true },
+    "onload while main.hidden === false must post family:visibility visible: true"
+  );
+
+  // 3. Stale onload after closePreview must not post anything
+  const staleOnload = visibleFrame.onload;
+  const postedCountBeforeClose = visibleFrame._posted.length;
+  env.artBar.querySelector(".art-back").click();
+  staleOnload();
+  assert.equal(visibleFrame._posted.length, postedCountBeforeClose, "stale onload after closePreview must be ignored");
+
+  env.page.unmount();
+});

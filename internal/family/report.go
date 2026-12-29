@@ -223,6 +223,7 @@ type FamilyRefreshStatus struct {
 	Cooldown      bool   `json:"cooldown,omitempty"`
 	CooldownUntil int64  `json:"cooldownUntil,omitempty"`
 	Egress        string `json:"egress,omitempty"`
+	refreshSeq    uint64
 }
 
 type MemberPoint struct {
@@ -356,6 +357,7 @@ type MemberDeviceUsage struct {
 	Unpriced             int                  `json:"unpriced,omitempty"`
 	UnpricedModels       []UnpricedModelCount `json:"unpricedModels,omitempty"`
 	LastReportAt         int64                `json:"lastReportAt,omitempty"`
+	RevokedAt            int64                `json:"revokedAt,omitempty"`
 	Online               bool                 `json:"online"`
 	Client               string               `json:"client,omitempty"`
 	Version              string               `json:"version,omitempty"`
@@ -371,6 +373,8 @@ type MemberDeviceUsage struct {
 	atRead               float64
 	lastUsageAt          int64
 	buckets              []UsageBucket
+	frozen               bool
+	backfillFrom         int64
 }
 
 func (d MemberDeviceUsage) effectiveUSD() float64 {
@@ -514,6 +518,19 @@ func decode(data []byte, into any) error {
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
+	if decoder.Decode(into) != nil || decoder.Decode(new(any)) != io.EOF {
+		return errors.New("invalid family data")
+	}
+	return nil
+}
+
+// decodeForwardCompat decodes HTTP responses and persisted state files while
+// ignoring unknown future fields, preserving UTF-8 and single-value checks.
+func decodeForwardCompat(data []byte, into any) error {
+	if !utf8.Valid(data) {
+		return errors.New("invalid family data")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	if decoder.Decode(into) != nil || decoder.Decode(new(any)) != io.EOF {
 		return errors.New("invalid family data")
 	}

@@ -3317,3 +3317,175 @@ test("panel.html decouples zero-usage online heartbeat from area chart and rende
   assert.match(cards[2].textContent, /本周暂无上报/);
 });
 
+test("panel.html heartbeat scales stage height across 1/2/4/6/8 members, locks per-member Y lanes, renders independent obs ticks, and highlights hovered lane", async () => {
+  const t0 = START;
+  const tConcurrent = START + 2 * HOUR;
+  const tSolo = START + 8 * HOUR;
+  const tObsOnly = START + 14 * HOUR;
+  const tEnd = START + 20 * HOUR;
+  const expectedHeights = new Map([
+    [1, 15],
+    [2, 22],
+    [4, 36],
+    [6, 44],
+    [8, 56]
+  ]);
+  let prevH = 0;
+
+  for (const count of [1, 2, 4, 6, 8]) {
+    const env = bootPanel(async () => okJson({ state: "off", server: "" }));
+    await new Promise(r => setImmediate(r));
+
+    const members = Array.from({ length: count }, (_, idx) => {
+      const total = (count - idx) * 20;
+      const timeline = [
+        { at: tConcurrent, usd: total * 0.5, deltaUsd: 12 }
+      ];
+      if (idx === 0 || idx === count - 1) {
+        timeline.push({ at: tSolo, usd: total, deltaUsd: 10 });
+      }
+      return {
+        name: `成员${idx + 1}`,
+        you: idx === 0,
+        usage: [{
+          pool: "Claude",
+          at: tEnd,
+          input: total * 0.4,
+          output: total * 0.6,
+          cache: 0,
+          timeline
+        }]
+      };
+    });
+
+    env.exports.renderFamilyReport({
+      group: "晴空家庭",
+      now: tEnd,
+      uploadAllowed: true,
+      pools: [{
+        name: "Claude",
+        start: t0,
+        reset: RESET,
+        read: tEnd,
+        used: 55,
+        estimate: 1000,
+        observations: [
+          { at: t0, used: 5, usd: 10 },
+          { at: tConcurrent, used: 20, usd: 40 },
+          { at: tObsOnly, used: 40, usd: 80 },
+          { at: tEnd, used: 55, usd: 110 }
+        ]
+      }],
+      members
+    });
+
+    const trendHost = env.byId.get("familyTrend");
+    const hbStage = trendHost.querySelector(".heartbeat-stage");
+    assert.ok(hbStage, `heartbeat stage must render for ${count} members`);
+    const wantH = expectedHeights.get(count);
+    assert.equal(hbStage.style.height, `${wantH}px`, `hbStage.style.height must be ${wantH}px for ${count} members`);
+    assert.ok(wantH > prevH, `stage height must strictly increase (${prevH} -> ${wantH})`);
+    prevH = wantH;
+
+    const hbSvg = hbStage.querySelector("svg");
+    assert.ok(hbSvg, `heartbeat SVG must render for ${count} members`);
+    assert.equal(hbSvg.getAttribute("height"), String(wantH), `SVG height must equal ${wantH} for ${count} members`);
+    assert.equal(hbSvg.getAttribute("preserveAspectRatio"), null, "heartbeat SVG must not set preserveAspectRatio=none");
+    const vbParts = hbSvg.getAttribute("viewBox").trim().split(/\s+/).map(Number);
+    assert.equal(vbParts[3], wantH, `SVG viewBox height must equal ${wantH} for ${count} members`);
+
+    const lines = hbSvg.querySelectorAll("line");
+    assert.equal(lines.length, count + 3, `expected ${count + 3} <line> elements for ${count} members`);
+
+    const rects = hbSvg.querySelectorAll("rect");
+    const obsRects = rects.filter(r => r.getAttribute("fill") === "var(--tone-5)");
+    const memberRects = rects.filter(r => r.getAttribute("fill") !== "var(--fg)" && r.getAttribute("fill") !== "var(--tone-5)");
+
+    assert.ok(memberRects.length >= count, `expected at least ${count} member rects, got ${memberRects.length}`);
+    for (const r of memberRects) {
+      assert.ok(Number(r.getAttribute("height")) >= 4, `member rect height must be >= 4px for ${count} members, got ${r.getAttribute("height")}`);
+    }
+
+    const byX = new Map();
+    for (const r of memberRects) {
+      const x = r.getAttribute("x");
+      if (!byX.has(x)) byX.set(x, []);
+      byX.get(x).push(r);
+    }
+    const binsWithRects = [...byX.values()].sort((a, b) => Number(a[0].getAttribute("x")) - Number(b[0].getAttribute("x")));
+    assert.equal(binsWithRects.length, 2, `expected 2 active member bins for ${count} members`);
+    const concurrentBin = binsWithRects[0];
+    const soloBin = binsWithRects[1];
+    assert.equal(concurrentBin.length, count, `concurrent bin must render all ${count} members`);
+    assert.equal(soloBin[0].getAttribute("y"), concurrentBin[0].getAttribute("y"), `member 1 Y must remain identical across concurrency changes (${count} members)`);
+    if (count > 1) {
+      assert.equal(soloBin[soloBin.length - 1].getAttribute("y"), concurrentBin[count - 1].getAttribute("y"), `member ${count} Y must remain identical across concurrency changes`);
+    }
+
+    assert.ok(obsRects.length >= 4, `expected obs ticks in both active and empty bins for ${count} members, got ${obsRects.length}`);
+    const concurrentX = concurrentBin[0].getAttribute("x");
+    assert.ok(obsRects.some(r => r.getAttribute("x") === concurrentX), `obs tick must render independently in member-active bin (${count} members)`);
+    for (const r of obsRects) {
+      assert.equal(r.getAttribute("opacity"), "0.72");
+      assert.equal(Number(r.getAttribute("y")), wantH - 6);
+      assert.equal(Number(r.getAttribute("height")), 4);
+    }
+
+    if (count === 4) {
+      hbStage.clientHeight = wantH;
+      const clientX = Number(concurrentX) + 1;
+      hbStage.onpointermove({ pointerType: "mouse", clientX, clientY: 4.5 });
+      const hbTip = env.doc.body.querySelector(".heartbeat-tip");
+      assert.ok(hbTip && !hbTip.hidden, "heartbeat tip must be visible on hover");
+      const items0 = hbTip.querySelectorAll(".heartbeat-tip-item");
+      assert.equal(items0.length, 4, "tooltip must keep all 4 active members");
+      const hovered0 = items0.filter(el => el.classList.contains("is-hovered"));
+      assert.equal(hovered0.length, 1);
+      assert.ok(hovered0[0].textContent.includes("成员1"), `expected 成员1 highlighted, got ${hovered0[0].textContent}`);
+      assert.match(hbTip.textContent, /含系统观测采样/);
+
+      hbStage.onpointermove({ pointerType: "mouse", clientX, clientY: 18.5 });
+      const hovered2 = hbTip.querySelectorAll(".heartbeat-tip-item").filter(el => el.classList.contains("is-hovered"));
+      assert.equal(hovered2.length, 1);
+      assert.ok(hovered2[0].textContent.includes("成员3"), `expected 成员3 highlighted, got ${hovered2[0].textContent}`);
+
+      hbStage.onpointermove({ pointerType: "mouse", clientX, clientY: wantH - 4 });
+      const obsNotes = hbTip.querySelectorAll(".heartbeat-tip-empty");
+      assert.ok(obsNotes.some(el => el.classList.contains("is-hovered")), "hovering observation band must highlight observation note");
+
+      hbStage.onkeydown({ key: "ArrowRight", preventDefault() {} });
+      const hoveredKey = hbTip.querySelectorAll(".heartbeat-tip-item").filter(el => el.classList.contains("is-hovered"));
+      assert.equal(hoveredKey.length, 0, "keyboard navigation must not highlight a single member lane");
+    }
+  }
+});
+
+test("panel.html handles restart-required with Chinese guidance, hides #setup and #stopBox when unenrolled, and does not style as error", async () => {
+  const env = bootPanel(async () => okJson({ state: "restart-required", server: "", busy: false }));
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(env.exports.isErrorState("restart-required"), false);
+  const msg = env.exports.resolveStateMessage("restart-required");
+  assert.ok(msg.trim().length > 0, "restart-required message must not be empty");
+  assert.doesNotMatch(msg, /状态未知/);
+  assert.match(msg, /自动升级/);
+  assert.match(msg, /重启 Antigravity|重载 MCP 插件/);
+  assert.match(msg, /无需重新输入邀请码/);
+
+  const stateEl = env.byId.get("state");
+  assert.equal(stateEl.textContent, msg);
+  assert.equal(stateEl.dataset.err, "false");
+  assert.equal(stateEl.dataset.ok, "false");
+  assert.equal(env.byId.get("setup").hidden, true, "#setup must stay hidden during restart-required");
+  assert.equal(env.byId.get("stopBox").hidden, true, "#stopBox must stay hidden during restart-required when server is empty");
+
+  // Also verify restart-required with an active server keeps #setup hidden and non-error state
+  const envEnrolled = bootPanel(async url => {
+    if (String(url).includes("/member")) return okJson({ state: "waiting" });
+    return okJson({ state: "restart-required", server: "https://family.example.invalid", busy: false });
+  });
+  await new Promise(r => setImmediate(r));
+  assert.equal(envEnrolled.byId.get("state").textContent, msg);
+  assert.equal(envEnrolled.byId.get("state").dataset.err, "false");
+  assert.equal(envEnrolled.byId.get("setup").hidden, true);
+});

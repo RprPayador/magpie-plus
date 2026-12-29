@@ -30,11 +30,12 @@ const (
 	integrityChallengeExpired  = "challenge-expired"
 	integrityChallengeRequired = "challenge-required"
 
-	defaultChallengeTTL    = 5 * time.Minute
-	maxChallengeTTL        = 5 * time.Minute
-	defaultAttestClockSkew = 120 * time.Second
-	maxAttestClockSkew     = 300 * time.Second
-	defaultMaxChallenges   = 4096
+	defaultChallengeTTL         = 5 * time.Minute
+	maxChallengeTTL             = 5 * time.Minute
+	defaultAttestClockSkew      = 120 * time.Second
+	maxAttestClockSkew          = 300 * time.Second
+	defaultMaxChallenges        = 4096
+	defaultMaxChallengesPerSlot = 16
 
 	sessionSaltDomain = "magpie-plus/session-salt/v1\n"
 )
@@ -44,6 +45,7 @@ type challengeEntry struct {
 	deviceID    string
 	sessionSalt string
 	expiresAt   time.Time
+	seq         uint64
 	used        bool
 }
 
@@ -72,6 +74,8 @@ type challengeStore struct {
 	saltSecret [32]byte
 	ttl        time.Duration
 	maxEntries int
+	maxPerSlot int
+	nextSeq    uint64
 }
 
 func newChallengeStore() *challengeStore {
@@ -79,6 +83,7 @@ func newChallengeStore() *challengeStore {
 		entries:    make(map[string]*challengeEntry),
 		ttl:        defaultChallengeTTL,
 		maxEntries: defaultMaxChallenges,
+		maxPerSlot: defaultMaxChallengesPerSlot,
 	}
 	if _, err := rand.Read(cs.saltSecret[:]); err != nil {
 		panic(err)
@@ -126,6 +131,58 @@ func (cs *challengeStore) effectiveTTL() time.Duration {
 	return cs.ttl
 }
 
+func (cs *challengeStore) effectiveMaxPerSlotLocked() int {
+	if cs.maxPerSlot <= 0 {
+		return defaultMaxChallengesPerSlot
+	}
+	return cs.maxPerSlot
+}
+
+func challengeOlder(nonceA string, a *challengeEntry, nonceB string, b *challengeEntry) bool {
+	if !a.expiresAt.Equal(b.expiresAt) {
+		return a.expiresAt.Before(b.expiresAt)
+	}
+	if a.seq != b.seq {
+		return a.seq < b.seq
+	}
+	return nonceA < nonceB
+}
+
+func (cs *challengeStore) evictSlotLocked(accessID, deviceID string, now time.Time) {
+	maxPerSlot := cs.effectiveMaxPerSlotLocked()
+	slotCount := 0
+	for nonce, entry := range cs.entries {
+		if entry.accessID != accessID || entry.deviceID != deviceID {
+			continue
+		}
+		if !now.Before(entry.expiresAt) {
+			delete(cs.entries, nonce)
+			continue
+		}
+		slotCount++
+	}
+	for slotCount >= maxPerSlot {
+		var victimNonce string
+		var victimEntry *challengeEntry
+		for nonce, entry := range cs.entries {
+			if entry.accessID != accessID || entry.deviceID != deviceID {
+				continue
+			}
+			if victimEntry == nil ||
+				(entry.used != victimEntry.used && entry.used) ||
+				(entry.used == victimEntry.used && challengeOlder(nonce, entry, victimNonce, victimEntry)) {
+				victimNonce = nonce
+				victimEntry = entry
+			}
+		}
+		if victimEntry == nil {
+			break
+		}
+		delete(cs.entries, victimNonce)
+		slotCount--
+	}
+}
+
 func (cs *challengeStore) sweepLocked(now time.Time) {
 	if cs.maxEntries <= 0 {
 		cs.maxEntries = defaultMaxChallenges
@@ -151,22 +208,45 @@ func (cs *challengeStore) sweepLocked(now time.Time) {
 			}
 		}
 	}
-	// Finally evict oldest entries until below capacity.
+	// Finally evict from the heaviest slot(s) first, picking the earliest-expiring
+	// entry among slots holding the maximum number of active challenges.
+	slotCounts := make(map[string]int)
+	for _, entry := range cs.entries {
+		slotCounts[challengeSlotKey(entry.accessID, entry.deviceID)]++
+	}
 	for len(cs.entries) >= cs.maxEntries {
-		var oldestNonce string
-		var oldestExp time.Time
-		first := true
-		for nonce, entry := range cs.entries {
-			if first || entry.expiresAt.Before(oldestExp) {
-				oldestNonce = nonce
-				oldestExp = entry.expiresAt
-				first = false
+		maxSlotCount := 0
+		for _, count := range slotCounts {
+			if count > maxSlotCount {
+				maxSlotCount = count
 			}
 		}
-		if first {
+		if maxSlotCount <= 0 {
 			break
 		}
-		delete(cs.entries, oldestNonce)
+		var victimNonce string
+		var victimEntry *challengeEntry
+		var victimSlot string
+		for nonce, entry := range cs.entries {
+			slotKey := challengeSlotKey(entry.accessID, entry.deviceID)
+			if slotCounts[slotKey] != maxSlotCount {
+				continue
+			}
+			if victimEntry == nil || challengeOlder(nonce, entry, victimNonce, victimEntry) {
+				victimNonce = nonce
+				victimEntry = entry
+				victimSlot = slotKey
+			}
+		}
+		if victimEntry == nil {
+			break
+		}
+		delete(cs.entries, victimNonce)
+		if slotCounts[victimSlot] <= 1 {
+			delete(slotCounts, victimSlot)
+		} else {
+			slotCounts[victimSlot]--
+		}
 	}
 }
 
@@ -184,12 +264,15 @@ func (cs *challengeStore) issue(accessID, deviceID string, now time.Time, _ bool
 
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
+	cs.evictSlotLocked(accessID, deviceID, now)
 	cs.sweepLocked(now)
+	cs.nextSeq++
 	cs.entries[nonce] = &challengeEntry{
 		accessID:    accessID,
 		deviceID:    deviceID,
 		sessionSalt: salt,
 		expiresAt:   expiresAt,
+		seq:         cs.nextSeq,
 		used:        false,
 	}
 	return issuedChallenge{
@@ -456,5 +539,6 @@ func (srv *Server) verifyAttestV1(req *http.Request, slot deviceAccess, base int
 		}
 	}
 
+	base.AttestVersion = attestProtocolVersion
 	return base
 }
