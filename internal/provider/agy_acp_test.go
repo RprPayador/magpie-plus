@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -168,6 +169,7 @@ func TestAgyAcpTarget(t *testing.T) {
 	t.Run("orca host slots and fail-closed exclusions", func(t *testing.T) {
 		t.Setenv("ORCA_USER_DATA_PATH", "")
 		t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+		t.Setenv("ORCA_USER_DATA", "")
 		for _, tc := range []struct {
 			name      string
 			args      string
@@ -314,6 +316,7 @@ func TestAgyAcpTarget(t *testing.T) {
 		t.Setenv("XDG_CONFIG_HOME", filepath.Join(linkHome, ".config"))
 		t.Setenv("ORCA_USER_DATA_PATH", "")
 		t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+		t.Setenv("ORCA_USER_DATA", "")
 
 		relAppData := filepath.Join("..", ".orca", "agy-sessions", slot)
 		args := fmt.Sprintf(`/usr/local/bin/agy acp --gemini-dir "%s" --app-data-dir "%s"`, filepath.Join(realHome, ".gemini"), relAppData)
@@ -322,8 +325,25 @@ func TestAgyAcpTarget(t *testing.T) {
 			t.Fatalf("agyAcpTarget(%q) = (%q, false), want true", args, got)
 		}
 		want := filepath.Join(realHome, ".orca", "agy-sessions", slot)
-		if !agySamePath("linux", got, want) {
+		if !agySamePath(runtime.GOOS, got, want) {
 			t.Fatalf("agyAcpTarget = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("non-windows slot roots normalize host backslashes", func(t *testing.T) {
+		t.Setenv("ORCA_USER_DATA_PATH", "")
+		t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+		t.Setenv("ORCA_USER_DATA", "")
+
+		darwinRoots := agyOrcaSlotRootsOn("darwin", `\Users\u`, "", "")
+		wantDarwin := "/Users/u/Library/Application Support/Orca/agy-sessions"
+		if !slices.Contains(darwinRoots, wantDarwin) {
+			t.Fatalf("darwin slot roots = %v, missing %q", darwinRoots, wantDarwin)
+		}
+		linuxRoots := agyOrcaSlotRootsOn("linux", `\home\u`, "", `\home\u\.config`)
+		wantLinux := "/home/u/.config/orca/agy-sessions"
+		if !slices.Contains(linuxRoots, wantLinux) {
+			t.Fatalf("linux slot roots = %v, missing %q", linuxRoots, wantLinux)
 		}
 	})
 }
@@ -478,6 +498,7 @@ func TestAgyOrcaSlotPIDBoundIdleAndAutoSwitch(t *testing.T) {
 	orcaData := filepath.Join(home, ".orca")
 	t.Setenv("ORCA_USER_DATA_PATH", orcaData)
 	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+	t.Setenv("ORCA_USER_DATA", "")
 
 	const slot1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	const slot2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -552,6 +573,7 @@ func TestAgyOrcaSlotQuotaScanCrossAccountAntiBleed(t *testing.T) {
 	orcaData := filepath.Join(home, ".orca")
 	t.Setenv("ORCA_USER_DATA_PATH", orcaData)
 	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+	t.Setenv("ORCA_USER_DATA", "")
 
 	writeSlotLog := func(slot string, pid int, authEmail string, ago time.Duration, quota bool) string {
 		t.Helper()

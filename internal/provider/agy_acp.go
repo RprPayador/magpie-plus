@@ -229,6 +229,11 @@ func agyOrcaSlotRootsOn(goos, home, appData, xdgConfig string) []string {
 		out = append(out, p)
 	}
 	for _, d := range appdir.OrcaDirsOn(goos, home, appData, xdgConfig) {
+		if goos != "windows" {
+			// appdir.OrcaDirsOn joins with host filepath.Join, which emits '\'
+			// on Windows hosts even when targeting darwin/linux.
+			d = strings.ReplaceAll(d, `\`, "/")
+		}
 		add(agyJoinPath(goos, d, "agy-sessions"))
 	}
 	if goos == "windows" && home != "" {
