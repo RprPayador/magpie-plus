@@ -223,6 +223,7 @@ type FamilyRefreshStatus struct {
 	Cooldown      bool   `json:"cooldown,omitempty"`
 	CooldownUntil int64  `json:"cooldownUntil,omitempty"`
 	Egress        string `json:"egress,omitempty"`
+	refreshSeq    uint64
 }
 
 type MemberPoint struct {
