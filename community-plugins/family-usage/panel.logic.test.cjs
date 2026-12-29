@@ -1152,6 +1152,161 @@ test("panel.html supports early reset full/post scope toggle, divider markers, a
   assert.ok(fbPoolCard.querySelector(".pool-meta-bar").textContent.includes("本期成员合计 $1150.00"),
     "pool bottom total must still include preReset ($1150.00) when using fallbackEstimate");
 
+  // 1c. Early-reset member cards merge preReset anomaly badges and .mem-win-fill segments in full scope and revert in post scope
+  const mergedReport = {
+    group: "提前重置明细家庭",
+    now: NOW,
+    uploadAllowed: true,
+    pools: [{
+      name: "Gemini",
+      cycleStart,
+      start: earlyResetAt,
+      reset: RESET,
+      read: NOW,
+      used: 20,
+      estimate: 1000,
+      earlyResetCount: 1,
+      earlyResetAt,
+      earlyResets: [earlyResetAt],
+      cycleObservations: [
+        { at: cycleStart + HOUR, used: 40, usd: 400 },
+        { at: earlyResetAt + HOUR, used: 20, usd: 200 }
+      ],
+      observations: [
+        { at: earlyResetAt + HOUR, used: 20, usd: 200 }
+      ]
+    }],
+    members: [{
+      name: "跨段成员", you: true,
+      usage: [{
+        pool: "Gemini",
+        input: 50, output: 50, cache: 0,
+        windowPct: 60, sharePct: 50,
+        unpriced: 2,
+        models: [
+          { model: "gemini-3-pro", unpriced: 1 },
+          { model: "claude-post-only", unpriced: 1 }
+        ],
+        incomplete: false, overlap: false, retained: false,
+        preReset: {
+          input: 100, output: 150, cache: 50,
+          unpriced: 3,
+          models: [
+            { model: "gemini-3-pro", unpriced: 2 },
+            { model: "gemini-pre-only", unpriced: 1 }
+          ],
+          incomplete: true, overlap: true, retained: true
+        }
+      }]
+    }, {
+      name: "仅重置前有窗",
+      usage: [{
+        pool: "Gemini",
+        input: 0, output: 0, cache: 0,
+        windowPct: 20,
+        unpriced: 0,
+        preReset: {
+          input: 120, output: 80, cache: 0,
+          unpriced: 4
+        }
+      }]
+    }, {
+      name: "非有限兜底",
+      usage: [{
+        pool: "Gemini",
+        input: 30, output: 70, cache: 0,
+        windowPct: 10,
+        preReset: {
+          input: 100, output: 50, cache: Number.NaN
+        }
+      }]
+    }, {
+      name: "无窗仅重置前",
+      usage: [{
+        pool: "Gemini",
+        input: 0, output: 0, cache: 0,
+        preReset: {
+          input: 30, output: 20, cache: 0,
+          incomplete: true
+        }
+      }]
+    }]
+  };
+
+  env.exports.renderFamilyReport(mergedReport);
+  const mFullBtns = env.byId.get("familyTrend").querySelectorAll("button");
+  const mFullBtn = mFullBtns.find(b => b.textContent === "全周期");
+  const mPostBtn = mFullBtns.find(b => b.textContent === "仅重置后");
+  assert.ok(mFullBtn && mPostBtn, "merged early-reset report must render scope toggle buttons");
+  if (mFullBtn.getAttribute("aria-pressed") !== "true") mFullBtn.click();
+
+  const fullMergedCards = env.byId.get("familyMembers").querySelectorAll(".mem-card");
+  assert.equal(fullMergedCards.length, 4);
+
+  // Member 0 (full): merged unpriced count & deduplicated model tooltip + preReset anomaly tags + 3-segment bar
+  const m0FullTags = fullMergedCards[0].querySelectorAll(".tag");
+  const m0FullTagTexts = m0FullTags.map(t => t.textContent);
+  const m0FullUnpriced = m0FullTags.find(t => t.textContent.startsWith("未定价"));
+  assert.ok(m0FullUnpriced, "full-cycle cross-segment member must render unpriced tag");
+  assert.equal(m0FullUnpriced.textContent, "未定价 ×5");
+  assert.equal(m0FullUnpriced.title, "未定价：gemini-3-pro ×3、claude-post-only ×1、gemini-pre-only ×1");
+  assert.ok(m0FullTagTexts.includes("部分覆盖"), "full-cycle must merge preReset incomplete tag");
+  assert.ok(m0FullTagTexts.includes("可能重叠"), "full-cycle must merge preReset overlap tag");
+  assert.ok(m0FullTagTexts.includes("保留较高记录"), "full-cycle must merge preReset retained tag");
+  const m0FullSegs = fullMergedCards[0].querySelector(".mem-win-fill").children;
+  assert.equal(m0FullSegs.length, 3, "full-cycle cross-segment bar must render input/output/cache segments");
+  assert.equal(m0FullSegs[0].style.width, "37.50%");
+  assert.equal(m0FullSegs[0].style.background, "var(--input)");
+  assert.equal(m0FullSegs[1].style.width, "50.00%");
+  assert.equal(m0FullSegs[1].style.background, "var(--output)");
+  assert.equal(m0FullSegs[2].style.width, "12.50%");
+  assert.equal(m0FullSegs[2].style.background, "var(--cache)");
+
+  // Member 1 (full): pre-reset-only spend renders unnamed unpriced fallback & colored bar segments
+  const m1FullUnpriced = fullMergedCards[1].querySelectorAll(".tag").find(t => t.textContent.startsWith("未定价"));
+  assert.ok(m1FullUnpriced, "full-cycle pre-reset-only member must render unpriced tag");
+  assert.equal(m1FullUnpriced.textContent, "未定价 ×4");
+  assert.equal(m1FullUnpriced.title, "未定价 4 笔（未上报模型名）");
+  const m1FullSegs = fullMergedCards[1].querySelector(".mem-win-fill").children;
+  assert.equal(m1FullSegs.length, 2, "full-cycle pre-reset-only bar must render archived input/output segments");
+  assert.equal(m1FullSegs[0].style.width, "60.00%");
+  assert.equal(m1FullSegs[1].style.width, "40.00%");
+
+  // Member 2 (full): non-finite preReset is skipped without producing NaN%
+  const m2FullSegs = fullMergedCards[2].querySelector(".mem-win-fill").children;
+  assert.equal(m2FullSegs.length, 2, "invalid preReset must be ignored while keeping valid post-reset segments");
+  assert.equal(m2FullSegs[0].style.width, "30.00%");
+  assert.equal(m2FullSegs[1].style.width, "70.00%");
+
+  // Member 3 (full): no windowPct and no softLimit omits .mem-win-bar while showing archived spend & badge
+  assert.equal(fullMergedCards[3].querySelector(".mem-win-bar"), null, "member without windowPct or softLimit must not render .mem-win-bar");
+  assert.ok(fullMergedCards[3].textContent.includes("$50.00"), "member without bar must still show archived spend");
+  assert.ok(fullMergedCards[3].querySelectorAll(".tag").some(t => t.textContent === "部分覆盖"), "member without bar must still show preReset badge");
+
+  // Switch to 仅重置后: badges and bar segments revert strictly to post-reset focusUse
+  mPostBtn.click();
+  const postMergedCards = env.byId.get("familyMembers").querySelectorAll(".mem-card");
+  const m0PostTags = postMergedCards[0].querySelectorAll(".tag");
+  const m0PostTagTexts = m0PostTags.map(t => t.textContent);
+  const m0PostUnpriced = m0PostTags.find(t => t.textContent.startsWith("未定价"));
+  assert.ok(m0PostUnpriced, "post-reset cross-segment member must keep post-reset unpriced tag");
+  assert.equal(m0PostUnpriced.textContent, "未定价 ×2");
+  assert.equal(m0PostUnpriced.title, "未定价：gemini-3-pro ×1、claude-post-only ×1");
+  assert.equal(m0PostTagTexts.includes("部分覆盖"), false, "post-reset must drop preReset-only incomplete tag");
+  assert.equal(m0PostTagTexts.includes("可能重叠"), false, "post-reset must drop preReset-only overlap tag");
+  assert.equal(m0PostTagTexts.includes("保留较高记录"), false, "post-reset must drop preReset-only retained tag");
+  const m0PostSegs = postMergedCards[0].querySelector(".mem-win-fill").children;
+  assert.equal(m0PostSegs.length, 2, "post-reset cross-segment bar must revert to post-reset input/output only");
+  assert.equal(m0PostSegs[0].style.width, "50.00%");
+  assert.equal(m0PostSegs[1].style.width, "50.00%");
+
+  assert.equal(postMergedCards[1].querySelectorAll(".tag").some(t => t.textContent.startsWith("未定价")), false,
+    "post-reset pre-reset-only member must drop preReset unpriced tag");
+  assert.equal(postMergedCards[1].querySelector(".mem-win-fill").children.length, 0,
+    "post-reset pre-reset-only member with $0 post spend must render empty bar fill");
+  assert.equal(postMergedCards[3].querySelectorAll(".tag").some(t => t.textContent === "部分覆盖"), false,
+    "post-reset must drop preReset incomplete tag on member without bar");
+
   // 2. Single-point report without early reset: no scope toggle, point centered at padL + plotW / 2, hover tooltip works
   const singleAt = Date.UTC(2026, 11, 20, 4, 0, 0);
   env.exports.renderFamilyReport({
