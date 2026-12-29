@@ -102,7 +102,9 @@ function artifactsPage() {
     draw();
   }
 
-  let refreshingQuotas = false;
+  const MAX_FAMILY_NAME_LEN = 128;
+  const REFRESH_ALL_TARGET = "__all__";
+  const refreshingTargets = new Set();
   let familyPollFlight = null;
   let familyReportSeq = 0;
   let frameMountSeq = 0;
@@ -216,16 +218,30 @@ function artifactsPage() {
       return;
     }
     if (event.data?.type === "family:refresh-quotas" && canAdmin) {
-      if (refreshingQuotas) return;
-      refreshingQuotas = true;
-      frame.contentWindow?.postMessage({
+      const rawFamily = event.data.family;
+      let reqFamily = "";
+      if (rawFamily !== undefined && rawFamily !== null && rawFamily !== "") {
+        if (typeof rawFamily !== "string") return;
+        reqFamily = rawFamily.trim();
+        if (reqFamily.length > MAX_FAMILY_NAME_LEN) return;
+      }
+      const targetKey = reqFamily || REFRESH_ALL_TARGET;
+      if (refreshingTargets.has(targetKey)) return;
+      refreshingTargets.add(targetKey);
+      const statusMsg = {
         type: "family:refresh-quotas-status",
         state: "running",
-        message: "正在触发 VPS 美区官方 AGY 额度刷新…",
-      }, "*");
+        message: reqFamily
+          ? `正在触发 ${reqFamily} 的 VPS 美区官方 AGY 额度刷新…`
+          : "正在触发 VPS 美区官方 AGY 额度刷新…",
+      };
+      if (reqFamily) statusMsg.family = reqFamily;
+      frame.contentWindow?.postMessage(statusMsg, "*");
       try {
-        const result = await api("artifacts/family/refresh-all-quotas", {});
-        frame.contentWindow?.postMessage({ type: "family:refresh-quotas-result", ...(result || { ok: false }) }, "*");
+        const result = await api("artifacts/family/refresh-all-quotas", reqFamily ? { family: reqFamily } : {});
+        const resMsg = { type: "family:refresh-quotas-result", ...(result || { ok: false }) };
+        if (reqFamily) resMsg.family = reqFamily;
+        frame.contentWindow?.postMessage(resMsg, "*");
         if (result?.ok && (result.completed || (!result.remote && !result.cooldown && !result.refreshing)) && frame.isConnected && activeItem() === family) {
           setTimeout(() => {
             if (!frame.isConnected || activeItem() !== family) return;
@@ -233,13 +249,15 @@ function artifactsPage() {
           }, 350);
         }
       } catch {
-        frame.contentWindow?.postMessage({
+        const errMsg = {
           type: "family:refresh-quotas-result",
           ok: false,
           message: "刷新失败，请检查服务连接后重试",
-        }, "*");
+        };
+        if (reqFamily) errMsg.family = reqFamily;
+        frame.contentWindow?.postMessage(errMsg, "*");
       } finally {
-        refreshingQuotas = false;
+        refreshingTargets.delete(targetKey);
       }
       return;
     }
@@ -1285,7 +1303,8 @@ function artifactsPage() {
         autoInput.title = memberEffectiveAuto
           ? "已开启插件静默自动升级；取消勾选可仅对该成员关闭"
           : "已关闭插件静默自动升级；勾选可为该成员重新开启";
-        autoInput.onchange = () => {
+        autoInput.onchange = async () => {
+          const prevChecked = !autoInput.checked;
           const nextChecked = autoInput.checked;
           const payload = { action: "set-member-auto-upgrade", email };
           if (nextChecked) {
@@ -1295,7 +1314,8 @@ function artifactsPage() {
             if (!globalAuto) payload.clearAutoUpgrade = true;
             else payload.autoUpgrade = false;
           }
-          send(payload);
+          const ok = await send(payload);
+          if (!ok) autoInput.checked = prevChecked;
         };
         autoLabel.append(autoInput, el("span", "", "静默升级"));
         actions.append(autoLabel);
@@ -1346,7 +1366,7 @@ function artifactsPage() {
       }
     }
     async function send(request, auth = {}) {
-      if (busy) return;
+      if (busy) return false;
       busy = true;
       find(".fd-body").inert = true;
       setNotice("正在连接…");
@@ -1393,6 +1413,7 @@ function artifactsPage() {
         render();
         if (auth.key) load();
         if (activeItem() === family && ["create","add","edit","renew","delete-family","family-owner","profile","set-member-limit","set-member-auto-upgrade","invite","revoke","policy","upgrade","cancel-upgrade"].includes(request.action)) mountFrame(family, true);
+        return true;
       } catch (err) {
         if (!book && canJoin) connection.hidden = false;
         const fallback = book
@@ -1404,7 +1425,9 @@ function artifactsPage() {
               : "首次使用请连接家庭统计服务。管理密钥仅限管理员。";
         const errText = err?.message || fallback;
         const useErrorTone = !!(book || auth.key || !canJoin || (err?.code && err.code !== "denied"));
+        if (book) render();
         setNotice(errText, useErrorTone ? "error" : "");
+        return false;
       } finally {
         busy = false;
         find(".fd-body").inert = false;

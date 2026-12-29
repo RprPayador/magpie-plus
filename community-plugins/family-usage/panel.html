@@ -262,6 +262,11 @@ button:disabled { opacity: .52; cursor: default }
 .tag.cap { color: var(--fg); background: var(--pill); border-color: var(--line); font-weight: 600 }
 .tag.warning { color: var(--warn); background: var(--warm); border-color: color-mix(in srgb, var(--warn) 34%, transparent) }
 .tag.danger { color: var(--danger); background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 38%, transparent) }
+.update-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px }
+label.switch-row { display: inline-flex; align-items: center; gap: 5px; font-weight: 400; font-size: 11.5px; color: var(--fg-2); cursor: pointer; user-select: none }
+label.switch-row input[type=checkbox] { margin: 0; accent-color: var(--accent); cursor: pointer }
+.update-controls .mini-btn { min-height: 24px; padding: 2px 8px; font-size: 11px; color: var(--fg-2); background: var(--card); border-color: var(--line) }
+.update-controls .mini-btn:hover:not(:disabled) { background: var(--pill); color: var(--fg) }
 .track { display: block; height: 6px; background: var(--pill); border-radius: 4px; overflow: hidden }
 .track i { display: block; height: 100%; background: var(--color, var(--accent)); border-radius: inherit }
 
@@ -462,6 +467,14 @@ button:disabled { opacity: .52; cursor: default }
     <div class="row"><h2 id="remote"></h2><small id="until"></small></div>
     <small id="scope"></small>
     <small id="sent"></small>
+    <div id="updateControls" class="update-controls">
+      <label class="switch-row" for="autoUpgradeToggle" title="开启后将在后台静默自动更新插件；关闭后需手动点击检查/立即升级">
+        <input id="autoUpgradeToggle" type="checkbox" checked>
+        <span>允许静默自动更新</span>
+      </label>
+      <span id="autoUpgradeBadge" class="tag warning" hidden></span>
+      <button id="checkUpgrade" type="button" class="mini-btn">检查更新</button>
+    </div>
     <div id="localDiag" class="local-diag" hidden></div>
     <div id="pools" class="local-pools"></div>
     <small>关闭本页后，插件宿主运行时继续同步。金额为按本机目录价折算的 API 等值。</small>
@@ -2552,10 +2565,107 @@ function resetFamilyReportState() {
   activeServer = "";
   reportLoaded = false;
   hasRenderedReport = false;
+  lastFamilyReport = null;
   reportAllowed = true;
   selectedPoolName = "";
   lastSeenSent = 0;
   lastReportFetchAt = 0;
+}
+
+let lastFamilyReport = null;
+let lastLocalStatus = null;
+let pendingUpgrade = false;
+let upgradeInFlight = false;
+
+const upgradeMessages = {
+  installed: local => `已下载并安装新版本 ${local?.update || ""}，重新打开插件后生效。`.replace(/\s+/g, " "),
+  "up-to-date": () => "当前已是最新版本。",
+  "server-disabled": () => "服务端已关闭静默自动升级，当前未下发可用更新。",
+  unsigned: () => "当前为未签名本地构建，已跳过自动/手动更新安装。",
+  failed: () => "手动升级失败（下载或签名校验未通过），请稍后重试。",
+  busy: () => "插件正在同步，请稍后再试。",
+  offline: () => "家庭服务暂时无法连接，无法检查更新。"
+};
+
+function showUpgradeResultNotice(data) {
+  const code = data?.upgradeResult;
+  if (!code) return false;
+  const fmt = upgradeMessages[code];
+  const text = fmt ? fmt(data) : resolveStateMessage(code, "已完成更新检查。");
+  if (["failed", "offline", "busy", "storage", "denied", "expired", "identity"].includes(code)) {
+    showErrorState(text);
+  } else {
+    const st = get("state");
+    st.textContent = text;
+    st.dataset.ok = String(code === "installed" || code === "up-to-date");
+    st.dataset.err = "false";
+  }
+  return true;
+}
+
+function renderUpdateControls(data, family) {
+  const serverAutoUpgrade = typeof family?.autoUpgrade === "boolean"
+    ? family.autoUpgrade
+    : data?.serverAutoUpgrade;
+  const serverDisabled = serverAutoUpgrade === false;
+  const localEnabled = data?.autoUpgrade !== false;
+  const avail = typeof data?.availableUpdate === "string" && data.availableUpdate ? data.availableUpdate : "";
+  const manualTarget = Boolean(data?.manualTarget && avail);
+  const updateText = data?.update === "failed"
+    ? (serverDisabled || !localEnabled ? "升级失败" : "升级失败，将重试")
+    : data?.update
+      ? `已下载 ${data.update}`
+      : avail
+        ? (manualTarget ? `管理员已定向推送 ${avail}` : `发现新版本 ${avail}`)
+        : "";
+  const policyText = serverDisabled
+    ? "已关闭静默自动升级"
+    : !localEnabled
+      ? "已关闭本机静默自动更新"
+      : "";
+  get("sent").textContent = [
+    data?.sent ? "最近成功同步 " + date(data.sent) : "尚无成功同步记录",
+    data?.intervalSeconds && data?.state !== "view-only" && reportAllowed ? `每 ${Math.max(1, Math.round(data.intervalSeconds / 60))} 分钟自动同步` : "",
+    data?.version ? `插件 ${data.version}` : "",
+    policyText,
+    updateText
+  ].filter(Boolean).join(" · ");
+  const toggle = get("autoUpgradeToggle");
+  if (toggle) toggle.checked = localEnabled;
+  const badge = get("autoUpgradeBadge");
+  if (badge) {
+    if (manualTarget && !localEnabled) {
+      badge.hidden = false;
+      badge.className = "tag warning";
+      badge.textContent = `管理员定向推送 ${avail}（本机已关闭自动更新）`;
+    } else if (serverDisabled && !localEnabled) {
+      badge.hidden = false;
+      badge.className = "tag warning";
+      badge.textContent = "服务端与本机均已关闭静默自动升级";
+    } else if (serverDisabled) {
+      badge.hidden = false;
+      badge.className = "tag warning";
+      badge.textContent = "服务端已关闭静默自动升级";
+    } else if (!localEnabled) {
+      badge.hidden = false;
+      badge.className = "tag";
+      badge.textContent = avail ? `待手动升级 ${avail}` : "已关闭本机静默自动更新";
+    } else {
+      badge.hidden = true;
+      badge.textContent = "";
+    }
+  }
+  const btn = get("checkUpgrade");
+  if (btn) {
+    if (!upgradeInFlight) {
+      btn.textContent = avail ? `立即升级 ${avail}` : "检查更新";
+    }
+    btn.title = manualTarget
+      ? `管理员已定向推送版本 ${avail}，点击立即下载并安装`
+      : serverDisabled
+        ? "服务端已关闭静默自动升级，点击可手动向服务端检查是否下发更新"
+        : "手动检查并安装已签名的插件更新";
+  }
 }
 
 function render(data, fromPoll = false) {
@@ -2587,10 +2697,13 @@ function render(data, fromPoll = false) {
   }
   preview();
   if (!data.server) {
+    lastLocalStatus = null;
+    pendingUpgrade = false;
     renderLocalDiagnostics(null);
     resetFamilyReportState();
     return;
   }
+  lastLocalStatus = data;
   if (activeServer && activeServer !== data.server) {
     resetFamilyReportState();
   }
@@ -2609,9 +2722,11 @@ function render(data, fromPoll = false) {
   get("remote").textContent = data.server;
   get("until").textContent = "授权截止 " + date(data.until);
   get("scope").textContent = [data.scope?.cli && "CLI / Orca", data.scope?.desktop && (data.observing ? "桌面观察中" : "桌面缺少连续登录证据"), data.scope?.gateway && "本机网关"].filter(Boolean).join(" · ");
-  get("sent").textContent = (data.sent ? "最近成功同步 " + date(data.sent) : "尚无成功同步记录") +
-    (data.intervalSeconds && data.state !== "view-only" && reportAllowed ? ` · 每 ${Math.max(1, Math.round(data.intervalSeconds / 60))} 分钟自动同步` : "") +
-    (data.version ? ` · 插件 ${data.version}${data.update === "failed" ? " · 升级失败，将重试" : data.update ? ` · 已下载 ${data.update}` : ""}` : "");
+  renderUpdateControls(data, lastFamilyReport);
+  if (pendingUpgrade && !data.busy && data.upgradeResult) {
+    pendingUpgrade = false;
+    showUpgradeResultNotice(data);
+  }
   renderLocalDiagnostics(data);
   const poolsEl = get("pools");
   poolsEl.replaceChildren();
@@ -2747,7 +2862,9 @@ async function readFamily() {
       get("familyState").textContent = msg;
       return;
     }
+    lastFamilyReport = report;
     renderFamilyReportWithScroll(report, hasRenderedReport);
+    if (lastLocalStatus) renderUpdateControls(lastLocalStatus, lastFamilyReport);
   } catch {
     if (reqReportSeq !== reportSeq || !activeServer) return;
     if (!fetched) {
@@ -2782,12 +2899,29 @@ async function act(op, extra = {}, fromPoll = false) {
   if (!fromPoll && !isStatus) clearPinnedError();
   const syncBtn = get("syncBtn");
   const joinBtn = get("join");
+  const autoToggle = get("autoUpgradeToggle");
+  const checkUpgradeBtn = get("checkUpgrade");
+  const rollbackAutoToggle = () => {
+    if (op === "set-auto-upgrade" && typeof extra.autoUpgrade === "boolean" && autoToggle) {
+      autoToggle.checked = !extra.autoUpgrade;
+    }
+  };
   if (op === "sync") {
     syncBtn.disabled = true;
     syncBtn.textContent = "同步中…";
   } else if (op === "join") {
     joinBtn.disabled = true;
     joinBtn.textContent = "加入中…";
+  } else if (op === "set-auto-upgrade") {
+    if (autoToggle) autoToggle.disabled = true;
+    if (checkUpgradeBtn) checkUpgradeBtn.disabled = true;
+  } else if (op === "upgrade") {
+    upgradeInFlight = true;
+    if (autoToggle) autoToggle.disabled = true;
+    if (checkUpgradeBtn) {
+      checkUpgradeBtn.disabled = true;
+      checkUpgradeBtn.textContent = "检查中…";
+    }
   }
   let fetched = false;
   try {
@@ -2795,11 +2929,13 @@ async function act(op, extra = {}, fromPoll = false) {
     fetched = true;
     if (isStatus && reqSeq !== actionSeq) return null;
     if (response.status === 403) {
+      rollbackAutoToggle();
       markSessionExpired("token-expired");
       return null;
     }
     consecutiveNetworkErrors = 0;
     if (response.status === 503) {
+      rollbackAutoToggle();
       if (!isStatus) {
         showErrorState(messages.busy);
       } else if (!fromPoll || !(pinnedError && Date.now() < pinnedErrorUntil)) {
@@ -2817,6 +2953,7 @@ async function act(op, extra = {}, fromPoll = false) {
       pendingJoin = true;
       if (data.server) resetFamilyReportState();
     }
+    if (op === "upgrade") upgradeInFlight = false;
     render(data, fromPoll);
     if (op === "join") {
       if (!data.server && data.state !== "syncing" && data.busy !== true && isErrorState(data.state)) {
@@ -2826,10 +2963,34 @@ async function act(op, extra = {}, fromPoll = false) {
       showErrorState(resolveStateMessage(data.state, "同步失败，请稍后重试。"));
     } else if (op === "stop" && (data.server || data.state !== "off")) {
       showErrorState(resolveStateMessage(data.state, "停止上报失败，请稍后重试。"));
+    } else if (op === "set-auto-upgrade") {
+      if (data.state === "storage" || data.state === "invite") {
+        rollbackAutoToggle();
+        showErrorState(data.state === "storage" ? "无法保存本机更新设置。" : resolveStateMessage(data.state, "无法保存本机更新设置。"));
+      } else {
+        const st = get("state");
+        st.dataset.ok = "true";
+        st.dataset.err = "false";
+        st.textContent = data.autoUpgrade === false
+          ? "已关闭本机静默自动更新，后续可点击“检查更新”手动升级。"
+          : "已开启本机静默自动更新。";
+      }
+    } else if (op === "upgrade") {
+      if (data.upgradeResult) {
+        pendingUpgrade = false;
+        showUpgradeResultNotice(data);
+      } else if (data.busy) {
+        pendingUpgrade = true;
+        const st = get("state");
+        st.dataset.ok = "false";
+        st.dataset.err = "false";
+        st.textContent = "正在检查并安装更新…";
+      }
     }
     return data;
   } catch {
     if (isStatus && reqSeq !== actionSeq) return null;
+    rollbackAutoToggle();
     if (!fetched) {
       consecutiveNetworkErrors += 1;
       if (consecutiveNetworkErrors >= NETWORK_RECONNECT_THRESHOLD) {
@@ -2850,6 +3011,17 @@ async function act(op, extra = {}, fromPoll = false) {
     } else if (op === "join") {
       joinBtn.textContent = "加入家庭";
       preview();
+    } else if (op === "set-auto-upgrade") {
+      if (autoToggle) autoToggle.disabled = false;
+      if (checkUpgradeBtn) checkUpgradeBtn.disabled = false;
+    } else if (op === "upgrade") {
+      upgradeInFlight = false;
+      if (autoToggle) autoToggle.disabled = false;
+      if (checkUpgradeBtn) {
+        checkUpgradeBtn.disabled = false;
+        const avail = typeof lastLocalStatus?.availableUpdate === "string" && lastLocalStatus.availableUpdate ? lastLocalStatus.availableUpdate : "";
+        checkUpgradeBtn.textContent = avail ? `立即升级 ${avail}` : "检查更新";
+      }
     }
   }
 }
@@ -2991,6 +3163,16 @@ get("join").onclick = async () => {
 };
 get("readFamily").onclick = readFamily;
 get("syncBtn").onclick = () => act("sync");
+get("autoUpgradeToggle").onchange = () => {
+  const toggle = get("autoUpgradeToggle");
+  const next = toggle.checked;
+  if (writing) {
+    toggle.checked = !next;
+    return;
+  }
+  act("set-auto-upgrade", { autoUpgrade: next });
+};
+get("checkUpgrade").onclick = () => act("upgrade");
 get("stop").onclick = () => { get("stop").hidden = true; get("confirm").hidden = false; };
 get("cancel").onclick = () => { get("stop").hidden = false; get("confirm").hidden = true; };
 get("remove").onclick = async () => {

@@ -912,7 +912,7 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 		if len(result.RefreshStatuses) == 0 {
 			result.RefreshStatuses = nil
 		}
-		applyCrossFamilyPlanEstimates(result.Reports, book.Capacities)
+		applyCrossFamilyPlanEstimatesWithMetrics(result.Reports, book.Capacities, true)
 	} else {
 		for rIdx := range result.Reports {
 			report := &result.Reports[rIdx]

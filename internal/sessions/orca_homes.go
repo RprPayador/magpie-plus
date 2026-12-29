@@ -270,6 +270,77 @@ func orcaAgyDirs() []string {
 	return orcaAgyLocations(orcaAgyDirsIn)
 }
 
+// isRegularDir reports whether path is an existing regular directory and not a
+// symbolic link or Windows Junction/reparse point.
+func isRegularDir(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.IsDir() && info.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0
+}
+
+// orcaAgyDirsStrict is orcaAgyDirs with strict os.Lstat checks at every
+// directory layer (rejecting symlinks and Windows Junctions) and without the
+// 32-hex slot name restriction.
+func orcaAgyDirsStrict() []string {
+	home, err := appdir.Home()
+	if err != nil {
+		return nil
+	}
+	var folders []string
+	for _, data := range appdir.OrcaDirsStrict(home) {
+		for _, dir := range orcaAgyDirsInStrict(runtime.GOOS, home, data) {
+			if !slices.ContainsFunc(folders, func(prev string) bool { return sameDir(prev, dir) }) {
+				folders = append(folders, dir)
+			}
+		}
+		home = ""
+	}
+	return folders
+}
+
+// orcaAgyDirsInStrict is the strict os.Lstat variant of orcaAgyDirsIn. It
+// verifies data, parent folders, agy-sessions, and each slot subdirectory via
+// os.Lstat and does not require slot names to match ^[0-9a-f]{32}$.
+func orcaAgyDirsInStrict(goos, home, data string) []string {
+	if data == "" || !isRegularDir(data) {
+		return nil
+	}
+	var dirs []string
+	for _, parent := range []string{"antigravity-agy-chat", "antigravity-chat"} {
+		parentDir := filepath.Join(data, parent)
+		if !isRegularDir(parentDir) {
+			continue
+		}
+		acpDir := filepath.Join(parentDir, "antigravity-acp")
+		if isRegularDir(acpDir) {
+			dirs = append(dirs, acpDir)
+		}
+	}
+	for _, root := range orcaAgySlotRoots(goos, home, data) {
+		if !isRegularDir(root) {
+			continue
+		}
+		entries, _ := os.ReadDir(root)
+		for _, e := range entries {
+			if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			slot := filepath.Join(root, e.Name())
+			if isRegularDir(slot) {
+				dirs = append(dirs, slot)
+			}
+		}
+	}
+	var out []string
+	for _, d := range dirs {
+		if isRegularDir(filepath.Join(d, "brain")) ||
+			isRegularDir(filepath.Join(d, "conversations")) ||
+			isRegularDir(filepath.Join(d, "log")) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 // orcaAgyDirsIn are orcaAgyDirs with Orca's userData folder data and the
 // home folder home, on goos.
 func orcaAgyDirsIn(goos, home, data string) []string {

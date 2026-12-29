@@ -65,6 +65,7 @@ class FakeElement {
     this.value = "";
     this.hidden = false;
     this.disabled = false;
+    this.checked = false;
     this.type = "";
     this.src = "";
     this._clientWidth = opts?.defaultClientWidth ?? 560;
@@ -73,6 +74,7 @@ class FakeElement {
     this.offsetHeight = 146;
     this.scrollHeight = 146;
     this.onclick = null;
+    this.onchange = null;
     this.oninput = null;
     this.onload = null;
     this.onerror = null;
@@ -264,7 +266,7 @@ function bootPanel(fetchHandler, opts = {}) {
   for (const id of [
     "syncBtn", "readFamily", "state", "setup", "invite", "server", "join",
     "familyReport", "familyName", "familyState", "familyPools", "familyPoolPick", "familyTrend", "familyMembers",
-    "member", "remote", "until", "scope", "sent", "localDiag", "pools", "stopBox", "stop", "confirm", "cancel", "remove"
+    "member", "remote", "until", "scope", "sent", "updateControls", "autoUpgradeToggle", "autoUpgradeBadge", "checkUpgrade", "localDiag", "pools", "stopBox", "stop", "confirm", "cancel", "remove"
   ]) {
     const el = new FakeElement("div", doc, null, opts);
     el.id = id;
@@ -373,6 +375,7 @@ function bootPanel(fetchHandler, opts = {}) {
   setActiveTipCtrl,
   bindTipHoverBridge,
   render,
+  renderUpdateControls,
   readFamily,
   maybeRefreshFamilyReport,
   act,
@@ -2266,6 +2269,272 @@ test("panel.html throttles auto-refresh retries to 30s (visibility) and 90s (pol
   assert.equal(reportCalls().length, 4, "retries <30s/<90s after network error must stay throttled");
 });
 
+test("panel.html renders 4 auto-upgrade badge states and manual upgrade button labels", () => {
+  const env = bootPanel(body => {
+    if (body.op === "report") {
+      return okJson({ group: "家庭", now: NOW, uploadAllowed: true, pools: [], members: [] });
+    }
+    return okJson({
+      server: "https://family.test",
+      state: "sent",
+      scope: { cli: true },
+      sent: NOW,
+      until: RESET,
+      intervalSeconds: 300,
+      version: "1.2.6",
+      autoUpgrade: true,
+      serverAutoUpgrade: true
+    });
+  });
+
+  const badge = env.byId.get("autoUpgradeBadge");
+  const toggle = env.byId.get("autoUpgradeToggle");
+  const btn = env.byId.get("checkUpgrade");
+  const sent = env.byId.get("sent");
+
+  // Default: both ON, no available update -> badge hidden, button says 检查更新.
+  env.exports.render({
+    server: "https://family.test",
+    state: "sent",
+    scope: { cli: true },
+    sent: NOW,
+    until: RESET,
+    intervalSeconds: 300,
+    version: "1.2.6",
+    autoUpgrade: true,
+    serverAutoUpgrade: true
+  });
+  assert.equal(toggle.checked, true);
+  assert.equal(badge.hidden, true);
+  assert.equal(btn.textContent, "检查更新");
+
+  // 1. Admin manual target when local auto-upgrade is OFF.
+  env.exports.render({
+    server: "https://family.test",
+    state: "sent",
+    scope: { cli: true },
+    sent: NOW,
+    until: RESET,
+    intervalSeconds: 300,
+    version: "1.2.6",
+    autoUpgrade: false,
+    serverAutoUpgrade: false,
+    availableUpdate: "1.2.9",
+    manualTarget: true
+  });
+  assert.equal(toggle.checked, false);
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.className, "tag warning");
+  assert.equal(badge.textContent, "管理员定向推送 1.2.9（本机已关闭自动更新）");
+  assert.equal(btn.textContent, "立即升级 1.2.9");
+  assert.match(sent.textContent, /管理员已定向推送 1\.2\.9/);
+
+  // 2. Both server and local disabled (no manual target).
+  env.exports.render({
+    server: "https://family.test",
+    state: "sent",
+    scope: { cli: true },
+    sent: NOW,
+    until: RESET,
+    intervalSeconds: 300,
+    version: "1.2.6",
+    autoUpgrade: false,
+    serverAutoUpgrade: false,
+    availableUpdate: "1.2.8",
+    manualTarget: false
+  });
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.className, "tag warning");
+  assert.equal(badge.textContent, "服务端与本机均已关闭静默自动升级");
+  assert.equal(btn.textContent, "立即升级 1.2.8");
+
+  // 3. Server disabled only (local ON).
+  env.exports.render({
+    server: "https://family.test",
+    state: "sent",
+    scope: { cli: true },
+    sent: NOW,
+    until: RESET,
+    intervalSeconds: 300,
+    version: "1.2.6",
+    autoUpgrade: true,
+    serverAutoUpgrade: false
+  });
+  assert.equal(toggle.checked, true);
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.className, "tag warning");
+  assert.equal(badge.textContent, "服务端已关闭静默自动升级");
+  assert.equal(btn.textContent, "检查更新");
+
+  // 4a. Local disabled with available update -> 待手动升级 <ver>.
+  env.exports.render({
+    server: "https://family.test",
+    state: "sent",
+    scope: { cli: true },
+    sent: NOW,
+    until: RESET,
+    intervalSeconds: 300,
+    version: "1.2.6",
+    autoUpgrade: false,
+    serverAutoUpgrade: true,
+    availableUpdate: "1.2.7"
+  });
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.className, "tag");
+  assert.equal(badge.textContent, "待手动升级 1.2.7");
+  assert.equal(btn.textContent, "立即升级 1.2.7");
+
+  // 4b. Local disabled without available update -> 已关闭本机静默自动更新.
+  env.exports.render({
+    server: "https://family.test",
+    state: "sent",
+    scope: { cli: true },
+    sent: NOW,
+    until: RESET,
+    intervalSeconds: 300,
+    version: "1.2.6",
+    autoUpgrade: false,
+    serverAutoUpgrade: true
+  });
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.className, "tag");
+  assert.equal(badge.textContent, "已关闭本机静默自动更新");
+  assert.equal(btn.textContent, "检查更新");
+});
+
+test("panel.html autoUpgradeToggle persists via set-auto-upgrade, rolls back on failure, and checkUpgrade triggers upgrade", async () => {
+  let setMode = "ok";
+  let upgradeMode = "up-to-date";
+  let currentAuto = true;
+  const env = bootPanel(body => {
+    if (body.op === "report") {
+      return okJson({ group: "家庭", now: NOW, uploadAllowed: true, pools: [], members: [] });
+    }
+    if (body.op === "set-auto-upgrade") {
+      if (setMode === "storage") {
+        return okJson({
+          server: "https://family.test",
+          state: "storage",
+          scope: { cli: true },
+          sent: NOW,
+          until: RESET,
+          version: "1.2.6",
+          autoUpgrade: currentAuto
+        });
+      }
+      if (setMode === "503") {
+        return { ok: false, status: 503, async json() { return {}; } };
+      }
+      if (setMode === "throw") {
+        throw new Error("connection refused");
+      }
+      currentAuto = Boolean(body.autoUpgrade);
+      return okJson({
+        server: "https://family.test",
+        state: "sent",
+        scope: { cli: true },
+        sent: NOW,
+        until: RESET,
+        version: "1.2.6",
+        autoUpgrade: currentAuto,
+        serverAutoUpgrade: true
+      });
+    }
+    if (body.op === "upgrade") {
+      if (upgradeMode === "async") {
+        return okJson({
+          server: "https://family.test",
+          state: "sent",
+          busy: true,
+          scope: { cli: true },
+          sent: NOW,
+          until: RESET,
+          version: "1.2.6",
+          autoUpgrade: currentAuto,
+          serverAutoUpgrade: true
+        });
+      }
+      return okJson({
+        server: "https://family.test",
+        state: "sent",
+        busy: false,
+        scope: { cli: true },
+        sent: NOW,
+        until: RESET,
+        version: "1.2.6",
+        autoUpgrade: currentAuto,
+        serverAutoUpgrade: true,
+        upgradeResult: upgradeMode
+      });
+    }
+    return okJson({
+      server: "https://family.test",
+      state: "sent",
+      scope: { cli: true },
+      sent: NOW,
+      until: RESET,
+      version: "1.2.6",
+      autoUpgrade: currentAuto,
+      serverAutoUpgrade: true,
+      upgradeResult: upgradeMode === "async" ? "installed" : "",
+      update: upgradeMode === "async" ? "1.2.9" : ""
+    });
+  });
+
+  await new Promise(r => setImmediate(r));
+  const toggle = env.byId.get("autoUpgradeToggle");
+  const stateEl = env.byId.get("state");
+  const checkBtn = env.byId.get("checkUpgrade");
+
+  assert.equal(toggle.checked, true);
+
+  // 1. Toggle OFF succeeds.
+  toggle.checked = false;
+  toggle.onchange();
+  await new Promise(r => setImmediate(r));
+  assert.equal(toggle.checked, false, "toggle stays unchecked on success");
+  assert.match(stateEl.textContent, /已关闭本机静默自动更新/);
+  assert.ok(env.fetchCalls.some(c => c.body.op === "set-auto-upgrade" && c.body.autoUpgrade === false));
+
+  // 2. Toggle ON fails with storage -> rolls back to false.
+  setMode = "storage";
+  toggle.checked = true;
+  toggle.onchange();
+  await new Promise(r => setImmediate(r));
+  assert.equal(toggle.checked, false, "toggle must roll back to false on storage error");
+  assert.match(stateEl.textContent, /无法保存本机更新设置/);
+
+  // 3. Toggle ON fails with 503 -> rolls back to false.
+  setMode = "503";
+  toggle.checked = true;
+  toggle.onchange();
+  await new Promise(r => setImmediate(r));
+  assert.equal(toggle.checked, false, "toggle must roll back to false on 503");
+
+  // 4. Toggle ON fails with network throw -> rolls back to false.
+  setMode = "throw";
+  toggle.checked = true;
+  toggle.onchange();
+  await new Promise(r => setImmediate(r));
+  assert.equal(toggle.checked, false, "toggle must roll back to false on network error");
+  assert.match(stateEl.textContent, /无法连接本机插件/);
+
+  // 5. Clicking checkUpgrade triggers op: "upgrade" and surfaces synchronous result.
+  upgradeMode = "up-to-date";
+  checkBtn.onclick();
+  await new Promise(r => setImmediate(r));
+  assert.ok(env.fetchCalls.some(c => c.body.op === "upgrade"));
+  assert.equal(stateEl.textContent, "当前已是最新版本。");
+
+  // 6. Async upgrade reports busy first, then displays installed message on next status poll.
+  upgradeMode = "async";
+  checkBtn.onclick();
+  await new Promise(r => setImmediate(r));
+  assert.equal(stateEl.textContent, "正在检查并安装更新…");
+  await env.exports.act("status", {}, true);
+  assert.match(stateEl.textContent, /已下载并安装新版本 1\.2\.9/);
+});
+
 test("panel.html narrow-screen Y-axis widens left track to >=44px with synced xwrap padding and preserves desktop 52px layout", async () => {
   // Desktop default (>460px) preserved
   assert.match(panelHtml, /\.mem-tl-plot\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*52px minmax\(0,\s*1fr\);\s*gap:\s*5px\s*\}/);
@@ -2950,5 +3219,3 @@ test("host.mjs clearStaleEndpoint removes stale endpoint, closes lock fd in fina
     assert.equal(closedFd, 77, `lock descriptor must still be closed in finally on ${code}`);
   }
 });
-
-

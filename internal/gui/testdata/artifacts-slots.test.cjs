@@ -1071,6 +1071,90 @@ test("artifacts.js #familyDesk per-member silent auto-upgrade toggle defaults ON
   env.page.unmount();
 });
 
+test("artifacts.js #familyDesk rolls back .fd-member-auto-upgrade checkbox on 409 conflict and network error without clearing notice or open editor", async () => {
+  let failMode = "none";
+  const mockBook = {
+    revision: 12,
+    families: ["Family-A"],
+    owners: { "Family-A": "owner@example.invalid" },
+    policy: { intervalSeconds: 300, autoUpgrade: true, releases: {}, selected: {}, latest: {} },
+    customers: [
+      { email: "alice@example.invalid", family: "Family-A", alias: "Alice", terms: [{ start: "2026-12-01", end: "2027-01-01", fen: 3000, product: "AGY 家庭组" }] },
+      { email: "bob@example.invalid", family: "Family-A", alias: "Bob", terms: [{ start: "2026-12-01", end: "2027-01-01", fen: 3000, product: "AGY 家庭组" }] }
+    ],
+    effectiveAutoUpgrade: {
+      "alice@example.invalid": true,
+      "bob@example.invalid": false
+    },
+    access: {},
+    until: {},
+    devices: {}
+  };
+
+  const env = bootArtifacts((endpoint, body) => {
+    if (endpoint === "artifacts") {
+      return { family: true, familyAdmin: true, familyJoin: true, artifacts: [] };
+    }
+    if (endpoint === "artifacts/family/admin") {
+      const req = body?.request;
+      if (req?.action === "set-member-auto-upgrade") {
+        if (failMode === "conflict") {
+          return { failed: true, error: "conflict", message: "台账版本已变更（409），请刷新后重试" };
+        }
+        if (failMode === "network") {
+          throw new Error("网络连接中断");
+        }
+      }
+      return JSON.parse(JSON.stringify(mockBook));
+    }
+    return {};
+  });
+
+  await env.page.open();
+  env.memberSettingsBtn.click();
+  await flushMicrotasks();
+
+  const tbody = env.desk.querySelector("tbody");
+  const notice = env.desk.querySelector("[role=status]");
+  const editor = env.desk.querySelector(".fd-editor");
+  const getToggles = () => tbody.querySelectorAll(".fd-member-auto-upgrade");
+
+  assert.equal(getToggles()[0].checked, true, "Alice starts checked");
+  assert.equal(getToggles()[1].checked, false, "Bob starts unchecked");
+
+  // Keep an editor open to ensure failure rollback does not wipe or close it.
+  editor.hidden = false;
+
+  // 1. 409 conflict when unchecking Alice -> must revert Alice back to checked and show error notice.
+  failMode = "conflict";
+  const aliceToggle1 = getToggles()[0];
+  aliceToggle1.checked = false;
+  await aliceToggle1.onchange();
+  await flushMicrotasks();
+
+  assert.equal(aliceToggle1.checked, true, "detached checkbox ref must revert to true on 409");
+  assert.equal(getToggles()[0].checked, true, "re-rendered Alice checkbox must remain checked on 409");
+  assert.equal(getToggles()[1].checked, false, "Bob checkbox must remain unchecked");
+  assert.equal(notice.dataset.tone, "error", "error notice tone must be set");
+  assert.match(notice.textContent, /409/, "error notice must display conflict message");
+  assert.equal(editor.hidden, false, "failure rollback must not close open editor");
+
+  // 2. Network error when checking Bob -> must revert Bob back to unchecked and show error notice.
+  failMode = "network";
+  const bobToggle = getToggles()[1];
+  bobToggle.checked = true;
+  await bobToggle.onchange();
+  await flushMicrotasks();
+
+  assert.equal(bobToggle.checked, false, "detached Bob checkbox ref must revert to false on network error");
+  assert.equal(getToggles()[1].checked, false, "re-rendered Bob checkbox must remain unchecked on network error");
+  assert.equal(notice.dataset.tone, "error", "error notice tone must be set on network error");
+  assert.match(notice.textContent, /网络连接中断/, "error notice must display network failure message");
+  assert.equal(editor.hidden, false, "network error rollback must not close open editor");
+
+  env.page.unmount();
+});
+
 test("artifacts.js mountFrame uses frameMountSeq to discard stale out-of-order responses/errors and preserve loading", async () => {
   const pending = [];
   const env = bootArtifacts(endpoint => {
@@ -2499,6 +2583,95 @@ test("artifacts.js #familyDesk covers connect, CRUD, order sorting/grouping/sear
   assert.equal(adminCalls.at(-1).request.action, "revoke");
   assert.equal(adminCalls.at(-1).request.email, "alice@example.invalid");
   assert.equal("deviceId" in adminCalls.at(-1).request, false);
+
+  env.page.unmount();
+});
+
+test("artifacts.js saveCapacity passes family param, isolates per-family locks, debounces duplicates, and echoes family in status/result", async () => {
+  const refreshCalls = [];
+  const gates = new Map();
+
+  const env = bootArtifacts((endpoint, body) => {
+    if (endpoint === "artifacts") {
+      return { family: true, familyAdmin: true, familyJoin: true, artifacts: [] };
+    }
+    if (endpoint === "artifacts/family") {
+      return {
+        html: '<html lang="zh-CN"><body>ok</body></html>',
+        report: { reports: [{ group: "Family-A", owner: "a@example.invalid", pools: [] }] }
+      };
+    }
+    if (endpoint === "artifacts/family/refresh-all-quotas") {
+      const key = body?.family || "__all__";
+      refreshCalls.push({ body });
+      const gate = deferred();
+      gates.set(key, gate);
+      return gate.promise;
+    }
+    return {};
+  });
+
+  await env.page.open();
+  const familyRow = env.artList.querySelector(".art-row");
+  assert.ok(familyRow, "expected built-in family row");
+  familyRow.click();
+  await flushMicrotasks();
+
+  const frame = env.artStage.querySelector("#artFrame[sandbox][srcdoc]");
+  assert.ok(frame, "expected mounted family iframe");
+
+  const sendFromFrame = (data) => env.dispatchWindowMessage({
+    origin: "null",
+    source: frame.contentWindow,
+    data
+  });
+
+  // 1. Trigger Family-A (with surrounding whitespace) and Family-B concurrently -> both pass through
+  const pA = sendFromFrame({ type: "family:refresh-quotas", family: "  Family-A  " });
+  const pADup = sendFromFrame({ type: "family:refresh-quotas", family: "Family-A" });
+  const pB = sendFromFrame({ type: "family:refresh-quotas", family: "Family-B" });
+  // Invalid family values (non-string or >128 chars) are rejected before hitting API
+  const pBadType = sendFromFrame({ type: "family:refresh-quotas", family: 12345 });
+  const pTooLong = sendFromFrame({ type: "family:refresh-quotas", family: "x".repeat(129) });
+  await flushMicrotasks();
+
+  assert.equal(refreshCalls.length, 2, "distinct families must proceed concurrently while duplicate same-family & invalid requests are blocked");
+  assert.deepEqual({ ...refreshCalls[0].body }, { family: "Family-A" });
+  assert.deepEqual({ ...refreshCalls[1].body }, { family: "Family-B" });
+
+  const statusMsgs = frame._posted.filter(m => m.msg?.type === "family:refresh-quotas-status");
+  assert.equal(statusMsgs.length, 2);
+  assert.equal(statusMsgs[0].msg.family, "Family-A");
+  assert.equal(statusMsgs[1].msg.family, "Family-B");
+
+  // Resolve Family-A with cooldown and reject Family-B with network error -> both echo their respective family
+  gates.get("Family-A").resolve({ ok: true, cooldown: true, cooldownUntil: 9999999999999, cooldownSeconds: 60 });
+  gates.get("Family-B").reject(new Error("network down"));
+  await Promise.all([pA, pADup, pB, pBadType, pTooLong]);
+
+  const resultMsgs = frame._posted.filter(m => m.msg?.type === "family:refresh-quotas-result");
+  assert.equal(resultMsgs.length, 2);
+  assert.equal(resultMsgs[0].msg.family, "Family-A");
+  assert.equal(resultMsgs[0].msg.cooldown, true);
+  assert.equal(resultMsgs[1].msg.family, "Family-B");
+  assert.equal(resultMsgs[1].msg.ok, false);
+
+  // 2. Full refresh (no family field) calls API with {} and omits family in status & result
+  frame._posted.length = 0;
+  const pAll = sendFromFrame({ type: "family:refresh-quotas" });
+  const pAllDup = sendFromFrame({ type: "family:refresh-quotas", family: "   " });
+  await flushMicrotasks();
+  assert.equal(refreshCalls.length, 3, "duplicate full refresh must be debounced");
+  assert.deepEqual({ ...refreshCalls[2].body }, {});
+
+  gates.get("__all__").resolve({ ok: true, refreshing: true });
+  await Promise.all([pAll, pAllDup]);
+
+  const allStatus = frame._posted.find(m => m.msg?.type === "family:refresh-quotas-status");
+  const allResult = frame._posted.find(m => m.msg?.type === "family:refresh-quotas-result");
+  assert.ok(allStatus && allResult);
+  assert.equal("family" in allStatus.msg, false, "full refresh status must omit family");
+  assert.equal("family" in allResult.msg, false, "full refresh result must omit family");
 
   env.page.unmount();
 });
