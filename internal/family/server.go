@@ -652,7 +652,8 @@ func (srv *Server) reconcileGroupEarlyResets(current *group) {
 			if book == nil || book.Current.Reset <= 0 {
 				continue
 			}
-			if len(detectOfficialEarlyResets(srv.dir, current.Name, poolName, book.Current.Reset, book.Current.CycleFloorMS)) > 0 {
+			if book.hasDuplicateEmptyEarlyReset() ||
+				len(detectOfficialEarlyResets(srv.dir, current.Name, poolName, book.Current.Reset, earlyResetReadFloor(book.Current))) > 0 {
 				needsWrite = true
 				break
 			}
