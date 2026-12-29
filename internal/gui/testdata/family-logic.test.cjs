@@ -553,7 +553,7 @@ function bootFamily(initialPayload, opts = {}) {
     pollTimer,
     gentlePollTimer,
     pollAttempts,
-    maxPollAttempts,
+    maxPollAttempts: getMaxPollAttempts(),
     pollDenied,
     hostVisible,
     isEffectivelyHidden: isEffectivelyHidden(),
@@ -2915,7 +2915,7 @@ test("member mode runs gentle read-only polling (60-120s), preserves scroll on u
   assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length, 0);
 });
 
-test("admin mode switches between idle gentle polling and 4s refresh short polling (max 6 attempts) then falls back to gentle polling", () => {
+test("admin mode switches between idle gentle polling and adaptive 4s refresh short polling then falls back to gentle polling", () => {
   const idleFixture = () => {
     const f = dashboardFixture();
     for (const r of f.reports) {
@@ -2933,7 +2933,8 @@ test("admin mode switches between idle gentle polling and 4s refresh short polli
   assert.equal(env.exports.getState().admin, true);
   const { GENTLE_POLL_INTERVAL_MS, REFRESH_POLL_INTERVAL_MS, maxPollAttempts } = env.exports.getPollState();
   assert.equal(REFRESH_POLL_INTERVAL_MS, 4000);
-  assert.equal(maxPollAttempts, 6);
+  // 3 families in dashboardFixture -> Math.max(12, Math.min(30, 3 * 5)) = 15 (60s)
+  assert.equal(maxPollAttempts, 15);
 
   // Idle admin starts with gentle polling only
   assert.equal(env.exports.getPollState().pollTimer, null);
@@ -2948,7 +2949,7 @@ test("admin mode switches between idle gentle polling and 4s refresh short polli
   assert.equal(env.activeTimers().length, 1);
   assert.equal(env.activeTimers()[0].delay, 4000);
 
-  // Run all 6 short-poll attempts while report remains refreshing
+  // Run all adaptive short-poll attempts while report remains refreshing
   for (let i = 1; i <= maxPollAttempts; i++) {
     const shortTimer = env.activeTimers().find(t => t.delay === 4000);
     assert.ok(shortTimer, `expected 4s short-poll timer before attempt ${i}`);
@@ -2959,14 +2960,14 @@ test("admin mode switches between idle gentle polling and 4s refresh short polli
     env.dispatchParentMessage({ type: "family:report-update", payload: refreshingFixture(), fromPoll: true });
   }
 
-  // After 6 attempts, short poll stops, timeout warning is shown, and admin falls back to gentle polling
+  // After maxPollAttempts attempts, short poll stops, timeout warning is shown, and admin falls back to gentle polling
   assert.equal(env.exports.getPollState().pollTimer, null);
   assert.equal(env.exports.getState().refreshBanner?.state, "warn");
   assert.match(env.exports.getState().refreshBanner?.text || "", /后台仍在刷新/);
   assert.notEqual(env.exports.getPollState().gentlePollTimer, null, "must fall back to gentle polling after max short-poll attempts");
   assert.ok(env.activeTimers().some(t => t.delay === GENTLE_POLL_INTERVAL_MS));
 
-  // Starting another refresh and completing early before 6 attempts also falls back to gentle polling
+  // Starting another refresh and completing early before maxPollAttempts also falls back to gentle polling
   env.dispatchParentMessage({ type: "family:refresh-quotas-result", ok: true, refreshing: true });
   assert.equal(env.exports.getPollState().pollAttempts, 0);
   assert.notEqual(env.exports.getPollState().pollTimer, null);
@@ -2977,6 +2978,58 @@ test("admin mode switches between idle gentle polling and 4s refresh short polli
   assert.equal(env.exports.getState().refreshBanner?.state, "good");
   assert.notEqual(env.exports.getPollState().gentlePollTimer, null, "must fall back to gentle polling after refresh completes");
   assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length, 0);
+});
+
+test("adaptive short-poll budget scales with bound family count (4 families -> 20 attempts / 80s, capped at 30)", () => {
+  const makeMultiFamily = (count, refreshing = false) => {
+    const base = dashboardFixture();
+    const template = base.reports[0];
+    const reports = [];
+    for (let i = 1; i <= count; i++) {
+      reports.push({
+        ...template,
+        group: `Family-${i}`,
+        owner: `owner${i}@example.com`,
+        refreshStatus: {
+          mode: refreshing ? "refreshing" : "live-agy",
+          source: "vps-gcp-agy",
+          egress: "us-west-1",
+          refreshing,
+          updatedAt: NOW - 60_000
+        }
+      });
+    }
+    return { ...base, reports };
+  };
+
+  // 1 bound family -> minimum floor of 12 attempts (48s)
+  const env1 = bootFamily(makeMultiFamily(1, false), { now: NOW });
+  assert.equal(env1.exports.getPollState().maxPollAttempts, 12);
+
+  // 4 bound families -> 20 attempts (80s) covers serial VPS refresh beyond old 24s (6-attempt) cap
+  const env4 = bootFamily(makeMultiFamily(4, false), { now: NOW });
+  assert.equal(env4.exports.getPollState().maxPollAttempts, 20);
+  env4.dispatchParentMessage({ type: "family:refresh-quotas-result", ok: true, refreshing: true });
+  for (let i = 1; i <= 10; i++) {
+    env4.advanceTime(4000);
+    env4.flushTimers();
+    env4.dispatchParentMessage({ type: "family:report-update", payload: makeMultiFamily(4, true), fromPoll: true });
+  }
+  // At 40s (10 attempts > old 6 attempts), must still be in active 4s short-polling with no premature warning
+  assert.notEqual(env4.exports.getPollState().pollTimer, null, "4-family serial refresh must stay in short-poll past 24s");
+  assert.equal(env4.exports.getState().refreshBanner?.state, "running");
+
+  // Completing on attempt 11 transitions cleanly to good & gentle polling
+  env4.advanceTime(4000);
+  env4.flushTimers();
+  env4.dispatchParentMessage({ type: "family:report-update", payload: makeMultiFamily(4, false), fromPoll: true });
+  assert.equal(env4.exports.getPollState().pollTimer, null);
+  assert.equal(env4.exports.getState().refreshBanner?.state, "good");
+  assert.notEqual(env4.exports.getPollState().gentlePollTimer, null);
+
+  // 7 bound families -> capped at 30 attempts (120s)
+  const env7 = bootFamily(makeMultiFamily(7, false), { now: NOW });
+  assert.equal(env7.exports.getPollState().maxPollAttempts, 30);
 });
 
 test("visibilitychange pauses all timers when hidden and applies 30s throttle vs remaining-interval reschedule on return", () => {
