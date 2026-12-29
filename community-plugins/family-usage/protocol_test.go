@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
@@ -19,6 +20,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	familyupdate "github.com/RprPayador/magpie-plus/community-plugins/family-update"
 )
 
 const account = "a@example.invalid"
@@ -505,4 +508,200 @@ func mustJSON(test *testing.T, value any) []byte {
 		test.Fatal(err)
 	}
 	return data
+}
+
+func TestPolicyCapabilityHeadersAndManualTargetDecode(test *testing.T) {
+	upload := strings.Repeat("a", 64)
+	var gotManualUpgrade, gotManualTarget, gotContentType string
+	remote := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/v1/policy" {
+			test.Errorf("unexpected route %q", request.URL.Path)
+			writer.WriteHeader(http.StatusNotFound)
+			return
+		}
+		gotManualUpgrade = request.Header.Get(hdrManualUpgrade)
+		gotManualTarget = request.Header.Get(hdrManualTarget)
+		gotContentType = request.Header.Get("Content-Type")
+		// Mirror internal/family/policy.go:L714-L732 header gating.
+		resp := map[string]any{
+			"intervalSeconds": 300,
+			"uploadAllowed":   true,
+		}
+		if gotManualTarget == "1" {
+			resp["manualTarget"] = true
+		}
+		if gotManualUpgrade == "1" {
+			resp["autoUpgrade"] = false
+			resp["targetVersion"] = "1.2.9"
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(writer).Encode(resp)
+	}))
+	defer remote.Close()
+
+	member := membership{Server: remote.URL, redemption: redemption{Upload: upload}}
+	plan, err := member.policy(test.Context(), clientKind, "1.2.6", "sent")
+	if err != nil {
+		test.Fatalf("policy() failed: %v", err)
+	}
+	if gotContentType != "application/json" || gotManualUpgrade != "1" || gotManualTarget != "1" {
+		test.Fatalf("unexpected headers: contentType=%q manualUpgrade=%q manualTarget=%q", gotContentType, gotManualUpgrade, gotManualTarget)
+	}
+	if plan.AutoUpgrade == nil || *plan.AutoUpgrade != false || plan.autoUpgradeAllowed() {
+		test.Fatalf("expected autoUpgrade=false, got %+v", plan)
+	}
+	if !plan.ManualTarget || plan.TargetVersion != "1.2.9" {
+		test.Fatalf("expected manualTarget=true targetVersion=1.2.9, got %+v", plan)
+	}
+}
+
+func TestLocalAutoUpgradePreferences(test *testing.T) {
+	dirs := testPaths(test)
+	// Missing file -> default ON.
+	if !dirs.localAutoUpgradeEnabled() {
+		test.Fatal("missing preferences.json must default to enabled")
+	}
+	// Explicit OFF -> false.
+	if err := dirs.setLocalAutoUpgrade(false); err != nil {
+		test.Fatalf("setLocalAutoUpgrade(false) failed: %v", err)
+	}
+	if dirs.localAutoUpgradeEnabled() {
+		test.Fatal("explicit false must disable local auto-upgrade")
+	}
+	// Explicit ON -> true.
+	if err := dirs.setLocalAutoUpgrade(true); err != nil {
+		test.Fatalf("setLocalAutoUpgrade(true) failed: %v", err)
+	}
+	if !dirs.localAutoUpgradeEnabled() {
+		test.Fatal("explicit true must enable local auto-upgrade")
+	}
+	// Corrupted JSON -> fail-safe OFF.
+	prefsPath := filepath.Join(dirs.data, localPrefsFile)
+	if err := os.WriteFile(prefsPath, []byte(`{"autoUpgrade":`), 0600); err != nil {
+		test.Fatal(err)
+	}
+	if dirs.localAutoUpgradeEnabled() {
+		test.Fatal("corrupted preferences.json must fail-safe to false")
+	}
+	// Unknown field -> strict decode rejects -> fail-safe OFF.
+	if err := os.WriteFile(prefsPath, []byte(`{"autoUpgrade":true,"extra":1}`), 0600); err != nil {
+		test.Fatal(err)
+	}
+	if dirs.localAutoUpgradeEnabled() {
+		test.Fatal("preferences.json with unknown field must fail-safe to false")
+	}
+	// Non-regular target (directory) -> setLocalAutoUpgrade fails & read fails safe OFF.
+	if err := os.Remove(prefsPath); err != nil {
+		test.Fatal(err)
+	}
+	if err := os.Mkdir(prefsPath, 0700); err != nil {
+		test.Fatal(err)
+	}
+	if err := dirs.setLocalAutoUpgrade(true); err == nil {
+		test.Fatal("setLocalAutoUpgrade must reject non-regular target")
+	}
+	if dirs.localAutoUpgradeEnabled() {
+		test.Fatal("non-regular preferences.json must fail-safe to false")
+	}
+}
+
+func TestShouldAutoInstallQuadrantsAndDetectAvailable(test *testing.T) {
+	cases := []struct {
+		serverAuto   bool
+		manualTarget bool
+		localAuto    bool
+		want         bool
+	}{
+		{true, false, true, true},
+		{true, false, false, false},
+		{false, false, true, false},
+		{false, false, false, false},
+		{false, true, true, true},
+		{false, true, false, false},
+		{true, true, true, true},
+		{true, true, false, false},
+	}
+	for _, tc := range cases {
+		if got := shouldAutoInstall(tc.serverAuto, tc.manualTarget, tc.localAuto); got != tc.want {
+			test.Fatalf("shouldAutoInstall(%v, %v, %v) = %v, want %v", tc.serverAuto, tc.manualTarget, tc.localAuto, got, tc.want)
+		}
+	}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		test.Fatal(err)
+	}
+	pubEnc := base64.StdEncoding.EncodeToString(pub)
+	rel, err := familyupdate.Describe(clientKind, "1.2.8", bytes.NewReader([]byte("binary-payload")), priv)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if got := detectAvailableUpdate(clientPolicy{Update: &rel}, "1.2.6", pubEnc); got != "1.2.8" {
+		test.Fatalf("detectAvailableUpdate signed release = %q, want 1.2.8", got)
+	}
+	if got := detectAvailableUpdate(clientPolicy{TargetVersion: "1.2.9"}, "1.2.6", ""); got != "1.2.9" {
+		test.Fatalf("detectAvailableUpdate targetVersion = %q, want 1.2.9", got)
+	}
+	if got := detectAvailableUpdate(clientPolicy{TargetVersion: "1.2.6"}, "1.2.6", pubEnc); got != "" {
+		test.Fatalf("detectAvailableUpdate same version = %q, want empty", got)
+	}
+}
+
+func TestControllerSetAutoUpgradeAndUpgradeActions(test *testing.T) {
+	dirs := testPaths(test)
+	fixture(test, filepath.Join(dirs.folder, "host.mjs"), "")
+	fixture(test, filepath.Join(dirs.config, "plugins.json"), map[string]any{"plugins": []any{map[string]any{"spec": dirs.folder}}})
+
+	// Test set-auto-upgrade via controller.run() channel.
+	ctx, cancel := context.WithCancel(test.Context())
+	defer cancel()
+	commands := make(chan action)
+	worker := &controller{dirs: dirs}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worker.run(ctx, commands)
+	}()
+
+	sendAction := func(a action) status {
+		a.reply = make(chan status, 1)
+		commands <- a
+		return <-a.reply
+	}
+
+	// Default status has autoUpgrade=true.
+	st := sendAction(action{Op: "status"})
+	if st.AutoUpgrade == nil || !*st.AutoUpgrade {
+		test.Fatalf("initial autoUpgrade = %v, want true", st.AutoUpgrade)
+	}
+
+	// Missing autoUpgrade field returns invite state without crashing.
+	st = sendAction(action{Op: "set-auto-upgrade"})
+	if st.State != "invite" {
+		test.Fatalf("set-auto-upgrade without value: state=%q, want invite", st.State)
+	}
+
+	// Turn OFF local auto-upgrade.
+	st = sendAction(action{Op: "set-auto-upgrade", AutoUpgrade: boolPtr(false)})
+	if st.AutoUpgrade == nil || *st.AutoUpgrade {
+		test.Fatalf("expected autoUpgrade=false after toggle, got %+v", st)
+	}
+	if dirs.localAutoUpgradeEnabled() {
+		test.Fatal("preferences.json was not persisted as false")
+	}
+
+	// Upgrade when not joined returns upgradeResult="off".
+	st = sendAction(action{Op: "upgrade"})
+	if st.UpgradeResult != "off" {
+		test.Fatalf("upgrade while off: upgradeResult=%q, want off", st.UpgradeResult)
+	}
+
+	// Turn back ON.
+	st = sendAction(action{Op: "set-auto-upgrade", AutoUpgrade: boolPtr(true)})
+	if st.AutoUpgrade == nil || !*st.AutoUpgrade {
+		test.Fatalf("expected autoUpgrade=true after re-enable, got %+v", st)
+	}
+
+	cancel()
+	<-done
 }

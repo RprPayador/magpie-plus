@@ -293,6 +293,7 @@ type familyReport struct {
 	Group         string                 `json:"group"`
 	Now           int64                  `json:"now"`
 	UploadAllowed bool                   `json:"uploadAllowed"`
+	AutoUpgrade   *bool                  `json:"autoUpgrade,omitempty"`
 	Pools         []memberPool           `json:"pools"`
 	Members       []memberRow            `json:"members"`
 	Limits        map[string]memberLimit `json:"limits,omitempty"`
@@ -302,6 +303,7 @@ type clientPolicy struct {
 	IntervalSeconds int                   `json:"intervalSeconds"`
 	UploadAllowed   bool                  `json:"uploadAllowed"`
 	AutoUpgrade     *bool                 `json:"autoUpgrade,omitempty"`
+	ManualTarget    bool                  `json:"manualTarget,omitempty"`
 	TargetVersion   string                `json:"targetVersion,omitempty"`
 	Update          *familyupdate.Release `json:"update,omitempty"`
 }
@@ -486,12 +488,21 @@ func (member membership) raw(ctx context.Context, method, path, token string, da
 	return response, nil
 }
 
+const (
+	hdrManualUpgrade = "X-Magpie-Manual-Upgrade"
+	hdrManualTarget  = "X-Magpie-Manual-Target"
+)
+
 func (member membership) policy(ctx context.Context, client, version, state string) (clientPolicy, error) {
 	hello, err := json.Marshal(clientHello{Client: client, Version: version, State: state})
 	if err != nil {
 		return clientPolicy{}, offline
 	}
-	response, err := member.raw(ctx, http.MethodPost, "/v1/policy", member.Upload, hello, map[string]string{"Content-Type": "application/json"})
+	response, err := member.raw(ctx, http.MethodPost, "/v1/policy", member.Upload, hello, map[string]string{
+		"Content-Type":   "application/json",
+		hdrManualUpgrade: "1",
+		hdrManualTarget:  "1",
+	})
 	if err != nil {
 		return clientPolicy{}, err
 	}
