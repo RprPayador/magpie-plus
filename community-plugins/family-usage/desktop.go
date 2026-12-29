@@ -26,6 +26,9 @@ type desktopWatch struct {
 }
 
 func desktopAccount(root string) string {
+	if !isRegularDir(root) {
+		return ""
+	}
 	var state struct {
 		Email string `json:"agy.onboarding.lastLoginUsername"`
 	}
@@ -36,6 +39,10 @@ func desktopAccount(root string) string {
 }
 
 func (watch *desktopWatch) sample(root, login string, now time.Time, ledger evidence) bool {
+	if !isRegularDir(root) || !isRegularDir(filepath.Join(root, "logs")) {
+		*watch = desktopWatch{}
+		return false
+	}
 	path := filepath.Join(root, "logs", "language_server.log")
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || login == "" || desktopAccount(root) != login {
