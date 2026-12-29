@@ -481,3 +481,163 @@ func TestExplicitHistoryFromInviteAndRedeem(t *testing.T) {
 		t.Fatalf("/v1/usage with exact HistoryFrom failed: %d %s", upRec.Code, upRec.Body.String())
 	}
 }
+
+func TestJoinHonorsHistoryFromHeader(t *testing.T) {
+	home := t.TempDir()
+	testenv.SetHome(t, home)
+
+	manager, err := NewManaged(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	var clock atomic.Int64
+	clock.Store(now.UnixMilli())
+
+	var redeemHeaders []string
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/v1/redeem" {
+			redeemHeaders = append(redeemHeaders, req.Header.Get("X-Magpie-Family-History"))
+		}
+		manager.ServeHTTP(rw, req)
+	}))
+	defer srv.Close()
+
+	fam := "Ultra-History"
+	owner := "owner@example.invalid"
+	memberBackfill := "backfill@example.invalid"
+	memberNormal := "normal@example.invalid"
+
+	res, err := manager.handle(AdminRequest{Action: "create", Name: fam, OwnerEmail: &owner})
+	if err != nil {
+		t.Fatalf("create family: %v", err)
+	}
+	orderStart := now.Add(-10 * 24 * time.Hour).UTC().Format("2006-01-02")
+	orderEnd := now.Add(20 * 24 * time.Hour).UTC().Format("2006-01-02")
+	for _, email := range []string{owner, memberBackfill, memberNormal} {
+		res, err = manager.handle(AdminRequest{
+			Action: "add", Revision: res.Revision, Email: email, Family: &fam,
+			Source: "self", Intent: "active",
+			Term: Term{Start: orderStart, End: orderEnd, Fen: 100},
+		})
+		if err != nil {
+			t.Fatalf("add %s: %v", email, err)
+		}
+	}
+	manager.service.Now = func() time.Time { return time.UnixMilli(clock.Load()) }
+
+	// 1. ExplicitHistoryFrom invite redeemed via native Join() preserves exact HistoryFrom.
+	explicitFrom := now.Add(-9*time.Hour - 30*time.Minute).UnixMilli()
+	ownerPID := personID(fam, owner)
+	issuedExplicit, err := manager.service.issueDeviceWithHistory(ownerPID, owner, false, false, explicitFrom, 2*time.Hour, inviteModeAddDevice, "tablet-linux", true)
+	if err != nil {
+		t.Fatalf("issueDeviceWithHistory explicit: %v", err)
+	}
+	if err := Join(t.Context(), srv.URL, issuedExplicit.Code, owner); err != nil {
+		t.Fatalf("Join explicit historyFrom failed: %v", err)
+	}
+	client, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slotExplicit, ok := client.SlotForLogin(owner)
+	if !ok {
+		t.Fatal("missing owner slot after Join")
+	}
+	if slotExplicit.Permit.HistoryFrom != explicitFrom {
+		t.Fatalf("explicit Permit.HistoryFrom = %d, want %d", slotExplicit.Permit.HistoryFrom, explicitFrom)
+	}
+	if slotExplicit.Permit.UsageFrom() != explicitFrom {
+		t.Fatalf("explicit Permit.UsageFrom() = %d, want %d", slotExplicit.Permit.UsageFrom(), explicitFrom)
+	}
+	if !client.LocalPermit(owner, now) {
+		t.Fatal("explicit history permit should satisfy LocalPermit")
+	}
+	checked, err := client.Check(t.Context(), owner, now)
+	if err != nil || checked.HistoryFrom != explicitFrom {
+		t.Fatalf("Check after Join explicit: permit=%+v err=%v", checked, err)
+	}
+
+	// 2. History: true (backfill7d) invite redeemed via native Join() preserves server-computed HistoryFrom.
+	backfillPID := personID(fam, memberBackfill)
+	issuedBackfill, err := manager.service.issueDeviceWithHistory(backfillPID, memberBackfill, false, true, 0, 2*time.Hour, inviteModeAddDevice, "laptop", true)
+	if err != nil {
+		t.Fatalf("issueDeviceWithHistory backfill7d: %v", err)
+	}
+	if err := Join(t.Context(), srv.URL, issuedBackfill.Code, memberBackfill); err != nil {
+		t.Fatalf("Join backfill7d failed: %v", err)
+	}
+	client, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slotBackfill, ok := client.SlotForLogin(memberBackfill)
+	if !ok {
+		t.Fatal("missing backfill slot after Join")
+	}
+	if slotBackfill.Permit.HistoryFrom <= 0 || slotBackfill.Permit.HistoryFrom >= slotBackfill.Permit.From {
+		t.Fatalf("backfill7d Permit.HistoryFrom = %d (from=%d), want in (0, from)", slotBackfill.Permit.HistoryFrom, slotBackfill.Permit.From)
+	}
+	if slotBackfill.Permit.UsageFrom() != slotBackfill.Permit.HistoryFrom {
+		t.Fatalf("backfill7d Permit.UsageFrom() = %d, want %d", slotBackfill.Permit.UsageFrom(), slotBackfill.Permit.HistoryFrom)
+	}
+	if !client.LocalPermit(memberBackfill, now) {
+		t.Fatal("backfill7d permit should satisfy LocalPermit")
+	}
+
+	// 3. Normal invite without history still keeps Permit.HistoryFrom == 0 (server remains authoritative).
+	normalPID := personID(fam, memberNormal)
+	issuedNormal, err := manager.service.issueDeviceWithHistory(normalPID, memberNormal, false, false, 0, 2*time.Hour, inviteModeAddDevice, "desktop", true)
+	if err != nil {
+		t.Fatalf("issueDeviceWithHistory normal: %v", err)
+	}
+	if err := Join(t.Context(), srv.URL, issuedNormal.Code, memberNormal); err != nil {
+		t.Fatalf("Join normal failed: %v", err)
+	}
+	client, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slotNormal, ok := client.SlotForLogin(memberNormal)
+	if !ok {
+		t.Fatal("missing normal slot after Join")
+	}
+	if slotNormal.Permit.HistoryFrom != 0 {
+		t.Fatalf("normal Permit.HistoryFrom = %d, want 0", slotNormal.Permit.HistoryFrom)
+	}
+	if slotNormal.Permit.UsageFrom() != slotNormal.Permit.From {
+		t.Fatalf("normal Permit.UsageFrom() = %d, want %d", slotNormal.Permit.UsageFrom(), slotNormal.Permit.From)
+	}
+
+	if len(redeemHeaders) != 3 {
+		t.Fatalf("expected 3 /v1/redeem calls, got %d", len(redeemHeaders))
+	}
+	for i, hdr := range redeemHeaders {
+		if hdr != "allow" {
+			t.Fatalf("redeem call %d X-Magpie-Family-History = %q, want %q", i, hdr, "allow")
+		}
+	}
+
+	// 4. Malformed out-of-range HistoryFrom returned by an untrusted server is rejected by Join().
+	badSecret := randomKey()
+	badSalt := digest(badSecret)
+	badLogin := "malformed@example.invalid"
+	badCode := identityTag(badSalt, badLogin)[:16]
+	badSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(rw).Encode(redemption{
+			Upload: randomKey(),
+			Permit: Permit{
+				Salt:        badSalt,
+				Code:        badCode,
+				From:        now.UnixMilli(),
+				Until:       now.Add(24 * time.Hour).UnixMilli(),
+				HistoryFrom: now.UnixMilli() - weekMS - 1,
+			},
+		})
+	}))
+	defer badSrv.Close()
+	if err := Join(t.Context(), badSrv.URL, badSecret+badCode, badLogin); err != ErrDenied {
+		t.Fatalf("Join with out-of-range HistoryFrom = %v, want ErrDenied", err)
+	}
+}

@@ -769,7 +769,8 @@ func Join(ctx context.Context, address, invite, login string) error {
 	if !validHex(result.Upload, 64) ||
 		result.Permit.Salt != digest(secret) || result.Permit.Code != invite[64:] ||
 		result.Permit.From <= 0 || result.Permit.Until <= result.Permit.From ||
-		result.Permit.Until-result.Permit.From > (30*24*time.Hour).Milliseconds() {
+		result.Permit.Until-result.Permit.From > (30*24*time.Hour).Milliseconds() ||
+		(result.Permit.HistoryFrom != 0 && (result.Permit.HistoryFrom < result.Permit.From-weekMS || result.Permit.HistoryFrom >= result.Permit.From)) {
 		return ErrDenied
 	}
 	permitHash := result.Permit.binding()
@@ -902,6 +903,8 @@ func (client Client) requestAt(ctx context.Context, base, pinnedCert, method, pa
 		req.Header.Set("Accept", adminMediaType)
 	} else if path == "/v1/admin/reports" {
 		req.Header.Set("Accept", auditMediaType)
+	} else if path == "/v1/redeem" {
+		req.Header.Set("X-Magpie-Family-History", "allow")
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
