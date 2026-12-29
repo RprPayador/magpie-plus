@@ -4535,3 +4535,148 @@ test("presence decoupling: zero-usage evidence badge, heartbeat bar vs area char
   assert.equal(presFn.includes("innerHTML"), false, "renderMemberPresence must not use innerHTML");
 });
 
+test("family.html heartbeat scales stage height across 1/2/4/6/8 members, locks per-member Y lanes, renders independent obs ticks, and highlights hovered lane", () => {
+  const t0 = START;
+  const tConcurrent = START + 2 * HOUR;
+  const tSolo = START + 8 * HOUR;
+  const tObsOnly = START + 14 * HOUR;
+  const tEnd = START + 20 * HOUR;
+  const expectedHeights = new Map([
+    [1, 15],
+    [2, 22],
+    [4, 36],
+    [6, 44],
+    [8, 56]
+  ]);
+  let prevH = 0;
+
+  for (const count of [1, 2, 4, 6, 8]) {
+    const members = Array.from({ length: count }, (_, idx) => {
+      const total = (count - idx) * 20;
+      const timeline = [
+        { at: tConcurrent, usd: total * 0.5, deltaUsd: 12 }
+      ];
+      if (idx === 0 || idx === count - 1) {
+        timeline.push({ at: tSolo, usd: total, deltaUsd: 10 });
+      }
+      return {
+        name: `成员${idx + 1}`,
+        at: tEnd,
+        coverage: "complete",
+        input: total * 0.4,
+        output: total * 0.6,
+        cache: 0,
+        timeline
+      };
+    });
+    const pool = {
+      name: "Claude",
+      start: t0,
+      reset: RESET,
+      read: tEnd,
+      used: 55,
+      observations: [
+        { at: t0, used: 5, usd: 10 },
+        { at: tConcurrent, used: 20, usd: 40 },
+        { at: tObsOnly, used: 40, usd: 80 },
+        { at: tEnd, used: 55, usd: 110 }
+      ],
+      members
+    };
+
+    const env = bootFamily(baseReport([pool]));
+    const hbStage = env.mainEl.querySelector(".heartbeat-stage");
+    assert.ok(hbStage, `heartbeat stage must render for ${count} members`);
+    const wantH = expectedHeights.get(count);
+    assert.equal(hbStage.style.height, `${wantH}px`, `hbStage.style.height must be ${wantH}px for ${count} members`);
+    assert.ok(wantH > prevH, `stage height must strictly increase (${prevH} -> ${wantH})`);
+    prevH = wantH;
+
+    const hbSvg = hbStage.querySelector("svg");
+    assert.ok(hbSvg, `heartbeat SVG must render for ${count} members`);
+    assert.equal(hbSvg.getAttribute("height"), String(wantH), `SVG height must equal ${wantH} for ${count} members`);
+    assert.equal(hbSvg.getAttribute("preserveAspectRatio"), null, "heartbeat SVG must not set preserveAspectRatio=none");
+    const vbParts = hbSvg.getAttribute("viewBox").trim().split(/\s+/).map(Number);
+    assert.equal(vbParts[3], wantH, `SVG viewBox height must equal ${wantH} for ${count} members`);
+
+    // Lane guides + obs band guide + baseline + hoverLaneLine = count + 3 <line> elements
+    const lines = hbSvg.querySelectorAll("line");
+    assert.equal(lines.length, count + 3, `expected ${count + 3} <line> elements (guides + baseline + hoverLaneLine) for ${count} members`);
+
+    const rects = hbSvg.querySelectorAll("rect");
+    // Filter out hoverRect (fill === var(--fg)) and obs ticks (fill === var(--tone-5))
+    const obsRects = rects.filter(r => r.getAttribute("fill") === "var(--tone-5)");
+    const memberRects = rects.filter(r => r.getAttribute("fill") !== "var(--fg)" && r.getAttribute("fill") !== "var(--tone-5)");
+
+    // Every strong member rect must be >= 4px tall
+    assert.ok(memberRects.length >= count, `expected at least ${count} member rects, got ${memberRects.length}`);
+    for (const r of memberRects) {
+      assert.ok(Number(r.getAttribute("height")) >= 4, `member rect height must be >= 4px for ${count} members, got ${r.getAttribute("height")}`);
+    }
+
+    // Same member across concurrent bin (tConcurrent) and solo/2-member bin (tSolo) must share identical Y
+    const byX = new Map();
+    for (const r of memberRects) {
+      const x = r.getAttribute("x");
+      if (!byX.has(x)) byX.set(x, []);
+      byX.get(x).push(r);
+    }
+    const binsWithRects = [...byX.values()].sort((a, b) => Number(a[0].getAttribute("x")) - Number(b[0].getAttribute("x")));
+    assert.equal(binsWithRects.length, 2, `expected 2 active member bins for ${count} members`);
+    const concurrentBin = binsWithRects[0];
+    const soloBin = binsWithRects[1];
+    assert.equal(concurrentBin.length, count, `concurrent bin must render all ${count} members`);
+    const firstMemberConcurrentY = concurrentBin[0].getAttribute("y");
+    const firstMemberSoloY = soloBin[0].getAttribute("y");
+    assert.equal(firstMemberSoloY, firstMemberConcurrentY, `member 1 Y must remain identical across concurrency changes (${count} members)`);
+    if (count > 1) {
+      const lastMemberConcurrentY = concurrentBin[count - 1].getAttribute("y");
+      const lastMemberSoloY = soloBin[soloBin.length - 1].getAttribute("y");
+      assert.equal(lastMemberSoloY, lastMemberConcurrentY, `member ${count} Y must remain identical across concurrency changes`);
+    }
+
+    // Observation ticks must render at bottom band with opacity 0.72 in BOTH member-active (tConcurrent) AND member-empty (tObsOnly) bins
+    assert.ok(obsRects.length >= 4, `expected obs ticks in both active and empty bins for ${count} members, got ${obsRects.length}`);
+    const concurrentX = concurrentBin[0].getAttribute("x");
+    assert.ok(obsRects.some(r => r.getAttribute("x") === concurrentX), `obs tick must render independently in member-active bin (${count} members)`);
+    for (const r of obsRects) {
+      assert.equal(r.getAttribute("opacity"), "0.72");
+      assert.equal(Number(r.getAttribute("y")), wantH - 6);
+      assert.equal(Number(r.getAttribute("height")), 4);
+    }
+
+    // Lane-aware hover on 4-member case: hovering lane 0 vs lane 2 highlights matching tooltip item
+    if (count === 4) {
+      hbStage.clientHeight = wantH;
+      const clientX = Number(concurrentX) + 1;
+      // Lane 0 center: padTop(2) + 0*(5+2) + 2.5 = 4.5
+      hbStage.onpointermove({ pointerType: "mouse", clientX, clientY: 4.5 });
+      const hbTip = env.doc.querySelector(".heartbeat-tip");
+      assert.ok(hbTip && !hbTip.hidden, "heartbeat tip must be visible on hover");
+      const items0 = hbTip.querySelectorAll(".heartbeat-tip-item");
+      assert.equal(items0.length, 4, "tooltip must keep all 4 active members");
+      const hovered0 = items0.filter(el => el.classList.contains("is-hovered"));
+      assert.equal(hovered0.length, 1);
+      assert.ok(hovered0[0].textContent.includes("成员1"), `expected 成员1 highlighted, got ${hovered0[0].textContent}`);
+      assert.match(hbTip.textContent, /含系统观测采样/);
+
+      // Lane 2 center: padTop(2) + 2*(5+2) + 2.5 = 18.5
+      hbStage.onpointermove({ pointerType: "mouse", clientX, clientY: 18.5 });
+      const items2 = hbTip.querySelectorAll(".heartbeat-tip-item");
+      const hovered2 = items2.filter(el => el.classList.contains("is-hovered"));
+      assert.equal(hovered2.length, 1);
+      assert.ok(hovered2[0].textContent.includes("成员3"), `expected 成员3 highlighted, got ${hovered2[0].textContent}`);
+
+      // Obs band center: wantH - 6 + 2 = 32
+      hbStage.onpointermove({ pointerType: "mouse", clientX, clientY: wantH - 4 });
+      const obsNotes = hbTip.querySelectorAll(".heartbeat-tip-empty");
+      assert.ok(obsNotes.some(el => el.classList.contains("is-hovered")), "hovering observation band must highlight observation note");
+
+      // Keyboard navigation does not lock a specific member lane
+      hbStage.onkeydown({ key: "ArrowRight", preventDefault() {} });
+      const hoveredKey = hbTip.querySelectorAll(".heartbeat-tip-item").filter(el => el.classList.contains("is-hovered"));
+      assert.equal(hoveredKey.length, 0, "keyboard navigation must not highlight a single member lane");
+    }
+  }
+});
+
