@@ -4432,3 +4432,106 @@ test("single-family cooldown result isolates cooldown to target family without p
     "cooldown expiry must NEVER auto-trigger family:refresh-quotas"
   );
 });
+
+test("presence decoupling: zero-usage evidence badge, heartbeat bar vs area chart separation, and permanent presence indicators without innerHTML", () => {
+  const twoMinAgo = NOW - 2 * 60_000;
+  const threeHrsAgo = NOW - 3 * HOUR;
+  const payload = baseReport([{
+    name: "Gemini",
+    start: START,
+    reset: RESET,
+    read: NOW,
+    used: 24,
+    estimate: 1000,
+    total: { input: 100, output: 140, cache: 0, unpriced: 0 },
+    observations: [
+      { at: START + HOUR, used: 5, usd: 50 },
+      { at: NOW - 30 * 60_000, used: 24, usd: 240 }
+    ],
+    members: [
+      {
+        name: "active@example.invalid",
+        alias: "活跃成员",
+        at: NOW - 30 * 60_000,
+        coverage: "complete",
+        input: 100,
+        output: 140,
+        cache: 0,
+        client: "agy-usage 0.4.20",
+        online: false,
+        clientState: "offline",
+        lastSeen: threeHrsAgo,
+        timeline: [
+          { at: START + HOUR, usd: 50, deltaUsd: 50 },
+          { at: NOW - 30 * 60_000, usd: 240, deltaUsd: 190 }
+        ]
+      },
+      {
+        name: "zero-ev@example.invalid",
+        alias: "零消费待核验",
+        at: 0,
+        coverage: "waiting",
+        input: 0,
+        output: 0,
+        cache: 0,
+        client: "agy-usage 0.4.20",
+        online: true,
+        clientState: "evidence",
+        lastSeen: twoMinAgo,
+        devices: [{
+          deviceId: "dev-zero-1",
+          label: "Win-Desktop",
+          client: "agy-usage",
+          version: "0.4.20",
+          online: true,
+          state: "evidence",
+          lastSeen: twoMinAgo,
+          usd: 0
+        }]
+      }
+    ]
+  }], { now: NOW });
+
+  const env = bootFamily(payload, { now: NOW });
+
+  // Case A: zero-usage evidence member renders "无可核验调用" warn badge in exempt/passive row
+  const exemptRows = env.mainEl.querySelectorAll(".mem-exempt-row");
+  assert.equal(exemptRows.length, 1, "zero-usage member must render in passive/exempt row");
+  const evBadge = exemptRows[0].querySelectorAll(".usage-source").find(el => el.textContent === "无可核验调用");
+  assert.ok(evBadge, "zero-usage evidence member must render 无可核验调用 badge");
+  assert.ok(evBadge.className.includes("warn"), "evidence badge must have warn tone");
+
+  // Case B: heartbeat bar includes both active & zero-usage online members while area chart legend/series only includes active member
+  const hbStrip = env.mainEl.querySelector(".heartbeat-strip");
+  assert.ok(hbStrip, "heartbeat strip must render");
+  assert.match(hbStrip.querySelector(".heartbeat-head").textContent, /成员采样心跳/, "heartbeat header must reflect multi-member visibility including zero-usage online member");
+  const hbSvg = hbStrip.querySelector(".heartbeat-svg");
+  assert.ok(hbSvg, "heartbeat SVG must render");
+  const coloredRects = hbSvg.querySelectorAll("rect").filter(r => r.getAttribute("fill") && r.getAttribute("fill") !== "var(--fg)" && r.getAttribute("fill") !== "var(--tone-5)");
+  const distinctColors = new Set(coloredRects.map(r => r.getAttribute("fill")));
+  assert.equal(distinctColors.size, 2, "heartbeat strip must render colored pulses for both consumption member and zero-usage online member");
+  // Area chart legend must NOT include zero-usage member
+  const trendLegend = env.mainEl.querySelector(".trend-legend");
+  if (trendLegend) {
+    assert.doesNotMatch(trendLegend.textContent, /零消费待核验/, "area chart legend must exclude zero-usage member");
+  }
+
+  // Case C: permanent presence dots & relative time in both active panel and exempt row without relying on title hover or innerHTML
+  const activePanels = env.mainEl.querySelectorAll(".mem-panel");
+  assert.equal(activePanels.length, 1);
+  const activePresence = activePanels[0].querySelector(".presence-inline");
+  assert.ok(activePresence, "active member panel must permanently render .presence-inline");
+  assert.ok(activePresence.querySelector(".presence-dot.offline"), "offline active member must render gray .presence-dot.offline");
+  assert.match(activePresence.textContent, /离线.*3小时前/, "active member presence must show permanent offline status and 3小时前");
+
+  const exemptPresence = exemptRows[0].querySelector(".presence-inline");
+  assert.ok(exemptPresence, "passive/zero-usage member row must permanently render .presence-inline");
+  assert.ok(exemptPresence.querySelector(".presence-dot.online"), "online zero-usage member must render green .presence-dot.online");
+  assert.match(exemptPresence.textContent, /在线.*2分钟前/, "passive member presence must show permanent online status and 2分钟前");
+
+  // Verify no innerHTML is used in renderMemberPresence
+  const htmlSrc = fs.readFileSync(path.join(__dirname, "../family.html"), "utf8");
+  const presFn = htmlSrc.slice(htmlSrc.indexOf("function renderMemberPresence"), htmlSrc.indexOf("function memberColorKey"));
+  assert.equal(presFn.includes("innerHTML"), false, "renderMemberPresence must not use innerHTML");
+});
+

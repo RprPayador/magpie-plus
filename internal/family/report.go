@@ -397,6 +397,7 @@ type Member struct {
 	TermEnd                 string              `json:"termEnd,omitempty"`
 	Client                  string              `json:"client,omitempty"`
 	ClientState             string              `json:"clientState,omitempty"`
+	Online                  bool                `json:"online,omitempty"`
 	LastSeen                int64               `json:"lastSeen,omitempty"`
 	AccessState             string              `json:"accessState,omitempty"`
 	IntegrityStatus         string              `json:"integrityStatus,omitempty"`

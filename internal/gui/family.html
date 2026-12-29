@@ -672,6 +672,27 @@ button.text:hover:not(:disabled) { background: var(--pill); color: var(--fg); }
 .s-dot.accent { background: var(--tone-3); }
 .s-dot.pulse { animation: pulseDot 1.6s ease-in-out infinite; }
 
+.presence-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--fg-2);
+  white-space: nowrap;
+}
+.presence-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  display: inline-block;
+  flex: none;
+  background: var(--tone-5);
+}
+.presence-dot.online { background: var(--tone-2); }
+.presence-dot.warn { background: var(--tone-1); }
+.presence-dot.offline { background: var(--tone-5); }
+.presence-time { color: var(--fg-2); }
+
 .usage-source {
   display: inline-flex;
   align-items: center;
@@ -2730,6 +2751,21 @@ function summarizeMemberDeviceDiags(m, options = {}) {
   const { suppressWaiting = false } = options;
   const devs = Array.isArray(m?.devices) ? m.devices : [];
   const entries = devs.map(d => ({ d, diag: classifyClientDiag(d?.state) }));
+  if (!entries.length && m?.clientState) {
+    const fallbackDiag = classifyClientDiag(m.clientState);
+    if (fallbackDiag.abnormal) {
+      entries.push({
+        d: {
+          deviceId: "default",
+          client: m.client || "",
+          state: m.clientState,
+          online: isMemberOnline(m),
+          lastSeen: memberLastSeen(m)
+        },
+        diag: fallbackDiag
+      });
+    }
+  }
   const abnormal = entries
     .filter(({ diag }) => diag.abnormal && !(suppressWaiting && diag.raw.toLowerCase() === "waiting"))
     .sort((a, b) => b.diag.rank - a.diag.rank);
@@ -2744,8 +2780,8 @@ function renderMemberDiagBadges(container, m, report, options = {}) {
   const summary = summarizeMemberDeviceDiags(m, options);
   if (!summary.abnormal.length) return summary;
   const { devs, abnormal, grouped } = summary;
-  const fallbackLastSeen = devs.length === 1 && m?.lastSeen > 0 ? m.lastSeen : 0;
-  if (devs.length === 1) {
+  const fallbackLastSeen = devs.length <= 1 && m?.lastSeen > 0 ? m.lastSeen : 0;
+  if (devs.length <= 1) {
     const { d, diag } = abnormal[0];
     const badge = add(container, "span", diag.short, "usage-source" + (diag.tone ? " " + diag.tone : ""));
     badge.title = formatDeviceDiagTip(d, diag, report, fallbackLastSeen);
@@ -4208,6 +4244,43 @@ const isActiveMember = m => !!m && m.coverage !== "exempt" && (
   (Array.isArray(m.timeline) && m.timeline.length > 0) ||
   (Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0)
 );
+function isMemberOnline(m) {
+  if (!m) return false;
+  if (typeof m.online === "boolean") return m.online;
+  if (Array.isArray(m.devices) && m.devices.some(d => d?.online === true)) return true;
+  return m.clientState === "online";
+}
+function memberLastSeen(m) {
+  let best = numeric(m?.lastSeen) && m.lastSeen > 0 ? m.lastSeen : 0;
+  if (Array.isArray(m?.devices)) {
+    for (const d of m.devices) {
+      if (numeric(d?.lastSeen) && d.lastSeen > best) best = d.lastSeen;
+    }
+  }
+  return best;
+}
+const hasHeartbeatVisibility = m => !!m && (
+  isActiveMember(m) ||
+  isMemberOnline(m) ||
+  memberLastSeen(m) > 0 ||
+  String(m.clientState || "").toLowerCase() === "evidence" ||
+  (Array.isArray(m.devices) && m.devices.some(d => d?.online === true || (numeric(d?.lastSeen) && d.lastSeen > 0) || String(d?.state || "").toLowerCase() === "evidence"))
+);
+function renderMemberPresence(container, m, report) {
+  if (!m) return null;
+  const lastSeen = memberLastSeen(m);
+  const hasInfo = Boolean(m.client) || typeof m.online === "boolean" || lastSeen > 0 || Boolean(m.clientState) || (Array.isArray(m.devices) && m.devices.length > 0);
+  if (!hasInfo) return null;
+  const online = isMemberOnline(m);
+  const ago = lastSeen > 0 ? relAgo(lastSeen, report?.now) : "";
+  const pill = add(container, "span", "", "presence-inline");
+  add(pill, "i", "", "presence-dot " + (online ? "online" : "offline"));
+  add(pill, "span", ago ? `${online ? "在线" : "离线"} · ${ago}` : (online ? "在线" : "离线"), "presence-time");
+  if (lastSeen > 0) {
+    pill.title = `${online ? "在线" : "离线"} · 最后心跳 ${date(lastSeen)}${ago ? ` (${ago})` : ""}`;
+  }
+  return pill;
+}
 function memberColorKey(m, fallbackIdx = 0) {
   if (typeof m === "string") {
     const s = m.trim().toLowerCase();
@@ -6172,13 +6245,13 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
   const useFull = hasEarly && scope !== "post";
   const postMinAt = hasEarly && !useFull && numeric(pool?.start) && pool.start > 86400000 ? pool.start : 0;
   const active = [...(pool?.members || [])]
-    .filter(isActiveMember)
+    .filter(hasHeartbeatVisibility)
     .sort((a, b) => memberCycleTotalUsd(b) - memberCycleTotalUsd(a));
   const cycleStart = useFull && pool.cycleStart > 86400000
     ? pool.cycleStart
     : (pool.start > 86400000 ? pool.start : (pool.reset > 86400000 ? pool.reset - 7 * 86400000 : 0));
 
-  // Collect real member sampling/activity timestamps (faithfully leaving sleep gaps empty)
+  // Collect real member sampling/activity timestamps and /v1/policy heartbeat timestamps
   const memberEvents = [];
   for (let idx = 0; idx < active.length; idx++) {
     const m = active[idx];
@@ -6187,6 +6260,7 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
     const label = memberDisplayName(m);
     const tl = useFull && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0 ? m.cycleTimeline : m.timeline;
     const isBuckets = (useFull && Array.isArray(m.cycleTimeline) && m.cycleTimeline.length > 0) || m.timelineSource === "buckets";
+    const seenEventAt = new Set();
     if (Array.isArray(tl) && tl.length > 0) {
       for (let i = 0; i < tl.length; i++) {
         const p = tl[i];
@@ -6200,10 +6274,30 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
           // For sample history, skip synthetic cycle-start 0 anchor if later samples exist.
           if (i === 0 && tl.length > 1 && p.usd === 0 && cycleStart > 0 && Math.abs(p.at - cycleStart) < 60000) continue;
         }
-        memberEvents.push({ key, at: p.at, color, label, strong: delta > 0.5 });
+        seenEventAt.add(p.at);
+        memberEvents.push({ key, at: p.at, color, label, strong: delta > 0.5, source: "usage" });
       }
     } else if (m.at > 0 && (!postMinAt || m.at >= postMinAt)) {
-      memberEvents.push({ key, at: m.at, color, label, strong: (usd(m) || 0) > 0.5 });
+      seenEventAt.add(m.at);
+      memberEvents.push({ key, at: m.at, color, label, strong: (usd(m) || 0) > 0.5, source: "usage" });
+    }
+    const heartbeatCandidates = [];
+    if (numeric(m.lastSeen) && m.lastSeen > 0) {
+      heartbeatCandidates.push({ at: m.lastSeen, state: m.clientState || "" });
+    }
+    if (Array.isArray(m.devices)) {
+      for (const d of m.devices) {
+        if (numeric(d?.lastSeen) && d.lastSeen > 0) {
+          heartbeatCandidates.push({ at: d.lastSeen, state: d.state || m.clientState || "" });
+        }
+      }
+    }
+    for (const hb of heartbeatCandidates) {
+      if ((postMinAt && hb.at < postMinAt) || seenEventAt.has(hb.at)) continue;
+      seenEventAt.add(hb.at);
+      const diag = classifyClientDiag(hb.state);
+      const stateLabel = diag.abnormal ? diag.short : (isMemberOnline(m) ? "在线" : "离线");
+      memberEvents.push({ key, at: hb.at, color, label, strong: false, source: "heartbeat", stateLabel });
     }
   }
 
@@ -6266,10 +6360,10 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
       bins[binOf(at)].hasObs = true;
     }
     for (const ev of memberEvents) {
-      if (ev.at < t0 || ev.at > t1) continue;
-      const b = bins[binOf(ev.at)];
+      if (ev.at < t0 || (ev.source !== "heartbeat" && ev.at > t1)) continue;
+      const b = bins[binOf(Math.min(ev.at, t1))];
       const prev = b.members.get(ev.key);
-      if (!prev || ev.strong) b.members.set(ev.key, ev);
+      if (!prev || ev.strong || (prev.source === "heartbeat" && ev.source !== "heartbeat")) b.members.set(ev.key, ev);
     }
 
     const slotW = plotW / BINS;
@@ -6389,8 +6483,11 @@ function renderColoredHeartbeat(parent, pool, readings, bucketSeries, domain, me
       for (const item of bin.members.values()) {
         const chip = add(wrap, "span", "", "heartbeat-tip-item");
         add(chip, "i").style.background = item.color;
-        chip.append(item.label);
-        names.push(item.label);
+        const display = item.source === "heartbeat"
+          ? `${item.label}（最近心跳${item.stateLabel ? " · " + item.stateLabel : ""}）`
+          : item.label;
+        chip.append(display);
+        names.push(display);
       }
       summaryText = names.join("、");
     } else if (bin.hasObs) {
@@ -7623,8 +7720,9 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
   add(st, "i", "", "s-dot " + covCls);
   const stLabel = m.coverage === "complete" ? "已上报" : (coverageLabels[m.coverage] || "已上报");
   st.append(m.at > 0 ? `${stLabel} · ${date(m.at)}` : stLabel);
+  renderMemberPresence(meta, m, report);
   if (m.client) {
-    const online = m.clientState === "online";
+    const online = isMemberOnline(m);
     const verifiedSuffix = m.integrityStatus === "verified" ? " · 已校验" : "";
     const cTag = add(meta, "span", m.client + verifiedSuffix, "mem-meta-quiet");
     const tipParts = [m.lastSeen > 0 ? `${online ? "在线" : "离线"} · 最后心跳 ${date(m.lastSeen)} (${relAgo(m.lastSeen, report.now)})` : m.client];
@@ -7911,6 +8009,7 @@ function renderExemptMemberRow(parent, report, pool, m) {
   }
 
   const rightCol = add(row, "div", "", "mem-usage quiet");
+  renderMemberPresence(rightCol, m, report);
   renderMemberDiagBadges(rightCol, m, report, { suppressWaiting: m.coverage === "waiting" });
   const statusText = m.coverage === "exempt"
     ? "免报 · 共享席位"
