@@ -843,4 +843,3 @@ func TestEnrichAdminReportZeroUsageEvidenceDeviceSynthesis(t *testing.T) {
 		t.Fatalf("active member secondary zero-usage device unexpected: %+v", activeM.Devices[1])
 	}
 }
-
