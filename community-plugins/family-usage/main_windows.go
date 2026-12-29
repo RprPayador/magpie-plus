@@ -32,6 +32,30 @@ func (dirs paths) engine() familyupdate.Engine {
 	return familyupdate.Engine{Data: dirs.data, Client: clientKind, Version: version, Key: releasePublicKey}
 }
 
+func (dirs paths) applyUpdate(ctx context.Context, member membership, release familyupdate.Release) error {
+	return member.installUpdate(ctx, dirs.engine(), release)
+}
+
+func (member membership) installUpdate(ctx context.Context, engine familyupdate.Engine, release familyupdate.Release) error {
+	if !release.Trusted(engine.Client, engine.Version, engine.Key) {
+		return invalidStorage
+	}
+	response, err := member.raw(ctx, http.MethodGet, "/v1/update", member.Upload, nil, nil)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "application/octet-stream" ||
+		response.ContentLength != -1 && response.ContentLength != release.Size {
+		return offline
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, release.Size+1))
+	if err != nil {
+		return offline
+	}
+	return engine.Install(ctx, release, data)
+}
+
 func panel(address, key string, dirs paths, commands chan<- action) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		headers := writer.Header()
