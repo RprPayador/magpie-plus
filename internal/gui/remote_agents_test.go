@@ -174,7 +174,7 @@ func TestRemoteAgentsServerAliasesMapping(t *testing.T) {
 			name: "via and explicit label key",
 			aliases: func(string) map[string]string {
 				return map[string]string{
-					"via:localhost": "Tablet-A-Orca",
+					"via:localhost":  "Tablet-A-Orca",
 					"label:Tablet-A": "Tablet-A-Operit",
 				}
 			},
@@ -184,7 +184,7 @@ func TestRemoteAgentsServerAliasesMapping(t *testing.T) {
 			aliases: func(string) map[string]string {
 				return map[string]string{
 					"via:localhost": "Tablet-A-Orca",
-					"Tablet-A":       "Tablet-A-Operit",
+					"Tablet-A":      "Tablet-A-Operit",
 				}
 			},
 		},

@@ -227,3 +227,54 @@ func TestOrcaCopiesFromTheListing(t *testing.T) {
 		t.Errorf("with nothing of the user's listed, orcaCopies dropped %d", 3-len(got))
 	}
 }
+
+func TestOrcaAgyDirsInStrictSecurityBoundaryAndRelaxedSlots(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	data := filepath.Join(root, "orca-data")
+	target := filepath.Join(root, "external-slot")
+
+	// Regular slot with non-32-hex name (accepted by strict mode, ignored by default).
+	relaxedSlot := filepath.Join(data, "agy-sessions", "custom-slot-name")
+	if err := os.MkdirAll(filepath.Join(relaxedSlot, "conversations"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Regular 32-hex slot (accepted by both).
+	hexSlot := filepath.Join(data, "agy-sessions", "0123456789abcdef0123456789abcdef")
+	if err := os.MkdirAll(filepath.Join(hexSlot, "conversations"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// External target for symlinked 32-hex slot (accepted by default, rejected by strict).
+	if err := os.MkdirAll(filepath.Join(target, "conversations"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symlinkSlot := filepath.Join(data, "agy-sessions", "fedcba9876543210fedcba9876543210")
+	if err := os.Symlink(target, symlinkSlot); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	normal := orcaAgyDirsIn("linux", home, data)
+	if !slices.Contains(normal, hexSlot) || !slices.Contains(normal, symlinkSlot) {
+		t.Fatalf("default orcaAgyDirsIn should keep hex and symlink slots: %v", normal)
+	}
+	if slices.Contains(normal, relaxedSlot) {
+		t.Fatalf("default orcaAgyDirsIn should still filter non-32-hex slot: %v", normal)
+	}
+
+	strict := orcaAgyDirsInStrict("linux", home, data)
+	if !slices.Contains(strict, hexSlot) || !slices.Contains(strict, relaxedSlot) {
+		t.Fatalf("orcaAgyDirsInStrict should include both hex and relaxed regular slots: %v", strict)
+	}
+	if slices.Contains(strict, symlinkSlot) {
+		t.Fatalf("orcaAgyDirsInStrict must reject symlinked slot %s: %v", symlinkSlot, strict)
+	}
+
+	// Symlinked data root itself must be rejected by strict mode.
+	linkData := filepath.Join(root, "orca-link")
+	if err := os.Symlink(data, linkData); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if got := orcaAgyDirsInStrict("linux", home, linkData); len(got) != 0 {
+		t.Fatalf("orcaAgyDirsInStrict must reject symlinked data root: %v", got)
+	}
+}

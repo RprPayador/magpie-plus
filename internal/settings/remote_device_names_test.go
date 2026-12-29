@@ -32,7 +32,7 @@ func TestRemoteDeviceNamesPersistenceAndNormalization(t *testing.T) {
 	if err := Save(Settings{
 		RemoteDeviceNames: map[string]string{
 			" via:localhost ": "  Tablet-A-Orca  ",
-			"label:Tablet-A":   "Tablet-A   Operit",
+			"label:Tablet-A":  "Tablet-A   Operit",
 			"empty-val":       "   ",
 			"   ":             "ignored",
 			"bad\nkey":        "ignored",
@@ -43,9 +43,9 @@ func TestRemoteDeviceNamesPersistenceAndNormalization(t *testing.T) {
 	}
 
 	want := map[string]string{
-		"via:localhost": "Tablet-A-Orca",
+		"via:localhost":  "Tablet-A-Orca",
 		"label:Tablet-A": "Tablet-A Operit",
-		"long":          strings.Repeat("名", 64),
+		"long":           strings.Repeat("名", 64),
 	}
 	if got := Load().RemoteDeviceNames; !reflect.DeepEqual(got, want) {
 		t.Fatalf("Load().RemoteDeviceNames = %v, want %v", got, want)

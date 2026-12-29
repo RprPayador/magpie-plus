@@ -431,7 +431,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		for index := range report.Pools {
 			srv.enrichMemberMetrics(report.Group, &report.Pools[index])
 			if report.Pools[index].Estimate <= 0 {
-				srv.applyPlanHistoryEstimateForPool(report.Group, &report.Pools[index], now)
+				srv.applyPlanHistoryEstimateForPool(report.Group, &report.Pools[index], now, true)
 			}
 		}
 		rw.Header().Set("Content-Type", "application/json")
@@ -652,7 +652,8 @@ func (srv *Server) reconcileGroupEarlyResets(current *group) {
 			if book == nil || book.Current.Reset <= 0 {
 				continue
 			}
-			if len(detectOfficialEarlyResets(srv.dir, current.Name, poolName, book.Current.Reset, book.Current.CycleFloorMS)) > 0 {
+			if book.hasDuplicateEmptyEarlyReset() ||
+				len(detectOfficialEarlyResets(srv.dir, current.Name, poolName, book.Current.Reset, earlyResetReadFloor(book.Current))) > 0 {
 				needsWrite = true
 				break
 			}
