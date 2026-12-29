@@ -444,7 +444,7 @@ func (srv *Server) readPolicy() (storedPolicy, error) {
 		bundleIsV2:         map[string]bool{},
 	}
 	raw, err := os.ReadFile(filepath.Join(srv.dir, "policy.json"))
-	if !errors.Is(err, os.ErrNotExist) && (err != nil || decode(raw, &policy) != nil) {
+	if !errors.Is(err, os.ErrNotExist) && (err != nil || decodeForwardCompat(raw, &policy) != nil) {
 		return policy, errUnavailable
 	}
 	if policy.IntervalSeconds < minSyncSeconds || policy.IntervalSeconds > maxSyncSeconds ||
@@ -473,7 +473,7 @@ func (srv *Server) readPolicy() (storedPolicy, error) {
 			}
 			data, err := os.ReadFile(path)
 			var release updateRelease
-			if err != nil || decode(data, &release) != nil || release.Client != client || release.Version != version {
+			if err != nil || decodeForwardCompat(data, &release) != nil || release.Client != client || release.Version != version {
 				continue
 			}
 			if platform == defaultUpdatePlatform {

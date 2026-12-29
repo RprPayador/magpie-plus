@@ -490,7 +490,7 @@ func (srv *Server) lockAccess() (map[string]authorization, func(), error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return records, unlock, nil
 	}
-	if err != nil || decode(raw, &records) != nil || records == nil {
+	if err != nil || decodeForwardCompat(raw, &records) != nil || records == nil {
 		unlock()
 		return nil, nil, errUnavailable
 	}

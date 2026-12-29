@@ -519,10 +519,9 @@ func decode(data []byte, into any) error {
 	return nil
 }
 
-// decodeResponse decodes a server HTTP JSON response forward-compatibly
-// (ignoring unknown future fields) while still validating UTF-8 and ensuring
-// exactly one JSON value with no trailing data.
-func decodeResponse(data []byte, into any) error {
+// decodeForwardCompat decodes HTTP responses and persisted state files while
+// ignoring unknown future fields, preserving UTF-8 and single-value checks.
+func decodeForwardCompat(data []byte, into any) error {
 	if !utf8.Valid(data) {
 		return errors.New("invalid family data")
 	}
