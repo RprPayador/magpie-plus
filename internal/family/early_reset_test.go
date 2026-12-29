@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -3210,9 +3211,6 @@ func TestDetectOfficialEarlyResetsOnOversizedHistory(t *testing.T) {
 }
 
 func TestReconcileGroupEarlyResetsWriteErrorPropagatedAndLoggedByReport(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("read-only directory write restriction is not enforced as root")
-	}
 	dir := t.TempDir()
 	const groupName = "Fam-Reconcile-Err"
 	const poolName = "Gemini"
@@ -3225,6 +3223,8 @@ func TestReconcileGroupEarlyResetsWriteErrorPropagatedAndLoggedByReport(t *testi
 		{Pool: poolName, Reset: resetMS, Read: dropAt, Used: 1.0},
 	})
 
+	writeErr := errors.New("injected ledger write failure")
+	writeCalls := 0
 	grp := &group{
 		Name:    groupName,
 		Owner:   "owner@example.invalid",
@@ -3235,6 +3235,10 @@ func TestReconcileGroupEarlyResetsWriteErrorPropagatedAndLoggedByReport(t *testi
 		dir:    dir,
 		groups: map[string]*group{groupName: grp},
 		Now:    func() time.Time { return bjtTime(2026, 12, 28, 11, 0, 0) },
+		writeLedger: func(string, []byte, os.FileMode) error {
+			writeCalls++
+			return writeErr
+		},
 	}
 	// Seed a ledger file for the family so reconcileGroupEarlyResets detects the early reset and attempts writeback.
 	pools := map[string]*ledger{
@@ -3253,14 +3257,11 @@ func TestReconcileGroupEarlyResetsWriteErrorPropagatedAndLoggedByReport(t *testi
 		t.Fatal(err)
 	}
 
-	// Make directory read-only so steady.WriteFile cannot create temp file for ledger writeback.
-	if err := os.Chmod(dir, 0500); err != nil {
-		t.Fatal(err)
+	if err := srv.reconcileGroupEarlyResets(grp); !errors.Is(err, writeErr) {
+		t.Fatalf("expected reconcileGroupEarlyResets to return wrapped %v, got %v", writeErr, err)
 	}
-	defer os.Chmod(dir, 0700)
-
-	if err := srv.reconcileGroupEarlyResets(grp); err == nil {
-		t.Fatalf("expected reconcileGroupEarlyResets to return error when directory is read-only")
+	if writeCalls != 1 {
+		t.Fatalf("expected 1 ledger write attempt from reconcileGroupEarlyResets, got %d", writeCalls)
 	}
 
 	var rep Report
@@ -3271,10 +3272,13 @@ func TestReconcileGroupEarlyResetsWriteErrorPropagatedAndLoggedByReport(t *testi
 	if repErr != nil {
 		t.Fatalf("expected report to succeed even when early-reset writeback fails, got %v", repErr)
 	}
+	if writeCalls != 2 {
+		t.Fatalf("expected report to trigger ledger writeback attempt, got %d total calls", writeCalls)
+	}
 	if rep.Group != groupName {
 		t.Fatalf("unexpected report group: %q", rep.Group)
 	}
-	if !strings.Contains(logs, "reconcile early resets") || !strings.Contains(logs, groupName) {
+	if !strings.Contains(logs, "reconcile early resets") || !strings.Contains(logs, groupName) || !strings.Contains(logs, writeErr.Error()) {
 		t.Fatalf("expected warning log from report when reconcileGroupEarlyResets fails, got %q", logs)
 	}
 }

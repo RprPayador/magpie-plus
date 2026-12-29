@@ -103,7 +103,15 @@ type Server struct {
 	limiter          *rateLimiter
 	challenges       *challengeStore
 	attestClockSkew  time.Duration
+	writeLedger      func(path string, data []byte, perm os.FileMode) error
 	mu               *sync.RWMutex
+}
+
+func (srv *Server) writeLedgerFile(path string, data []byte, perm os.FileMode) error {
+	if srv != nil && srv.writeLedger != nil {
+		return srv.writeLedger(path, data, perm)
+	}
+	return steady.WriteFile(path, data, perm)
 }
 
 func (srv *Server) ledgerLock() *sync.RWMutex {
@@ -692,7 +700,7 @@ func (srv *Server) reconcileGroupEarlyResets(current *group) error {
 		if err != nil {
 			return fmt.Errorf("reconcile early resets marshal ledger %s: %w", current.Name, err)
 		}
-		if err := steady.WriteFile(path, data, 0600); err != nil {
+		if err := srv.writeLedgerFile(path, data, 0600); err != nil {
 			return fmt.Errorf("reconcile early resets write ledger %s: %w", current.Name, err)
 		}
 	}
