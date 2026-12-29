@@ -126,7 +126,7 @@ func (dirs paths) load(name string, value any) error {
 		return invalidStorage
 	}
 	plain, err := protect(sealed, false)
-	if err != nil || !strict(plain, value) {
+	if err != nil || !decodeStorage(plain, value) {
 		return invalidStorage
 	}
 	return nil
@@ -242,6 +242,36 @@ func panel(address, key string, dirs paths, commands chan<- action) http.Handler
 		body, err := io.ReadAll(http.MaxBytesReader(writer, request.Body, 4096))
 		if err != nil || !strict(body, &input) {
 			writer.WriteHeader(400)
+			return
+		}
+		if input.Op == "report" {
+			writer.Header().Set("Content-Type", "application/json")
+			var member membership
+			login := dirs.login()
+			err := dirs.load(authorizationFile, &member)
+			if errors.Is(err, os.ErrNotExist) {
+				json.NewEncoder(writer).Encode(map[string]string{"state": "off"})
+				return
+			}
+			if err != nil || !isHex(member.Upload, 64) {
+				json.NewEncoder(writer).Encode(map[string]string{"state": "storage"})
+				return
+			}
+			ctx, cancel := context.WithTimeout(request.Context(), 8*time.Second)
+			defer cancel()
+			if err := dirs.guard(ctx, member, login); err != nil {
+				json.NewEncoder(writer).Encode(map[string]string{"state": err.Error()})
+				return
+			}
+			report, err := member.report(ctx)
+			if err == nil {
+				err = dirs.guard(ctx, member, login)
+			}
+			if err != nil {
+				json.NewEncoder(writer).Encode(map[string]string{"state": err.Error()})
+				return
+			}
+			json.NewEncoder(writer).Encode(report)
 			return
 		}
 		input.reply = make(chan status, 1)
