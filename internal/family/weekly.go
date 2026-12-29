@@ -572,7 +572,7 @@ func clipWindowUsageSinceWithFloor(w Window, usageSince, poolFloorMS int64) (Win
 		var droppedUSD float64
 		droppedCount := 0
 		for _, b := range w.Buckets {
-			if b.At*1000+bucketDurMS <= effSince {
+			if isBucketBeforeEarlyResetFloor(b.At, poolFloorMS) || (usageSince > 0 && b.At*1000+bucketDurMS <= usageSince) {
 				droppedUSD += b.USD()
 				droppedCount++
 				continue
