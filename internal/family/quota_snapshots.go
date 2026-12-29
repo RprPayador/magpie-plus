@@ -310,6 +310,7 @@ func fuseQuotaSnapshots(report *Report, book directory, snaps map[string]QuotaSn
 					for i := range pool.Members {
 						pool.Members[i].AtRead = 0
 						pool.Members[i].atReadGrace = false
+						pool.Members[i].read = 0
 					}
 				}
 				pool.Used = cloneFloat(snap.Used)
