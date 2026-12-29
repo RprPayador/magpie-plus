@@ -108,7 +108,7 @@ func (dirs paths) sync(ctx context.Context, member membership, history localHist
 		out.interval = time.Duration(plan.IntervalSeconds) * time.Second
 		if plan.autoUpgradeAllowed() && plan.Update != nil && releasePublicKey != "" {
 			out.update = "failed"
-			if err := member.installUpdate(ctx, dirs.engine(), *plan.Update); err == nil {
+			if err := dirs.applyUpdate(ctx, member, *plan.Update); err == nil {
 				out.update = plan.Update.Version
 			}
 		}
@@ -188,7 +188,7 @@ type controller struct {
 	status      status
 	member      membership
 	history     localHistory
-	watch       desktopWatch
+	watches     map[string]*desktopWatch
 	next, saved time.Time
 	interval    time.Duration
 	retry       time.Duration
@@ -360,7 +360,7 @@ func (worker *controller) sample(ctx context.Context, now time.Time) {
 		if worker.cancel != nil {
 			worker.cancel()
 		}
-		worker.watch = desktopWatch{}
+		worker.watches = nil
 		worker.status.State, worker.status.Desktop, worker.status.Windows = "identity", false, nil
 		worker.next = time.Time{}
 		return
@@ -373,9 +373,28 @@ func (worker *controller) sample(ctx context.Context, now time.Time) {
 		return
 	}
 	if member.Scope.Desktop && worker.status.State != readOnly.Error() {
-		added := worker.watch.sample(filepath.Join(worker.dirs.roaming, "Antigravity"), login, now, worker.history.Desktop)
-		worker.status.Desktop = worker.watch.file != nil
-		if added || len(worker.watch.pending) > 0 && now.Sub(worker.saved) >= 30*time.Second {
+		if worker.watches == nil {
+			worker.watches = map[string]*desktopWatch{}
+		}
+		var added, observing, hasPending bool
+		for _, src := range worker.dirs.desktopSources() {
+			watch := worker.watches[src.root]
+			if watch == nil {
+				watch = &desktopWatch{}
+				worker.watches[src.root] = watch
+			}
+			if watch.sample(src.root, login, now, worker.history.Desktop) {
+				added = true
+			}
+			if watch.file != nil {
+				observing = true
+			}
+			if len(watch.pending) > 0 {
+				hasPending = true
+			}
+		}
+		worker.status.Desktop = observing
+		if added || hasPending && now.Sub(worker.saved) >= 30*time.Second {
 			worker.persist()
 		}
 	}

@@ -509,26 +509,6 @@ func (member membership) policy(ctx context.Context, client, version, state stri
 	return policy, nil
 }
 
-func (member membership) installUpdate(ctx context.Context, engine familyupdate.Engine, release familyupdate.Release) error {
-	if !release.Trusted(engine.Client, engine.Version, engine.Key) {
-		return invalidStorage
-	}
-	response, err := member.raw(ctx, http.MethodGet, "/v1/update", member.Upload, nil, nil)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "application/octet-stream" ||
-		response.ContentLength != -1 && response.ContentLength != release.Size {
-		return offline
-	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, release.Size+1))
-	if err != nil {
-		return offline
-	}
-	return engine.Install(ctx, release, data)
-}
-
 func parseInvite(text string, selected scope) (membership, string, error) {
 	address, payload, found := strings.Cut(strings.TrimSpace(text), "#")
 	invite, cert, pinned := strings.Cut(payload, ".")

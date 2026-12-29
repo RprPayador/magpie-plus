@@ -389,6 +389,189 @@ func TestPrejoinCheckAOwnerExemptionAndQuotaLagProtection(t *testing.T) {
 	})
 }
 
+func TestPrejoinCheckCReadTimingAndQuotaLagProtection(t *testing.T) {
+	cycleStart := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC).UnixMilli()
+	cycleReset := cycleStart + weekMS
+	joinAt := cycleStart + 24*int64(time.Hour/time.Millisecond)
+	poolUsed := 20.0
+	baselineEst := 2000.0 // 20% => $400, Check A threshold 1.15 * 20% => 23% ($460)
+	obsBeforeJoin := []QuotaObservation{
+		{At: joinAt - int64(time.Hour/time.Millisecond), Used: 20.0, USD: new(100.0)},
+	}
+	memberJoinAt := map[string]int64{"newcomer@example.invalid": joinAt}
+
+	t.Run("poolRead <= joinAt does not false-positive when mid-cycle joiner spends heavily before official refresh", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			poolRead int64
+		}{
+			{name: "before_join", poolRead: joinAt - 15*int64(time.Minute/time.Millisecond)},
+			{name: "equal_join", poolRead: joinAt},
+			{name: "zero_read", poolRead: 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				member := Member{
+					Name:   "newcomer@example.invalid",
+					Alias:  "Newcomer",
+					At:     joinAt + 10*int64(time.Minute/time.Millisecond),
+					AtRead: 120, // even if non-zero, poolRead <= joinAt must gate Check C
+					Amount: Amount{Input: 120},
+				}
+				owner := Member{
+					Name:   "owner@example.invalid",
+					Alias:  "Owner",
+					At:     joinAt,
+					AtRead: 100,
+					Amount: Amount{Input: 100},
+				}
+				suspects := detectPrejoinPollution(
+					[]Member{owner, member},
+					cycleStart, cycleReset, tc.poolRead,
+					&poolUsed, false,
+					220, baselineEst, obsBeforeJoin, memberJoinAt, "owner@example.invalid",
+				)
+				if len(suspects) != 0 {
+					t.Fatalf("poolRead=%d <= joinAt=%d must not trigger Check C, got %+v", tc.poolRead, joinAt, suspects)
+				}
+				pool := &Pool{
+					Name:         "Gemini",
+					Start:        cycleStart,
+					Reset:        cycleReset,
+					Read:         tc.poolRead,
+					Used:         &poolUsed,
+					Members:      []Member{owner, member},
+					Total:        Amount{Input: 220},
+					Observations: obsBeforeJoin,
+					memberJoinAt: memberJoinAt,
+					ownerEmail:   "owner@example.invalid",
+				}
+				if poolHasPrejoinSuspect(pool, baselineEst, "") {
+					t.Fatalf("poolHasPrejoinSuspect must return false when poolRead=%d <= joinAt=%d", tc.poolRead, joinAt)
+				}
+			})
+		}
+	})
+
+	t.Run("poolRead > joinAt with quota lag or newer member upload does not false-positive when AtRead is 0 or below threshold", func(t *testing.T) {
+		poolRead := joinAt + 30*int64(time.Minute/time.Millisecond)
+		owner := Member{
+			Name:   "owner@example.invalid",
+			Alias:  "Owner",
+			At:     poolRead,
+			AtRead: 100,
+			Amount: Amount{Input: 100},
+		}
+		for _, tc := range []struct {
+			name             string
+			quotaBehindUsage bool
+			memberAt         int64
+			atRead           float64
+		}{
+			{
+				name:             "quota_behind_zero_at_read",
+				quotaBehindUsage: true,
+				memberAt:         poolRead + 10*int64(time.Minute/time.Millisecond),
+				atRead:           0,
+			},
+			{
+				name:             "member_newer_than_read_zero_at_read",
+				quotaBehindUsage: false,
+				memberAt:         poolRead + 10*int64(time.Minute/time.Millisecond),
+				atRead:           0,
+			},
+			{
+				name:             "quota_behind_at_read_below_30_usd",
+				quotaBehindUsage: true,
+				memberAt:         poolRead + 10*int64(time.Minute/time.Millisecond),
+				atRead:           25, // <= $30 Check C floor
+			},
+			{
+				name:             "quota_behind_at_read_below_30pct_pool_share",
+				quotaBehindUsage: true,
+				memberAt:         poolRead + 10*int64(time.Minute/time.Millisecond),
+				atRead:           50, // 50 / 300 = 16.7% <= 30%
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				member := Member{
+					Name:   "newcomer@example.invalid",
+					Alias:  "Newcomer",
+					At:     tc.memberAt,
+					AtRead: tc.atRead,
+					Amount: Amount{Input: 200}, // unaligned $200 > $30 and 66.7% > 30%
+				}
+				suspects := detectPrejoinPollution(
+					[]Member{owner, member},
+					cycleStart, cycleReset, poolRead,
+					&poolUsed, tc.quotaBehindUsage,
+					300, baselineEst, obsBeforeJoin, memberJoinAt, "owner@example.invalid",
+				)
+				if len(suspects) != 0 {
+					t.Fatalf("%s must not trigger Check C under lag alignment, got %+v", tc.name, suspects)
+				}
+			})
+		}
+	})
+
+	t.Run("poolRead > joinAt with high aligned AtRead still triggers Check C even under quota lag", func(t *testing.T) {
+		poolRead := joinAt + 30*int64(time.Minute/time.Millisecond)
+		owner := Member{
+			Name:   "owner@example.invalid",
+			Alias:  "Owner",
+			At:     poolRead,
+			AtRead: 100,
+			Amount: Amount{Input: 100},
+		}
+		polluted := Member{
+			Name:   "newcomer@example.invalid",
+			Alias:  "Newcomer",
+			At:     poolRead + 15*int64(time.Minute/time.Millisecond),
+			AtRead: 150, // 150 / 300 = 50% > 30%, impliedDelta = 7.5% > 3*0.5%, Check A = 7.5% <= 23%
+			Amount: Amount{Input: 200},
+		}
+		suspects := detectPrejoinPollution(
+			[]Member{owner, polluted},
+			cycleStart, cycleReset, poolRead,
+			&poolUsed, true,
+			300, baselineEst, obsBeforeJoin, memberJoinAt, "owner@example.invalid",
+		)
+		if len(suspects) != 1 || !strings.Contains(suspects[0].Detail, "占全组金额 50% 但入组后官方已用仅增 0.0%（折算需 7.5%）") {
+			t.Fatalf("expected Check C to fire using aligned AtRead=150 (50%%, 7.5%%), got %+v", suspects)
+		}
+	})
+
+	t.Run("poolRead <= joinAt with pre-join historical buckets still triggers Check B", func(t *testing.T) {
+		poolRead := joinAt - 10*int64(time.Minute/time.Millisecond)
+		polluted := Member{
+			Name:   "newcomer@example.invalid",
+			Alias:  "Newcomer",
+			At:     joinAt + 10*int64(time.Minute/time.Millisecond),
+			AtRead: 0,
+			Amount: Amount{Input: 200},
+			buckets: []UsageBucket{
+				{At: (cycleStart + 2*int64(time.Hour/time.Millisecond)) / 1000, Input: 160},
+				{At: (joinAt + 5*int64(time.Minute/time.Millisecond)) / 1000, Input: 40},
+			},
+		}
+		owner := Member{
+			Name:   "owner@example.invalid",
+			Alias:  "Owner",
+			At:     poolRead,
+			AtRead: 100,
+			Amount: Amount{Input: 100},
+		}
+		suspects := detectPrejoinPollution(
+			[]Member{owner, polluted},
+			cycleStart, cycleReset, poolRead,
+			&poolUsed, true,
+			300, baselineEst, obsBeforeJoin, memberJoinAt, "owner@example.invalid",
+		)
+		if len(suspects) != 1 || !strings.Contains(suspects[0].Detail, "入组前历史分桶") || strings.Contains(suspects[0].Detail, "入组后官方已用仅增") {
+			t.Fatalf("expected Check B (and not Check C) when poolRead <= joinAt with pre-join buckets, got %+v", suspects)
+		}
+	})
+}
+
 func TestUnifiedFRestBaselineArbitration(t *testing.T) {
 	cycleStart := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC).UnixMilli()
 	cycleReset := cycleStart + weekMS
@@ -619,8 +802,8 @@ func TestMemberJoinAtPropagationAlignsBaselineAndPrejoinFallback(t *testing.T) {
 		lateMember := Member{
 			Name:     "checkc@example.invalid",
 			Alias:    "CheckC",
-			At:       poolRead + 10*int64(time.Minute/time.Millisecond),
-			AtRead:   0, // QuotaBehindUsage=true + AtRead=0 skips Check A; no buckets skips Check B
+			At:       poolRead,
+			AtRead:   200, // aligned at poolRead > joinAt; 200/2000 = 10% <= 23% skips Check A; no buckets skips Check B
 			Coverage: "complete",
 			Amount:   Amount{Input: 200}, // >30 USD, >30% of pool total ($300), impliedDelta=10% > 3*0.5%
 		}
@@ -638,7 +821,7 @@ func TestMemberJoinAtPropagationAlignsBaselineAndPrejoinFallback(t *testing.T) {
 			Reset:            cycleReset,
 			Read:             poolRead,
 			Used:             &usedNow,
-			QuotaBehindUsage: true,
+			QuotaBehindUsage: false,
 			Members:          []Member{ownerMember, lateMember},
 			Total:            Amount{Input: 300},
 			Observations: []QuotaObservation{

@@ -32,8 +32,10 @@ func fixture(test *testing.T, path string, value any) {
 
 func testPaths(test *testing.T) paths {
 	test.Helper()
+	test.Setenv("ORCA_USER_DATA", "")
 	test.Setenv("ORCA_USER_DATA_PATH", "")
 	test.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+	test.Setenv("T3CODE_HOME", "")
 	return paths{home: test.TempDir(), config: test.TempDir(), cache: test.TempDir(), roaming: test.TempDir(), data: test.TempDir(), folder: test.TempDir()}
 }
 
@@ -140,7 +142,12 @@ func TestVerifiedCLIAndOrca(test *testing.T) {
 	row.ProviderAccount = "b@example.invalid"
 	fixture(test, filepath.Join(dirs.config, "usage.jsonl"), row)
 	verify(1.80)
+	// Repeated same-account applyAuthResult: (e.g. OAuth token refresh) must be accepted.
 	fixture(test, filepath.Join(slot, "second", "log", "acp-server-20261212_090522-7340.log"), authentication+prefix+endpointLog+"response-second\n"+authentication)
+	verify(1.80)
+	// Foreign-account applyAuthResult: must trigger authConflict and evict response-second.
+	foreignAuth := strings.Replace(authentication, account, "b@example.invalid", 1)
+	fixture(test, filepath.Join(slot, "second", "log", "acp-server-20261212_090522-7340.log"), authentication+prefix+endpointLog+"response-second\n"+foreignAuth)
 	verify(.90)
 	member.Scope.CLI = false
 	if _, err := dirs.collect(test.Context(), member, account, nil, nil, now); err != noEvidence {
@@ -163,14 +170,33 @@ func TestVerifiedCLIAndOrca(test *testing.T) {
 func TestLogOwnership(test *testing.T) {
 	owned := prefix + endpointLog + "response-member-1\n"
 	path := filepath.Join(test.TempDir(), "cli.log")
-	for _, text := range []string{owned, owned + authentication, authentication + owned + authentication,
+
+	// Repeated same-account applyAuthResult: must be accepted with no authConflict.
+	fixture(test, path, authentication+owned+authentication)
+	if ids, valid, conflict := scanCLILog(path, account); !valid || conflict || len(ids) != 1 || ids[0] != "response-member-1" {
+		test.Fatalf("repeated same-account auth rejected: ids=%v valid=%v conflict=%v", ids, valid, conflict)
+	}
+
+	// Explicit foreign / non-consumer / quotaProject conflicts must set authConflict=true.
+	for _, text := range []string{
 		strings.Replace(authentication, "quotaProject=", "quotaProject=x", 1) + owned,
+		strings.Replace(authentication, "authMethod=consumer", "authMethod=enterprise", 1) + owned,
 		strings.Replace(authentication, account, "b@example.invalid", 1) + owned,
+		authentication + owned + strings.Replace(authentication, account, "b@example.invalid", 1),
+	} {
+		fixture(test, path, text)
+		if ids, valid, conflict := scanCLILog(path, account); valid || !conflict || len(ids) == 0 {
+			test.Fatalf("expected explicit authConflict rejection, got ids=%v valid=%v conflict=%v", ids, valid, conflict)
+		}
+	}
+
+	// Unauthenticated, invalid URL, or unterminated EOF lines must be rejected without authConflict.
+	for _, text := range []string{owned, owned + authentication,
 		authentication + strings.Replace(owned, ".googleapis.com", ".googleapis.com.invalid", 1),
 		authentication + owned + "partial"} {
 		fixture(test, path, text)
-		if ids, valid := logIDs(path, account); valid && len(ids) > 0 {
-			test.Fatal("unverified log response accepted")
+		if ids, valid, conflict := scanCLILog(path, account); (valid && len(ids) > 0) || conflict {
+			test.Fatalf("unverified log response mishandled: ids=%v valid=%v conflict=%v", ids, valid, conflict)
 		}
 	}
 }
