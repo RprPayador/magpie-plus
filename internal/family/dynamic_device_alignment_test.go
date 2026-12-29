@@ -383,9 +383,9 @@ func TestFuseQuotaSnapshotsClearsMemberAtReadForAuditAndAlignment(t *testing.T) 
 	if pool.Read != snapReadMS {
 		t.Fatalf("expected pool.Read=%d, got %d", snapReadMS, pool.Read)
 	}
-	if pool.Members[0].AtRead != 0 || pool.Members[0].atReadGrace {
-		t.Fatalf("fuseQuotaSnapshots did not clear member AtRead/atReadGrace: got (%v, %v), want (0, false)",
-			pool.Members[0].AtRead, pool.Members[0].atReadGrace)
+	if pool.Members[0].AtRead != 0 || pool.Members[0].atReadGrace || pool.Members[0].read != 0 {
+		t.Fatalf("fuseQuotaSnapshots did not clear member AtRead/atReadGrace/read: got (%v, %v, %d), want (0, false, 0)",
+			pool.Members[0].AtRead, pool.Members[0].atReadGrace, pool.Members[0].read)
 	}
 
 	(*Server)(nil).populatePoolAlignment("Ultra-SnapAudit", pool)
@@ -459,12 +459,110 @@ func TestFuseQuotaSnapshotsClearsMemberAtReadForAuditAndAlignment(t *testing.T) 
 	if !poolLag.QuotaBehindUsage {
 		t.Fatal("expected poolLag.QuotaBehindUsage=true")
 	}
-	if poolLag.Members[0].AtRead != 0 || poolLag.Members[0].atReadGrace {
-		t.Fatalf("populatePoolAlignment must clear stale member AtRead on failure, got (%v, %v)",
-			poolLag.Members[0].AtRead, poolLag.Members[0].atReadGrace)
+	if poolLag.Members[0].AtRead != 0 || poolLag.Members[0].atReadGrace || poolLag.Members[0].read != 0 {
+		t.Fatalf("populatePoolAlignment must clear stale member AtRead/atReadGrace/read on failure, got (%v, %v, %d)",
+			poolLag.Members[0].AtRead, poolLag.Members[0].atReadGrace, poolLag.Members[0].read)
 	}
 	if poolLag.AtRead != 0 {
 		t.Fatalf("populatePoolAlignment must keep pool.AtRead=0 on failure, got %v", poolLag.AtRead)
+	}
+}
+
+func TestFuseQuotaSnapshotsRevertToMemberReadRecomputesFromHistory(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	reset := now.Add(3 * 24 * time.Hour).UnixMilli()
+	snapReadMS := now.Add(-12 * time.Minute).UnixMilli()
+	newerReadMS := now.Add(-2 * time.Minute).UnixMilli() // 10m ahead of snapReadMS (within officialFusionFreshWindowMS)
+	used20 := 20.0
+	used25 := 25.0
+
+	// Official snapshot debounce reverts pool.Read from newerReadMS back to snapReadMS,
+	// which happens to equal both single-device members' previous member.read while
+	// member.At > snapReadMS. fuseQuotaSnapshots must zero member.read alongside AtRead
+	// so alignedMemberUSDAtReadWithGrace does not short-circuit on member.read == readMS
+	// with AtRead == 0, and instead recovers historical spend from buckets and Timeline.
+	rep := Report{
+		Group: "Ultra-SnapRevert",
+		Now:   now.UnixMilli(),
+		Pools: []Pool{
+			{
+				Name:        "Gemini",
+				Start:       reset - weekMS,
+				Reset:       reset,
+				Read:        newerReadMS,
+				Used:        &used20,
+				LastUsageAt: newerReadMS / 1000,
+				AtRead:      150,
+				Estimate:    750,
+				Total:       Amount{Input: 150},
+				Members: []Member{
+					{
+						Name:        "alice@example.invalid",
+						At:          newerReadMS,
+						Coverage:    "complete",
+						Amount:      Amount{Input: 100},
+						AtRead:      60,
+						read:        snapReadMS,
+						atReadGrace: true,
+						buckets: []UsageBucket{
+							{At: snapReadMS / 1000, Input: 60},
+							{At: newerReadMS / 1000, Input: 40},
+						},
+					},
+					{
+						Name:        "carol@example.invalid",
+						At:          newerReadMS,
+						Coverage:    "complete",
+						Amount:      Amount{Input: 50},
+						AtRead:      30,
+						read:        snapReadMS,
+						atReadGrace: true,
+						Timeline: []MemberPoint{
+							{At: snapReadMS, USD: 30},
+							{At: newerReadMS, USD: 50},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	fuseQuotaSnapshots(&rep, directory{}, map[string]QuotaSnapshot{
+		"Gemini": {
+			Family: "Ultra-SnapRevert",
+			Pool:   "Gemini",
+			Used:   &used25,
+			Reset:  reset,
+			Read:   snapReadMS,
+			Source: "vps-gcp-agy",
+		},
+	})
+
+	pool := &rep.Pools[0]
+	if pool.Read != snapReadMS {
+		t.Fatalf("expected official debounce to revert pool.Read=%d, got %d", snapReadMS, pool.Read)
+	}
+	for i, m := range pool.Members {
+		if m.AtRead != 0 || m.atReadGrace || m.read != 0 {
+			t.Fatalf("member[%d] (%s) after fuseQuotaSnapshots: got AtRead=%v grace=%v read=%d, want (0, false, 0)",
+				i, m.Name, m.AtRead, m.atReadGrace, m.read)
+		}
+	}
+
+	(*Server)(nil).populatePoolAlignment("Ultra-SnapRevert", pool)
+	if !pool.QuotaBehindUsage {
+		t.Fatal("expected pool.QuotaBehindUsage=true after reverting pool.Read behind LastUsageAt")
+	}
+	if math.Abs(pool.Members[0].AtRead-60) > 1e-6 || pool.Members[0].read != snapReadMS || pool.Members[0].atReadGrace {
+		t.Fatalf("bucket member after populatePoolAlignment: got AtRead=%v read=%d grace=%v, want (60, %d, false)",
+			pool.Members[0].AtRead, pool.Members[0].read, pool.Members[0].atReadGrace, snapReadMS)
+	}
+	if math.Abs(pool.Members[1].AtRead-30) > 1e-6 || pool.Members[1].read != snapReadMS || pool.Members[1].atReadGrace {
+		t.Fatalf("timeline member after populatePoolAlignment: got AtRead=%v read=%d grace=%v, want (30, %d, false)",
+			pool.Members[1].AtRead, pool.Members[1].read, pool.Members[1].atReadGrace, snapReadMS)
+	}
+	if math.Abs(pool.AtRead-90) > 1e-6 {
+		t.Fatalf("pool.AtRead after populatePoolAlignment = %v, want 90", pool.AtRead)
 	}
 }
 
