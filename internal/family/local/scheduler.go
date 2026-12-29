@@ -1,6 +1,7 @@
 package local
 
 import (
+	"cmp"
 	"context"
 	"log"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/family"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
@@ -22,9 +24,17 @@ import (
 const (
 	autoRefreshMaxAge = 15 * time.Minute
 	autoRefreshMinGap = 5 * time.Minute
+
+	orcaSettleDelay   = 8 * time.Second
+	orcaMaxWait       = 45 * time.Second
+	orcaTopNSlots     = 32
+	orcaMaxWatermarks = 256
 )
 
-var semverRe = lazyre.New(`(?:^|[^0-9A-Za-z])v?([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})(?:$|[^0-9])`)
+var (
+	semverRe   = lazyre.New(`(?:^|[^0-9A-Za-z])v?([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})(?:$|[^0-9])`)
+	orcaSlotRe = lazyre.New(`^[0-9a-f]{32}$`)
+)
 
 type quotaSource func(string, time.Time) []provider.SubscriptionQuota
 
@@ -361,12 +371,339 @@ func scheduleWith(ctx context.Context, wake <-chan struct{}, syncNow func() erro
 	}
 }
 
+type fileStamp struct {
+	modTime int64
+	size    int64
+}
+
+type slotWatermark struct {
+	stamp    fileStamp
+	lastSeen time.Time
+}
+
+type orcaObserver struct {
+	settleDelay   time.Duration
+	maxWait       time.Duration
+	topN          int
+	maxWatermarks int
+	activeSlots   func() []string
+
+	metaInit       bool
+	metaStamps     map[string]fileStamp
+	slotsInit      bool
+	slotMarks      map[string]slotWatermark
+	dirty          bool
+	dirtySince     time.Time
+	lastActivityAt time.Time
+}
+
+func (o *orcaObserver) getSettleDelay() time.Duration {
+	if o.settleDelay > 0 {
+		return o.settleDelay
+	}
+	return orcaSettleDelay
+}
+
+func (o *orcaObserver) getMaxWait() time.Duration {
+	if o.maxWait > 0 {
+		return o.maxWait
+	}
+	return orcaMaxWait
+}
+
+func (o *orcaObserver) getTopN() int {
+	if o.topN > 0 {
+		return o.topN
+	}
+	return orcaTopNSlots
+}
+
+func (o *orcaObserver) getMaxWatermarks() int {
+	if o.maxWatermarks > 0 {
+		return o.maxWatermarks
+	}
+	return orcaMaxWatermarks
+}
+
+func (o *orcaObserver) resetSlots() {
+	o.slotsInit = false
+	o.slotMarks = nil
+	o.dirty = false
+	o.dirtySince = time.Time{}
+	o.lastActivityAt = time.Time{}
+}
+
+func (o *orcaObserver) checkMeta(userDirs []string) bool {
+	if len(userDirs) == 0 {
+		return false
+	}
+	if o.metaStamps == nil {
+		o.metaStamps = make(map[string]fileStamp, len(userDirs)*2)
+	}
+	changed := false
+	for _, dir := range userDirs {
+		for _, rel := range [][2]string{
+			{"antigravity-accounts", "vault"},
+			{"antigravity-profiles", "selected-host"},
+		} {
+			p := filepath.Join(dir, rel[0], rel[1])
+			var stamp fileStamp
+			if fi, err := os.Stat(p); err == nil {
+				stamp = fileStamp{modTime: fi.ModTime().UnixNano(), size: fi.Size()}
+			}
+			prev, existed := o.metaStamps[p]
+			if o.metaInit && (!existed || prev != stamp) {
+				changed = true
+			}
+			o.metaStamps[p] = stamp
+		}
+	}
+	o.metaInit = true
+	return changed
+}
+
+func statOrcaSlotWatermark(slotDir string) fileStamp {
+	var maxMod int64
+	var totalSize int64
+	logDir := filepath.Join(slotDir, "log")
+	if fi, err := os.Stat(logDir); err == nil {
+		if m := fi.ModTime().UnixNano(); m > maxMod {
+			maxMod = m
+		}
+		if fi.IsDir() {
+			if es, err := os.ReadDir(logDir); err == nil {
+				for _, e := range es {
+					name := e.Name()
+					if !strings.HasPrefix(name, "acp-server-") || !strings.HasSuffix(name, ".log") {
+						continue
+					}
+					if efi, err := e.Info(); err == nil {
+						if m := efi.ModTime().UnixNano(); m > maxMod {
+							maxMod = m
+						}
+						totalSize += efi.Size()
+					}
+				}
+			}
+		}
+	}
+	convDir := filepath.Join(slotDir, "conversations")
+	if es, err := os.ReadDir(convDir); err == nil {
+		for _, e := range es {
+			if !strings.HasSuffix(e.Name(), ".db-wal") {
+				continue
+			}
+			if efi, err := e.Info(); err == nil {
+				if m := efi.ModTime().UnixNano(); m > maxMod {
+					maxMod = m
+				}
+				totalSize += efi.Size()
+			}
+		}
+	}
+	return fileStamp{modTime: maxMod, size: totalSize}
+}
+
+func (o *orcaObserver) collectSlotCandidates(slotRoots []string) []string {
+	var candidates []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if seen[clean] {
+			return
+		}
+		seen[clean] = true
+		candidates = append(candidates, clean)
+	}
+	if o.activeSlots != nil {
+		for _, d := range o.activeSlots() {
+			add(d)
+		}
+	}
+	type slotEntry struct {
+		path    string
+		modTime int64
+	}
+	var discovered []slotEntry
+	for _, root := range slotRoots {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !orcaSlotRe.MatchString(e.Name()) {
+				continue
+			}
+			slotDir := filepath.Join(root, e.Name())
+			var fi os.FileInfo
+			if e.IsDir() {
+				fi, err = e.Info()
+			} else {
+				fi, err = os.Stat(slotDir)
+			}
+			if err != nil || !fi.IsDir() {
+				continue
+			}
+			discovered = append(discovered, slotEntry{
+				path:    slotDir,
+				modTime: fi.ModTime().UnixNano(),
+			})
+		}
+	}
+	slices.SortFunc(discovered, func(a, b slotEntry) int {
+		if c := cmp.Compare(b.modTime, a.modTime); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.path, b.path)
+	})
+	topN := o.getTopN()
+	if len(discovered) > topN {
+		discovered = discovered[:topN]
+	}
+	for _, s := range discovered {
+		add(s.path)
+	}
+	return candidates
+}
+
+func (o *orcaObserver) observeSlots(now time.Time, slotRoots []string) bool {
+	candidates := o.collectSlotCandidates(slotRoots)
+	if len(candidates) > 0 && o.slotMarks == nil {
+		o.slotMarks = make(map[string]slotWatermark, len(candidates))
+	}
+	advanced := false
+	for _, slotDir := range candidates {
+		stamp := statOrcaSlotWatermark(slotDir)
+		if o.slotsInit {
+			if prev, ok := o.slotMarks[slotDir]; ok {
+				if stamp != prev.stamp {
+					advanced = true
+				}
+			} else if stamp != (fileStamp{}) {
+				advanced = true
+			}
+		}
+		o.slotMarks[slotDir] = slotWatermark{stamp: stamp, lastSeen: now}
+	}
+	o.slotsInit = true
+	o.evictWatermarks()
+	if advanced {
+		if !o.dirty {
+			o.dirty = true
+			o.dirtySince = now
+		}
+		o.lastActivityAt = now
+	}
+	if o.dirty {
+		if now.Sub(o.lastActivityAt) >= o.getSettleDelay() || now.Sub(o.dirtySince) >= o.getMaxWait() {
+			o.dirty = false
+			o.dirtySince = time.Time{}
+			return true
+		}
+	}
+	return false
+}
+
+func (o *orcaObserver) evictWatermarks() {
+	limit := o.getMaxWatermarks()
+	if len(o.slotMarks) <= limit {
+		return
+	}
+	type item struct {
+		key      string
+		lastSeen time.Time
+	}
+	items := make([]item, 0, len(o.slotMarks))
+	for k, v := range o.slotMarks {
+		items = append(items, item{key: k, lastSeen: v.lastSeen})
+	}
+	slices.SortFunc(items, func(a, b item) int {
+		if a.lastSeen.Before(b.lastSeen) {
+			return -1
+		}
+		if a.lastSeen.After(b.lastSeen) {
+			return 1
+		}
+		return cmp.Compare(a.key, b.key)
+	})
+	drop := len(items) - limit
+	for i := 0; i < drop; i++ {
+		delete(o.slotMarks, items[i].key)
+	}
+}
+
+func orcaPathsOn(goos, home, appData, xdgConfig string) (userDirs, slotRoots []string) {
+	userDirs = appdir.OrcaDirsOn(goos, home, appData, xdgConfig)
+	addRoot := func(p string) {
+		p = filepath.Clean(p)
+		if p == "" || p == "." {
+			return
+		}
+		for _, prev := range slotRoots {
+			if goos == "windows" {
+				if strings.EqualFold(prev, p) {
+					return
+				}
+			} else if prev == p {
+				return
+			}
+		}
+		slotRoots = append(slotRoots, p)
+	}
+	for _, d := range userDirs {
+		addRoot(filepath.Join(d, "agy-sessions"))
+	}
+	if goos == "windows" && home != "" {
+		addRoot(filepath.Join(home, ".gemini", "sessions"))
+	}
+	return userDirs, slotRoots
+}
+
 type activity struct {
-	client   family.Client
-	matched  bool
-	binding  string
-	ids      []int
-	observer sessions.AgyDesktopObserver
+	client    family.Client
+	matched   bool
+	binding   string
+	ids       []int
+	observer  sessions.AgyDesktopObserver
+	orca      orcaObserver
+	nowFn     func() time.Time
+	orcaPaths func() (userDirs, slotRoots []string)
+}
+
+func (seen *activity) clock() time.Time {
+	if seen.nowFn != nil {
+		return seen.nowFn()
+	}
+	return time.Now()
+}
+
+func (seen *activity) resolveOrcaPaths() (userDirs, slotRoots []string) {
+	if seen.orcaPaths != nil {
+		return seen.orcaPaths()
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil, nil
+	}
+	return orcaPathsOn(runtime.GOOS, home, appdir.Getenv("APPDATA"), appdir.Getenv("XDG_CONFIG_HOME"))
+}
+
+func (seen *activity) resetKeepConfig(client family.Client) {
+	*seen = activity{
+		client:    client,
+		nowFn:     seen.nowFn,
+		orcaPaths: seen.orcaPaths,
+		orca: orcaObserver{
+			settleDelay:   seen.orca.settleDelay,
+			maxWait:       seen.orca.maxWait,
+			topN:          seen.orca.topN,
+			maxWatermarks: seen.orca.maxWatermarks,
+			activeSlots:   seen.orca.activeSlots,
+		},
+	}
 }
 
 func (seen *activity) sample(ctx context.Context, root string, identity func() string, processes func(context.Context, bool, bool) ([]int, error)) bool {
@@ -375,7 +712,7 @@ func (seen *activity) sample(ctx context.Context, root string, identity func() s
 		if seen.matched && seen.observer.Flush() != nil {
 			log.Print("family: cannot flush desktop usage evidence")
 		}
-		*seen = activity{}
+		seen.resetKeepConfig(family.Client{})
 		return false
 	}
 	changed := client != seen.client
@@ -383,10 +720,14 @@ func (seen *activity) sample(ctx context.Context, root string, identity func() s
 		if seen.matched && seen.observer.Flush() != nil {
 			log.Print("family: cannot flush desktop usage evidence")
 		}
-		*seen = activity{client: client}
+		seen.resetKeepConfig(client)
 	}
-	now := time.Now()
+	now := seen.clock()
+	userDirs, slotRoots := seen.resolveOrcaPaths()
 	login := identity()
+	if seen.orca.checkMeta(userDirs) {
+		login = identity()
+	}
 	binding := family.LoginBinding(login)
 	matched := client.LocalPermit(login, now)
 	switchedAccount := matched && (!seen.matched || seen.binding != binding)
@@ -395,6 +736,7 @@ func (seen *activity) sample(ctx context.Context, root string, identity func() s
 			log.Print("family: cannot flush desktop usage evidence")
 		}
 		seen.observer, seen.ids = sessions.AgyDesktopObserver{}, nil
+		seen.orca.resetSlots()
 	}
 	changed = changed || switchedAccount
 	if !matched {
@@ -402,6 +744,7 @@ func (seen *activity) sample(ctx context.Context, root string, identity func() s
 			log.Print("family: cannot flush desktop usage evidence")
 		}
 		seen.matched, seen.binding, seen.observer, seen.ids = false, "", sessions.AgyDesktopObserver{}, nil
+		seen.orca.resetSlots()
 		return changed
 	}
 	seen.matched = true
@@ -424,6 +767,9 @@ func (seen *activity) sample(ctx context.Context, root string, identity func() s
 			seen.ids = ids
 		}
 	}
+	if seen.orca.observeSlots(now, slotRoots) {
+		changed = true
+	}
 	return changed
 }
 
@@ -436,7 +782,11 @@ func watchDesktop(ctx context.Context, identity func() string, wake chan<- struc
 	if runtime.GOOS != "windows" {
 		processes = nil
 	}
-	var seen activity
+	seen := activity{
+		orca: orcaObserver{
+			activeSlots: provider.AgyAcpSlotDirs,
+		},
+	}
 	defer func() {
 		if seen.matched && seen.observer.Flush() != nil {
 			log.Print("family: cannot flush desktop usage evidence")

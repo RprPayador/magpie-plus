@@ -107,14 +107,29 @@ func agyCommand(args string) (low, base, rest string) {
 // idle minutes). As a switch's refusal it names them for the user to
 // quit; the GUI says the same in the reader's language (code
 // agy_running). Acp is those of PIDs that are agy's ACP server on the
-// user's own folder (agyOwnAcp), which an editor such as Orca keeps
-// running between messages and starts again by itself: ended for a
-// switch once idle (agy_acp.go).
+// user's own folder or a trusted Orca host slot (agyAcpTarget), which an
+// editor such as Orca keeps running between messages and starts again by
+// itself: ended for a switch once idle (agy_acp.go). AcpDirs binds each
+// PID in Acp to its resolved data directory.
 type AgyRunning struct {
-	App    bool
-	PIDs   []int
-	Plugin []int
-	Acp    []int
+	App     bool
+	PIDs    []int
+	Plugin  []int
+	Acp     []int
+	AcpDirs map[int]string
+}
+
+var agyLastAcpDirs struct {
+	sync.Mutex
+	dirs []string
+}
+
+// AgyAcpSlotDirs returns a deduplicated snapshot of the resolved data
+// directories of host ACP servers seen by the most recent agyRunningNow scan.
+func AgyAcpSlotDirs() []string {
+	agyLastAcpDirs.Lock()
+	defer agyLastAcpDirs.Unlock()
+	return slices.Clone(agyLastAcpDirs.dirs)
 }
 
 func (r AgyRunning) none() bool { return !r.App && len(r.PIDs) == 0 && len(r.Plugin) == 0 }
@@ -193,14 +208,21 @@ func agyRunningNow(ctx context.Context) (AgyRunning, error) {
 			}
 			if !mine(p.PID) {
 				r.PIDs = append(r.PIDs, p.PID)
-				if agyOwnAcp(p.Args) {
+				if dataDir, ok := agyAcpTarget(p.Args); ok {
 					r.Acp = append(r.Acp, p.PID)
+					if r.AcpDirs == nil {
+						r.AcpDirs = map[int]string{}
+					}
+					r.AcpDirs[p.PID] = dataDir
 				}
 			} else if !errors.Is(err, proc.ErrNoEnv) {
 				r.Plugin = append(r.Plugin, p.PID)
 			}
 		}
 	}
+	agyLastAcpDirs.Lock()
+	agyLastAcpDirs.dirs = agyAcpDataDirs(r)
+	agyLastAcpDirs.Unlock()
 	return r, nil
 }
 

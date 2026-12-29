@@ -33,7 +33,9 @@ import (
 	"io"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,6 +43,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/proc"
 )
@@ -65,47 +68,317 @@ func agyAcpOnlyHolds(r AgyRunning) bool {
 	return !r.App && time.Since(time.Unix(0, agyAcpEnded.Load())) >= loginSwitchEvery && agyAcpIdle(r)
 }
 
-// agyOwnAcp says args is agy's ACP server on agy's own folder: agy with
-// acp its first word that isn't a flag, and no folder of its own.
-func agyOwnAcp(args string) bool {
-	if agyProcKind(args) != "agy" {
-		return false
+// agyOrcaSlotRe matches Orca's 32-hex-digit chat slot directory names.
+var agyOrcaSlotRe = lazyre.New(`^[0-9a-f]{32}$`)
+
+// splitAgyArgs tokenizes a process command line tail, honoring single and
+// double quotes (including flag="value with spaces") without stripping
+// Windows path backslashes.
+func splitAgyArgs(rest string) []string {
+	var out []string
+	var cur strings.Builder
+	inQuote := byte(0)
+	hasToken := false
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if inQuote != 0 {
+			if c == inQuote {
+				inQuote = 0
+			} else {
+				cur.WriteByte(c)
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			inQuote = c
+			hasToken = true
+		case ' ', '\t', '\r', '\n':
+			if hasToken {
+				out = append(out, cur.String())
+				cur.Reset()
+				hasToken = false
+			}
+		default:
+			cur.WriteByte(c)
+			hasToken = true
+		}
+	}
+	if hasToken {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+func agyToSlash(goos, p string) string {
+	if goos == "windows" {
+		return strings.ReplaceAll(p, `\`, "/")
+	}
+	return p
+}
+
+func agyIsAbsPath(goos, p string) bool {
+	if goos == "windows" {
+		s := agyToSlash(goos, p)
+		if strings.HasPrefix(s, "//") {
+			return true
+		}
+		return len(s) >= 3 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':' && s[2] == '/'
+	}
+	return strings.HasPrefix(p, "/")
+}
+
+func agyCleanPath(goos, p string) string {
+	if goos == "windows" {
+		s := agyToSlash(goos, p)
+		unc := strings.HasPrefix(s, "//")
+		c := path.Clean(s)
+		if unc && !strings.HasPrefix(c, "//") {
+			c = "/" + c
+		}
+		return strings.ReplaceAll(c, "/", `\`)
+	}
+	return path.Clean(p)
+}
+
+func agyJoinPath(goos string, elems ...string) string {
+	if goos == "windows" {
+		parts := make([]string, 0, len(elems))
+		for _, e := range elems {
+			if e != "" {
+				parts = append(parts, agyToSlash(goos, e))
+			}
+		}
+		return agyCleanPath(goos, strings.Join(parts, "/"))
+	}
+	return path.Join(elems...)
+}
+
+func agyDirPath(goos, p string) string {
+	if goos == "windows" {
+		s := agyToSlash(goos, p)
+		unc := strings.HasPrefix(s, "//")
+		d := path.Dir(s)
+		if unc && !strings.HasPrefix(d, "//") {
+			d = "/" + d
+		}
+		return strings.ReplaceAll(d, "/", `\`)
+	}
+	return path.Dir(p)
+}
+
+func agyBasePath(goos, p string) string {
+	if goos == "windows" {
+		return path.Base(agyToSlash(goos, p))
+	}
+	return path.Base(p)
+}
+
+// agyResolvePath resolves symlinks on the longest existing prefix of p
+// so symlinked homes (e.g. /var -> /private/var on macOS) compare equal
+// even when leaf directories do not exist yet.
+func agyResolvePath(p string) string {
+	clean := filepath.Clean(p)
+	if r, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(r)
+	}
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				r = filepath.Join(r, tail[i])
+			}
+			return filepath.Clean(r)
+		}
+	}
+}
+
+func agySamePath(goos, a, b string) bool {
+	if goos == runtime.GOOS {
+		a = agyResolvePath(a)
+		b = agyResolvePath(b)
+	}
+	if goos == "windows" {
+		return strings.EqualFold(agyToSlash(goos, agyCleanPath(goos, a)), agyToSlash(goos, agyCleanPath(goos, b)))
+	}
+	return agyCleanPath(goos, a) == agyCleanPath(goos, b)
+}
+
+// agyOrcaSlotRootsOn returns the trusted Orca host Google slot roots for goos:
+// <orcaDir>/agy-sessions for each appdir.OrcaDirsOn entry, plus
+// <home>/.gemini/sessions on Windows for cross-drive fallback.
+func agyOrcaSlotRootsOn(goos, home, appData, xdgConfig string) []string {
+	var out []string
+	add := func(p string) {
+		p = agyCleanPath(goos, p)
+		if p == "" || p == "." {
+			return
+		}
+		for _, prev := range out {
+			if agySamePath(goos, prev, p) {
+				return
+			}
+		}
+		out = append(out, p)
+	}
+	for _, d := range appdir.OrcaDirsOn(goos, home, appData, xdgConfig) {
+		add(agyJoinPath(goos, d, "agy-sessions"))
+	}
+	if goos == "windows" && home != "" {
+		add(agyJoinPath(goos, home, ".gemini", "sessions"))
+	}
+	return out
+}
+
+func agyOrcaSlotRoots(home string) []string {
+	if home == "" {
+		var err error
+		home, err = os.UserHomeDir()
+		if err != nil {
+			return nil
+		}
+	}
+	return agyOrcaSlotRootsOn(runtime.GOOS, home, appdir.Getenv("APPDATA"), appdir.Getenv("XDG_CONFIG_HOME"))
+}
+
+// agyAcpTarget resolves the data directory of a host-account agy ACP server
+// command line. Classic `agy acp` without directory flags maps to
+// ~/.gemini/antigravity-cli; parameterized `agy acp` must strictly match a
+// trusted Orca host Google account slot (fail-closed for T3 Code isolated
+// profiles, Orca non-Google homes, and naming/discovery temp homes).
+func agyAcpTarget(args string) (dataDir string, ok bool) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", false
+	}
+	return agyAcpTargetOn(args, runtime.GOOS, home, appdir.Getenv("APPDATA"), appdir.Getenv("XDG_CONFIG_HOME"))
+}
+
+func agyAcpTargetOn(args, goos, home, appData, xdgConfig string) (dataDir string, ok bool) {
+	if home == "" || agyProcKind(args) != "agy" {
+		return "", false
 	}
 	_, _, rest := agyCommand(args)
+	tokens := splitAgyArgs(rest)
 	sub := ""
-	for _, f := range strings.Fields(rest) {
-		// as --gemini-dir or --gemini_dir (agy's updater)
-		if n := strings.ReplaceAll(f, "_", "-"); strings.HasPrefix(n, "--gemini-dir") || strings.HasPrefix(n, "--app-data-dir") {
-			return false
+	var geminiDir, appDataDir string
+	var hasGeminiDir, hasAppDataDir bool
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if strings.HasPrefix(tok, "-") {
+			flagPart := strings.TrimPrefix(tok, "-")
+			if strings.HasPrefix(tok, "--") {
+				flagPart = strings.TrimPrefix(tok, "--")
+			}
+			name, val, hasEq := strings.Cut(flagPart, "=")
+			norm := strings.ReplaceAll(name, "_", "-")
+			if norm == "gemini-dir" || norm == "app-data-dir" {
+				if !hasEq {
+					if i+1 >= len(tokens) {
+						return "", false
+					}
+					i++
+					val = tokens[i]
+				}
+				if norm == "gemini-dir" {
+					hasGeminiDir = true
+					geminiDir = val
+				} else {
+					hasAppDataDir = true
+					appDataDir = val
+				}
+			}
+			continue
 		}
-		if sub == "" && !strings.HasPrefix(f, "-") {
-			sub = f
+		if sub == "" {
+			sub = tok
 		}
 	}
-	return sub == "acp"
+	if sub != "acp" {
+		return "", false
+	}
+	if !hasGeminiDir && !hasAppDataDir {
+		return agyJoinPath(goos, home, ".gemini", "antigravity-cli"), true
+	}
+	if !hasGeminiDir || !hasAppDataDir || geminiDir == "" || appDataDir == "" {
+		return "", false
+	}
+	wantGemini := agyJoinPath(goos, home, ".gemini")
+	if !agySamePath(goos, geminiDir, wantGemini) {
+		return "", false
+	}
+	var target string
+	if agyIsAbsPath(goos, appDataDir) {
+		target = agyCleanPath(goos, appDataDir)
+	} else {
+		target = agyJoinPath(goos, geminiDir, appDataDir)
+	}
+	if !agyOrcaSlotRe.MatchString(agyBasePath(goos, target)) {
+		return "", false
+	}
+	parent := agyDirPath(goos, target)
+	for _, root := range agyOrcaSlotRootsOn(goos, home, appData, xdgConfig) {
+		if agySamePath(goos, parent, root) {
+			return target, true
+		}
+	}
+	return "", false
+}
+
+func agyAcpDataDirs(r AgyRunning) []string {
+	if len(r.AcpDirs) == 0 {
+		return nil
+	}
+	var dirs []string
+	for _, pid := range r.Acp {
+		if d := r.AcpDirs[pid]; d != "" && !slices.Contains(dirs, d) {
+			dirs = append(dirs, d)
+		}
+	}
+	return dirs
 }
 
 // agyAcpIdle says r is ACP servers of agy's own alone, beside the app at
-// most, each with its log in the user's folder, and no conversation
+// most, each with its log in its bound data folder, and no conversation
 // written to within agyQuietBeforeQuit: ending them cuts no turn short.
 func agyAcpIdle(r AgyRunning) bool {
 	if len(r.Plugin) > 0 || len(r.PIDs) == 0 || len(r.Acp) != len(r.PIDs) {
 		return false
 	}
+	extraDirs := agyAcpDataDirs(r)
 	// a turn that ended in a quota refusal wrote its conversation just
 	// now, and is over (agyAcpRefused); the app's own turns are another's
-	if agyTurnWithin(agyQuietBeforeQuit) != "" && (r.App || !agyAcpRefused(r.Acp)) {
+	if agyTurnWithinDirs(agyQuietBeforeQuit, extraDirs) != "" && (r.App || !agyAcpRefused(r.Acp, r.AcpDirs)) {
 		return false
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return false
 	}
-	es, err := os.ReadDir(filepath.Join(home, ".gemini", "antigravity-cli", "log"))
-	if err != nil {
-		return false
-	}
+	defaultDataDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	dirEntries := map[string][]os.DirEntry{}
 	for _, pid := range r.Acp {
+		dataDir := r.AcpDirs[pid]
+		if dataDir == "" {
+			dataDir = defaultDataDir
+		}
+		logDir := filepath.Join(dataDir, "log")
+		es, ok := dirEntries[logDir]
+		if !ok {
+			var rerr error
+			es, rerr = os.ReadDir(logDir)
+			if rerr != nil {
+				return false
+			}
+			dirEntries[logDir] = es
+		}
 		end := fmt.Sprintf("-%d.log", pid)
 		if !slices.ContainsFunc(es, func(e os.DirEntry) bool {
 			return strings.HasPrefix(e.Name(), "acp-server-") && strings.HasSuffix(e.Name(), end)
@@ -260,17 +533,62 @@ func (l *agyAcpLog) read(b []byte, now time.Time) {
 	}
 }
 
+// agyAcpLogDirs returns the default ACP log directory plus <slot>/log for
+// every 32-hex slot under trusted Orca slot roots.
+func agyAcpLogDirs() []string {
+	var dirs []string
+	add := func(d string) {
+		if d == "" {
+			return
+		}
+		d = filepath.Clean(d)
+		for _, prev := range dirs {
+			if agySamePath(runtime.GOOS, prev, d) {
+				return
+			}
+		}
+		dirs = append(dirs, d)
+	}
+	add(agyAcpLogDir())
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return dirs
+	}
+	for _, root := range agyOrcaSlotRoots(home) {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !agyOrcaSlotRe.MatchString(e.Name()) {
+				continue
+			}
+			slotDir := filepath.Join(root, e.Name())
+			if !e.IsDir() {
+				if fi, serr := os.Stat(slotDir); serr != nil || !fi.IsDir() {
+					continue
+				}
+			}
+			add(filepath.Join(slotDir, "log"))
+		}
+	}
+	return dirs
+}
+
 // agyAcpScan reads what agy's ACP servers' logs have added since the last
 // scan: a log is read once, then only as it grows. One untouched for a
 // day is let go.
 func agyAcpScan() {
-	dir := agyAcpLogDir()
-	es, err := os.ReadDir(dir)
+	dirs := agyAcpLogDirs()
 	now := time.Now()
 	agyAcpLogs.Lock()
 	defer agyAcpLogs.Unlock()
 	seen := map[string]bool{}
-	if err == nil {
+	for _, dir := range dirs {
+		es, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
 		for _, e := range es {
 			name := e.Name()
 			if !strings.HasPrefix(name, "acp-server-") || !strings.HasSuffix(name, ".log") {
@@ -359,14 +677,15 @@ func agyQuotaSpent(email string, since, now time.Time) (kind string, ok bool) {
 	return kind, ok
 }
 
-// agyQuotaNewest is the latest quota refusal any ACP server logged.
+// agyQuotaNewest is the latest quota refusal any ACP server logged with a
+// parsed account email.
 func agyQuotaNewest() time.Time {
 	agyAcpScan()
 	agyAcpLogs.Lock()
 	defer agyAcpLogs.Unlock()
 	var at time.Time
 	for _, l := range agyAcpLogs.m {
-		if l.quota.After(at) {
+		if l.quotaA != "" && l.quota.After(at) {
 			at = l.quota
 		}
 	}
@@ -395,27 +714,47 @@ func agyQuotaPools(q SubscriptionQuota, kind string) []string {
 	return []string{best}
 }
 
-// agyAcpRefused says each of pids' last turn, as its log tells, ended in
-// a quota refusal, with no prompt since and no conversation written to
-// past agyQuotaSettle after it: it is idle, though the refused turn wrote
-// its conversation within agyQuietBeforeQuit.
-func agyAcpRefused(pids []int) bool {
+// agyAcpRefused says each of pids' last turn, as its bound log tells, ended in
+// a quota refusal for the active account since the last switch, with no prompt
+// since and no conversation written to past agyQuotaSettle after it: it is
+// idle, though the refused turn wrote its conversation within
+// agyQuietBeforeQuit.
+func agyAcpRefused(pids []int, acpDirs map[int]string) bool {
 	if len(pids) == 0 {
 		return false
 	}
 	agyAcpScan()
+	since := AgySwitchedAt()
+	active, _, err := AgyOnHeld()
+	if err != nil {
+		return false
+	}
 	agyAcpLogs.Lock()
 	var last time.Time
 	for _, pid := range pids {
+		wantLogDir := ""
+		if d := acpDirs[pid]; d != "" {
+			wantLogDir = filepath.Join(d, "log")
+		}
 		found := false
-		for _, l := range agyAcpLogs.m {
-			if l.pid == pid && !l.quota.IsZero() && !l.turn {
-				found = true
-				if l.quota.After(last) {
-					last = l.quota
-				}
-				break
+		for p, l := range agyAcpLogs.m {
+			if l.pid != pid || l.quota.IsZero() || l.turn || l.quotaA == "" {
+				continue
 			}
+			if wantLogDir != "" && !agySamePath(runtime.GOOS, filepath.Dir(p), wantLogDir) {
+				continue
+			}
+			if !since.IsZero() && !l.quota.After(since) {
+				continue
+			}
+			if active != "" && !strings.EqualFold(l.quotaA, active) {
+				continue
+			}
+			found = true
+			if l.quota.After(last) {
+				last = l.quota
+			}
+			break
 		}
 		if !found {
 			agyAcpLogs.Unlock()
@@ -423,25 +762,45 @@ func agyAcpRefused(pids []int) bool {
 		}
 	}
 	agyAcpLogs.Unlock()
-	return agyTurnWithin(time.Since(last.Add(agyQuotaSettle))) == ""
+	var extraDirs []string
+	for _, pid := range pids {
+		if d := acpDirs[pid]; d != "" && !slices.Contains(extraDirs, d) {
+			extraDirs = append(extraDirs, d)
+		}
+	}
+	return agyTurnWithinDirs(time.Since(last.Add(agyQuotaSettle)), extraDirs) == ""
 }
 
 // agyTurnRefused says the turn agy last wrote a conversation for, in the
-// user's folder or in homes, ended in a quota refusal: the newest one
-// any ACP server logged, with no prompt to any since, and no
-// conversation written to past agyQuotaSettle after it. The turn check
-// (agyTurnUnderWay) holds a switch back for agyBusyWindow after a turn;
-// one refused is over, and its account spent.
+// user's folder or in homes, ended in a quota refusal for the active account
+// since the last switch: the newest one any ACP server logged, with no prompt
+// to any since, and no conversation written to past agyQuotaSettle after it.
+// The turn check (agyTurnUnderWay) holds a switch back for agyBusyWindow after
+// a turn; one refused is over, and its account spent.
 func agyTurnRefused(homes ...string) bool {
 	agyAcpScan()
+	since := AgySwitchedAt()
+	active, _, err := AgyOnHeld()
+	if err != nil {
+		return false
+	}
 	agyAcpLogs.Lock()
 	var last time.Time
 	for _, l := range agyAcpLogs.m {
+		if l.quotaA == "" || (!since.IsZero() && !l.quota.After(since)) {
+			continue
+		}
+		if active != "" && !strings.EqualFold(l.quotaA, active) {
+			continue
+		}
 		if l.quota.After(last) {
 			last = l.quota
 		}
 	}
 	for _, l := range agyAcpLogs.m {
+		if active != "" && l.as != "" && !strings.EqualFold(l.as, active) {
+			continue
+		}
 		if l.prompt.After(last) || l.turn && l.prompt.IsZero() {
 			last = time.Time{}
 		}

@@ -106,25 +106,226 @@ func agySpentA(t *testing.T) {
 	})
 }
 
-func TestAgyOwnAcp(t *testing.T) {
-	for args, want := range map[string]bool{
-		orcaAcp: true,
-		`C:\Users\u\AppData\Local\agy\agy.exe acp`:                   true,
-		"/Users/u/.local/bin/agy acp --dangerously-skip-permissions": true,
-		"/Users/u/.local/bin/agy --verbose acp":                      true,
-		"/Users/u/.local/bin/agy":                                    false,
-		"/Users/u/.local/bin/agy chat":                               false,
-		"/Users/u/.local/bin/agy -p hi":                              false,
-		// T3 Code's, on a profile of its own (gateway-sessions.md)
-		"/Users/u/.local/bin/agy acp --gemini-dir /Users/u/.t3/userdata/providers/antigravity/p1 --app-data-dir antigravity-acp": false,
-		`"C:\Users\u\AppData\Local\agy\agy.exe" acp --gemini_dir=D:\g`:                                                           false,
-		`"C:\Users\u\AppData\Local\agy\agy.exe" --bg-updater`:                                                                    false,
-		"/bin/zsh -c agy acp": false,
-	} {
-		if got := agyOwnAcp(args); got != want {
-			t.Errorf("agyOwnAcp(%q) = %v, want %v", args, got, want)
+func TestAgyAcpTarget(t *testing.T) {
+	const slot = "0123456789abcdef0123456789abcdef"
+
+	t.Run("classic no-dir-arg", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			args string
+			goos string
+			home string
+			want string
+			ok   bool
+		}{
+			{
+				name: "windows quoted exe",
+				args: orcaAcp,
+				goos: "windows",
+				home: `C:\Users\u`,
+				want: `C:\Users\u\.gemini\antigravity-cli`,
+				ok:   true,
+			},
+			{
+				name: "windows unquoted exe",
+				args: `C:\Users\u\AppData\Local\agy\agy.exe acp`,
+				goos: "windows",
+				home: `C:\Users\u`,
+				want: `C:\Users\u\.gemini\antigravity-cli`,
+				ok:   true,
+			},
+			{
+				name: "darwin standard",
+				args: "/Users/u/.local/bin/agy acp --dangerously-skip-permissions",
+				goos: "darwin",
+				home: "/Users/u",
+				want: "/Users/u/.gemini/antigravity-cli",
+				ok:   true,
+			},
+			{
+				name: "flag before subcommand",
+				args: "/Users/u/.local/bin/agy --verbose acp",
+				goos: "darwin",
+				home: "/Users/u",
+				want: "/Users/u/.gemini/antigravity-cli",
+				ok:   true,
+			},
+			{name: "bare agy", args: "/Users/u/.local/bin/agy", goos: "darwin", home: "/Users/u"},
+			{name: "agy chat", args: "/Users/u/.local/bin/agy chat", goos: "darwin", home: "/Users/u"},
+			{name: "agy print", args: "/Users/u/.local/bin/agy -p hi", goos: "darwin", home: "/Users/u"},
+			{name: "bg updater", args: `"C:\Users\u\AppData\Local\agy\agy.exe" --bg-updater`, goos: "windows", home: `C:\Users\u`},
+			{name: "shell wrapper", args: "/bin/zsh -c agy acp", goos: "darwin", home: "/Users/u"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, ok := agyAcpTargetOn(tc.args, tc.goos, tc.home, "", "")
+				if ok != tc.ok || got != tc.want {
+					t.Fatalf("agyAcpTargetOn(%q) = (%q, %v), want (%q, %v)", tc.args, got, ok, tc.want, tc.ok)
+				}
+			})
 		}
-	}
+	})
+
+	t.Run("orca host slots and fail-closed exclusions", func(t *testing.T) {
+		t.Setenv("ORCA_USER_DATA_PATH", "")
+		t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+		for _, tc := range []struct {
+			name      string
+			args      string
+			goos      string
+			home      string
+			appData   string
+			xdgConfig string
+			want      string
+			ok        bool
+		}{
+			{
+				name: "darwin quoted Application Support relative path",
+				args: `/Users/u/.local/bin/agy acp --gemini-dir "/Users/u/.gemini" --app-data-dir "../Library/Application Support/Orca/agy-sessions/` + slot + `"`,
+				goos: "darwin",
+				home: "/Users/u",
+				want: "/Users/u/Library/Application Support/Orca/agy-sessions/" + slot,
+				ok:   true,
+			},
+			{
+				name: "darwin equals with quoted spaces and underscores",
+				args: `/Users/u/.local/bin/agy acp -gemini_dir="/Users/u/.gemini" --app_data_dir="../Library/Application Support/orca-dev/agy-sessions/` + slot + `"`,
+				goos: "darwin",
+				home: "/Users/u",
+				want: "/Users/u/Library/Application Support/orca-dev/agy-sessions/" + slot,
+				ok:   true,
+			},
+			{
+				name:      "linux xdg config equals form",
+				args:      `/home/u/.local/bin/agy acp --gemini-dir=/home/u/.gemini --app-data-dir=../.config/orca/agy-sessions/` + slot,
+				goos:      "linux",
+				home:      "/home/u",
+				xdgConfig: "/home/u/.config",
+				want:      "/home/u/.config/orca/agy-sessions/" + slot,
+				ok:        true,
+			},
+			{
+				name: "linux orcad dot-orca root",
+				args: `/home/u/.local/bin/agy acp -gemini-dir /home/u/.gemini -app-data-dir ../.orca/agy-sessions/` + slot,
+				goos: "linux",
+				home: "/home/u",
+				want: "/home/u/.orca/agy-sessions/" + slot,
+				ok:   true,
+			},
+			{
+				name:    "windows appdata roaming relative slot",
+				args:    `"C:\Users\u\AppData\Local\agy\agy.exe" acp --gemini-dir "C:\Users\u\.gemini" --app-data-dir "..\AppData\Roaming\Orca\agy-sessions\` + slot + `"`,
+				goos:    "windows",
+				home:    `C:\Users\u`,
+				appData: `C:\Users\u\AppData\Roaming`,
+				want:    `C:\Users\u\AppData\Roaming\Orca\agy-sessions\` + slot,
+				ok:      true,
+			},
+			{
+				name:    "windows cross-drive fallback sessions/<32-hex>",
+				args:    `"C:\Users\u\AppData\Local\agy\agy.exe" acp --gemini-dir "C:\Users\u\.gemini" --app-data-dir "sessions\` + slot + `"`,
+				goos:    "windows",
+				home:    `C:\Users\u`,
+				appData: `D:\OrcaData`,
+				want:    `C:\Users\u\.gemini\sessions\` + slot,
+				ok:      true,
+			},
+			{
+				name: "t3 code isolated profile rejected",
+				args: "/Users/u/.local/bin/agy acp --gemini-dir /Users/u/.t3/userdata/providers/antigravity/p1 --app-data-dir antigravity-acp",
+				goos: "darwin",
+				home: "/Users/u",
+			},
+			{
+				name: "windows gemini_dir only rejected",
+				args: `"C:\Users\u\AppData\Local\agy\agy.exe" acp --gemini_dir=D:\g`,
+				goos: "windows",
+				home: `C:\Users\u`,
+			},
+			{
+				name: "orca non-google antigravity-agy-chat rejected",
+				args: `/Users/u/.local/bin/agy acp --gemini-dir "/Users/u/Library/Application Support/Orca/antigravity-agy-chat" --app-data-dir antigravity-acp`,
+				goos: "darwin",
+				home: "/Users/u",
+			},
+			{
+				name: "orca non-google antigravity-chat rejected",
+				args: `/Users/u/.local/bin/agy acp --gemini-dir "/Users/u/Library/Application Support/Orca/antigravity-chat" --app-data-dir antigravity-acp`,
+				goos: "darwin",
+				home: "/Users/u",
+			},
+			{
+				name: "naming temp home rejected",
+				args: `/Users/u/.local/bin/agy acp --gemini-dir /tmp/orca-chat-naming-123 --app-data-dir antigravity-acp`,
+				goos: "darwin",
+				home: "/Users/u",
+			},
+			{
+				name: "discovery temp home rejected",
+				args: `/Users/u/.local/bin/agy acp --gemini-dir /tmp/orca-agy-discovery-456 --app-data-dir antigravity-acp`,
+				goos: "darwin",
+				home: "/Users/u",
+			},
+			{
+				name: "non-32-hex slot rejected",
+				args: `/Users/u/.local/bin/agy acp --gemini-dir "/Users/u/.gemini" --app-data-dir "../Library/Application Support/Orca/agy-sessions/not-a-hex-slot"`,
+				goos: "darwin",
+				home: "/Users/u",
+			},
+			{
+				name: "uppercase hex slot rejected",
+				args: `/Users/u/.local/bin/agy acp --gemini-dir "/Users/u/.gemini" --app-data-dir "../Library/Application Support/Orca/agy-sessions/0123456789ABCDEF0123456789ABCDEF"`,
+				goos: "darwin",
+				home: "/Users/u",
+			},
+			{
+				name: "untrusted sibling root rejected",
+				args: `/Users/u/.local/bin/agy acp --gemini-dir "/Users/u/.gemini" --app-data-dir "../other/agy-sessions/` + slot + `"`,
+				goos: "darwin",
+				home: "/Users/u",
+			},
+			{
+				name: "windows sessions fallback rejected on linux",
+				args: `/home/u/.local/bin/agy acp --gemini-dir /home/u/.gemini --app-data-dir sessions/` + slot,
+				goos: "linux",
+				home: "/home/u",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, ok := agyAcpTargetOn(tc.args, tc.goos, tc.home, tc.appData, tc.xdgConfig)
+				if ok != tc.ok || got != tc.want {
+					t.Fatalf("agyAcpTargetOn(%q) = (%q, %v), want (%q, %v)", tc.args, got, ok, tc.want, tc.ok)
+				}
+			})
+		}
+	})
+
+	t.Run("symlinked home resolves cleanly", func(t *testing.T) {
+		base := t.TempDir()
+		realHome := filepath.Join(base, "real-home")
+		linkHome := filepath.Join(base, "link-home")
+		if err := os.MkdirAll(filepath.Join(realHome, ".gemini"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realHome, linkHome); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		t.Setenv("HOME", linkHome)
+		t.Setenv("USERPROFILE", linkHome)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(linkHome, ".config"))
+		t.Setenv("ORCA_USER_DATA_PATH", "")
+		t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+
+		relAppData := filepath.Join("..", ".orca", "agy-sessions", slot)
+		args := fmt.Sprintf(`/usr/local/bin/agy acp --gemini-dir "%s" --app-data-dir "%s"`, filepath.Join(realHome, ".gemini"), relAppData)
+		got, ok := agyAcpTarget(args)
+		if !ok {
+			t.Fatalf("agyAcpTarget(%q) = (%q, false), want true", args, got)
+		}
+		want := filepath.Join(realHome, ".orca", "agy-sessions", slot)
+		if !agySamePath("linux", got, want) {
+			t.Fatalf("agyAcpTarget = %q, want %q", got, want)
+		}
+	})
 }
 
 // Orca keeps agy's ACP server running between messages, one per chat,
@@ -264,5 +465,163 @@ func TestAgySwitchLoginLeavesAcp(t *testing.T) {
 	}
 	if got := o.endedPIDs(); len(got) != 0 {
 		t.Fatalf("ended %v", got)
+	}
+}
+
+func TestAgyOrcaSlotPIDBoundIdleAndAutoSwitch(t *testing.T) {
+	w := agyWorld(t, true)
+	agySpentA(t)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	orcaData := filepath.Join(home, ".orca")
+	t.Setenv("ORCA_USER_DATA_PATH", orcaData)
+	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+
+	const slot1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const slot2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	slotDir1 := filepath.Join(orcaData, "agy-sessions", slot1)
+	slotDir2 := filepath.Join(orcaData, "agy-sessions", slot2)
+	if err := os.MkdirAll(filepath.Join(slotDir1, "log"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(slotDir2, "log"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	args1 := fmt.Sprintf(`/usr/local/bin/agy acp --gemini-dir "%s" --app-data-dir "%s"`,
+		filepath.Join(home, ".gemini"), filepath.Join("..", ".orca", "agy-sessions", slot1))
+	o := orca(t, proc.Kin{PID: 5100, PPID: 900, Args: args1})
+
+	// Put PID 5100's log in slot2 (WRONG slot): agyAcpIdle must reject it.
+	wrongLog := filepath.Join(slotDir2, "log", "acp-server-20261201_161324-5100.log")
+	if err := os.WriteFile(wrongLog, []byte("I1201 16:13:24.000000 5100 server_oauth.go:221] applyAuthResult: email=a@x.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := agyRunningNow(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(r.Acp, []int{5100}) || r.AcpDirs[5100] != slotDir1 {
+		t.Fatalf("agyRunningNow = Acp:%v AcpDirs:%v, want [5100] -> %q", r.Acp, r.AcpDirs, slotDir1)
+	}
+	if agyAcpIdle(r) {
+		t.Fatal("agyAcpIdle returned true when PID log was only in another slot")
+	}
+
+	// Put PID 5100's log in its bound slot1, plus an active WAL in slot1: must stay busy.
+	boundLog := filepath.Join(slotDir1, "log", "acp-server-20261201_161324-5100.log")
+	if err := os.WriteFile(boundLog, []byte("I1201 16:13:24.000000 5100 server_oauth.go:221] applyAuthResult: email=a@x.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	walPath := filepath.Join(slotDir1, "conversations", "c1.db-wal")
+	if err := os.MkdirAll(filepath.Dir(walPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(walPath, []byte("streaming"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if agyAcpIdle(r) {
+		t.Fatal("agyAcpIdle returned true while bound slot has active non-empty .db-wal")
+	}
+
+	// Age the WAL past agyQuietBeforeQuit: now idle and auto-switch completes.
+	old := time.Now().Add(-5 * time.Minute)
+	if err := os.Chtimes(walPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if !agyAcpIdle(r) {
+		t.Fatal("agyAcpIdle returned false for idle Orca host slot")
+	}
+	to, waiting, err := SwitchAgyWhenSpent(context.Background())
+	if err != nil || waiting || to != "b@x.com" || len(w.kr.writes) == 0 {
+		t.Fatalf("SwitchAgyWhenSpent = %q, %v, %v; writes %d", to, waiting, err, len(w.kr.writes))
+	}
+	if got := o.endedPIDs(); !slices.Equal(got, []int{5100}) {
+		t.Fatalf("ended %v, want [5100]", got)
+	}
+}
+
+func TestAgyOrcaSlotQuotaScanCrossAccountAntiBleed(t *testing.T) {
+	agyWorld(t, true)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	orcaData := filepath.Join(home, ".orca")
+	t.Setenv("ORCA_USER_DATA_PATH", orcaData)
+	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+
+	writeSlotLog := func(slot string, pid int, authEmail string, ago time.Duration, quota bool) string {
+		t.Helper()
+		dir := filepath.Join(orcaData, "agy-sessions", slot, "log")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		stamp := func(sev string, d time.Duration) string {
+			return sev + time.Now().Add(-d).Format("0102 15:04:05.000000")
+		}
+		var text string
+		if authEmail != "" {
+			text += fmt.Sprintf("%s %7d server_oauth.go:221] applyAuthResult: email=%s, authMethod=consumer, quotaProject=\n", stamp("I", ago+time.Minute), 15, authEmail)
+		}
+		text += fmt.Sprintf("%s %7d server.go:230] ACP Request received: session/prompt\n", stamp("I", ago+time.Second), 267)
+		if quota {
+			text += fmt.Sprintf("%s %7d errorreport.go:282] %s\n", stamp("E", ago), 253, agyQuotaWords)
+		}
+		p := filepath.Join(dir, fmt.Sprintf("acp-server-20261201_161324-%d.log", pid))
+		if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(orcaData, "agy-sessions", slot)
+	}
+
+	const (
+		slotOther = "11111111111111111111111111111111"
+		slotNoHdr = "22222222222222222222222222222222"
+		slotHost  = "33333333333333333333333333333333"
+	)
+
+	// Other account's 429 and headerless 429 must not trigger a@x.com.
+	otherDir := writeSlotLog(slotOther, 6100, "other@x.com", 30*time.Second, true)
+	noHdrDir := writeSlotLog(slotNoHdr, 6101, "", 30*time.Second, true)
+	if kind, ok := agyQuotaSpent("a@x.com", time.Time{}, time.Now()); ok {
+		t.Fatalf("cross-account / headerless 429 leaked to a@x.com: kind=%q", kind)
+	}
+	if agyAcpRefused([]int{6100}, map[int]string{6100: otherDir}) {
+		t.Fatal("agyAcpRefused accepted another account's 429")
+	}
+	if agyAcpRefused([]int{6101}, map[int]string{6101: noHdrDir}) {
+		t.Fatal("agyAcpRefused accepted a 429 without applyAuthResult email")
+	}
+	if agyTurnRefused() {
+		t.Fatal("agyTurnRefused accepted another account's / headerless 429")
+	}
+
+	// Host account a@x.com (case-insensitive) in slotHost is detected.
+	hostDir := writeSlotLog(slotHost, 6102, "A@X.COM", 15*time.Second, true)
+	if kind, ok := agyQuotaSpent("a@x.com", time.Time{}, time.Now()); !ok || kind != "individual" {
+		t.Fatalf("agyQuotaSpent = (%q, %v), want (individual, true)", kind, ok)
+	}
+	if !agyAcpRefused([]int{6102}, map[int]string{6102: hostDir}) {
+		t.Fatal("agyAcpRefused did not recognize host slot 429")
+	}
+	if !agyTurnRefused() {
+		t.Fatal("agyTurnRefused did not recognize host slot 429")
+	}
+
+	// Recording a switch after the 429 filters out the stale refusal.
+	if err := writePrivateQuiet(agySwitchedPath(), []byte(time.Now().UTC().Format(time.RFC3339Nano))); err != nil {
+		t.Fatal(err)
+	}
+	if kind, ok := agyQuotaSpent("a@x.com", AgySwitchedAt(), time.Now()); ok {
+		t.Fatalf("stale 429 before switch leaked: kind=%q", kind)
+	}
+	if agyAcpRefused([]int{6102}, map[int]string{6102: hostDir}) {
+		t.Fatal("agyAcpRefused accepted a 429 logged before AgySwitchedAt")
+	}
+	if agyTurnRefused() {
+		t.Fatal("agyTurnRefused accepted a 429 logged before AgySwitchedAt")
 	}
 }
