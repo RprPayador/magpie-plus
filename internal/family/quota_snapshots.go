@@ -259,7 +259,10 @@ func sortPools(pools []Pool) {
 	})
 }
 
-const officialFusionFreshWindowMS = int64(15 * 60 * 1000)
+const (
+	officialFusionFreshWindowMS = int64(15 * 60 * 1000)
+	resetJitterToleranceMS      = int64(5 * time.Minute / time.Millisecond)
+)
 
 func shouldPreferOfficialSnapshot(pool *Pool, snap QuotaSnapshot) bool {
 	if pool.Used == nil || snap.Read > pool.Read {
@@ -279,6 +282,145 @@ func shouldPreferOfficialSnapshot(pool *Pool, snap QuotaSnapshot) bool {
 	return drop > 0 && drop < earlyResetMinDrop
 }
 
+func archiveAndResetCrossCyclePool(pool *Pool, nextReset int64) {
+	hasOldRecords := pool.Total.USD() > 0 || pool.Total.TotalTokens() > 0 || pool.Total.Unpriced > 0
+	if !hasOldRecords {
+		for _, m := range pool.Members {
+			if m.Coverage != "exempt" && (m.At > 0 || m.USD() > 0 || m.TotalTokens > 0 || m.Unpriced > 0) {
+				hasOldRecords = true
+				break
+			}
+		}
+	}
+	alreadyArchived := len(pool.History) > 0 && pool.History[0].Reset == pool.Reset && pool.History[0].Reason == ""
+	if hasOldRecords && !alreadyArchived {
+		start := pool.Start
+		if start == 0 && pool.Reset > 0 {
+			start = pool.Reset - weekMS
+		}
+		var prevUsed float64
+		if validPercent(pool.Used) {
+			prevUsed = *pool.Used
+		}
+		estimate := pool.SinglePoolEstimate
+		if estimate <= 0 {
+			estimate = pool.Estimate
+		}
+		totalUSD := pool.Total.USD()
+		if estimate <= 0 && prevUsed > 0 && totalUSD > 0 {
+			estimate = roundMoney2(totalUSD / (prevUsed / 100.0))
+		}
+		if floorUSD := roundMoney2(totalUSD); estimate > 0 && floorUSD > 0 && estimate < floorUSD {
+			estimate = floorUSD
+		}
+		archivedMembers := make([]ArchivedMember, 0, len(pool.Members))
+		for _, m := range pool.Members {
+			if m.Coverage == "exempt" {
+				continue
+			}
+			if m.At <= 0 && m.USD() <= 0 && m.TotalTokens == 0 && m.Unpriced == 0 {
+				continue
+			}
+			amt := cloneAmount(m.Amount)
+			totalTok := m.TotalTokens
+			estTok := m.EstimatedTokens
+			if totalTok == 0 {
+				_, _, _, totalTok, estTok = resolveAmountTokens(amt, pool.Name)
+			}
+			archivedMembers = append(archivedMembers, ArchivedMember{
+				Name:            m.Name,
+				Alias:           m.Alias,
+				Salutation:      m.Salutation,
+				TotalTokens:     totalTok,
+				EstimatedTokens: estTok,
+				QuotaLimitX:     m.QuotaLimitX,
+				QuotaLimitPct:   m.QuotaLimitPct,
+				Amount:          amt,
+			})
+		}
+		if len(archivedMembers) > 0 {
+			recomputeArchivedMemberPcts(archivedMembers, totalUSD, estimate)
+		}
+		closed := Closed{
+			Start:    start,
+			End:      pool.Reset,
+			Reset:    pool.Reset,
+			PrevUsed: prevUsed,
+			Estimate: estimate,
+			Members:  archivedMembers,
+			Amount:   cloneAmount(pool.Total),
+		}
+		pool.History = append([]Closed{closed}, pool.History...)
+		if len(pool.History) > historyLimit {
+			pool.History = pool.History[:historyLimit]
+		}
+	}
+
+	// Clear previous-cycle cumulative and derived state so stale spend never
+	// leaks into the new cycle's alignment, valuation, or anomaly audit.
+	pool.Total = Amount{}
+	pool.CycleTotal = nil
+	pool.CycleStart = 0
+	pool.EarlyResets = nil
+	pool.EarlyResetCount = 0
+	pool.EarlyResetAt = 0
+	pool.earlyResetFloorMS = 0
+	pool.LastUsageAt = 0
+	pool.AtRead = 0
+	pool.atReadGrace = false
+	pool.Estimate = 0
+	pool.EstimateBasis = ""
+	pool.EstimateBias = ""
+	pool.EstimateNote = ""
+	pool.SinglePoolEstimate = 0
+	pool.CycleEstimate = 0
+	pool.ArchivedPreResetUSD = 0
+	pool.UsageTimeline = nil
+	pool.CycleUsageTimeline = nil
+	pool.Observations = nil
+	pool.CycleObservations = nil
+	pool.memberObservations = nil
+	pool.QuotaBehindUsage = false
+	pool.QuotaLagSeconds = 0
+	pool.Audit = nil
+	pool.activeReserve = 0
+	pool.reserve = reserveEstimate{}
+
+	hasTracked := false
+	rebuilt := make([]Member, 0, len(pool.Members))
+	for _, m := range pool.Members {
+		next := Member{
+			Name:       m.Name,
+			Salutation: m.Salutation,
+			Alias:      m.Alias,
+			Product:    m.Product,
+			TermStart:  m.TermStart,
+			TermEnd:    m.TermEnd,
+		}
+		if m.Coverage == "exempt" {
+			next.Coverage = "exempt"
+			next.Reasons = []string{"exempt"}
+		} else {
+			hasTracked = true
+			next.Coverage = "waiting"
+			next.Reasons = []string{"waiting"}
+		}
+		rebuilt = append(rebuilt, next)
+	}
+	pool.Members = rebuilt
+	pool.Reset = nextReset
+	pool.Start = nextReset - weekMS
+	pool.QuotaOnly = true
+	pool.Reason = "quota-only"
+	if !hasTracked {
+		pool.Coverage = "exempt"
+		pool.Issues = []string{"exempt"}
+	} else {
+		pool.Coverage = "waiting"
+		pool.Issues = []string{"waiting"}
+	}
+}
+
 func fuseQuotaSnapshots(report *Report, book directory, snaps map[string]QuotaSnapshot) {
 	if len(snaps) == 0 {
 		return
@@ -294,13 +436,17 @@ func fuseQuotaSnapshots(report *Report, book directory, snaps map[string]QuotaSn
 		}
 		if index, exists := byPool[poolName]; exists {
 			pool := &report.Pools[index]
-			if snap.SessionUsed != nil {
-				pool.SessionUsed = cloneFloat(snap.SessionUsed)
-				pool.SessionReset = snap.SessionReset
+			if snap.Reset > 0 && pool.Reset > 0 && pool.Reset-snap.Reset > resetJitterToleranceMS {
+				continue
 			}
-			pool.QuotaRead = snap.Read
 			if shouldPreferOfficialSnapshot(pool, snap) {
-				if snap.Read != pool.Read {
+				prevRead := pool.Read
+				hadUsed := pool.Used != nil
+				isCrossCycle := pool.Reset > 0 && snap.Reset > 0 &&
+					(snap.Reset-pool.Reset > resetJitterToleranceMS || snap.Reset-weekMS >= pool.Reset)
+				if isCrossCycle {
+					archiveAndResetCrossCyclePool(pool, snap.Reset)
+				} else if snap.Read != prevRead {
 					// Official snapshot replaced the previous aligned estimate;
 					// clear stale pool and member AtRead/Estimate so alignment
 					// recalculates at snap.Read and audits never read old values.
@@ -315,13 +461,21 @@ func fuseQuotaSnapshots(report *Report, book directory, snaps map[string]QuotaSn
 				}
 				pool.Used = cloneFloat(snap.Used)
 				pool.Read = snap.Read
+				pool.QuotaRead = snap.Read
 				pool.QuotaReadAt = snap.Read / 1000
 				pool.QuotaSource = snap.Source
-				if snap.Reset > 0 && (pool.Reset == 0 || snap.Reset > pool.Reset) {
+				if snap.SessionUsed != nil {
+					pool.SessionUsed = cloneFloat(snap.SessionUsed)
+					pool.SessionReset = snap.SessionReset
+				} else if !hadUsed || snap.Read != prevRead {
+					pool.SessionUsed = nil
+					pool.SessionReset = 0
+				}
+				if !isCrossCycle && snap.Reset > 0 && pool.Reset == 0 {
 					pool.Reset = snap.Reset
 					pool.Start = snap.Reset - weekMS
 				}
-				if pool.Reason == "stale" || pool.Reason == "expired" {
+				if !isCrossCycle && (pool.Reason == "stale" || pool.Reason == "expired") {
 					hasTracked := false
 					hasReported := false
 					for _, m := range pool.Members {
@@ -343,6 +497,9 @@ func fuseQuotaSnapshots(report *Report, book directory, snaps map[string]QuotaSn
 						pool.Reason = "coverage"
 					}
 				}
+			} else if snap.Read == pool.Read && pool.SessionUsed == nil && snap.SessionUsed != nil {
+				pool.SessionUsed = cloneFloat(snap.SessionUsed)
+				pool.SessionReset = snap.SessionReset
 			}
 			continue
 		}

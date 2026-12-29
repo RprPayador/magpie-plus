@@ -264,6 +264,16 @@ func (srv *Server) alignedMemberUSDAtReadWithGrace(group string, pool *Pool, mem
 	if member.At <= 0 || member.Coverage == "waiting" {
 		return 0, false, false
 	}
+	var cycleStart int64
+	if pool != nil {
+		cycleStart = pool.Start
+		if cycleStart == 0 && pool.Reset > 0 {
+			cycleStart = pool.Reset - weekMS
+		}
+	}
+	if cycleStart > 0 && member.At < cycleStart {
+		return 0, true, false
+	}
 	if fresh <= 0 {
 		fresh = freshMS
 	}
@@ -322,10 +332,6 @@ func (srv *Server) alignedMemberUSDAtReadWithGrace(group string, pool *Pool, mem
 		}
 		return math.Round(sum*10000) / 10000, true, false
 	}
-	cycleStart := pool.Start
-	if cycleStart == 0 && pool.Reset > 0 {
-		cycleStart = pool.Reset - weekMS
-	}
 	var preResetUSD float64
 	if member.PreReset != nil {
 		preResetUSD = member.PreReset.USD()
@@ -333,7 +339,7 @@ func (srv *Server) alignedMemberUSDAtReadWithGrace(group string, pool *Pool, mem
 	var bestTS int64
 	var bestUSD float64
 	found := false
-	if srv != nil && srv.dir != "" && cycleStart > 0 && pool.Reset > cycleStart {
+	if srv != nil && srv.dir != "" && pool != nil && cycleStart > 0 && pool.Reset > cycleStart {
 		if entries, err := srv.readFilteredQuotaSamples(quotaSampleFilter{
 			Group:      group,
 			Member:     member.Name,
