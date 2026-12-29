@@ -171,6 +171,18 @@ jobs:
           bun --version
           go test -timeout 10m -tags "${{ steps.tags.outputs.tags }}" ./internal/plugin/... -run '^TestFlowBigReplyProd$' -count=1
 
+      # community-plugins/family-usage is a standalone Go submodule whose
+      # production binary is Windows-only while its unit and frontend tests run
+      # on non-Windows platforms via local_unix_test.go. Run the cross-platform
+      # test suite and cross-vet the Windows target on Linux.
+      - name: Family usage plugin (Linux)
+        if: runner.os == 'Linux' && matrix.part == ''
+        working-directory: community-plugins/family-usage
+        shell: bash
+        run: |
+          go test -count=1 ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+
       # The redaction tests reuse this binary in fresh processes to check
       # first-use races, so it must include the race detector. The gateway's
       # tests can't call t.Parallel (t.Setenv), so its suite runs in chunks,
@@ -238,6 +250,16 @@ jobs:
       - name: Windows Installed apps entry
         if: runner.os == 'Windows'
         run: go test -v -count=1 ./internal/shortcut -run '^Test(Write|InstalledAppsEntry|OwnUninstall)'
+
+      # community-plugins/family-usage is a standalone Go submodule; vet and
+      # run its native Windows Go tests plus frontend_test.go on Windows.
+      - name: Family usage plugin (Windows)
+        if: runner.os == 'Windows'
+        working-directory: community-plugins/family-usage
+        shell: bash
+        run: |
+          go vet ./...
+          go test -count=1 ./...
 
       # One cache per part: the repo's 10GB of caches is shared with the
       # image builds' layers, so the part's older one is deleted first.
