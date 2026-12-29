@@ -293,6 +293,7 @@ type familyReport struct {
 	Group         string                 `json:"group"`
 	Now           int64                  `json:"now"`
 	UploadAllowed bool                   `json:"uploadAllowed"`
+	AutoUpgrade   *bool                  `json:"autoUpgrade,omitempty"`
 	Pools         []memberPool           `json:"pools"`
 	Members       []memberRow            `json:"members"`
 	Limits        map[string]memberLimit `json:"limits,omitempty"`
@@ -302,6 +303,7 @@ type clientPolicy struct {
 	IntervalSeconds int                   `json:"intervalSeconds"`
 	UploadAllowed   bool                  `json:"uploadAllowed"`
 	AutoUpgrade     *bool                 `json:"autoUpgrade,omitempty"`
+	ManualTarget    bool                  `json:"manualTarget,omitempty"`
 	TargetVersion   string                `json:"targetVersion,omitempty"`
 	Update          *familyupdate.Release `json:"update,omitempty"`
 }
@@ -486,12 +488,21 @@ func (member membership) raw(ctx context.Context, method, path, token string, da
 	return response, nil
 }
 
+const (
+	hdrManualUpgrade = "X-Magpie-Manual-Upgrade"
+	hdrManualTarget  = "X-Magpie-Manual-Target"
+)
+
 func (member membership) policy(ctx context.Context, client, version, state string) (clientPolicy, error) {
 	hello, err := json.Marshal(clientHello{Client: client, Version: version, State: state})
 	if err != nil {
 		return clientPolicy{}, offline
 	}
-	response, err := member.raw(ctx, http.MethodPost, "/v1/policy", member.Upload, hello, map[string]string{"Content-Type": "application/json"})
+	response, err := member.raw(ctx, http.MethodPost, "/v1/policy", member.Upload, hello, map[string]string{
+		"Content-Type":   "application/json",
+		hdrManualUpgrade: "1",
+		hdrManualTarget:  "1",
+	})
 	if err != nil {
 		return clientPolicy{}, err
 	}
@@ -505,26 +516,6 @@ func (member membership) policy(ctx context.Context, client, version, state stri
 		return clientPolicy{}, offline
 	}
 	return policy, nil
-}
-
-func (member membership) installUpdate(ctx context.Context, engine familyupdate.Engine, release familyupdate.Release) error {
-	if !release.Trusted(engine.Client, engine.Version, engine.Key) {
-		return invalidStorage
-	}
-	response, err := member.raw(ctx, http.MethodGet, "/v1/update", member.Upload, nil, nil)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "application/octet-stream" ||
-		response.ContentLength != -1 && response.ContentLength != release.Size {
-		return offline
-	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, release.Size+1))
-	if err != nil {
-		return offline
-	}
-	return engine.Install(ctx, release, data)
 }
 
 func parseInvite(text string, selected scope) (membership, string, error) {

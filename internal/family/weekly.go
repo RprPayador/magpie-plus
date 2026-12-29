@@ -737,13 +737,16 @@ func (cycle *period) putDeviceWithSinceHoldWatermark(member, deviceID string, at
 	if holdWatermark && !window.Conflict {
 		return true
 	}
-	cycle.Recovered = cycle.Recovered || window.Recovered
+	readFloor := earlyResetReadFloor(*cycle)
+	if readFloor == 0 || window.Read >= readFloor {
+		cycle.Recovered = cycle.Recovered || window.Recovered
+	}
 	if cycle.FirstRead == 0 {
 		cycle.FirstRead = window.Read
 	}
 	switch {
 	case window.Read < cycle.Read:
-		if *window.Used > cycle.Used && !window.Conflict && (cycle.CycleFloorMS == 0 || window.Read >= cycle.CycleFloorMS) {
+		if *window.Used > cycle.Used && !window.Conflict && (readFloor == 0 || window.Read >= readFloor) {
 			cycle.Recovered = true
 		}
 	case window.Read == cycle.Read:
@@ -1105,7 +1108,8 @@ func (book *ledger) acceptDeviceWithGroup(member, deviceID string, at int64, win
 				} else if *window.Used > earlyResetMaxCurUsed && window.Read > cycle.PendingLowAt {
 					cycle.clearPendingEarlyReset()
 				}
-			} else if cycle.Used >= earlyResetMinPrevUsed &&
+			} else if readFloor := earlyResetReadFloor(*cycle); (readFloor == 0 || cycle.Read > readFloor) &&
+				cycle.Used >= earlyResetMinPrevUsed &&
 				*window.Used <= earlyResetMaxCurUsed && cycle.Used-*window.Used >= earlyResetMinDrop &&
 				window.Read > cycle.Read {
 				cycle.PendingHighRead = cycle.Read

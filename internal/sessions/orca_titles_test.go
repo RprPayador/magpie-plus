@@ -114,7 +114,7 @@ func freshOrcaTitles(t *testing.T) {
 	t.Helper()
 	forget := func() {
 		orcaTitles.Lock()
-		orcaTitles.names, orcaTitles.stamp, orcaTitles.path, orcaTitles.mask, orcaTitles.asked, orcaTitles.scans = nil, "", "", 0, 0, 0
+		orcaTitles.names, orcaTitles.stamp, orcaTitles.paths, orcaTitles.mask, orcaTitles.asked, orcaTitles.scans = nil, "", nil, 0, 0, 0
 		orcaTitles.Unlock()
 	}
 	held := orcaTitlesHeld
@@ -675,4 +675,81 @@ func orcaFolder(t *testing.T, dir string) string {
 		s += e.Name() + " " + itoa(int(fi.Size())) + "\n"
 	}
 	return s
+}
+
+func TestOrcaTitlesMultiInstanceAggregationAndShmStamp(t *testing.T) {
+	setup(t)
+	freshOrcaTitles(t)
+	home := os.Getenv("HOME")
+	if home == "" {
+		home = os.Getenv("USERPROFILE")
+	}
+	t.Setenv("ORCA_USER_DATA_PATH", "")
+	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+	t.Setenv("ORCA_USER_DATA", "")
+
+	desktopDB := OrcaTitleDBPath()
+	devDB := filepath.Join(home, ".orca-dev", "agent-session-domain.db")
+
+	newOrcaStore(t, desktopDB, []orcaChat{
+		orcaChatOf(t, "c1000000-0000-0000-0000-000000000001", "claude", "desktop-only-01", "桌面版独有标题", "", 200),
+		orcaChatOf(t, "c1000000-0000-0000-0000-000000000002", "claude", "shared-user-wins", "自动标题更新", "", 900),
+		orcaChatOf(t, "c1000000-0000-0000-0000-000000000003", "codex", "shared-newer-wins", "旧实例标题", "", 100),
+	})
+	newOrcaStore(t, devDB, []orcaChat{
+		orcaChatOf(t, "c2000000-0000-0000-0000-000000000001", "claude", "dev-only-01", "开发版独有标题", "", 200),
+		orcaChatOf(t, "c2000000-0000-0000-0000-000000000002", "claude", "shared-user-wins", "用户重命名优先", "user", 100),
+		orcaChatOf(t, "c2000000-0000-0000-0000-000000000003", "codex", "shared-newer-wins", "新实例标题", "", 500),
+	})
+
+	keys := []string{
+		"claude:desktop-only-01",
+		"claude:dev-only-01",
+		"claude:shared-user-wins",
+		"codex:shared-newer-wins",
+	}
+	got := orcaTitlesFor(keys)
+	want := map[string]orcaName{
+		"claude:desktop-only-01":  {name: "桌面版独有标题"},
+		"claude:dev-only-01":      {name: "开发版独有标题"},
+		"claude:shared-user-wins": {name: "用户重命名优先", user: true},
+		"codex:shared-newer-wins": {name: "新实例标题"},
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("multi-instance titles = %+v, want %+v", got, want)
+	}
+
+	// Verify -shm modification triggers a cache stamp refresh and rescan.
+	orcaTitles.Lock()
+	scansBefore := orcaTitles.scans
+	orcaTitles.Unlock()
+
+	shmPath := devDB + "-shm"
+	future := time.Now().Add(2 * time.Minute).Truncate(time.Second)
+	if err := os.Chtimes(shmPath, future, future); err != nil {
+		t.Fatalf("chtimes %s: %v", shmPath, err)
+	}
+	_ = orcaTitlesFor(keys)
+	orcaTitles.Lock()
+	scansAfter := orcaTitles.scans
+	orcaTitles.Unlock()
+	if scansAfter <= scansBefore {
+		t.Fatalf("expected -shm mtime change to trigger rescan: before=%d after=%d", scansBefore, scansAfter)
+	}
+}
+
+func TestOrcaTitlesQueryTimeout(t *testing.T) {
+	freshOrcaTitles(t)
+	path := filepath.Join(t.TempDir(), "orca", "agent-session-domain.db")
+	newOrcaStore(t, path, []orcaChat{
+		orcaChatOf(t, "d1000000-0000-0000-0000-000000000001", "claude", "timeout-id-01", "超时测试", "", 200),
+	})
+
+	origTimeout := orcaTitleDBTimeout
+	orcaTitleDBTimeout = time.Nanosecond
+	t.Cleanup(func() { orcaTitleDBTimeout = origTimeout })
+
+	if _, ok := readOrcaTitles(path, orcaClaude); ok {
+		t.Fatal("expected readOrcaTitles with 1ns timeout to fail via context deadline")
+	}
 }
