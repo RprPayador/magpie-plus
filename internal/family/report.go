@@ -519,6 +519,19 @@ func decode(data []byte, into any) error {
 	return nil
 }
 
+// decodeForwardCompat decodes HTTP responses and persisted state files while
+// ignoring unknown future fields, preserving UTF-8 and single-value checks.
+func decodeForwardCompat(data []byte, into any) error {
+	if !utf8.Valid(data) {
+		return errors.New("invalid family data")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if decoder.Decode(into) != nil || decoder.Decode(new(any)) != io.EOF {
+		return errors.New("invalid family data")
+	}
+	return nil
+}
+
 func validHex(value string, size int) bool {
 	_, err := hex.DecodeString(value)
 	return len(value) == size && err == nil

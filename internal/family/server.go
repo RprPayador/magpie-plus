@@ -135,7 +135,7 @@ func validName(name string) bool {
 func NewServer(config []byte, dir string) (*Server, error) {
 	var groups []group
 	bad := errors.New("invalid family groups or duplicate grant")
-	if decode(config, &groups) != nil || len(groups) == 0 {
+	if decodeForwardCompat(config, &groups) != nil || len(groups) == 0 {
 		return nil, bad
 	}
 	srv := &Server{dir: dir, grants: map[string]grant{}, people: map[string]grant{}, groups: map[string]*group{}, Now: time.Now, limiter: newRateLimiter(), challenges: newChallengeStore(), mu: &sync.RWMutex{}}
@@ -461,7 +461,7 @@ func (srv *Server) read(path string) (map[string]*ledger, error) {
 		return map[string]*ledger{}, nil
 	}
 	var pools map[string]*ledger
-	if err != nil || decode(data, &pools) != nil || pools == nil {
+	if err != nil || decodeForwardCompat(data, &pools) != nil || pools == nil {
 		return nil, errors.New("unreadable family ledger")
 	}
 	for name, book := range pools {

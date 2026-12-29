@@ -64,7 +64,7 @@ func readQuotaRefreshState(dir string) (quotaRefreshState, error) {
 		return quotaRefreshState{}, errUnavailable
 	}
 	var state quotaRefreshState
-	if decode(data, &state) != nil {
+	if decodeForwardCompat(data, &state) != nil {
 		return quotaRefreshState{}, errUnavailable
 	}
 	return state, nil
@@ -194,7 +194,7 @@ func readQuotaSnapshots(dir string) (quotaSnapshotStore, error) {
 		return nil, errUnavailable
 	}
 	var store quotaSnapshotStore
-	if decode(data, &store) != nil || store == nil {
+	if decodeForwardCompat(data, &store) != nil || store == nil {
 		return nil, errUnavailable
 	}
 	return store, nil

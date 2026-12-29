@@ -299,7 +299,7 @@ func NewManaged(dir string) (*Managed, error) {
 		return nil, errUnavailable
 	}
 	var stored directory
-	if decode(raw, &stored) != nil {
+	if decodeForwardCompat(raw, &stored) != nil {
 		return nil, errUnavailable
 	}
 	if stored.Families == nil {
@@ -2002,7 +2002,7 @@ func Admin(ctx context.Context, address, key string, input AdminRequest) (AdminR
 	}
 	defer res.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 4<<20))
-	if err != nil || res.StatusCode != 200 || decode(raw, &result) != nil {
+	if err != nil || res.StatusCode != 200 || decodeForwardCompat(raw, &result) != nil {
 		return result, errUnavailable
 	}
 	if connect {

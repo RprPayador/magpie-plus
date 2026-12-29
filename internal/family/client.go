@@ -172,7 +172,7 @@ func Load() (Client, error) {
 		Cert       string                `json:"cert"`
 		Uploads    map[string]UploadSlot `json:"uploads"`
 	}
-	if err != nil || decode(data, &config) != nil ||
+	if err != nil || decodeForwardCompat(data, &config) != nil ||
 		(config.View != "" && !validHex(config.View, 64)) ||
 		(config.Upload != "" && !validHex(config.Upload, 64)) ||
 		(config.View != "" && config.View == config.Upload) ||
@@ -541,7 +541,7 @@ func (client Client) exchangeAt(ctx context.Context, base, cert, path, token str
 	}
 	defer response.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(response.Body, 4096))
-	if err != nil || response.StatusCode != http.StatusOK || decode(body, result) != nil {
+	if err != nil || response.StatusCode != http.StatusOK || decodeForwardCompat(body, result) != nil {
 		return errUnavailable
 	}
 	return nil
@@ -641,7 +641,7 @@ func (client Client) policySlot(ctx context.Context, slot UploadSlot, kind, vers
 		return MemberPolicy{}, errUnavailable
 	}
 	var policy clientPolicy
-	if decode(body, &policy) != nil || policy.IntervalSeconds < minSyncSeconds || policy.IntervalSeconds > maxSyncSeconds {
+	if decodeForwardCompat(body, &policy) != nil || policy.IntervalSeconds < minSyncSeconds || policy.IntervalSeconds > maxSyncSeconds {
 		return MemberPolicy{}, errUnavailable
 	}
 	return MemberPolicy{IntervalSeconds: policy.IntervalSeconds, UploadAllowed: policy.UploadAllowed}, nil
@@ -972,7 +972,7 @@ func (client Client) Report(ctx context.Context) (Report, error) {
 	defer res.Body.Close()
 	var report Report
 	data, err := io.ReadAll(io.LimitReader(res.Body, 16<<20))
-	if res.StatusCode != http.StatusOK || err != nil || decode(data, &report) != nil || report.Basis != Basis || len(report.Pools) > 32 {
+	if res.StatusCode != http.StatusOK || err != nil || decodeForwardCompat(data, &report) != nil || report.Basis != Basis || len(report.Pools) > 32 {
 		return Report{}, errUnavailable
 	}
 	if report.Setup != "" {
@@ -1006,7 +1006,7 @@ func (client Client) Reports(ctx context.Context) (AdminReports, error) {
 	defer res.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(res.Body, (16<<20)+1))
 	if res.StatusCode != http.StatusOK || err != nil || len(data) > 16<<20 ||
-		decode(data, &result) != nil || result.Reports == nil || len(result.Reports) > 64 {
+		decodeForwardCompat(data, &result) != nil || result.Reports == nil || len(result.Reports) > 64 {
 		return AdminReports{}, errUnavailable
 	}
 	return result, nil
