@@ -235,25 +235,70 @@ func agyTurnUnderWay(homes ...string) string { return agyTurnWithin(agyBusyWindo
 // (jimlee0824v2 on X). A folder that can't be read tells nothing either
 // way.
 func agyTurnWithin(window time.Duration, homes ...string) string {
-	if h, err := os.UserHomeDir(); err == nil {
-		homes = append([]string{h}, homes...)
+	return agyTurnWithinDirs(window, nil, homes...)
+}
+
+func agyTurnWithinDirs(window time.Duration, extraDataDirs []string, homes ...string) string {
+	userHome, homeErr := os.UserHomeDir()
+	if homeErr == nil {
+		homes = append([]string{userHome}, homes...)
 	}
 	since := time.Now().Add(-window)
+	var convDirs []string
+	seen := map[string]bool{}
+	addConvDir := func(dir string) {
+		if dir == "" {
+			return
+		}
+		clean := filepath.Clean(dir)
+		if seen[clean] {
+			return
+		}
+		seen[clean] = true
+		convDirs = append(convDirs, clean)
+	}
 	for _, h := range homes {
 		for _, app := range []string{"antigravity", "antigravity-insiders", "antigravity-cli"} {
-			dir := filepath.Join(h, ".gemini", app, "conversations")
-			es, err := os.ReadDir(dir)
+			addConvDir(filepath.Join(h, ".gemini", app, "conversations"))
+		}
+	}
+	for _, d := range extraDataDirs {
+		if d != "" {
+			addConvDir(filepath.Join(d, "conversations"))
+		}
+	}
+	if homeErr == nil && userHome != "" {
+		for _, root := range agyOrcaSlotRoots(userHome) {
+			entries, err := os.ReadDir(root)
 			if err != nil {
 				continue
 			}
-			for _, e := range es {
-				n := e.Name()
-				if !strings.HasSuffix(n, ".db-wal") {
+			for _, e := range entries {
+				if !agyOrcaSlotRe.MatchString(e.Name()) {
 					continue
 				}
-				if fi, err := e.Info(); err == nil && fi.Size() > 0 && fi.ModTime().After(since) {
-					return filepath.Join(dir, n)
+				slotDir := filepath.Join(root, e.Name())
+				if !e.IsDir() {
+					if fi, serr := os.Stat(slotDir); serr != nil || !fi.IsDir() {
+						continue
+					}
 				}
+				addConvDir(filepath.Join(slotDir, "conversations"))
+			}
+		}
+	}
+	for _, dir := range convDirs {
+		es, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range es {
+			n := e.Name()
+			if !strings.HasSuffix(n, ".db-wal") {
+				continue
+			}
+			if fi, err := e.Info(); err == nil && fi.Size() > 0 && fi.ModTime().After(since) {
+				return filepath.Join(dir, n)
 			}
 		}
 	}

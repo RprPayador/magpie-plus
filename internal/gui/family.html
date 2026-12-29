@@ -451,6 +451,30 @@ button.text:hover:not(:disabled) { background: var(--pill); color: var(--fg); }
 }
 .btn-refresh-all svg { width: 12px; height: 12px; flex: none; color: var(--muted); }
 .btn-refresh-all.spinning svg { animation: spin .9s linear infinite; }
+.btn-refresh-family {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--fg-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.btn-refresh-family:hover:not(:disabled) {
+  background: var(--pill);
+  color: var(--fg);
+}
+.btn-refresh-family:disabled {
+  opacity: .62;
+  cursor: not-allowed;
+}
+.btn-refresh-family svg { width: 11px; height: 11px; flex: none; color: var(--muted); }
+.btn-refresh-family.spinning svg { animation: spin .9s linear infinite; }
 
 .local-slots-strip {
   display: flex;
@@ -3657,6 +3681,11 @@ function vpsLoginCmd(owner) {
 let clockOffsetMs = 0;
 let hasServerClockSync = false;
 let activeCooldownUntil = 0;
+const familyCooldownUntil = new Map();
+const refreshingFamilies = new Set();
+const inFlightFamilies = new Set();
+let refreshingAll = false;
+let inFlightAll = false;
 let cooldownTimer = null;
 
 function syncServerClock(source) {
@@ -3701,7 +3730,12 @@ function vpsRefreshBadge(report, nowOverride) {
   const rs = report?.refreshStatus;
   const nowMs = numeric(nowOverride) ? nowOverride : serverNowMs(report);
   const egress = rs?.egress || "egress";
-  const coolRem = calcCooldownSeconds(rs?.cooldownUntil, nowMs);
+  const mapUntil = report?.group ? familyCooldownUntil.get(report.group) : 0;
+  const effectiveUntil = Math.max(
+    numeric(rs?.cooldownUntil) ? rs.cooldownUntil : 0,
+    numeric(mapUntil) ? mapUntil : 0
+  );
+  const coolRem = calcCooldownSeconds(effectiveUntil, nowMs);
   if (rs?.refreshing || rs?.mode === "refreshing") {
     const why = rs.reason === "behind_usage" ? "正在对齐最新消费" : rs.reason === "stale" ? "读数超 30 分钟按需刷新" : "手动触发刷新";
     return {
@@ -3868,6 +3902,53 @@ function poolHasIncomplete(pool) {
   }
   return false;
 }
+const EARLY_RESET_ANCHOR_CLEAN_USED_PCT = 1.0;
+function roundMoney2(v) {
+  return numeric(v) ? Math.round(v * 100) / 100 : 0;
+}
+function archiveSpendUsd(h) {
+  if (!h) return 0;
+  const u = usd(h);
+  if (numeric(u)) return u;
+  return (numeric(h.input) ? h.input : 0) + (numeric(h.output) ? h.output : 0) + (numeric(h.cache) ? h.cache : 0);
+}
+function validArchivePrevUsed(used) {
+  return numeric(used) && used > 0 && used <= 100;
+}
+function isValidArchiveEstimate(h) {
+  if (!h || !numeric(h.estimate) || h.estimate <= 0) return false;
+  return roundMoney2(h.estimate) >= roundMoney2(archiveSpendUsd(h)) - 1e-6;
+}
+function isUnclampedNonOverlapArchiveEstimate(h) {
+  if (!isValidArchiveEstimate(h)) return false;
+  if (h.overlap) return false;
+  return roundMoney2(h.estimate) > roundMoney2(archiveSpendUsd(h)) + 1e-6;
+}
+function isReliableArchiveEstimate(h) {
+  return !h.incomplete && isUnclampedNonOverlapArchiveEstimate(h);
+}
+// 对齐后端 selectReliableHistoryEstimate 的三轮历史归档筛选口径：
+// 1) 完整、无重叠且估值严格高于实际已用金额；
+// 2) 允许 incomplete 但无重叠且高于实际已用金额（优先带有效 prevUsed 读数的记录）；
+// 3) 兜底取任意非倒挂的有效正估值归档。
+function selectReliableHistoryEstimate(history) {
+  const list = Array.isArray(history) ? history : [];
+  for (const h of list) {
+    if (isReliableArchiveEstimate(h)) return roundMoney2(h.estimate);
+  }
+  let fallbackPass2 = null;
+  for (const h of list) {
+    if (isUnclampedNonOverlapArchiveEstimate(h)) {
+      if (validArchivePrevUsed(h.prevUsed)) return roundMoney2(h.estimate);
+      if (!fallbackPass2) fallbackPass2 = h;
+    }
+  }
+  if (fallbackPass2) return roundMoney2(fallbackPass2.estimate);
+  for (const h of list) {
+    if (isValidArchiveEstimate(h)) return roundMoney2(h.estimate);
+  }
+  return 0;
+}
 function cycleBaselineEstimate(pool) {
   const curUsed = numeric(pool?.used) && pool.used > 0 && pool.used <= 100 ? pool.used : 0;
   let earlyBaseline = 0;
@@ -3880,7 +3961,7 @@ function cycleBaselineEstimate(pool) {
       }
     }
   }
-  if (earlyBaseline > 0 && curUsed < 10) return earlyBaseline;
+  if (earlyBaseline > 0 && curUsed < EARLY_RESET_ANCHOR_CLEAN_USED_PCT) return earlyBaseline;
   const obs = Array.isArray(pool?.observations) ? pool.observations : [];
   let maxMemberUsd = 0;
   for (const m of pool?.members || []) {
@@ -3903,10 +3984,7 @@ function cycleBaselineEstimate(pool) {
     return ests.length % 2 ? ests[mid] : (ests[mid - 1] + ests[mid]) / 2;
   }
   if (earlyBaseline > 0) return earlyBaseline;
-  for (const h of pool?.history || []) {
-    if (numeric(h?.estimate) && h.estimate > 0) return h.estimate;
-  }
-  return 0;
+  return selectReliableHistoryEstimate(pool?.history);
 }
 function deriveEstimateBiasNote(basis, pool, currentVal = 0) {
   if (basis === "prior_cycle") return { bias: "uncertain", note: "历史参考 · 沿用上周期" };
@@ -4025,14 +4103,13 @@ function localPoolEstimateNoCross(pool) {
       }
     }
   }
-  for (const h of pool.history || []) {
-    if (numeric(h?.estimate) && h.estimate > 0) {
-      const { bias, note } = deriveEstimateBiasNote("prior_cycle", pool);
-      return {
-        value: h.estimate, base: null, basis: "prior_cycle", bias, note, local: true,
-        lowerBound: false, partial: true, alignedAtRead: false, recovered: isRecovered
-      };
-    }
+  const histEst = selectReliableHistoryEstimate(pool.history);
+  if (histEst > 0) {
+    const { bias, note } = deriveEstimateBiasNote("prior_cycle", pool);
+    return {
+      value: histEst, base: null, basis: "prior_cycle", bias, note, local: true,
+      lowerBound: false, partial: true, alignedAtRead: false, recovered: isRecovered
+    };
   }
   return null;
 }
@@ -4097,6 +4174,7 @@ const GENTLE_POLL_INTERVAL_MS = 90000;
 const VISIBILITY_RESYNC_THROTTLE_MS = 30000;
 let gentlePollTimer = null;
 let pollDenied = false;
+let hostVisible = true;
 let lastReportSyncAt = hasValidData ? Date.now() : 0;
 let scrollLockRaf = 0;
 let clearScrollLockListeners = null;
@@ -4698,7 +4776,25 @@ function applyReportPayload(next) {
   reports = admin ? payload.reports : [payload];
   normalizeActiveFilters();
   const nowMs = serverNowMs();
-  if (anyFamilyRefreshing() || (activeCooldownUntil > 0 && activeCooldownUntil <= nowMs)) {
+  const backendRefreshingGroups = new Set();
+  for (const r of reports) {
+    if (r?.refreshStatus?.refreshing || r?.refreshStatus?.mode === "refreshing") {
+      if (r.group) {
+        backendRefreshingGroups.add(r.group);
+        familyCooldownUntil.delete(r.group);
+      }
+    }
+  }
+  for (const fam of [...refreshingFamilies]) {
+    if (!inFlightFamilies.has(fam) && !backendRefreshingGroups.has(fam)) {
+      refreshingFamilies.delete(fam);
+    }
+  }
+  if (!inFlightAll && backendRefreshingGroups.size === 0) {
+    refreshingAll = false;
+  }
+  pruneExpiredCooldowns(nowMs);
+  if (backendRefreshingGroups.size > 0 || refreshingAll) {
     activeCooldownUntil = 0;
   }
   if (!anyFamilyRefreshing()) {
@@ -4734,17 +4830,54 @@ mainEl.addEventListener("focusout", () => {
   queueMicrotask(flushPendingPollUpdate);
 });
 
+function isFamilyRefreshing(fam) {
+  if (!fam) return false;
+  if (refreshingFamilies.has(fam)) return true;
+  const r = reports.find(rep => rep && rep.group === fam);
+  return Boolean(r?.refreshStatus?.refreshing || r?.refreshStatus?.mode === "refreshing");
+}
 function anyFamilyRefreshing() {
-  return reports.some(r => r?.refreshStatus?.refreshing || r?.refreshStatus?.mode === "refreshing");
+  return refreshingAll || refreshingFamilies.size > 0 || reports.some(r => r?.refreshStatus?.refreshing || r?.refreshStatus?.mode === "refreshing");
+}
+function getFamilyCooldownUntil(fam, nowMs = serverNowMs()) {
+  if (!fam) return 0;
+  let until = 0;
+  const mapUntil = familyCooldownUntil.get(fam);
+  if (numeric(mapUntil) && mapUntil > nowMs) until = mapUntil;
+  const r = reports.find(rep => rep && rep.group === fam);
+  const repUntil = r?.refreshStatus?.cooldownUntil;
+  if (numeric(repUntil) && repUntil > nowMs && repUntil > until) until = repUntil;
+  return until;
+}
+function pruneExpiredCooldowns(nowMs = serverNowMs()) {
+  if (activeCooldownUntil > 0 && activeCooldownUntil <= nowMs) {
+    activeCooldownUntil = 0;
+  }
+  for (const [fam, until] of familyCooldownUntil.entries()) {
+    if (!numeric(until) || until <= nowMs) {
+      familyCooldownUntil.delete(fam);
+    }
+  }
+}
+function resetRefreshState() {
+  activeCooldownUntil = 0;
+  familyCooldownUntil.clear();
+  refreshingFamilies.clear();
+  inFlightFamilies.clear();
+  refreshingAll = false;
+  inFlightAll = false;
 }
 function getTopCooldownUntil(nowMs = serverNowMs()) {
+  if (group) {
+    return getFamilyCooldownUntil(group, nowMs);
+  }
   let until = numeric(activeCooldownUntil) && activeCooldownUntil > nowMs ? activeCooldownUntil : 0;
   const boundReports = reports.filter(r => r?.owner);
   if (boundReports.length > 0) {
     let allInCooldown = true;
     let maxReportUntil = 0;
     for (const r of boundReports) {
-      const cu = r?.refreshStatus?.cooldownUntil;
+      const cu = getFamilyCooldownUntil(r.group, nowMs);
       if (numeric(cu) && cu > nowMs) {
         if (cu > maxReportUntil) maxReportUntil = cu;
       } else {
@@ -4760,6 +4893,9 @@ function getTopCooldownUntil(nowMs = serverNowMs()) {
 }
 function hasAnyActiveCooldown(nowMs = serverNowMs()) {
   if (numeric(activeCooldownUntil) && activeCooldownUntil > nowMs) return true;
+  for (const until of familyCooldownUntil.values()) {
+    if (numeric(until) && until > nowMs) return true;
+  }
   return reports.some(r => {
     const cu = r?.refreshStatus?.cooldownUntil;
     return numeric(cu) && cu > nowMs;
@@ -4772,6 +4908,9 @@ function isDocumentHidden() {
   }
   return Boolean(document.hidden);
 }
+function isEffectivelyHidden() {
+  return isDocumentHidden() || !hostVisible;
+}
 function stopCooldownTimer() {
   if (cooldownTimer !== null) {
     clearInterval(cooldownTimer);
@@ -4779,7 +4918,7 @@ function stopCooldownTimer() {
   }
 }
 function syncCooldownTimer() {
-  if (!hasValidData || isDocumentHidden() || !hasAnyActiveCooldown()) {
+  if (!hasValidData || isEffectivelyHidden() || !hasAnyActiveCooldown()) {
     stopCooldownTimer();
     return;
   }
@@ -4789,9 +4928,7 @@ function syncCooldownTimer() {
 }
 function tickCooldownCountdown() {
   const nowMs = serverNowMs();
-  if (activeCooldownUntil > 0 && activeCooldownUntil <= nowMs) {
-    activeCooldownUntil = 0;
-  }
+  pruneExpiredCooldowns(nowMs);
   updateRefreshControls();
   syncCooldownTimer();
 }
@@ -4813,19 +4950,19 @@ function sendReadOnlyPoll() {
 }
 function scheduleGentlePoll(delayMs = GENTLE_POLL_INTERVAL_MS) {
   stopGentlePoll();
-  if (!hasValidData || pollDenied || document.hidden) return;
+  if (!hasValidData || pollDenied || isEffectivelyHidden()) return;
   if (pollTimer) return;
   const waitMs = Math.max(0, Number.isFinite(delayMs) ? delayMs : GENTLE_POLL_INTERVAL_MS);
   gentlePollTimer = setTimeout(() => {
     gentlePollTimer = null;
-    if (!hasValidData || pollDenied || document.hidden || pollTimer) return;
+    if (!hasValidData || pollDenied || isEffectivelyHidden() || pollTimer) return;
     sendReadOnlyPoll();
   }, waitMs);
 }
 function scheduleRefreshPoll(resetCounter = false) {
   if (resetCounter) pollAttempts = 0;
   stopRefreshPoll();
-  if (!hasValidData || pollDenied || document.hidden) {
+  if (!hasValidData || pollDenied || isEffectivelyHidden()) {
     stopGentlePoll();
     return;
   }
@@ -4834,17 +4971,19 @@ function scheduleRefreshPoll(resetCounter = false) {
     return;
   }
   if (pollAttempts >= maxPollAttempts) {
+    refreshingAll = false;
+    refreshingFamilies.clear();
     if (refreshBanner?.state === "running") {
       refreshBanner = { state: "warn", text: "后台仍在刷新或暂未返回最新状态，已保留当前数据", retry: true };
-      updateRefreshControls();
     }
+    updateRefreshControls();
     scheduleGentlePoll();
     return;
   }
   stopGentlePoll();
   pollTimer = setTimeout(() => {
     pollTimer = null;
-    if (!hasValidData || pollDenied || document.hidden) return;
+    if (!hasValidData || pollDenied || isEffectivelyHidden()) return;
     if (!isShortPollNeeded()) {
       scheduleGentlePoll();
       return;
@@ -4854,7 +4993,7 @@ function scheduleRefreshPoll(resetCounter = false) {
   }, REFRESH_POLL_INTERVAL_MS);
 }
 function handleVisibilityChange() {
-  if (isDocumentHidden()) {
+  if (isEffectivelyHidden()) {
     stopAllPolling();
     stopCooldownTimer();
     return;
@@ -4914,7 +5053,7 @@ window.addEventListener("message", event => {
     if (!hasValidData) {
       stopAllPolling();
       stopCooldownTimer();
-      activeCooldownUntil = 0;
+      resetRefreshState();
       if (errCode === "denied") pollDenied = true;
       payload = { error: errCode };
       admin = false;
@@ -4953,6 +5092,15 @@ window.addEventListener("message", event => {
     }
     return;
   }
+  if (event.data.type === "family:visibility") {
+    const wasHidden = isEffectivelyHidden();
+    hostVisible = event.data.visible !== false;
+    const nowHidden = isEffectivelyHidden();
+    if (wasHidden !== nowHidden || (!nowHidden && hasValidData && !pollDenied && !pollTimer && !gentlePollTimer)) {
+      handleVisibilityChange();
+    }
+    return;
+  }
   if (event.data.type === "family:local-status") {
     localStatus = event.data.localStatus || null;
     updateLocalSlotsStrip();
@@ -4982,7 +5130,7 @@ window.addEventListener("message", event => {
       if (!hasValidData) {
         stopAllPolling();
         stopCooldownTimer();
-        activeCooldownUntil = 0;
+        resetRefreshState();
         if (errCode === "denied") pollDenied = true;
         payload = { error: errCode };
         admin = false;
@@ -5024,44 +5172,87 @@ window.addEventListener("message", event => {
     return;
   }
   if (event.data.type === "family:refresh-quotas-status") {
-    refreshBanner = { state: "running", text: event.data.message || "正在通过 VPS 美区出口刷新额度…" };
+    const reqFam = typeof event.data.family === "string" ? event.data.family.trim() : "";
+    if (reqFam) {
+      inFlightFamilies.add(reqFam);
+      refreshingFamilies.add(reqFam);
+      refreshBanner = { state: "running", family: reqFam, text: event.data.message || `正在通过 VPS 美区出口刷新 ${reqFam} 额度…` };
+    } else {
+      inFlightAll = true;
+      refreshingAll = true;
+      refreshBanner = { state: "running", text: event.data.message || "正在通过 VPS 美区出口刷新额度…" };
+    }
     updateRefreshControls();
   }
   if (event.data.type === "family:refresh-quotas-result") {
     const d = event.data;
+    const reqFam = typeof d.family === "string" ? d.family.trim() : "";
+    if (reqFam) {
+      inFlightFamilies.delete(reqFam);
+      if (d.refreshing) refreshingFamilies.add(reqFam);
+      else refreshingFamilies.delete(reqFam);
+    } else {
+      inFlightAll = false;
+      refreshingAll = Boolean(d.refreshing);
+    }
     syncServerClock(d);
     if (d.cooldown && !d.unauthenticated) {
       const nowMs = serverNowMs();
       const until = numeric(d.cooldownUntil) && d.cooldownUntil > 0
         ? d.cooldownUntil
         : (numeric(d.cooldownSeconds) && d.cooldownSeconds > 0 ? nowMs + d.cooldownSeconds * 1000 : 0);
-      if (until > nowMs) {
-        activeCooldownUntil = until;
-        const boundReports = reports.filter(r => r?.owner);
-        for (const r of boundReports) {
-          if (!r.refreshStatus || typeof r.refreshStatus !== "object") continue;
-          const prevUntil = r.refreshStatus.cooldownUntil;
-          if (!numeric(prevUntil) || prevUntil <= nowMs || (boundReports.length === 1 && until > prevUntil)) {
-            r.refreshStatus.cooldownUntil = until;
+      if (reqFam) {
+        if (until > nowMs) {
+          familyCooldownUntil.set(reqFam, until);
+          const targetReport = reports.find(r => r && r.group === reqFam);
+          if (targetReport?.refreshStatus && typeof targetReport.refreshStatus === "object") {
+            targetReport.refreshStatus.cooldownUntil = until;
           }
+          const secs = calcCooldownSeconds(until, nowMs);
+          refreshBanner = { state: "warn", cooldown: true, family: reqFam, text: `${reqFam}：${formatCooldownMessage(secs)}` };
+        } else {
+          familyCooldownUntil.delete(reqFam);
+          if (refreshBanner?.cooldown && refreshBanner.family === reqFam) refreshBanner = null;
         }
-        const secs = calcCooldownSeconds(until, nowMs);
-        refreshBanner = { state: "warn", cooldown: true, text: formatCooldownMessage(secs) };
       } else {
-        activeCooldownUntil = 0;
-        if (refreshBanner?.cooldown) refreshBanner = null;
+        if (until > nowMs) {
+          activeCooldownUntil = until;
+          const boundReports = reports.filter(r => r?.owner);
+          for (const r of boundReports) {
+            if (!r.refreshStatus || typeof r.refreshStatus !== "object") continue;
+            const prevUntil = r.refreshStatus.cooldownUntil;
+            if (!numeric(prevUntil) || prevUntil <= nowMs || (boundReports.length === 1 && until > prevUntil)) {
+              r.refreshStatus.cooldownUntil = until;
+            }
+          }
+          const secs = calcCooldownSeconds(until, nowMs);
+          refreshBanner = { state: "warn", cooldown: true, text: formatCooldownMessage(secs) };
+        } else {
+          activeCooldownUntil = 0;
+          if (refreshBanner?.cooldown && !refreshBanner.family) refreshBanner = null;
+        }
       }
     } else if (d.refreshing) {
-      activeCooldownUntil = 0;
-      refreshBanner = { state: "running", text: d.message || "VPS 美区出口正在后台串行刷新，页面将自动更新" };
+      if (reqFam) {
+        familyCooldownUntil.delete(reqFam);
+        refreshBanner = { state: "running", family: reqFam, text: d.message || `${reqFam} 正在后台优先刷新，页面将自动更新` };
+      } else {
+        activeCooldownUntil = 0;
+        refreshBanner = { state: "running", text: d.message || "VPS 美区出口正在后台串行刷新，页面将自动更新" };
+      }
       scheduleRefreshPoll(true);
     } else if (d.ok && !d.pending && !d.unauthenticated) {
-      activeCooldownUntil = 0;
-      refreshBanner = { state: "good", text: d.message || "已同步完成" };
+      if (reqFam) {
+        familyCooldownUntil.delete(reqFam);
+        refreshBanner = { state: "good", family: reqFam, text: d.message || `${reqFam} 已同步完成` };
+      } else {
+        activeCooldownUntil = 0;
+        refreshBanner = { state: "good", text: d.message || "已同步完成" };
+      }
     } else if (d.unauthenticated || d.pending) {
-      refreshBanner = { state: "warn", text: d.message || "主号尚未在 VPS 授权，当前展示缓存读数" };
+      refreshBanner = { state: "warn", ...(reqFam ? { family: reqFam } : {}), text: d.message || "主号尚未在 VPS 授权，当前展示缓存读数" };
     } else {
-      refreshBanner = { state: "warn", text: d.message || "刷新未完成，请稍后重试", retry: true };
+      refreshBanner = { state: "warn", ...(reqFam ? { family: reqFam } : {}), text: d.message || "刷新未完成，请稍后重试", retry: true };
     }
     updateRefreshControls();
     syncCooldownTimer();
@@ -5089,15 +5280,70 @@ function updateVpsRefreshBadges(nowMs = serverNowMs()) {
   }
 }
 
+function triggerFamilyQuotaRefresh(targetFamily = "") {
+  const fam = typeof targetFamily === "string" ? targetFamily.trim() : "";
+  if (fam) {
+    if (refreshingAll || isFamilyRefreshing(fam)) return;
+    const coolSecs = calcCooldownSeconds(getFamilyCooldownUntil(fam));
+    if (coolSecs > 0) {
+      refreshBanner = { state: "warn", cooldown: true, family: fam, text: `${fam}：${formatCooldownMessage(coolSecs)}` };
+      updateRefreshControls();
+      syncCooldownTimer();
+      return;
+    }
+    inFlightFamilies.add(fam);
+    refreshingFamilies.add(fam);
+    refreshBanner = { state: "running", family: fam, text: `正在触发 ${fam} 的 VPS 美区官方 AGY 额度刷新…` };
+    updateRefreshControls();
+    parent.postMessage({ type: "family:refresh-quotas", family: fam }, "*");
+    return;
+  }
+  const coolSecs = calcCooldownSeconds(getTopCooldownUntil());
+  if (coolSecs > 0) {
+    refreshBanner = { state: "warn", cooldown: true, text: formatCooldownMessage(coolSecs) };
+    updateRefreshControls();
+    syncCooldownTimer();
+    return;
+  }
+  inFlightAll = true;
+  refreshingAll = true;
+  refreshBanner = { state: "running", text: "正在触发 VPS 美区官方 AGY 额度刷新…" };
+  updateRefreshControls();
+  parent.postMessage({ type: "family:refresh-quotas" }, "*");
+}
+
+function updateFamilyRefreshButtons(nowMs = serverNowMs()) {
+  const nodes = root.querySelectorAll('[data-family-refresh-btn="1"]');
+  for (const btn of nodes) {
+    const grp = btn.getAttribute("data-group") || "";
+    if (!grp) continue;
+    const running = refreshingAll || isFamilyRefreshing(grp);
+    const coolSecs = calcCooldownSeconds(getFamilyCooldownUntil(grp, nowMs), nowMs);
+    const inCooldown = !running && coolSecs > 0;
+    const idleLabel = inCooldown ? `冷却中 (${coolSecs}s)` : "刷新额度";
+    btn.disabled = running || inCooldown;
+    btn.classList.toggle("spinning", running);
+    btn.dataset.idleLabel = idleLabel;
+    btn.title = inCooldown
+      ? `${grp}：${formatCooldownMessage(coolSecs)}`
+      : (running ? `正在刷新 ${grp} 的官方 AGY 额度…` : `优先刷新 ${grp} 的官方 AGY 额度`);
+    const lbl = btn.querySelector("span");
+    if (lbl) lbl.textContent = running ? "刷新中…" : idleLabel;
+  }
+}
+
 function updateRefreshControls() {
   const nowMs = serverNowMs();
-  if (activeCooldownUntil > 0 && activeCooldownUntil <= nowMs) {
-    activeCooldownUntil = 0;
-  }
+  pruneExpiredCooldowns(nowMs);
   const topCoolSecs = calcCooldownSeconds(getTopCooldownUntil(nowMs), nowMs);
   if (refreshBanner?.cooldown) {
-    if (topCoolSecs > 0) {
-      refreshBanner = { ...refreshBanner, text: formatCooldownMessage(topCoolSecs) };
+    const bannerFam = refreshBanner.family || "";
+    const bannerCoolSecs = bannerFam
+      ? calcCooldownSeconds(getFamilyCooldownUntil(bannerFam, nowMs), nowMs)
+      : topCoolSecs;
+    if (bannerCoolSecs > 0) {
+      const msg = formatCooldownMessage(bannerCoolSecs);
+      refreshBanner = { ...refreshBanner, text: bannerFam ? `${bannerFam}：${msg}` : msg };
     } else {
       refreshBanner = null;
     }
@@ -5105,15 +5351,20 @@ function updateRefreshControls() {
   const btn = root.querySelector(".btn-refresh-all");
   const toast = root.querySelector("#refreshToast");
   if (btn) {
-    const running = refreshBanner?.state === "running";
+    const activeGroup = group || "";
+    const running = activeGroup
+      ? (refreshingAll || isFamilyRefreshing(activeGroup))
+      : (refreshingAll || (refreshBanner?.state === "running" && !refreshBanner?.family));
     const inCooldown = !running && topCoolSecs > 0;
-    const idleLabel = inCooldown ? `冷却中 (${topCoolSecs}s)` : "刷新全部额度";
+    const baseLabel = activeGroup ? "刷新当前家庭" : "刷新全部额度";
+    const idleLabel = inCooldown ? `冷却中 (${topCoolSecs}s)` : baseLabel;
     btn.disabled = running || inCooldown;
     btn.classList.toggle("spinning", running);
     btn.dataset.idleLabel = idleLabel;
+    btn.setAttribute("aria-label", baseLabel);
     btn.title = inCooldown ? formatCooldownMessage(topCoolSecs) : "";
     const lbl = btn.querySelector("span");
-    if (lbl) lbl.textContent = running ? "正在刷新额度…" : idleLabel;
+    if (lbl) lbl.textContent = running ? (activeGroup ? "正在刷新当前家庭…" : "正在刷新额度…") : idleLabel;
   }
   if (toast) {
     if (!refreshBanner) {
@@ -5139,6 +5390,7 @@ function updateRefreshControls() {
       }
     }
   }
+  updateFamilyRefreshButtons(nowMs);
   updateVpsRefreshBadges(nowMs);
 }
 
@@ -5309,25 +5561,15 @@ function renderTopHeaderAndSummary(selected) {
   }
 
   if (admin) {
+    const topBaseLabel = group ? "刷新当前家庭" : "刷新全部额度";
     const refreshAllBtn = add(toolbar, "button", "", "btn-refresh-all");
     refreshAllBtn.type = "button";
-    refreshAllBtn.setAttribute("aria-label", "刷新全部额度");
+    refreshAllBtn.setAttribute("aria-label", topBaseLabel);
     const rSvg = svgEl(refreshAllBtn, "svg", { viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", "stroke-width": "1.5", "stroke-linecap": "round", "stroke-linejoin": "round" });
     svgEl(rSvg, "path", { d: "M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3" });
-    refreshAllBtn.dataset.idleLabel = "刷新全部额度";
-    add(refreshAllBtn, "span", "刷新全部额度");
-    refreshAllBtn.onclick = () => {
-      const coolSecs = calcCooldownSeconds(getTopCooldownUntil());
-      if (coolSecs > 0) {
-        refreshBanner = { state: "warn", cooldown: true, text: formatCooldownMessage(coolSecs) };
-        updateRefreshControls();
-        syncCooldownTimer();
-        return;
-      }
-      refreshBanner = { state: "running", text: "正在触发 VPS 美区官方 AGY 额度刷新…" };
-      updateRefreshControls();
-      parent.postMessage({ type: "family:refresh-quotas" }, "*");
-    };
+    refreshAllBtn.dataset.idleLabel = topBaseLabel;
+    add(refreshAllBtn, "span", topBaseLabel);
+    refreshAllBtn.onclick = () => triggerFamilyQuotaRefresh(group || "");
   }
   updateRefreshControls();
   renderLocalSlotsStrip(ribbon);
@@ -6393,6 +6635,7 @@ function renderAnalyticsRow(parent, report, pool, memberColors, onScopeChange) {
     const drawMode = mode => {
       trendBox.replaceChildren();
       hbSlot.replaceChildren();
+      cleanupStaleChartTip();
       queueMicrotask(sweepChartObservers);
       if (mode === "history") {
         addDotLegend(trendBox, [["var(--tone-3)", "已结束周期 ($)"]]);
@@ -6962,6 +7205,7 @@ function renderMemberTimelineChart(target, tl, report, tokInfo, softLimit, membe
 
   const drawMetric = modeKey => {
     bodySlot.replaceChildren();
+    cleanupStaleChartTip();
     queueMicrotask(sweepChartObservers);
     const spec = modes.find(x => x.key === modeKey) || modes[0];
     const color = spec.color;
@@ -7359,13 +7603,10 @@ function renderActiveMemberPanel(parent, report, pool, m, options = {}) {
     const mini = add(tWrap, "span", "", "mem-term-mini");
     addSimpleTrack(mini, tp.pct, toneColor(tp.tone === "good" ? "neutral" : tp.tone), true);
   }
-  if (numeric(m.effectiveUsageSince) && m.effectiveUsageSince > 0) {
-    const dt = new Date(m.effectiveUsageSince);
-    if (!Number.isNaN(dt.getTime())) {
-      const pad2 = n => String(n).padStart(2, "0");
-      const sTag = add(meta, "span", `自 ${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())} 起计`, "mem-meta-quiet");
-      sTag.title = "服务端防串账起算时间（取订单开始时间与显式 usageSince 的较晚值；早于此时间点的分桶不计入）";
-    }
+  const sinceParts = shanghaiParts(m.effectiveUsageSince);
+  if (sinceParts) {
+    const sTag = add(meta, "span", `自 ${sinceParts.month}-${sinceParts.day} ${sinceParts.hour}:${sinceParts.minute} 起计`, "mem-meta-quiet");
+    sTag.title = "服务端防串账起算时间（取订单开始时间与显式 usageSince 的较晚值；早于此时间点的分桶不计入）";
   }
   const covCls = m.coverage === "complete" ? "good" : m.coverage === "partial" || m.coverage === "stale" ? "warn" : "";
   const st = add(meta, "span", "", "status-txt " + covCls);
@@ -8054,6 +8295,18 @@ function renderFamilyBoard(report) {
   const covNote = add(left, "span", "", "status-txt");
 
   const right = add(head, "div", "", "fam-controls");
+  if (admin && report.owner) {
+    const famRefreshBtn = add(right, "button", "", "btn-refresh-family");
+    famRefreshBtn.type = "button";
+    famRefreshBtn.setAttribute("data-family-refresh-btn", "1");
+    famRefreshBtn.setAttribute("data-group", report.group || "");
+    famRefreshBtn.setAttribute("aria-label", `刷新 ${report.group} 额度`);
+    const rSvg = svgEl(famRefreshBtn, "svg", { viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", "stroke-width": "1.5", "stroke-linecap": "round", "stroke-linejoin": "round" });
+    svgEl(rSvg, "path", { d: "M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3" });
+    famRefreshBtn.dataset.idleLabel = "刷新额度";
+    add(famRefreshBtn, "span", "刷新额度");
+    famRefreshBtn.onclick = () => triggerFamilyQuotaRefresh(report.group || "");
+  }
   const capBtn = add(right, "button", "设置整窗倍数", "text");
   capBtn.type = "button";
   capBtn.setAttribute("aria-label", "设置整窗倍数");
@@ -8063,6 +8316,19 @@ function renderFamilyBoard(report) {
     const sd = add(seatSlot, "span", "", "seat-dots");
     for (const d of seat.dots) add(sd, "i", "", "seat-dot " + d.kind).title = d.label;
     add(seatSlot, "b", `${seat.occupied}/${seat.limit} 席`);
+    if (report.owner) {
+      const badge = vpsRefreshBadge(report);
+      sourceTag.setAttribute("data-vps-refresh-badge", "1");
+      sourceTag.setAttribute("data-group", report.group || "");
+      sourceTag.setAttribute("data-fallback-src", "");
+      sourceTag.setAttribute("data-fallback-title", "");
+      if (badge.text) {
+        sourceTag.hidden = false;
+        sourceTag.className = "usage-source" + (badge.tone ? " " + badge.tone : "");
+        sourceTag.textContent = badge.text;
+        sourceTag.title = badge.title || "";
+      }
+    }
     covNote.textContent = report.setup === "members" ? "待添加成员" : "等待读数";
     capBtn.hidden = true;
     add(box, "p", report.pools?.length ? "该家庭没有匹配的额度池。" : "暂无成员上报或官方剩余额度快照，绑定主号并刷新后自动展示。", "empty-inline empty-pad");
@@ -8073,6 +8339,7 @@ function renderFamilyBoard(report) {
 
   const renderPool = pool => {
     body.replaceChildren();
+    cleanupStaleChartTip();
 
     const seat = seatBreakdown(report, pool);
     seatSlot.replaceChildren();
@@ -8591,6 +8858,7 @@ function draw(opts = {}) {
           if (pool?.start || numeric(pool?.used)) renderFamilyBoard(payload);
           else emptyState(payload.setup === "members" ? "等待添加成员" : "等待成员首次上报", reasons[pool?.reason] || "");
         }
+        updateRefreshControls();
         add(root, "footer", "北京时间 · 剩余额度来自 VPS 美区官方 AGY 直刷或缓存/成员同步 · 金额为 API 美元等值");
       } else if (view === "members") {
         renderMembersView(selected);

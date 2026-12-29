@@ -287,10 +287,11 @@ async function run() {
     } else {
       await frame.getByText("晴空家庭").waitFor();
       await frame.getByRole("button", { name: "模型", exact: true }).click();
-      await frame.getByRole("heading", { name: "模型视图", exact: true }).waitFor();
+      await frame.getByRole("heading", { name: "模型汇总", exact: true }).waitFor();
       await frame.getByText("claude-sonnet-4-6", { exact: true }).first().waitFor();
       await frame.getByRole("button", { name: "成员", exact: true }).click();
-      await frame.getByRole("heading", { name: "成员视图", exact: true }).waitFor();
+      await frame.getByRole("heading", { name: "活跃成员周期详情", exact: true }).waitFor();
+      await frame.getByRole("heading", { name: "全部成员汇总表", exact: true }).waitFor();
       await frame.getByRole("button", { name: "总览", exact: true }).click();
       const check = async amount => {
         assert.equal(await heroAmount.textContent(), amount);

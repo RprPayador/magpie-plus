@@ -515,6 +515,8 @@ function bootFamily(initialPayload, opts = {}) {
   localPoolEstimateNoCross,
   deriveEstimateBiasNote,
   cycleBaselineEstimate,
+  selectReliableHistoryEstimate,
+  EARLY_RESET_ANCHOR_CLEAN_USED_PCT,
   buildStackedMemberData,
   evalMemberTimelineAt,
   renderInteractiveAreaChart,
@@ -553,6 +555,8 @@ function bootFamily(initialPayload, opts = {}) {
     pollAttempts,
     maxPollAttempts,
     pollDenied,
+    hostVisible,
+    isEffectivelyHidden: isEffectivelyHidden(),
     lastReportSyncAt,
     REFRESH_POLL_INTERVAL_MS,
     GENTLE_POLL_INTERVAL_MS,
@@ -3090,6 +3094,557 @@ test("report-update-error stops all polling on denied and retries gently on tran
   assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length, 0);
 });
 
+test("family:visibility pauses polling/cooldown on host leave, applies 30s throttle vs remaining-interval on return, and ignores redundant open()", () => {
+  const memberPayload = baseReport([{
+    name: "Gemini", start: START, reset: RESET, read: NOW, used: 20, estimate: 1000,
+    total: { input: 100, output: 100, cache: 0, unpriced: 0 },
+    members: []
+  }], {
+    refreshStatus: { refreshing: false, cooldownUntil: NOW + 120_000 }
+  });
+  const env = bootFamily(memberPayload, { now: NOW });
+  const { GENTLE_POLL_INTERVAL_MS, VISIBILITY_RESYNC_THROTTLE_MS } = env.exports.getPollState();
+  assert.equal(VISIBILITY_RESYNC_THROTTLE_MS, 30_000);
+  assert.equal(env.exports.getPollState().hostVisible, true);
+  assert.equal(env.exports.getPollState().isEffectivelyHidden, false);
+  assert.equal(env.activeTimers().length, 1);
+  assert.equal(env.activeIntervals().length, 1, "cooldown countdown interval should be active while visible");
+
+  // 1. Duplicate open() while already visible with active timer must not trigger redundant poll
+  env.advanceTime(10_000);
+  env.dispatchParentMessage({ type: "family:visibility", visible: true });
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 0, "redundant visible:true must not emit extra poll");
+  assert.equal(env.activeTimers().length, 1);
+
+  // 2. Host leave (family:visibility false) pauses polling & cooldown even though document.hidden stays false
+  env.dispatchParentMessage({ type: "family:visibility", visible: false });
+  assert.equal(env.doc.hidden, false);
+  assert.equal(env.exports.getPollState().hostVisible, false);
+  assert.equal(env.exports.getPollState().isEffectivelyHidden, true);
+  assert.equal(env.exports.getPollState().gentlePollTimer, null);
+  assert.equal(env.exports.getPollState().pollTimer, null);
+  assert.equal(env.activeTimers().length, 0, "all polling timers must be cleared while host is hidden");
+  assert.equal(env.activeIntervals().length, 0, "cooldown countdown must pause while host is hidden");
+  env.advanceTime(15_000); // total 25s since lastReportSyncAt (< 30s)
+  env.flushTimers();
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 0, "zero polls while host is hidden");
+
+  // 3. Return before 30s elapsed (25s < 30s) -> no immediate poll, rescheduled for remaining interval (90s - 25s = 65s)
+  env.dispatchParentMessage({ type: "family:visibility", visible: true });
+  assert.equal(env.exports.getPollState().hostVisible, true);
+  assert.equal(env.exports.getPollState().isEffectivelyHidden, false);
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 0, "must not immediately poll when < 30s elapsed");
+  const remainingTimers = env.activeTimers();
+  assert.equal(remainingTimers.length, 1);
+  assert.equal(remainingTimers[0].delay, GENTLE_POLL_INTERVAL_MS - 25_000);
+  assert.equal(env.activeIntervals().length, 1, "cooldown countdown must resume on return");
+
+  // 4. Leave again and stay away past 30s (total 40s >= 30s) -> immediate read-only catch-up poll & reset gentle cycle
+  env.dispatchParentMessage({ type: "family:visibility", visible: false });
+  assert.equal(env.activeTimers().length, 0);
+  env.advanceTime(15_000); // total 40s elapsed
+  env.dispatchParentMessage({ type: "family:visibility", visible: true });
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 1, "must immediately catch up when >= 30s elapsed");
+  const resetTimers = env.activeTimers();
+  assert.equal(resetTimers.length, 1);
+  assert.equal(resetTimers[0].delay, GENTLE_POLL_INTERVAL_MS);
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length, 0);
+});
+
+test("family:visibility resumes admin refresh short-polling and converges running banner after host tab switch", () => {
+  const adminFixture = refreshing => ({
+    admin: true,
+    now: NOW,
+    reports: [
+      baseReport([{
+        name: "Gemini", start: START, reset: RESET, read: NOW, used: 20, estimate: 1000,
+        total: { input: 100, output: 100, cache: 0, unpriced: 0 },
+        members: []
+      }], {
+        owner: "owner@example.invalid",
+        refreshStatus: { refreshing, mode: refreshing ? "refreshing" : "idle" }
+      })
+    ]
+  });
+
+  const env = bootFamily(adminFixture(false), { now: NOW });
+  const { REFRESH_POLL_INTERVAL_MS } = env.exports.getPollState();
+
+  // Admin starts quota refresh -> banner enters running state and 4s short poll is scheduled
+  env.dispatchParentMessage({ type: "family:refresh-quotas-status", state: "running", message: "正在触发刷新…" });
+  env.dispatchParentMessage({ type: "family:refresh-quotas-result", ok: true, refreshing: true });
+  env.dispatchParentMessage({ type: "family:report-update", payload: adminFixture(true), fromPoll: false });
+  assert.equal(env.exports.getState().refreshBanner?.state, "running");
+  assert.notEqual(env.exports.getPollState().pollTimer, null);
+
+  // Simulate race: short poll fires (pollTimer becomes null), host was already hidden and replies family:visibility: false
+  env.advanceTime(REFRESH_POLL_INTERVAL_MS);
+  env.flushTimers();
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 1);
+  assert.equal(env.exports.getPollState().pollTimer, null);
+  env.dispatchParentMessage({ type: "family:visibility", visible: false });
+  assert.equal(env.exports.getPollState().hostVisible, false);
+  assert.equal(env.activeTimers().length, 0);
+
+  // Return after 35s (>= 30s) -> immediate catch-up poll, then idle report converges banner to good & falls back to gentle polling
+  env.advanceTime(35_000);
+  env.dispatchParentMessage({ type: "family:visibility", visible: true });
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 2, "must immediately poll to converge running banner");
+
+  env.dispatchParentMessage({ type: "family:report-update", payload: adminFixture(false), fromPoll: true });
+  assert.equal(env.exports.getState().refreshBanner?.state, "good", "running banner must converge to good after recovery poll");
+  assert.equal(env.exports.getPollState().pollTimer, null);
+  assert.notEqual(env.exports.getPollState().gentlePollTimer, null, "must fall back to gentle polling after refresh converges");
+});
+
+test("family:visibility respects pollDenied and combined browser + host hidden states", () => {
+  const memberPayload = baseReport([{
+    name: "Gemini", start: START, reset: RESET, read: NOW, used: 20, estimate: 1000,
+    total: { input: 100, output: 100, cache: 0, unpriced: 0 },
+    members: []
+  }], {
+    refreshStatus: { refreshing: false, cooldownUntil: NOW + 120_000 }
+  });
+  const env = bootFamily(memberPayload, { now: NOW });
+
+  // 1. Both browser and host hidden -> restoring only one must NOT resume polling or cooldown
+  env.setVisibility(true);
+  env.dispatchParentMessage({ type: "family:visibility", visible: false });
+  assert.equal(env.exports.getPollState().isEffectivelyHidden, true);
+  assert.equal(env.activeTimers().length, 0);
+  assert.equal(env.activeIntervals().length, 0);
+
+  env.advanceTime(35_000);
+  // Restore host only while browser is still hidden -> stays paused
+  env.dispatchParentMessage({ type: "family:visibility", visible: true });
+  assert.equal(env.exports.getPollState().hostVisible, true);
+  assert.equal(env.exports.getPollState().isEffectivelyHidden, true);
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 0);
+  assert.equal(env.activeTimers().length, 0);
+  assert.equal(env.activeIntervals().length, 0);
+
+  // Hide host again, then restore browser only -> still paused
+  env.dispatchParentMessage({ type: "family:visibility", visible: false });
+  env.setVisibility(false);
+  assert.equal(env.doc.hidden, false);
+  assert.equal(env.exports.getPollState().hostVisible, false);
+  assert.equal(env.exports.getPollState().isEffectivelyHidden, true);
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 0);
+  assert.equal(env.activeTimers().length, 0);
+  assert.equal(env.activeIntervals().length, 0);
+
+  // Now restore host too -> both visible -> resumes with immediate catch-up poll & cooldown
+  env.dispatchParentMessage({ type: "family:visibility", visible: true });
+  assert.equal(env.exports.getPollState().isEffectivelyHidden, false);
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 1);
+  assert.equal(env.activeTimers().length, 1);
+  assert.equal(env.activeIntervals().length, 1);
+
+  // 2. Enter pollDenied -> host leave & return must NEVER resume polling
+  env.dispatchParentMessage({ type: "family:report-update-error", error: "denied", fromPoll: true });
+  assert.equal(env.exports.getPollState().pollDenied, true);
+  assert.equal(env.activeTimers().length, 0);
+
+  env.dispatchParentMessage({ type: "family:visibility", visible: false });
+  env.advanceTime(60_000);
+  env.dispatchParentMessage({ type: "family:visibility", visible: true });
+  env.flushTimers();
+  assert.equal(env.postedMessages.filter(m => m.msg?.type === "family:poll-report").length, 1, "pollDenied must permanently block host visibility recovery");
+  assert.equal(env.activeTimers().length, 0);
+});
+
+test("artifacts.js leave()/open() bridges family:visibility and saveCapacity replies visibility:false to raced hidden polls without API calls", async () => {
+  const artifactsPath = path.join(__dirname, "../assets/plugins/library/artifacts.js");
+  const artifactsSource = fs.readFileSync(artifactsPath, "utf8");
+  const winListeners = new Map();
+  const posted = [];
+  const apiCalls = [];
+
+  const frameWin = {
+    postMessage(msg, targetOrigin) {
+      posted.push({ msg, targetOrigin });
+    }
+  };
+  const fakeFrame = {
+    isConnected: true,
+    dataset: { loaded: "1", hasError: "" },
+    contentWindow: frameWin
+  };
+
+  const makeEl = () => {
+    const fieldCache = new Map();
+    const elements = new Proxy({}, {
+      get(_, key) {
+        if (!fieldCache.has(key)) {
+          fieldCache.set(key, {
+            value: "", checked: false, disabled: false,
+            validity: { valid: true }, oninput: null, onchange: null
+          });
+        }
+        return fieldCache.get(key);
+      }
+    });
+    return {
+      hidden: false, disabled: false, checked: false, value: "",
+      textContent: "", innerHTML: "", dataset: {}, isConnected: true, elements,
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      querySelector(sel) {
+        if (sel === "#artStage > #artFrame[sandbox][srcdoc]") return fakeFrame;
+        return makeEl();
+      },
+      querySelectorAll() { return []; },
+      append() {}, replaceChildren() {}, addEventListener() {}, removeEventListener() {}
+    };
+  };
+
+  const doc = {
+    documentElement: makeEl(),
+    head: makeEl(),
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector() { return null; }
+  };
+
+  const sandbox = {
+    console,
+    Math, Date, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Promise, Error, URL, URLSearchParams,
+    document: doc,
+    location: { search: "", origin: "http://127.0.0.1", pathname: "/", hash: "" },
+    web: false,
+    remotePage: false,
+    t: s => s,
+    api: (ep, body) => {
+      apiCalls.push({ ep, body });
+      if (ep === "artifacts") return Promise.resolve({ family: true, familyAdmin: true, artifacts: [] });
+      return Promise.resolve({});
+    },
+    statusErr: () => {},
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { winListeners.get(type)?.delete(fn); }
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  const instrumented = artifactsSource.replace(
+    "const family = { id: \"builtin:family\", versions: [] };",
+    "const family = { id: \"builtin:family\", versions: [] }; globalThis.__activateFamily = () => { if (!list.includes(family)) list.unshift(family); active = { id: family.id, version: 0 }; };"
+  );
+  const ctx = vm.createContext(sandbox);
+  new vm.Script(instrumented + "\n;globalThis.__page = artifactsPage();", { filename: "artifacts.js" }).runInContext(ctx);
+
+  const page = sandbox.__page;
+  const main = makeEl();
+  page.mount(main);
+  sandbox.__activateFamily();
+
+  const dispatchMsg = async (ev) => {
+    for (const fn of [...(winListeners.get("message") || [])]) {
+      await fn(ev);
+    }
+  };
+
+  // 1. leave() notifies family iframe visible: false
+  page.leave();
+  assert.deepEqual(JSON.parse(JSON.stringify(posted[posted.length - 1])), {
+    msg: { type: "family:visibility", visible: false },
+    targetOrigin: "*"
+  });
+
+  // 2. While main.hidden === true, raced family:poll-report from valid iframe receives visibility: false without API call
+  main.hidden = true;
+  const apiBeforeHidden = apiCalls.length;
+  await dispatchMsg({ origin: "null", source: frameWin, data: { type: "family:poll-report" } });
+  assert.equal(apiCalls.length, apiBeforeHidden, "hidden poll-report must not trigger api(artifacts/family)");
+  assert.deepEqual(JSON.parse(JSON.stringify(posted[posted.length - 1])), {
+    msg: { type: "family:visibility", visible: false },
+    targetOrigin: "*"
+  });
+
+  // 3. While main.hidden === true, non-poll messages (e.g. family:refresh / family:refresh-quotas) and untrusted origins are silently ignored
+  const postedBeforeIgnored = posted.length;
+  await dispatchMsg({ origin: "null", source: frameWin, data: { type: "family:refresh" } });
+  await dispatchMsg({ origin: "null", source: frameWin, data: { type: "family:refresh-quotas" } });
+  await dispatchMsg({ origin: "http://evil.invalid", source: frameWin, data: { type: "family:poll-report" } });
+  await dispatchMsg({ origin: "null", source: {}, data: { type: "family:poll-report" } });
+  assert.equal(posted.length, postedBeforeIgnored, "non-poll or untrusted hidden messages must not produce replies");
+  assert.equal(apiCalls.length, apiBeforeHidden, "non-poll hidden messages must not trigger API calls");
+
+  // 4. open() while main.hidden === true does not notify visible: true
+  await page.open();
+  assert.equal(posted.length, postedBeforeIgnored, "open() while container hidden must not emit visible: true");
+
+  // 5. open() after main.hidden becomes false notifies visible: true
+  main.hidden = false;
+  await page.open();
+  assert.deepEqual(JSON.parse(JSON.stringify(posted[posted.length - 1])), {
+    msg: { type: "family:visibility", visible: true },
+    targetOrigin: "*"
+  });
+
+  page.unmount();
+});
+
+test("cycleBaselineEstimate uses 1.0% early-reset anchor threshold instead of locking between 1% and 10%", () => {
+  const env = bootFamily(baseReport([]));
+  const { cycleBaselineEstimate, EARLY_RESET_ANCHOR_CLEAN_USED_PCT } = env.exports;
+  assert.equal(EARLY_RESET_ANCHOR_CLEAN_USED_PCT, 1.0);
+
+  const sharedHistory = [
+    { start: START - 24 * HOUR, end: START, reset: RESET, reason: "early_reset", estimate: 2000, input: 300, output: 200, cache: 0, prevUsed: 25 }
+  ];
+  const postResetObs = [
+    { at: START + HOUR, used: 5.5, usd: 55 },
+    { at: START + 2 * HOUR, used: 6.0, usd: 60 },
+    { at: START + 3 * HOUR, used: 6.5, usd: 65 }
+  ];
+
+  // Below 1.0% -> stays anchored to pre-reset baseline (2000)
+  const anchored = cycleBaselineEstimate({
+    name: "Gemini", reset: RESET, used: 0.6,
+    history: sharedHistory,
+    observations: postResetObs,
+    members: []
+  });
+  assert.equal(anchored, 2000, "used < 1.0% must still anchor to early_reset baseline");
+
+  // Between 1.0% and 10% (e.g., 6.5%) with >=3 valid observations -> computes live median (1000), NOT locked to 2000
+  const unanchored = cycleBaselineEstimate({
+    name: "Gemini", reset: RESET, used: 6.5,
+    history: sharedHistory,
+    observations: postResetObs,
+    members: []
+  });
+  assert.equal(unanchored, 1000, "used in [1.0%, 10%) must not stay locked to early_reset baseline when observations are available");
+
+  // Exact boundary 1.0% -> no longer anchored (< 1.0 is false)
+  const atBoundary = cycleBaselineEstimate({
+    name: "Gemini", reset: RESET, used: 1.0,
+    history: sharedHistory,
+    observations: postResetObs,
+    members: []
+  });
+  assert.equal(atBoundary, 1000, "used === 1.0% must not be anchored by < 1.0% guard");
+});
+
+test("selectReliableHistoryEstimate, cycleBaselineEstimate, and localPoolEstimateNoCross apply 3-pass archive filtering", () => {
+  const env = bootFamily(baseReport([]));
+  const { selectReliableHistoryEstimate, cycleBaselineEstimate, localPoolEstimateNoCross } = env.exports;
+
+  // Pass 1: skips incomplete, overlap, clamped (estimate === spend), and inverted (estimate < spend) to pick first complete reliable archive
+  const pass1Hist = [
+    { start: START - 50 * HOUR, end: START - 40 * HOUR, reason: "early_reset", estimate: 900, input: 100, output: 50, cache: 0, incomplete: true, prevUsed: 15 },
+    { start: START - 80 * HOUR, end: START - 60 * HOUR, estimate: 1100, input: 200, output: 100, cache: 0, overlap: true },
+    { start: START - 100 * HOUR, end: START - 90 * HOUR, estimate: 400, input: 200, output: 200, cache: 0 }, // clamped === spend
+    { start: START - 120 * HOUR, end: START - 110 * HOUR, estimate: 150, input: 100, output: 100, cache: 0 }, // inverted < spend
+    { start: START - 200 * HOUR, end: START - 168 * HOUR, estimate: 1850.556, input: 300, output: 200, cache: 0 }
+  ];
+  assert.equal(selectReliableHistoryEstimate(pass1Hist), 1850.56);
+  const poolP1 = { name: "Gemini", used: 0, atRead: 0, total: { input: 0, output: 0, cache: 0, unpriced: 0 }, observations: [], history: pass1Hist };
+  assert.equal(cycleBaselineEstimate(poolP1), 1850.56);
+  const estP1 = localPoolEstimateNoCross(poolP1);
+  assert.equal(estP1?.basis, "prior_cycle");
+  assert.equal(estP1?.value, 1850.56);
+
+  // Pass 2: no complete archive -> allows incomplete non-overlapping strictly above spend, preferring valid prevUsed
+  const pass2Hist = [
+    { start: START - 30 * HOUR, end: START - 20 * HOUR, reason: "early_reset", estimate: 1200, input: 100, output: 50, cache: 0, incomplete: true, prevUsed: 0 },
+    { start: START - 60 * HOUR, end: START - 40 * HOUR, reason: "early_reset", estimate: 1500, input: 200, output: 100, cache: 0, incomplete: true, prevUsed: 20 },
+    { start: START - 90 * HOUR, end: START - 70 * HOUR, estimate: 1700, input: 200, output: 100, cache: 0, overlap: true }
+  ];
+  assert.equal(selectReliableHistoryEstimate(pass2Hist), 1500, "Pass 2 must prefer incomplete archive with valid prevUsed");
+
+  // Pass 2 fallback when none has valid prevUsed -> first unclamped non-overlap incomplete archive
+  const pass2NoPrevHist = [
+    { start: START - 30 * HOUR, end: START - 20 * HOUR, estimate: 1100, input: 100, output: 100, cache: 0, overlap: true },
+    { start: START - 60 * HOUR, end: START - 40 * HOUR, estimate: 1350, input: 100, output: 50, cache: 0, incomplete: true }
+  ];
+  assert.equal(selectReliableHistoryEstimate(pass2NoPrevHist), 1350);
+
+  // Pass 3: only overlap or clamped (estimate === spend) archives -> falls back to first non-inverted valid archive
+  const pass3Hist = [
+    { start: START - 30 * HOUR, end: START - 20 * HOUR, estimate: 100, input: 80, output: 50, cache: 0 }, // inverted (100 < 130)
+    { start: START - 60 * HOUR, end: START - 40 * HOUR, estimate: 500, input: 250, output: 250, cache: 0, overlap: true }
+  ];
+  assert.equal(selectReliableHistoryEstimate(pass3Hist), 500);
+
+  // All invalid / inverted -> returns 0 / null
+  const invalidHist = [
+    { start: START - 30 * HOUR, end: START - 20 * HOUR, estimate: 0, input: 100, output: 0, cache: 0 },
+    { start: START - 60 * HOUR, end: START - 40 * HOUR, estimate: 120, input: 100, output: 50, cache: 0 } // inverted 120 < 150
+  ];
+  assert.equal(selectReliableHistoryEstimate(invalidHist), 0);
+  const poolInvalid = { name: "Gemini", used: 0, atRead: 0, total: { input: 0, output: 0, cache: 0, unpriced: 0 }, observations: [], history: invalidHist };
+  assert.equal(cycleBaselineEstimate(poolInvalid), 0);
+  assert.equal(localPoolEstimateNoCross(poolInvalid), null);
+});
+
+test("effectiveUsageSince always formats in fixed Asia/Shanghai timezone across non-UTC+8 host timezones and ignores invalid values", () => {
+  // 2026-04-15T20:35:00Z -> 2026-04-16 04:35 Asia/Shanghai (cross-day from UTC and America/Los_Angeles)
+  const crossDayMs = Date.UTC(2026, 3, 15, 20, 35, 0);
+  // 2026-04-15T16:00:00Z -> 2026-04-16 00:00 Asia/Shanghai (midnight hour 24 -> 00 normalization)
+  const midnightMs = Date.UTC(2026, 3, 15, 16, 0, 0);
+
+  const probeScript = `
+    const fs = require("node:fs");
+    const vm = require("node:vm");
+    const html = fs.readFileSync(${JSON.stringify(familyHtmlPath)}, "utf8");
+    const src = html.match(/<script\\b[^>]*>([\\s\\S]*?)<\\/script>/i)[1];
+    // Verify shanghaiParts + effectiveUsageSince formatting by extracting helper behavior in a real TZ subprocess
+    const fmt = new Intl.DateTimeFormat("zh-CN", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hour12: false
+    });
+    const m = src.match(/const sinceParts = shanghaiParts\\(m\\.effectiveUsageSince\\);/);
+    if (!m) throw new Error("family.html must format effectiveUsageSince via shanghaiParts");
+    const localGetterRe = /effectiveUsageSince[\\s\\S]{0,220}dt\\.get(?:Month|Date|Hours|Minutes)\\(/;
+    if (localGetterRe.test(src)) throw new Error("family.html must not use local-timezone Date getters for effectiveUsageSince");
+    function runParts(ms) {
+      if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 86400000) return null;
+      const out = {};
+      for (const p of fmt.formatToParts(new Date(ms))) {
+        if (p.type !== "literal") out[p.type] = p.value;
+      }
+      if (out.hour === "24") out.hour = "00";
+      return \`自 \${out.month}-\${out.day} \${out.hour}:\${out.minute} 起计\`;
+    }
+    console.log(JSON.stringify({
+      tz: process.env.TZ,
+      crossDay: runParts(${crossDayMs}),
+      midnight: runParts(${midnightMs})
+    }));
+  `;
+
+  for (const tz of ["UTC", "America/Los_Angeles"]) {
+    const out = cp.execFileSync(process.execPath, ["-e", probeScript], {
+      env: { ...process.env, TZ: tz },
+      encoding: "utf8"
+    });
+    const res = JSON.parse(out.trim());
+    assert.equal(res.crossDay, "自 04-16 04:35 起计", `TZ=${tz} must render Beijing time for cross-day timestamp`);
+    assert.equal(res.midnight, "自 04-16 00:00 起计", `TZ=${tz} must render 00:00 Beijing time for midnight timestamp`);
+  }
+
+  // Also verify live DOM rendering in bootFamily for valid, midnight, and invalid/non-positive/early timestamps
+  const env = bootFamily(baseReport([{
+    name: "Gemini", start: START, reset: RESET, read: NOW, used: 20, estimate: 1000,
+    total: { input: 100, output: 100, cache: 0, unpriced: 0 },
+    members: [
+      { name: "m-valid", at: NOW, coverage: "complete", input: 50, output: 50, cache: 0, effectiveUsageSince: crossDayMs },
+      { name: "m-midnight", at: NOW, coverage: "complete", input: 30, output: 20, cache: 0, effectiveUsageSince: midnightMs },
+      { name: "m-zero", at: NOW, coverage: "complete", input: 10, output: 10, cache: 0, effectiveUsageSince: 0 },
+      { name: "m-neg", at: NOW, coverage: "complete", input: 10, output: 10, cache: 0, effectiveUsageSince: -5000 },
+      { name: "m-early", at: NOW, coverage: "complete", input: 10, output: 10, cache: 0, effectiveUsageSince: 86400000 },
+      { name: "m-nan", at: NOW, coverage: "complete", input: 10, output: 10, cache: 0, effectiveUsageSince: Number.NaN }
+    ]
+  }]));
+  const tags = env.mainEl.querySelectorAll(".mem-meta-quiet").map(el => el.textContent).filter(t => t.includes("起计"));
+  assert.deepEqual(tags, ["自 04-16 04:35 起计", "自 04-16 00:00 起计"], "only valid > 1970-01-02 timestamps should render Asia/Shanghai 起计 tags");
+});
+
+test("drawMode, drawMetric, and renderPool clean up stale tooltips from disconnected stages without dismissing connected tips", () => {
+  const t0 = START + HOUR;
+  const t1 = START + 2 * HOUR;
+  const t2 = START + 3 * HOUR;
+  const makePool = name => ({
+    name, start: START, reset: RESET, read: t2, used: 25, estimate: 1000,
+    total: { input: 120, output: 130, cache: 0, unpriced: 0 },
+    readings: [
+      { at: t0, used: 10 },
+      { at: t1, used: 18 },
+      { at: t2, used: 25 }
+    ],
+    history: [
+      { start: START - 168 * HOUR, end: START, estimate: 980, input: 400, output: 500, cache: 0 }
+    ],
+    members: [
+      {
+        name: "member-a", at: t2, coverage: "complete", input: 120, output: 130, cache: 0,
+        timeline: [
+          { at: t0, usd: 80, deltaUsd: 80, totalTokens: 100000, windowPct: 8 },
+          { at: t1, usd: 170, deltaUsd: 90, totalTokens: 220000, windowPct: 17 },
+          { at: t2, usd: 250, deltaUsd: 80, totalTokens: 310000, windowPct: 25 }
+        ]
+      }
+    ]
+  });
+
+  const env = bootFamily(baseReport([makePool("Gemini"), makePool("Claude")]));
+  // Helper to register a visible tooltip on a given stage via production positionChartTip
+  const mountTipOn = stage => {
+    const tip = env.doc.createElement("div");
+    tip.className = "chart-tip";
+    tip.hidden = false;
+    env.exports.positionChartTip(stage, tip, 10, 10);
+    env.exports.setActiveTipCtrl({
+      stage,
+      tip,
+      dismiss: () => env.exports.hideChartTip(tip),
+      reposition: () => {}
+    });
+    return tip;
+  };
+  const getTipLayer = () => env.doc.getElementById("chartTipLayer");
+
+  // 1. drawMode: switching trend mode clears trendBox & hbSlot and removes stale tooltip
+  const trendStage = env.mainEl.querySelector(".trend .chart-stage");
+  assert.ok(trendStage, "trend chart stage must render");
+  const trendTip = mountTipOn(trendStage);
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, trendStage);
+  assert.equal(getTipLayer().children.includes(trendTip), true);
+
+  const trendBtns = env.mainEl.querySelectorAll("button").filter(b => ["双轴", "额度走势", "累计金额", "历史周账"].includes(b.textContent));
+  const otherTrendBtn = trendBtns.find(b => b.getAttribute("aria-pressed") !== "true");
+  assert.ok(otherTrendBtn, "must have an alternate trend mode button");
+  otherTrendBtn.click();
+  assert.equal(trendStage.isConnected, false, "old trend stage must be disconnected after drawMode");
+  assert.equal(trendTip.hidden, true, "stale trend tooltip must be hidden after drawMode");
+  assert.equal(getTipLayer().children.includes(trendTip), false, "stale trend tooltip must be removed from #chartTipLayer");
+  assert.equal(env.exports.getActiveTipCtrl(), null, "activeTipCtrl must be cleared after drawMode");
+
+  // 2. drawMetric: switching member timeline metric clears bodySlot and removes stale tooltip
+  const memTlStage = env.mainEl.querySelector(".mem-tl-stage");
+  assert.ok(memTlStage, "member timeline stage must render");
+  const memTip = mountTipOn(memTlStage);
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, memTlStage);
+
+  const metricBtns = env.mainEl.querySelectorAll("button").filter(b => ["金额 ($)", "Token", "整窗 %"].includes(b.textContent));
+  const otherMetricBtn = metricBtns.find(b => b.getAttribute("aria-pressed") !== "true");
+  assert.ok(otherMetricBtn, "must have an alternate member timeline metric button");
+  otherMetricBtn.click();
+  assert.equal(memTlStage.isConnected, false, "old member timeline stage must be disconnected after drawMetric");
+  assert.equal(memTip.hidden, true, "stale member timeline tooltip must be hidden after drawMetric");
+  assert.equal(getTipLayer().children.includes(memTip), false, "stale member timeline tooltip must be removed from #chartTipLayer");
+  assert.equal(env.exports.getActiveTipCtrl(), null, "activeTipCtrl must be cleared after drawMetric");
+
+  // 3. Connected tip outside cleared container must NOT be dismissed by drawMode
+  const externalStage = env.doc.createElement("div");
+  env.mainEl.appendChild(externalStage);
+  const externalTip = mountTipOn(externalStage);
+  const trendBtns2 = env.mainEl.querySelectorAll("button").filter(b => ["双轴", "额度走势", "累计金额", "历史周账"].includes(b.textContent));
+  const nextTrendBtn = trendBtns2.find(b => b.getAttribute("aria-pressed") !== "true");
+  nextTrendBtn.click();
+  assert.equal(externalStage.isConnected, true);
+  assert.equal(externalTip.hidden, false, "still-connected external tooltip must not be dismissed by drawMode");
+  assert.equal(env.exports.getActiveTipCtrl()?.stage, externalStage);
+  externalStage.remove();
+
+  // 4. renderPool: switching pool tab clears pool body and removes stale tooltip
+  const poolStage = env.mainEl.querySelector(".chart-stage");
+  assert.ok(poolStage, "pool chart stage must render");
+  const poolTip = mountTipOn(poolStage);
+  const claudeTab = env.mainEl.querySelectorAll("button").find(b => b.textContent.includes("Claude"));
+  assert.ok(claudeTab, "must have Claude pool tab button");
+  claudeTab.click();
+  assert.equal(poolStage.isConnected, false, "old pool stage must be disconnected after renderPool");
+  assert.equal(poolTip.hidden, true, "stale pool tooltip must be hidden after renderPool");
+  assert.equal(getTipLayer().children.includes(poolTip), false, "stale pool tooltip must be removed from #chartTipLayer");
+  assert.equal(env.exports.getActiveTipCtrl(), null, "activeTipCtrl must be cleared after renderPool");
+});
+
 test("details search input does not filter members or models views and is preserved when returning to details", () => {
   const pool = {
     name: "Gemini", start: START, reset: RESET, read: NOW, used: 30, estimate: 1000,
@@ -3321,3 +3876,506 @@ test("valid group, poolKey, and page are preserved across background refresh for
   assert.equal(memberEnv.exports.getState().poolKey, "Claude & GPT", "valid non-admin poolKey must be preserved on refresh");
 });
 
+test("VPS quota refresh state machine and updateRefreshControls cover all 5 branches (cooldown, refreshing, ok, unauthenticated/pending, failure retry)", () => {
+  const adminPayload = {
+    revision: 12,
+    now: NOW,
+    reports: [
+      {
+        group: "晴空家庭",
+        owner: "owner@example.invalid",
+        now: NOW,
+        refreshStatus: { mode: "idle" },
+        pools: [{
+          name: "Gemini", start: START, reset: RESET, read: NOW, used: 25, estimate: 1000,
+          total: { input: 100, output: 150, cache: 0, unpriced: 0 },
+          members: []
+        }]
+      }
+    ]
+  };
+  const env = bootFamily(adminPayload, { now: NOW });
+  const getRefreshBtn = () => env.mainEl.querySelector(".btn-refresh-all");
+  const getToast = () => env.mainEl.querySelector("#refreshToast");
+
+  assert.ok(getRefreshBtn(), "admin view must render .btn-refresh-all");
+  assert.ok(getToast(), "admin view must render #refreshToast");
+
+  // 1. Branch: cooldown -> disables button with countdown, warn toast without retry button
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    cooldown: true,
+    cooldownSeconds: 45,
+    serverNow: NOW
+  });
+  assert.equal(getRefreshBtn().disabled, true);
+  assert.match(getRefreshBtn().textContent, /冷却中 \(45s\)/);
+  assert.equal(getToast().hidden, false);
+  assert.equal(getToast().classList.contains("warn"), true);
+  assert.equal(getToast().querySelector("button"), null);
+
+  // 2. Branch: refreshing -> disables button with .spinning, schedules short poll
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    refreshing: true,
+    message: "VPS 美区出口正在后台串行刷新"
+  });
+  assert.equal(getRefreshBtn().disabled, true);
+  assert.equal(getRefreshBtn().classList.contains("spinning"), true);
+  assert.match(getRefreshBtn().textContent, /正在刷新额度/);
+  assert.equal(getToast().hidden, false);
+  assert.match(getToast().textContent, /后台串行刷新/);
+  assert.notEqual(env.exports.getPollState().pollTimer, null, "refreshing branch must schedule short poll");
+
+  // 3. Branch: ok (after cooldown window expires) -> enables button, good toast
+  env.advanceTime(46_000);
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    completed: true,
+    message: "已同步最新额度"
+  });
+  assert.equal(getRefreshBtn().disabled, false);
+  assert.equal(getRefreshBtn().classList.contains("spinning"), false);
+  assert.match(getRefreshBtn().textContent, /刷新全部额度/);
+  assert.equal(getToast().hidden, false);
+  assert.equal(getToast().classList.contains("good"), true);
+  assert.match(getToast().textContent, /已同步最新额度/);
+  assert.equal(getToast().querySelector("button"), null);
+
+  // 4a. Branch: unauthenticated -> warn toast without retry button, button stays enabled
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: false,
+    unauthenticated: true
+  });
+  assert.equal(getRefreshBtn().disabled, false);
+  assert.equal(getToast().classList.contains("warn"), true);
+  assert.match(getToast().textContent, /尚未在 VPS 授权/);
+  assert.equal(getToast().querySelector("button"), null);
+
+  // 4b. Branch: pending -> warn toast without retry button
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    pending: true,
+    message: "主号授权等待确认"
+  });
+  assert.equal(getToast().classList.contains("warn"), true);
+  assert.match(getToast().textContent, /主号授权等待确认/);
+  assert.equal(getToast().querySelector("button"), null);
+
+  // 5. Branch: failure -> warn toast WITH retry button that posts family:refresh on click
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: false,
+    message: "刷新失败，请重试"
+  });
+  assert.equal(getRefreshBtn().disabled, false);
+  assert.equal(getToast().classList.contains("warn"), true);
+  assert.match(getToast().textContent, /刷新失败/);
+  const retryBtn = getToast().querySelector("button");
+  assert.ok(retryBtn, "failure branch must render retry button in #refreshToast");
+  assert.equal(retryBtn.textContent, "重试");
+
+  const postedBeforeRetry = env.postedMessages.length;
+  retryBtn.click();
+  assert.equal(retryBtn.disabled, true);
+  assert.equal(retryBtn.textContent, "重试中…");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(env.postedMessages.slice(postedBeforeRetry).map(m => m.msg))),
+    [{ type: "family:refresh" }]
+  );
+});
+
+test("family:theme synchronizes theme, contrast, and colorblind datasets on documentElement", () => {
+  const env = bootFamily(baseReport([]), { now: NOW });
+  const rootEl = env.doc.documentElement;
+
+  // Set dark + more contrast + colorblind=1
+  env.dispatchParentMessage({ type: "family:theme", theme: "dark", contrast: "more", colorblind: "1" });
+  assert.equal(rootEl.dataset.theme, "dark");
+  assert.equal(rootEl.dataset.contrast, "more");
+  assert.equal(rootEl.dataset.colorblind, "1");
+
+  // Switch to light without contrast/colorblind keys -> preserves existing contrast & colorblind
+  env.dispatchParentMessage({ type: "family:theme", theme: "light" });
+  assert.equal(rootEl.dataset.theme, "light");
+  assert.equal(rootEl.dataset.contrast, "more");
+  assert.equal(rootEl.dataset.colorblind, "1");
+
+  // Explicit normal contrast and boolean true colorblind
+  env.dispatchParentMessage({ type: "family:theme", theme: "light", contrast: "normal", colorblind: true });
+  assert.equal(rootEl.dataset.contrast, "normal");
+  assert.equal(rootEl.dataset.colorblind, "1");
+
+  // Invalid / empty values clear datasets
+  env.dispatchParentMessage({ type: "family:theme", theme: "auto", contrast: "", colorblind: false });
+  assert.equal("theme" in rootEl.dataset, false);
+  assert.equal("contrast" in rootEl.dataset, false);
+  assert.equal("colorblind" in rootEl.dataset, false);
+});
+
+test("top-level members, models, and details views support switching, search filtering, and pagination", () => {
+  // Build 27 members across 2 families to exercise details pagination (> pageSize=25) and cross-view filtering
+  const membersA = Array.from({ length: 26 }, (_, i) => ({
+    name: `m${String(i + 1).padStart(2, "0")}@example.invalid`,
+    salutation: i === 0 ? "小林" : `成员${String(i + 1).padStart(2, "0")}`,
+    at: NOW - (i + 1) * 60_000,
+    coverage: i % 2 === 0 ? "complete" : "partial",
+    input: 10 + (26 - i),
+    output: 20 + (26 - i),
+    cache: 2,
+    unpriced: i === 0 ? 3 : 0,
+    models: [
+      { model: i === 0 ? "claude-opus-4-6" : "gpt-5.4", input: 10 + (26 - i), output: 20 + (26 - i), cache: 2, unpriced: i === 0 ? 3 : 0 }
+    ]
+  }));
+  const membersB = [
+    {
+      name: "sea-member@example.invalid",
+      salutation: "阿澄",
+      at: NOW - 120_000,
+      coverage: "complete",
+      input: 5,
+      output: 8,
+      cache: 1,
+      unpriced: 0,
+      models: [{ model: "gemini-2.5-pro", input: 5, output: 8, cache: 1, unpriced: 0 }]
+    }
+  ];
+  const payload = {
+    revision: 5,
+    now: NOW,
+    reports: [
+      {
+        group: "晴空家庭",
+        now: NOW,
+        pools: [{
+          name: "Claude & GPT", start: START, reset: RESET, read: NOW, used: 60, estimate: 2000,
+          total: { input: 300, output: 500, cache: 44, unpriced: 3 },
+          members: membersA,
+          history: [{ start: START - 168 * HOUR, end: START, input: 10, output: 20, cache: 5, unpriced: 0 }]
+        }]
+      },
+      {
+        group: "海风家庭",
+        now: NOW,
+        pools: [{
+          name: "Gemini", start: START, reset: RESET, read: NOW, used: 15, estimate: 500,
+          total: { input: 5, output: 8, cache: 1, unpriced: 0 },
+          members: membersB,
+          history: []
+        }]
+      }
+    ]
+  };
+
+  const env = bootFamily(payload, { now: NOW });
+
+  // 1. Switch to models view -> verifies "模型汇总" heading, model bars, unpriced summary, and table rows
+  env.exports.setView("models");
+  assert.equal(env.exports.getState().view, "models");
+  const modelHeadings = env.mainEl.querySelectorAll("h3").map(h => h.textContent);
+  assert.ok(modelHeadings.includes("模型汇总"));
+  assert.match(env.mainEl.textContent, /claude-opus-4-6/);
+  assert.match(env.mainEl.textContent, /gemini-2\.5-pro/);
+  assert.match(env.mainEl.textContent, /未定价调用分布/);
+
+  // 2. Switch to members view -> verifies "活跃成员周期详情" & "全部成员汇总表" headings and all 27 summary rows
+  env.exports.setView("members");
+  assert.equal(env.exports.getState().view, "members");
+  const memberHeadings = env.mainEl.querySelectorAll("h3").map(h => h.textContent);
+  assert.ok(memberHeadings.includes("活跃成员周期详情"));
+  assert.ok(memberHeadings.includes("全部成员汇总表"));
+  const memberTableRows = env.mainEl.querySelectorAll("tbody tr");
+  assert.equal(memberTableRows.length, 27);
+
+  // 3. Switch to details view -> verifies pagination (pageSize=25 -> 25 rows on page 1, 2 rows on page 2)
+  env.exports.setView("details");
+  assert.equal(env.exports.getState().view, "details");
+  assert.ok(env.mainEl.querySelectorAll("h3").some(h => h.textContent === "用量明细"));
+  assert.equal(env.mainEl.querySelectorAll("tbody tr").length, 25, "page 1 must show first 25 rows");
+  assert.match(env.mainEl.querySelector(".pagination").textContent, /第 1–25 条，共 27 条/);
+
+  const page1Btns = env.mainEl.querySelectorAll(".pagination-acts button");
+  assert.equal(page1Btns.length, 2);
+  assert.equal(page1Btns[0].disabled, true, "上一页 must be disabled on page 1");
+  assert.equal(page1Btns[1].disabled, false, "下一页 must be enabled on page 1");
+
+  // Click 下一页 -> page 2 shows remaining 2 rows
+  page1Btns[1].click();
+  assert.equal(env.mainEl.querySelectorAll("tbody tr").length, 2, "page 2 must show remaining 2 rows");
+  assert.match(env.mainEl.querySelector(".pagination").textContent, /第 26–27 条，共 27 条/);
+  const page2Btns = env.mainEl.querySelectorAll(".pagination-acts button");
+  assert.equal(page2Btns[0].disabled, false, "上一页 must be enabled on page 2");
+  assert.equal(page2Btns[1].disabled, true, "下一页 must be disabled on last page");
+
+  // Search filter in details view resets pagination to page 0 and matches by name/group
+  const searchBox = env.mainEl.querySelectorAll("input").find(i => i.type === "search");
+  assert.ok(searchBox, "details view must render search input");
+  searchBox.value = "阿澄";
+  searchBox.oninput();
+  assert.equal(env.mainEl.querySelectorAll("tbody tr").length, 1);
+  assert.match(env.mainEl.querySelector("tbody tr").textContent, /阿澄/);
+  assert.match(env.mainEl.querySelector(".pagination").textContent, /第 1–1 条，共 1 条/);
+
+  // Clear search and switch cycle range to "past" -> shows archived history row ("家庭合计")
+  searchBox.value = "";
+  searchBox.oninput();
+  const selects = env.mainEl.querySelectorAll("select");
+  const periodSelect = selects.find(s => s.getAttribute("aria-label") === "周期");
+  const statusSelect = selects.find(s => s.getAttribute("aria-label") === "状态");
+  assert.ok(periodSelect && statusSelect);
+  periodSelect.value = "past";
+  periodSelect.onchange();
+  assert.equal(env.mainEl.querySelectorAll("tbody tr").length, 1);
+  assert.match(env.mainEl.querySelector("tbody tr").textContent, /家庭合计/);
+
+  // Back to current + filter by partial status -> 13 partial members
+  periodSelect.value = "current";
+  periodSelect.onchange();
+  statusSelect.value = "partial";
+  statusSelect.onchange();
+  assert.equal(env.mainEl.querySelectorAll("tbody tr").length, 13);
+});
+
+test("card-level single-family refresh dispatches family parameter, isolates running state, and works with 0 pools", () => {
+  const serverNow = NOW;
+  const payload = cooldownAdminPayload(serverNow, 0);
+  payload.reports[0].group = "Family-A";
+  payload.reports[0].owner = "owner-a@example.com";
+  payload.reports.push(
+    {
+      ...payload.reports[0],
+      group: "Family-B",
+      owner: "owner-b@example.com",
+      refreshStatus: {
+        mode: "live-agy",
+        source: "vps-gcp-agy",
+        egress: "us-west-1",
+        updatedAt: serverNow - 60_000,
+        cooldownUntil: 0
+      }
+    },
+    {
+      ...payload.reports[0],
+      group: "Family-New",
+      owner: "owner-new@example.com",
+      pools: [],
+      refreshStatus: {
+        mode: "live-agy",
+        source: "vps-gcp-agy",
+        egress: "us-west-1",
+        updatedAt: 0,
+        cooldownUntil: 0
+      }
+    },
+    {
+      ...payload.reports[0],
+      group: "Family-Unbound",
+      owner: "",
+      refreshStatus: null
+    }
+  );
+
+  const env = bootFamily(payload, { initialNow: serverNow });
+  const cardBtns = env.mainEl.querySelectorAll('[data-family-refresh-btn="1"]');
+  assert.equal(cardBtns.length, 3, "only bound families (including 0-pool Family-New) render card refresh buttons");
+  assert.deepEqual(
+    cardBtns.map(b => b.getAttribute("data-group")),
+    ["Family-A", "Family-B", "Family-New"]
+  );
+
+  // Click Family-A card refresh button -> sends family: "Family-A", disables only Family-A
+  cardBtns[0].click();
+  const refreshMsgs = () => env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas");
+  assert.equal(refreshMsgs().length, 1);
+  assert.deepEqual({ ...refreshMsgs()[0].msg }, { type: "family:refresh-quotas", family: "Family-A" });
+  assert.equal(cardBtns[0].disabled, true, "Family-A card button must be disabled while refreshing");
+  assert.equal(cardBtns[0].querySelector("span").textContent, "刷新中…");
+  assert.equal(cardBtns[1].disabled, false, "Family-B card button must stay enabled while Family-A refreshes");
+  assert.equal(cardBtns[2].disabled, false, "Family-New (0 pools) card button must stay enabled");
+
+  // Bridge confirms Family-A queued -> Family-B and Family-New remain clickable
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    family: "Family-A",
+    refreshing: true,
+    queuedFamilies: ["Family-A"],
+    serverTimeMs: serverNow,
+    message: "Family-A 正在后台优先刷新"
+  });
+  assert.equal(cardBtns[0].disabled, true);
+  assert.equal(cardBtns[1].disabled, false);
+
+  // Click Family-New (pools.length === 0) to trigger initial sync
+  cardBtns[2].click();
+  assert.equal(refreshMsgs().length, 2);
+  assert.deepEqual({ ...refreshMsgs()[1].msg }, { type: "family:refresh-quotas", family: "Family-New" });
+  assert.equal(cardBtns[2].disabled, true);
+
+  // Poll report arrives showing Family-A completed -> Family-A recovers while Family-New is still in-flight
+  const updated = JSON.parse(JSON.stringify(payload));
+  updated.serverTimeMs = serverNow + 4_000;
+  updated.reports[0].refreshStatus.refreshing = false;
+  updated.reports[0].refreshStatus.updatedAt = serverNow + 4_000;
+  env.dispatchParentMessage({ type: "family:report-update", payload: updated, fromPoll: true });
+  const afterPollBtns = env.mainEl.querySelectorAll('[data-family-refresh-btn="1"]');
+  assert.equal(afterPollBtns[0].disabled, false, "Family-A recovers once poll reports non-refreshing");
+  assert.equal(afterPollBtns[0].querySelector("span").textContent, "刷新额度");
+  assert.equal(afterPollBtns[2].disabled, true, "in-flight Family-New remains disabled until result arrives");
+});
+
+test("top toolbar refresh button follows famSel single-family filter and restores full refresh on all-families", () => {
+  const serverNow = NOW;
+  const payload = cooldownAdminPayload(serverNow, serverNow + 5_000);
+  payload.reports[0].group = "Family-A";
+  payload.reports[0].owner = "owner-a@example.com";
+  payload.reports.push({
+    ...payload.reports[0],
+    group: "Family-B",
+    owner: "owner-b@example.com",
+    refreshStatus: {
+      mode: "live-agy",
+      source: "vps-gcp-agy",
+      egress: "us-west-1",
+      updatedAt: serverNow - 60_000,
+      cooldownUntil: 0
+    }
+  });
+
+  const env = bootFamily(payload, { initialNow: serverNow });
+  const topBtn = () => env.mainEl.querySelector(".btn-refresh-all");
+  const famSel = () => env.mainEl.querySelectorAll(".ctrl-select").find(s => s.getAttribute("aria-label") === "家庭组");
+
+  // All-families view: Family-B is not in cooldown -> top button enabled with "刷新全部额度"
+  assert.equal(topBtn().disabled, false);
+  assert.equal(topBtn().querySelector("span").textContent, "刷新全部额度");
+
+  // Filter to Family-A (in 5s cooldown) -> top button shows Family-A's cooldown and is disabled
+  famSel().value = "Family-A";
+  famSel().onchange();
+  assert.equal(topBtn().disabled, true, "top button must reflect selected Family-A cooldown");
+  assert.equal(topBtn().querySelector("span").textContent, "冷却中 (5s)");
+
+  // Filter to Family-B (no cooldown) -> top button shows "刷新当前家庭" and sends family: "Family-B"
+  famSel().value = "Family-B";
+  famSel().onchange();
+  assert.equal(topBtn().disabled, false);
+  assert.equal(topBtn().querySelector("span").textContent, "刷新当前家庭");
+  topBtn().click();
+  let msgs = env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas");
+  assert.equal(msgs.length, 1);
+  assert.deepEqual({ ...msgs[0].msg }, { type: "family:refresh-quotas", family: "Family-B" });
+
+  // Complete Family-B refresh, switch back to All Families -> label restores to "刷新全部额度" and omits family
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    family: "Family-B",
+    completed: true,
+    serverTimeMs: serverNow
+  });
+  famSel().value = "";
+  famSel().onchange();
+  assert.equal(topBtn().disabled, false);
+  assert.equal(topBtn().querySelector("span").textContent, "刷新全部额度");
+  topBtn().click();
+  msgs = env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas");
+  assert.equal(msgs.length, 2);
+  assert.deepEqual({ ...msgs[1].msg }, { type: "family:refresh-quotas" });
+  assert.equal("family" in msgs[1].msg, false, "all-families refresh must omit family field");
+});
+
+test("single-family cooldown result isolates cooldown to target family without polluting activeCooldownUntil or other families", () => {
+  const serverNow = NOW;
+  const payload = cooldownAdminPayload(serverNow, 0);
+  payload.reports[0].group = "Family-A";
+  payload.reports[0].owner = "owner-a@example.com";
+  payload.reports.push({
+    ...payload.reports[0],
+    group: "Family-B",
+    owner: "owner-b@example.com",
+    refreshStatus: {
+      mode: "live-agy",
+      source: "vps-gcp-agy",
+      egress: "us-west-1",
+      updatedAt: serverNow - 60_000,
+      cooldownUntil: 0
+    }
+  });
+
+  const env = bootFamily(payload, { initialNow: serverNow });
+  const getCardBtn = grp => env.mainEl.querySelectorAll('[data-family-refresh-btn="1"]').find(b => b.getAttribute("data-group") === grp);
+  const getBadge = grp => env.mainEl.querySelectorAll('[data-vps-refresh-badge="1"]').find(b => b.getAttribute("data-group") === grp);
+
+  // Trigger single-family cooldown for Family-A (4s)
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    family: "Family-A",
+    cooldown: true,
+    cooldownUntil: serverNow + 4_000,
+    cooldownSeconds: 4,
+    serverTimeMs: serverNow
+  });
+
+  // Global activeCooldownUntil must remain 0; Family-B must remain untouched and clickable
+  assert.equal(env.exports.getCooldownState().activeCooldownUntil, 0, "single-family cooldown must NOT pollute activeCooldownUntil");
+  assert.equal(env.exports.getState().reports[1].refreshStatus.cooldownUntil, 0, "Family-B cooldownUntil must remain 0");
+  assert.equal(getCardBtn("Family-A").disabled, true);
+  assert.equal(getCardBtn("Family-A").querySelector("span").textContent, "冷却中 (4s)");
+  assert.match(getBadge("Family-A").title, /当前防风控冷却剩余 4s/);
+  assert.equal(getCardBtn("Family-B").disabled, false, "Family-B must remain clickable while Family-A is in cooldown");
+  assert.doesNotMatch(getBadge("Family-B").title, /当前防风控冷却剩余/);
+  assert.equal(env.mainEl.querySelector(".btn-refresh-all").disabled, false, "top button stays enabled in all-families view");
+  assert.equal(env.activeIntervals().length, 1, "exactly one cooldown timer for Family-A");
+
+  // Click Family-B immediately -> dispatches Family-B refresh without being blocked by Family-A
+  getCardBtn("Family-B").click();
+  const refreshMsgs = env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas");
+  assert.equal(refreshMsgs.length, 1);
+  assert.deepEqual({ ...refreshMsgs[0].msg }, { type: "family:refresh-quotas", family: "Family-B" });
+
+  // Family-B also enters 2s cooldown -> still only ONE timer ticks both cards and badges
+  env.dispatchParentMessage({
+    type: "family:refresh-quotas-result",
+    ok: true,
+    family: "Family-B",
+    cooldown: true,
+    cooldownUntil: serverNow + 2_000,
+    cooldownSeconds: 2,
+    serverTimeMs: serverNow
+  });
+  assert.equal(env.activeIntervals().length, 1, "multi-family cooldowns must share a single 1s interval");
+  assert.equal(getCardBtn("Family-B").disabled, true);
+  assert.equal(getCardBtn("Family-B").querySelector("span").textContent, "冷却中 (2s)");
+
+  // Advance 2s: Family-B recovers while Family-A still has 2s remaining
+  env.advanceTime(2_000);
+  assert.equal(getCardBtn("Family-B").disabled, false, "Family-B must recover at 0s");
+  assert.equal(getCardBtn("Family-B").querySelector("span").textContent, "刷新额度");
+  assert.equal(getCardBtn("Family-A").disabled, true);
+  assert.equal(getCardBtn("Family-A").querySelector("span").textContent, "冷却中 (2s)");
+  assert.equal(env.activeIntervals().length, 1);
+
+  // Hide document -> single timer pauses
+  env.setVisibility("hidden");
+  assert.equal(env.activeIntervals().length, 0, "timer must pause when hidden");
+  env.advanceTime(3_000);
+  env.setVisibility("visible");
+
+  // Return visible after Family-A expired -> both recovered, 0 timers, 0 auto-refreshes
+  assert.equal(getCardBtn("Family-A").disabled, false);
+  assert.equal(getCardBtn("Family-A").querySelector("span").textContent, "刷新额度");
+  assert.equal(env.activeIntervals().length, 0);
+  assert.equal(
+    env.postedMessages.filter(m => m.msg?.type === "family:refresh-quotas").length,
+    1,
+    "cooldown expiry must NEVER auto-trigger family:refresh-quotas"
+  );
+});
