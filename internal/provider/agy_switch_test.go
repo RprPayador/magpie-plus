@@ -577,3 +577,63 @@ func TestAgyAccountHomeNewFolderChoice(t *testing.T) {
 		t.Fatalf("both state dirs: got %q, want %q", got, wantNew)
 	}
 }
+
+func TestAgyTurnWithinOrcaSlots(t *testing.T) {
+	agyWorld(t, true)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	orcaData := filepath.Join(home, ".orca")
+	t.Setenv("ORCA_USER_DATA_PATH", orcaData)
+	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+
+	const validSlot = "abcdef0123456789abcdef0123456789"
+	slotConv := filepath.Join(orcaData, "agy-sessions", validSlot, "conversations")
+	if err := os.MkdirAll(slotConv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Non-32-hex directory with active WAL must be ignored.
+	badConv := filepath.Join(orcaData, "agy-sessions", "not-a-slot", "conversations")
+	if err := os.MkdirAll(badConv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badConv, "c0.db-wal"), []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := agyTurnWithin(time.Minute); got != "" {
+		t.Fatalf("non-slot dir triggered agyTurnWithin: %q", got)
+	}
+
+	// Empty 0-byte WAL in valid slot must be ignored (read-only open artifact).
+	wal := filepath.Join(slotConv, "c1.db-wal")
+	if err := os.WriteFile(wal, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := agyTurnWithin(time.Minute); got != "" {
+		t.Fatalf("empty .db-wal triggered agyTurnWithin: %q", got)
+	}
+
+	// Non-empty recent WAL in valid slot must be detected and block SwitchLogin.
+	if err := os.WriteFile(wal, []byte("streaming-step"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := agyTurnWithin(time.Minute); got != wal {
+		t.Fatalf("agyTurnWithin = %q, want %q", got, wal)
+	}
+	if got := agyTurnUnderWay(); got != wal {
+		t.Fatalf("agyTurnUnderWay = %q, want %q", got, wal)
+	}
+	if err := SwitchLogin(agyCLIID, "b@x.com"); err == nil || !strings.Contains(err.Error(), "middle of a turn") {
+		t.Fatalf("SwitchLogin during Orca slot turn = %v, want middle of a turn", err)
+	}
+
+	// Stale WAL older than window must be ignored.
+	old := time.Now().Add(-5 * time.Minute)
+	if err := os.Chtimes(wal, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if got := agyTurnWithin(time.Minute); got != "" {
+		t.Fatalf("stale .db-wal triggered agyTurnWithin: %q", got)
+	}
+}
