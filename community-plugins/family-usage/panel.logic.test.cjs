@@ -353,6 +353,8 @@ function bootPanel(fetchHandler, opts = {}) {
   flushPendingChartDraws,
   date,
   shortDate,
+  moneyAxis,
+  formatMoneyAxisTicks,
   poolEarlyResetMarkers,
   renderFamilyReport,
   renderFamilyTrend,
@@ -366,7 +368,7 @@ function bootPanel(fetchHandler, opts = {}) {
   maybeRefreshFamilyReport,
   act,
   getActiveTipCtrl: () => activeTipCtrl,
-  getFlags: () => ({ reportLoaded, hasRenderedReport, reportAllowed, polling, writing, readingFamily, reportSeq, activeServer, sessionExpired, pendingJoin, pinnedErrorUntil, actionSeq, lastSeenSent, lastReportFetchAt })
+  getFlags: () => ({ reportLoaded, hasRenderedReport, reportAllowed, polling, writing, readingFamily, reportSeq, activeServer, sessionExpired, reconnectRequested, consecutiveNetworkErrors, pendingJoin, pinnedErrorUntil, actionSeq, lastSeenSent, lastReportFetchAt })
 };`;
   new vm.Script(panelScriptSource + hook, { filename: "community-plugins/family-usage/panel.html" }).runInContext(ctx);
   return {
@@ -2254,4 +2256,329 @@ test("panel.html throttles auto-refresh retries to 30s (visibility) and 90s (pol
   await new Promise(r => setImmediate(r));
   assert.equal(reportCalls().length, 4, "retries <30s/<90s after network error must stay throttled");
 });
+
+test("panel.html narrow-screen Y-axis widens left track to >=44px with synced xwrap padding and preserves desktop 52px layout", async () => {
+  // Desktop default (>460px) preserved
+  assert.match(panelHtml, /\.mem-tl-plot\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*52px minmax\(0,\s*1fr\);\s*gap:\s*5px\s*\}/);
+  assert.match(panelHtml, /\.mem-tl-xwrap\s*\{\s*padding-left:\s*57px\s*\}/);
+
+  // Narrow screen (<=460px): left column >= 44px and xwrap padding-left === leftCol + gap
+  const mediaMatch = panelHtml.match(/@media\s*\(max-width:\s*460px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(mediaMatch, "panel.html must define @media (max-width: 460px)");
+  const mediaBody = mediaMatch[1];
+  const plotMatch = mediaBody.match(/\.mem-tl-plot\s*\{[^}]*grid-template-columns:\s*(\d+)px\s+minmax\(0,\s*1fr\)[^}]*gap:\s*(\d+)px/);
+  const xwrapMatch = mediaBody.match(/\.mem-tl-xwrap\s*\{[^}]*padding-left:\s*(\d+)px/);
+  assert.ok(plotMatch, "narrow-screen @media must configure .mem-tl-plot grid-template-columns and gap");
+  assert.ok(xwrapMatch, "narrow-screen @media must configure .mem-tl-xwrap padding-left");
+  const leftColPx = Number(plotMatch[1]);
+  const gapPx = Number(plotMatch[2]);
+  const xwrapPadPx = Number(xwrapMatch[1]);
+  assert.ok(leftColPx >= 44, `narrow-screen .mem-tl-plot left column must be >= 44px, got ${leftColPx}px`);
+  assert.equal(xwrapPadPx, leftColPx + gapPx, "narrow-screen .mem-tl-xwrap padding-left must equal left column + gap");
+
+  // Axis formatting for 6-7 char labels ($123.4 / $0.0012) stays compact and finite
+  const env = bootPanel(async () => okJson({ state: "off", server: "" }));
+  await new Promise(r => setImmediate(r));
+  assert.equal(env.exports.moneyAxis(0.0012), "$0.0012");
+  assert.equal(env.exports.moneyAxis(123.4), "$123");
+  assert.deepEqual(env.exports.formatMoneyAxisTicks(0.0012, [0, 0.5, 1]), ["$0", "$0.0006", "$0.0012"]);
+  assert.deepEqual(env.exports.formatMoneyAxisTicks(9.8, [0, 0.5, 1]), ["$0", "$4.9", "$9.8"]);
+});
+
+test("panel.html renderMemberTimeline uses unified isBuckets so full-cycle cycleTimeline draws solid line across >2h gaps", async () => {
+  const env = bootPanel(async () => okJson({ state: "off", server: "" }));
+  await new Promise(r => setImmediate(r));
+
+  const cycleStart = START - 24 * HOUR;
+  const earlyResetAt = START;
+  const pool = {
+    name: "Gemini",
+    cycleStart,
+    start: earlyResetAt,
+    reset: RESET,
+    read: NOW,
+    used: 20,
+    estimate: 1000,
+    earlyResetCount: 1,
+    earlyResetAt,
+    earlyResets: [earlyResetAt]
+  };
+  const use = {
+    pool: "Gemini",
+    input: 50,
+    output: 50,
+    cache: 0,
+    // timelineSource intentionally NOT "buckets" to verify cycleTimeline full-cycle fallback
+    timelineSource: "samples",
+    cycleTimeline: [
+      { at: cycleStart + HOUR, usd: 100 },
+      { at: cycleStart + 6 * HOUR, usd: 250 }, // 5h idle gap (> 2h / 90m SLEEP_GAP_MS)
+      { at: earlyResetAt + 4 * HOUR, usd: 400 }
+    ],
+    timeline: [
+      { at: earlyResetAt + HOUR, usd: 50 },
+      { at: earlyResetAt + 5 * HOUR, usd: 100 } // 4h idle gap (> 90m SLEEP_GAP_MS)
+    ]
+  };
+
+  // Full-cycle scope: cycleTimeline is bucketed -> title is 30m 分桶时序 and NO dashed gap path
+  const fullHost = env.doc.createElement("div");
+  env.doc.body.append(fullHost);
+  env.exports.renderMemberTimeline(fullHost, use, pool, "var(--member-0)", null, NOW, "m1", "full");
+  assert.match(fullHost.textContent, /本周期 30m 分桶时序/);
+  const fullPaths = fullHost.querySelectorAll("path");
+  const fullGapPaths = fullPaths.filter(p => p.getAttribute("stroke-dasharray") === "3 3");
+  const fullSolidPaths = fullPaths.filter(p => p.getAttribute("stroke-width") === "1.7");
+  assert.equal(fullGapPaths.length, 0, "full-cycle cycleTimeline must pass Infinity gapMS and draw no dashed gap path");
+  assert.equal(fullSolidPaths.length, 1, "full-cycle cycleTimeline must draw continuous solid path");
+
+  // Post-reset scope with non-bucket timelineSource: title is 本周期消耗时序 and >2h gap draws dashed gap path
+  const postHost = env.doc.createElement("div");
+  env.doc.body.append(postHost);
+  env.exports.renderMemberTimeline(postHost, use, pool, "var(--member-0)", null, NOW, "m1", "post");
+  assert.match(postHost.textContent, /本周期消耗时序/);
+  const postPaths = postHost.querySelectorAll("path");
+  const postGapPaths = postPaths.filter(p => p.getAttribute("stroke-dasharray") === "3 3");
+  assert.equal(postGapPaths.length, 1, "non-bucket post-reset timeline must still draw dashed gap path across >2h silence");
+});
+
+test("panel.html posts familyBridge reconnect on 403 and consecutive network disconnects with deduplication", async () => {
+  // 1. HTTP 403 in act() triggers reconnect once with reason="token-expired"
+  const sent403 = [];
+  const parent403 = { postMessage(msg, target) { sent403.push({ msg, target }); } };
+  const env403 = bootPanel(async () => ({ ok: false, status: 403, async json() { return {}; } }), { parentWindow: parent403 });
+  await new Promise(r => setImmediate(r));
+  await env403.exports.act("status", {}, true);
+
+  const reconnectMsgs403 = sent403.filter(x => x.msg?.familyBridge === 1 && x.msg?.type === "reconnect");
+  assert.equal(reconnectMsgs403.length, 1, "403 must post exactly one deduplicated reconnect message");
+  assert.equal(reconnectMsgs403[0].msg.reason, "token-expired");
+  assert.equal(env403.exports.getFlags().sessionExpired, true);
+  assert.equal(env403.exports.getFlags().reconnectRequested, true);
+
+  // 2. Consecutive network errors (fetch rejects) trigger reconnect on 3rd failure, not on 1st/2nd
+  const sentNet = [];
+  const parentNet = { postMessage(msg, target) { sentNet.push({ msg, target }); } };
+  let failNetwork = false;
+  const envNet = bootPanel(async body => {
+    if (failNetwork) throw new Error("Failed to fetch");
+    if (body.op === "status") return okJson({ state: "sent", server: "https://family.test", sent: NOW, until: RESET });
+    if (body.op === "report") return okJson(makeFamilyReport(20, 80));
+    return okJson({});
+  }, { parentWindow: parentNet });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  failNetwork = true;
+  await envNet.exports.act("status", {}, true);
+  await envNet.exports.act("status", {}, true);
+  assert.equal(sentNet.filter(x => x.msg?.type === "reconnect").length, 0, "1-2 transient network errors must not trigger reconnect");
+  assert.equal(envNet.exports.getFlags().sessionExpired, false);
+
+  await envNet.exports.act("status", {}, true);
+  const reconnectMsgsNet = sentNet.filter(x => x.msg?.familyBridge === 1 && x.msg?.type === "reconnect");
+  assert.equal(reconnectMsgsNet.length, 1, "3rd consecutive network disconnect must trigger reconnect");
+  assert.equal(reconnectMsgsNet[0].msg.reason, "network-disconnected");
+  assert.equal(envNet.exports.getFlags().sessionExpired, true);
+});
+
+test("panel.html isolates non-fatal runtime errors and unhandledrejection locally without posting host error", async () => {
+  const sent = [];
+  const parentWin = { postMessage(msg, target) { sent.push({ msg, target }); } };
+  const origConsoleError = console.error;
+  const logged = [];
+  console.error = (...args) => logged.push(args);
+  try {
+    const env = bootPanel(async () => okJson({ state: "off", server: "" }), { parentWindow: parentWin });
+    await new Promise(r => setImmediate(r));
+
+    env.emitWindow("error", { error: new TypeError("minor render glitch"), message: "minor render glitch" });
+    let prevented = false;
+    env.emitWindow("unhandledrejection", {
+      reason: new Error("transient async glitch"),
+      preventDefault() { prevented = true; }
+    });
+
+    assert.equal(prevented, true, "unhandledrejection must call preventDefault()");
+    assert.equal(sent.filter(x => x.msg?.type === "error").length, 0, "non-fatal errors must NOT post type=error to host");
+    assert.ok(logged.length >= 2, "non-fatal errors must be logged locally");
+    assert.equal(env.intervals[0].cleared, false, "polling interval must remain active after non-fatal error");
+    assert.match(env.byId.get("state").textContent, /临时异常/);
+
+    // Explicit fatal error is still forwarded with fatal: true
+    const fatalErr = Object.assign(new Error("fatal boot corruption"), { fatal: true });
+    env.emitWindow("error", { error: fatalErr, message: fatalErr.message });
+    const fatalMsgs = sent.filter(x => x.msg?.type === "error");
+    assert.equal(fatalMsgs.length, 1);
+    assert.equal(fatalMsgs[0].msg.fatal, true);
+  } finally {
+    console.error = origConsoleError;
+  }
+});
+
+test("page/boot.js handles reconnect with origin checks, stale-endpoint skipping, backoff remount, and non-rejecting error notice", async () => {
+  const oldToken = "a".repeat(64);
+  const newToken = "b".repeat(64);
+  const oldUrl = `http://127.0.0.1:4100/#${oldToken}`;
+  const newUrl = `http://127.0.0.1:4200/#${newToken}`;
+
+  let nowMs = 10_000;
+  let currentEndpoint = oldUrl;
+  let scriptLoads = 0;
+  const delays = [];
+  const postedToFrame = [];
+  const winListeners = new Map();
+  const statusBox = { hidden: false };
+  const notice = { textContent: "" };
+  const frame = {
+    src: "",
+    hidden: true,
+    onload: null,
+    contentWindow: {
+      postMessage(msg, target) { postedToFrame.push({ msg, target }); }
+    }
+  };
+  const retry = { onclick: null, disabled: false, textContent: "" };
+
+  // Simulate host.mjs 5s restart delay: first 3 reconnect script loads still return oldUrl or empty, 4th returns newUrl
+  let reconnectLoadCounter = 0;
+  let inReconnectPhase = false;
+  const head = {
+    appendChild(script) {
+      scriptLoads++;
+      if (inReconnectPhase) {
+        reconnectLoadCounter++;
+        if (reconnectLoadCounter === 1) sandbox.familyPanel = oldUrl; // stale endpoint still on disk
+        else if (reconnectLoadCounter <= 3) sandbox.familyPanel = ""; // cleared while restarting
+        else sandbox.familyPanel = newUrl; // new process wrote new port & token
+      } else {
+        sandbox.familyPanel = currentEndpoint;
+      }
+      queueMicrotask(() => script.onload && script.onload());
+    }
+  };
+
+  class FakeDate extends Date {
+    static now() { return nowMs; }
+  }
+  const origConsoleError = console.error;
+  const bootErrors = [];
+  const unhandled = [];
+  const onUnhandled = err => unhandled.push(err);
+  process.on("unhandledRejection", onUnhandled);
+  console.error = (...args) => bootErrors.push(args);
+
+  const sandbox = {
+    console,
+    Date: FakeDate, RegExp, Promise, Set, URL, Error,
+    setTimeout(fn, ms) {
+      delays.push(ms);
+      queueMicrotask(fn);
+      return 1;
+    },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    navigator: { platform: "Win32", userAgent: "Windows" },
+    magpie: {
+      ready: Promise.resolve({ dark: true }),
+      onTheme() {},
+      onVisibility() {},
+      visible: true,
+      service: ""
+    },
+    location: { hostname: "127.0.0.1", href: "http://127.0.0.1/" },
+    document: {
+      head,
+      getElementById(id) {
+        if (id === "shell-status") return statusBox;
+        if (id === "notice") return notice;
+        if (id === "panel-frame") return frame;
+        if (id === "retry") return retry;
+        return null;
+      },
+      createElement() { return { src: "", onload: null, onerror: null, remove() {} }; }
+    }
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  const emitMsg = ev => {
+    for (const fn of winListeners.get("message") || []) fn(ev);
+  };
+  async function flush() {
+    for (let i = 0; i < 60; i++) await new Promise(r => setImmediate(r));
+  }
+
+  try {
+    new vm.Script(bootJs, { filename: "community-plugins/family-usage/page/boot.js" }).runInContext(vm.createContext(sandbox));
+    await flush();
+
+    // Initial mount succeeded on oldUrl
+    assert.equal(frame.src, oldUrl);
+    assert.equal(frame.hidden, false);
+    assert.equal(statusBox.hidden, true);
+    assert.equal(scriptLoads, 1);
+
+    // 1. Forged origin / wrong source / wrong bridge version must be ignored
+    emitMsg({ source: {}, origin: "http://127.0.0.1:4100", data: { familyBridge: 1, type: "reconnect" } });
+    emitMsg({ source: frame.contentWindow, origin: "http://evil.example", data: { familyBridge: 1, type: "reconnect" } });
+    emitMsg({ source: frame.contentWindow, origin: "http://127.0.0.1:4100", data: { familyBridge: 2, type: "reconnect" } });
+    await flush();
+    assert.equal(frame.src, oldUrl, "invalid reconnect messages must be ignored");
+    assert.equal(scriptLoads, 1);
+
+    // 2. Valid reconnect skips stale oldUrl, backs off until newUrl appears, and remounts + resyncs state
+    inReconnectPhase = true;
+    emitMsg({
+      source: frame.contentWindow,
+      origin: "http://127.0.0.1:4100",
+      data: { familyBridge: 1, type: "reconnect", reason: "token-expired" }
+    });
+    await flush();
+
+    assert.equal(reconnectLoadCounter, 4, "boot.js must skip stale oldUrl and keep polling until new endpoint arrives");
+    assert.ok(delays.length >= 3, "boot.js must apply backoff delays across reconnect attempts");
+    assert.equal(frame.src, newUrl, "boot.js must remount iframe with new port and token");
+    assert.equal(frame.hidden, false);
+    assert.equal(statusBox.hidden, true);
+
+    // Simulate new iframe onload/ready -> theme & visibility synced
+    postedToFrame.length = 0;
+    frame.onload();
+    assert.ok(postedToFrame.some(x => x.msg?.type === "theme" && x.msg?.theme?.dark === true));
+    assert.ok(postedToFrame.some(x => x.msg?.type === "visibility" && x.msg?.visible === true));
+
+    // 3. Cooldown prevents immediate reconnect loop right after remount
+    const loadsBeforeCooldown = scriptLoads;
+    nowMs += 500; // < RECONNECT_COOLDOWN_MS (3000ms)
+    emitMsg({
+      source: frame.contentWindow,
+      origin: "http://127.0.0.1:4200",
+      data: { familyBridge: 1, type: "reconnect", reason: "token-expired" }
+    });
+    await flush();
+    assert.equal(scriptLoads, loadsBeforeCooldown, "reconnect within cooldown must be throttled");
+
+    // 4. Error bridge message shows retryable status bar and NEVER triggers unhandled Promise.reject
+    emitMsg({
+      source: frame.contentWindow,
+      origin: "http://127.0.0.1:4200",
+      data: { familyBridge: 1, type: "error", message: "渲染遇到问题" }
+    });
+    await flush();
+    assert.equal(unhandled.length, 0, "boot.js must NOT produce unhandled Promise.reject on error message");
+    assert.ok(bootErrors.length >= 1, "boot.js must log error message");
+    assert.equal(statusBox.hidden, false);
+    assert.equal(frame.hidden, true);
+    assert.equal(retry.disabled, false);
+    assert.match(notice.textContent, /渲染遇到问题/);
+    assert.match(notice.textContent, /重新连接/);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    console.error = origConsoleError;
+  }
+});
+
 
