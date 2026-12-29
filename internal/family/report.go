@@ -356,6 +356,7 @@ type MemberDeviceUsage struct {
 	Unpriced             int                  `json:"unpriced,omitempty"`
 	UnpricedModels       []UnpricedModelCount `json:"unpricedModels,omitempty"`
 	LastReportAt         int64                `json:"lastReportAt,omitempty"`
+	RevokedAt            int64                `json:"revokedAt,omitempty"`
 	Online               bool                 `json:"online"`
 	Client               string               `json:"client,omitempty"`
 	Version              string               `json:"version,omitempty"`
@@ -371,6 +372,8 @@ type MemberDeviceUsage struct {
 	atRead               float64
 	lastUsageAt          int64
 	buckets              []UsageBucket
+	frozen               bool
+	backfillFrom         int64
 }
 
 func (d MemberDeviceUsage) effectiveUSD() float64 {

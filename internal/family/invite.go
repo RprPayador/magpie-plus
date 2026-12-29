@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/mail"
 	"os"
@@ -671,7 +672,14 @@ func (srv *Server) issueDeviceWithHistory(id, login string, fullLedger, history 
 	if err != nil {
 		return issueResult{}, err
 	}
-	defer unlock()
+	unlocked := false
+	releaseAccess := func() {
+		if !unlocked {
+			unlocked = true
+			unlock()
+		}
+	}
+	defer releaseAccess()
 	now := srv.Now()
 	resolvedHistoryFrom, err := resolveExplicitHistoryFrom(access, explicitHistoryFrom, now)
 	if err != nil {
@@ -683,6 +691,14 @@ func (srv *Server) issueDeviceWithHistory(id, login string, fullLedger, history 
 	kept, effectiveMode, effectiveLabel, activeCount, err := srv.prepareIssueSlots(records, id, login, now, mode, normLabel)
 	if err != nil {
 		return issueResult{}, err
+	}
+	var removedIDs []string
+	if effectiveMode == inviteModeReplace {
+		for _, slot := range records[id].slots() {
+			if !slot.Revoked {
+				removedIDs = append(removedIDs, slot.DeviceID)
+			}
+		}
 	}
 	salt := digest(secret)
 	code := identityTag(salt, login)[:16]
@@ -712,6 +728,13 @@ func (srv *Server) issueDeviceWithHistory(id, login string, fullLedger, history 
 			pendingCount++
 		}
 	}
+	// Release access.json.lock strictly before acquiring ledgerMu inside markDevicesRevoked.
+	releaseAccess()
+	if len(removedIDs) > 0 && access.group != nil && access.writer != "" {
+		if markErr := srv.markDevicesRevoked(access.group.Name, access.writer, removedIDs, now.UnixMilli()); markErr != nil {
+			log.Printf("family-usage: mark replaced devices revoked for %s/%s failed: %v", access.group.Name, access.writer, markErr)
+		}
+	}
 	return issueResult{
 		Code:              secret + code,
 		DeviceID:          devID,
@@ -739,39 +762,68 @@ func (srv *Server) revokeDevice(id, deviceID string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer unlock()
+	unlocked := false
+	releaseAccess := func() {
+		if !unlocked {
+			unlocked = true
+			unlock()
+		}
+	}
+	defer releaseAccess()
 	record, ok := records[id]
 	if !ok {
 		return 0, ErrDenied
 	}
+	access := srv.people[id]
+	revokedAtMS := srv.Now().UnixMilli()
 	deviceID = strings.TrimSpace(deviceID)
+	var removedIDs []string
+	var remaining int
 	if deviceID == "" {
-		delete(records, id)
-		return 0, srv.storeAccess(records)
-	}
-	slots := record.slots()
-	kept := make([]deviceAccess, 0, len(slots))
-	removed := false
-	for _, slot := range slots {
-		if slot.DeviceID == deviceID && !slot.Revoked {
-			removed = true
-			continue
+		for _, slot := range record.slots() {
+			if !slot.Revoked {
+				removedIDs = append(removedIDs, slot.DeviceID)
+			}
 		}
-		kept = append(kept, slot)
-	}
-	if !removed {
-		return 0, ErrDenied
-	}
-	if len(kept) == 0 {
 		delete(records, id)
+		if err := srv.storeAccess(records); err != nil {
+			return 0, err
+		}
+		remaining = 0
 	} else {
-		record.setDevices(kept)
-		records[id] = record
+		slots := record.slots()
+		kept := make([]deviceAccess, 0, len(slots))
+		removed := false
+		for _, slot := range slots {
+			if slot.DeviceID == deviceID && !slot.Revoked {
+				removed = true
+				removedIDs = append(removedIDs, slot.DeviceID)
+				continue
+			}
+			kept = append(kept, slot)
+		}
+		if !removed {
+			return 0, ErrDenied
+		}
+		if len(kept) == 0 {
+			delete(records, id)
+		} else {
+			record.setDevices(kept)
+			records[id] = record
+		}
+		if err := srv.storeAccess(records); err != nil {
+			return 0, err
+		}
+		remaining = len(kept)
 	}
-	if err := srv.storeAccess(records); err != nil {
-		return 0, err
+	// Release access.json.lock strictly before acquiring ledgerMu inside markDevicesRevoked.
+	releaseAccess()
+	if len(removedIDs) > 0 && access.group != nil && access.writer != "" {
+		if markErr := srv.markDevicesRevoked(access.group.Name, access.writer, removedIDs, revokedAtMS); markErr != nil {
+			log.Printf("family-usage: mark revoked devices for %s/%s failed: %v", access.group.Name, access.writer, markErr)
+		}
 	}
-	return len(kept), nil
+	return remaining, nil
 }
 
 func (srv *Server) redeem(rw http.ResponseWriter, records map[string]authorization, proof string, now time.Time, history bool) {
