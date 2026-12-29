@@ -278,13 +278,14 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		rw.WriteHeader(http.StatusForbidden)
 		return
 	}
+	isMemberAPIRoute := req.URL.Path == "/v1/check" || req.URL.Path == "/v1/usage" || req.URL.Path == "/v1/policy"
 	if req.URL.Path == "/v1/redeem" {
-		if srv.limiter != nil && !srv.limiter.allowAndRecord("redeem", clientIP, redeemRateLimitPerMin, now) {
+		if srv.limiter != nil && !srv.limiter.allowAndRecord(rateScopeRedeem, clientIP, redeemRateLimitPerMin, now) {
 			writeRateLimited(rw)
 			return
 		}
-	} else if req.URL.Path == "/v1/check" || req.URL.Path == "/v1/usage" || req.URL.Path == "/v1/policy" {
-		if srv.limiter != nil && srv.limiter.isBlocked("member-auth", clientIP, memberAuthFailLimitPerMin, now) {
+	} else if isMemberAPIRoute {
+		if srv.limiter != nil && srv.limiter.isBlocked(rateScopeMemberAuth, clientIP, memberAuthFailLimitPerMin, now) {
 			writeRateLimited(rw)
 			return
 		}
@@ -292,12 +293,17 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 	token, status := requestToken(req)
 	if status != 0 {
 		if status == http.StatusUnauthorized && srv.limiter != nil && req.URL.Path != "/v1/redeem" && req.URL.Path != "/v1/report" {
-			srv.limiter.recordFailure("member-auth", clientIP, now)
+			srv.limiter.recordFailure(rateScopeMemberAuth, clientIP, now)
 		}
 		rw.WriteHeader(status)
 		return
 	}
-	access := srv.grants[digest(token)]
+	tokenHash := digest(token)
+	if isMemberAPIRoute && srv.limiter != nil && srv.limiter.isBlocked(rateScopeMemberAPI, tokenHash, memberAPIRateLimitPerMin, now) {
+		writeRateLimited(rw)
+		return
+	}
+	access := srv.grants[tokenHash]
 	var permit Permit
 	var reportRecords map[string]authorization
 	var activeDevs int
@@ -327,9 +333,13 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		access, accessID, deviceID, activeSlot = srv.memberAccess(records, token, now)
 		if access.group == nil {
 			if srv.limiter != nil && req.URL.Path != "/v1/redeem" && req.URL.Path != "/v1/report" {
-				srv.limiter.recordFailure("member-auth", clientIP, now)
+				srv.limiter.recordFailure(rateScopeMemberAuth, clientIP, now)
 			}
 			rw.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if isMemberAPIRoute && srv.limiter != nil && !srv.limiter.allowAndRecord(rateScopeMemberAPI, tokenHash, memberAPIRateLimitPerMin, now) {
+			writeRateLimited(rw)
 			return
 		}
 		permit = activeSlot.Permit
