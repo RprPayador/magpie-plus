@@ -500,47 +500,146 @@ func buildReserveTimelineWithUSD(samples []officialQuotaSample, usdAt func(int64
 		usdAt = func(int64) (float64, bool) { return 0, false }
 	}
 
+	type carryLot struct {
+		units      float64
+		fromRead   int64
+		fromUsed   float64
+		fromUSD    float64
+		hasFromUSD bool
+	}
+
 	out := make([]sampleReserveState, 0, len(valid))
 	var (
-		sessReset       int64
-		sessCount       int
-		sessOnlyBias    float64
-		qStartRaw       float64
-		qStartAdj       float64
-		qMin            float64
-		usedAtMin       float64
-		prev            officialQuotaSample
-		hasPrev         bool
-		prevOpen        float64
-		carry           float64
-		carryFromRead   int64
-		carryFromUsed   float64
-		carryFromUSD    float64
-		carryHasFromUSD bool
+		sessReset    int64
+		sessCount    int
+		sessOnlyBias float64
+		qStartRaw    float64
+		qStartAdj    float64
+		qMin         float64
+		usedAtMin    float64
+		prev         officialQuotaSample
+		hasPrev      bool
+		prevOpen     float64
+		carryLots    []carryLot
 	)
 
+	carryTotal := func() float64 {
+		total := 0.0
+		for _, lot := range carryLots {
+			total += lot.units
+		}
+		return total
+	}
+
 	resetCarry := func() {
-		carry = 0
-		carryFromRead = 0
-		carryFromUsed = 0
-		carryFromUSD = 0
-		carryHasFromUSD = false
+		carryLots = nil
+	}
+
+	releaseCarryFIFO := func(units float64) {
+		rem := units
+		for rem > 1e-9 && len(carryLots) > 0 {
+			if carryLots[0].units <= rem+1e-9 {
+				rem -= carryLots[0].units
+				carryLots = carryLots[1:]
+			} else {
+				carryLots[0].units = math.Round((carryLots[0].units-rem)*100) / 100
+				rem = 0
+			}
+		}
+		if carryTotal() < reserveUnit/2 {
+			resetCarry()
+		}
+	}
+
+	pushCarryLot := func(units float64, read int64, used float64) {
+		if units <= 0 {
+			return
+		}
+		u, ok := usdAt(read)
+		carryLots = append(carryLots, carryLot{
+			units:      units,
+			fromRead:   read,
+			fromUsed:   used,
+			fromUSD:    u,
+			hasFromUSD: ok,
+		})
+		if excess := carryTotal() - maxActiveReserve; excess > 1e-9 {
+			releaseCarryFIFO(excess)
+		}
+	}
+
+	expireCarryLots := func(nowRead int64) {
+		if len(carryLots) == 0 {
+			return
+		}
+		kept := carryLots[:0]
+		for _, lot := range carryLots {
+			if nowRead-lot.fromRead <= reserveCarryTTLMS {
+				kept = append(kept, lot)
+			}
+		}
+		carryLots = kept
+		if len(carryLots) == 0 {
+			carryLots = nil
+		}
+	}
+
+	absorbCarryByUSD := func(curRead int64, curUsed float64) {
+		if len(carryLots) == 0 || fRest <= 0 {
+			return
+		}
+		uCur, ok := usdAt(curRead)
+		if !ok {
+			return
+		}
+		for len(carryLots) > 0 {
+			lot := &carryLots[0]
+			if !lot.hasFromUSD || uCur <= lot.fromUSD {
+				break
+			}
+			impliedRise := (uCur - lot.fromUSD) / fRest * 100.0
+			actualRise := max(0, curUsed-lot.fromUsed)
+			absorbed := max(0, impliedRise-actualRise)
+			if lot.units-absorbed < 0.35 {
+				consumedUnits := lot.units
+				carryLots = carryLots[1:]
+				if len(carryLots) > 0 && carryLots[0].hasFromUSD && carryLots[0].fromUSD < uCur {
+					carryLots[0].fromUSD = min(uCur, carryLots[0].fromUSD+consumedUnits/100.0*fRest)
+				}
+				continue
+			}
+			released := math.Floor((absorbed+0.35)/reserveUnit + 1e-9)
+			if released < 1 {
+				break
+			}
+			consumedUnits := released * reserveUnit
+			lot.units = math.Round((lot.units-consumedUnits)*100) / 100
+			if lot.units < reserveUnit/2 {
+				carryLots = carryLots[1:]
+				if len(carryLots) > 0 && carryLots[0].hasFromUSD && carryLots[0].fromUSD < uCur {
+					carryLots[0].fromUSD = min(uCur, carryLots[0].fromUSD+consumedUnits/100.0*fRest)
+				}
+				continue
+			}
+			lot.fromUSD = uCur
+			lot.fromUsed = curUsed
+			break
+		}
+		if carryTotal() < reserveUnit/2 {
+			resetCarry()
+		}
 	}
 
 	for _, cur := range valid {
 		qRaw := cur.Used - *cur.SessionUsed/sessionScale
 		if !hasPrev || cur.SessionReset != sessReset {
 			// Transition into a new 5h session window.
+			expireCarryLots(cur.Read)
 			if hasPrev {
 				duCross := cur.Used - prev.Used
 				// Carry any open same-session reservations from the closing window.
 				if prevOpen > 0 {
-					carry = min(maxActiveReserve, carry+prevOpen)
-					if carryFromRead == 0 {
-						carryFromRead = prev.Read
-						carryFromUsed = prev.Used
-						carryFromUSD, carryHasFromUSD = usdAt(prev.Read)
-					}
+					pushCarryLot(prevOpen, prev.Read, prev.Used)
 				}
 				// Cross-window +1% jump with low sessionUsed (not 4x real spend)
 				// and unexplained by ΔtotalUSD.
@@ -552,31 +651,23 @@ func buildReserveTimelineWithUSD(samples []officialQuotaSample, usdAt func(int64
 						implied = (u1 - u0) / fRest * 100.0
 					}
 					if prevOpen == 0 && duCross-implied >= 0.65 {
-						carry = min(maxActiveReserve, carry+reserveUnit)
-						carryFromRead = cur.Read
-						carryFromUsed = cur.Used
-						carryFromUSD, carryHasFromUSD = u1, ok1
+						pushCarryLot(reserveUnit, cur.Read, cur.Used)
 					}
 				}
+				// Enforce cross-window carry TTL so stale reservations never linger.
+				expireCarryLots(cur.Read)
 				// Immediate drop at session open releases corresponding carried units.
-				if duCross < -0.10 && carry > 0 {
+				if duCross < -0.10 && carryTotal() > 0 {
 					released := math.Floor((-duCross+0.35)/reserveUnit + 1e-9)
 					if released < 1 {
 						released = 1
 					}
-					carry = max(0, carry-released)
-					if carry <= 0 {
-						resetCarry()
-					}
+					releaseCarryFIFO(released * reserveUnit)
 				}
 				// Pure rest reset (sessionUsed == 0 and weekly did not jump) clears carry.
-				if *cur.SessionUsed <= 0.01 && duCross <= 0.05 && carry > 0 {
+				if *cur.SessionUsed <= 0.01 && duCross <= 0.05 && carryTotal() > 0 {
 					resetCarry()
 				}
-			}
-			// Enforce cross-window carry TTL so stale reservations never linger.
-			if carry > 0 && cur.Read-carryFromRead > reserveCarryTTLMS {
-				resetCarry()
 			}
 			sessReset = cur.SessionReset
 			sessCount = 1
@@ -612,7 +703,7 @@ func buildReserveTimelineWithUSD(samples []officialQuotaSample, usdAt func(int64
 			// reservation units before taking min so a single -1.0% refund
 			// alongside concurrent spend releases 1 unit while 2/3-unit
 			// simultaneous pure refunds release 2/3 units accurately.
-			if carry > 0 && du < -0.05 {
+			if carryTotal() > 0 && du < -0.05 {
 				belowRaw := qStartRaw - qRaw
 				belowAdj := qStartAdj - qAdj
 				below := max(belowRaw, belowAdj)
@@ -624,11 +715,8 @@ func buildReserveTimelineWithUSD(samples []officialQuotaSample, usdAt func(int64
 					if released < 1 {
 						released = 1
 					}
-					carry = max(0, carry-released*reserveUnit)
-					if carry <= 0 {
-						resetCarry()
-					}
-				} else if carry <= reserveUnit+0.05 && du <= -0.15 && *cur.SessionUsed <= 1.0 {
+					releaseCarryFIFO(released * reserveUnit)
+				} else if carryTotal() <= reserveUnit+0.05 && du <= -0.15 && *cur.SessionUsed <= 1.0 {
 					// Partial remainder true-up after real spend absorbed most of a carried slot
 					// (e.g. 12-24 07:32: used -0.2086%, sessionUsed 0.816%).
 					resetCarry()
@@ -637,31 +725,13 @@ func buildReserveTimelineWithUSD(samples []officialQuotaSample, usdAt func(int64
 
 			// Layer 2 release: real spend ΔtotalUSD absorbed carried reservation(s)
 			// while weekly used% rose less than implied by ΔtotalUSD. Release
-			// unit-by-unit and advance the USD/used anchor after each partial release
-			// without extending carryFromRead TTL.
-			if carry > 0 && carryHasFromUSD && fRest > 0 {
-				if uCur, ok := usdAt(cur.Read); ok && uCur > carryFromUSD {
-					impliedRise := (uCur - carryFromUSD) / fRest * 100.0
-					actualRise := max(0, cur.Used-carryFromUsed)
-					absorbed := max(0, impliedRise-actualRise)
-					if released := math.Floor((absorbed+0.35)/reserveUnit + 1e-9); released >= 1 {
-						carry = max(0, carry-released*reserveUnit)
-						if carry < reserveUnit/2 {
-							resetCarry()
-						} else {
-							carryFromUSD = uCur
-							carryFromUsed = cur.Used
-						}
-					}
-				}
-			}
+			// FIFO lot-by-lot / unit-by-unit without extending lot fromRead TTL.
+			absorbCarryByUSD(cur.Read, cur.Used)
 
 			// Layer 2 TTL guard inside long windows.
-			if carry > 0 && cur.Read-carryFromRead > reserveCarryTTLMS {
-				resetCarry()
-			}
+			expireCarryLots(cur.Read)
 			// Pure rest anchor with zero activity clears lingering carry.
-			if carry > 0 && *cur.SessionUsed <= 0.01 && du <= 0.05 {
+			if carryTotal() > 0 && *cur.SessionUsed <= 0.01 && du <= 0.05 {
 				resetCarry()
 			}
 		}
@@ -681,6 +751,7 @@ func buildReserveTimelineWithUSD(samples []officialQuotaSample, usdAt func(int64
 				same = 0
 			}
 		}
+		carry := carryTotal()
 		rawTotal := min(same+carry, maxActiveReserve, cur.Used-minReservedUsedLeft)
 		if rawTotal < reserveUnit/2 {
 			rawTotal = 0
@@ -1109,6 +1180,19 @@ func detectLeakRiskWithRef(
 	reserveMargin float64,
 	currentReserve float64,
 ) (suspect bool, excessUsed, dSess, gapUSD float64, detail string) {
+	return detectLeakRiskWithRefAndWindowReserves(samples, usdAt, refPrice, refLabel, minExcess, reserveMargin, currentReserve, currentReserve)
+}
+
+func detectLeakRiskWithRefAndWindowReserves(
+	samples []officialQuotaSample,
+	usdAt func(int64) (float64, bool),
+	refPrice float64,
+	refLabel string,
+	minExcess float64,
+	reserveMargin float64,
+	curReserve float64,
+	prevReserve float64,
+) (suspect bool, excessUsed, dSess, gapUSD float64, detail string) {
 	if refPrice <= 0 || len(samples) < 2 || usdAt == nil {
 		return false, 0, 0, 0, ""
 	}
@@ -1156,6 +1240,10 @@ func detectLeakRiskWithRef(
 		if !okEnd {
 			return false, 0, 0, 0, ""
 		}
+		windowReserve := curReserve
+		if isPrevWindow {
+			windowReserve = prevReserve
+		}
 		// For the immediately preceding 5h window, check whether subsequent real
 		// reported USD up to cur.Read has already absorbed the unexplained gap.
 		absorbed := 0.0
@@ -1168,12 +1256,24 @@ func detectLeakRiskWithRef(
 			prev := valid[i]
 			du := end.Used - prev.Used
 			ds := *end.SessionUsed - *prev.SessionUsed
-			if du < minExcess || ds < 2.5*du {
+			if du < minExcess {
 				continue
 			}
-			// Must track real spend scale (~4x), not a +1/+1 reservation step.
-			expectedDS := sessionScale * du
-			if math.Abs(ds-expectedDS) > max(1.0, 0.35*expectedDS) {
+			// Guard against anomalous upward session-only spikes far above 4x·du.
+			if ds > sessionScale*du+max(1.0, maxSessionOnlyBias) {
+				continue
+			}
+			// 4x+1x linear decomposition:
+			//   du = real + reserve
+			//   ds = sessionScale*real + reserve
+			// => real = (ds - du) / (sessionScale - 1)
+			rawReal := (ds - du) / (sessionScale - 1.0)
+			realUsedDelta := min(du, rawReal)
+			impliedReserve := du - realUsedDelta
+			if realUsedDelta < minExcess {
+				continue
+			}
+			if impliedReserve < -0.25 || impliedReserve > maxActiveReserve+reserveMargin {
 				continue
 			}
 			u0, ok0 := usdAt(prev.Read)
@@ -1185,20 +1285,19 @@ func detectLeakRiskWithRef(
 				implied = (uEnd - u0) / refPrice * 100.0
 			}
 			effectiveImplied := implied + absorbed
-			realUsedDelta := ds / sessionScale
 			duExcess := du - effectiveImplied
 			realExcess := realUsedDelta - effectiveImplied
 			// Require BOTH raw weekly delta and reservation-free real spend delta
-			// (ΔsessionUsed / 4) to exceed implied USD by minExcess so mixed
-			// precharge remainders and short tail lags never trigger false alarms.
-			if realExcess >= minExcess && duExcess >= minExcess && duExcess > currentReserve+reserveMargin {
+			// to exceed implied USD by minExcess, and duExcess to clear this window's
+			// independent reserve snapshot + margin.
+			if realExcess >= minExcess && duExcess >= minExcess && duExcess > windowReserve+reserveMargin {
 				excess := min(duExcess, realExcess)
 				gap := roundMoney2(excess / 100.0 * refPrice)
 				prefix := "检测到真实消耗超出已上报金额"
 				if isPrevWindow {
 					prefix = "检测到前序5h窗口真实消耗超出已上报金额"
 				}
-				msg := fmt.Sprintf("%s（Δused +%.2f%%，ΔsessionUsed +%.2f%% ≈ %.1f×，去押金约 +%.2f%%，已上报约 +%.2f%%，非预扣步阶，参考基准：%s $%.0f），疑似漏报/未上报或反代分流，缺口约 $%.0f。", prefix, du, ds, ds/du, realUsedDelta, effectiveImplied, refLabel, refPrice, gap)
+				msg := fmt.Sprintf("%s（Δused +%.2f%%，ΔsessionUsed +%.2f%% ≈ %.1f×，去押金约 +%.2f%%，隐含预扣约 +%.2f%%，已上报约 +%.2f%%，非预扣步阶，参考基准：%s $%.0f），疑似漏报/未上报或反代分流，缺口约 $%.0f。", prefix, du, ds, ds/du, realUsedDelta, impliedReserve, effectiveImplied, refLabel, refPrice, gap)
 				return true, math.Round(excess*100) / 100, math.Round(ds*100) / 100, gap, msg
 			}
 		}
@@ -1300,9 +1399,18 @@ func analyzeReserveFiltered(samples []officialQuotaSample, pool *Pool, memberJoi
 	freshForBridge := age >= -reserveClockSkewMS && age <= reserveBridgeSlackMS
 
 	// Layer 4: check for real unrecorded consumption BEFORE applying any reserve deduction.
+	curWindowReserve := last.total
+	prevWindowReserve := 0.0
+	curWinStart := len(states) - 1
+	for curWinStart > 0 && states[curWinStart-1].sessReset == last.sessReset {
+		curWinStart--
+	}
+	if curWinStart > 0 {
+		prevWindowReserve = states[curWinStart-1].total
+	}
 	leakRef, leakRefLabel, leakMinExcess, leakMargin := selectLeakReferencePrice(fRest, res.fSlope, res.slopeHours, res.slopeDeltaUsed, earlyBaseline)
 	if leakRef > 0 && freshForBridge {
-		suspect, excess, ds, gap, detail := detectLeakRiskWithRef(samples, usdLookup.at, leakRef, leakRefLabel, leakMinExcess, leakMargin, last.total)
+		suspect, excess, ds, gap, detail := detectLeakRiskWithRefAndWindowReserves(samples, usdLookup.at, leakRef, leakRefLabel, leakMinExcess, leakMargin, curWindowReserve, prevWindowReserve)
 		if suspect {
 			res.leakSuspect = true
 			res.leakDeltaUsed = excess
