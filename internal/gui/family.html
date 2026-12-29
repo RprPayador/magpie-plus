@@ -4674,12 +4674,29 @@ function hasActiveInlineEdit() {
   if (ae && mainEl.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return true;
   return false;
 }
+function normalizeActiveFilters() {
+  const list = Array.isArray(reports) ? reports : [];
+  if (group && (!admin || !list.some(r => r && r.group === group))) {
+    group = "";
+    poolKey = "";
+    page = 0;
+  }
+  const selected = list.filter(r => !group || (r && r.group === group));
+  if (poolKey) {
+    const validPools = new Set(selected.flatMap(r => (r?.pools || []).map(p => p?.name).filter(Boolean)));
+    if (!validPools.has(poolKey)) {
+      poolKey = "";
+      page = 0;
+    }
+  }
+}
 function applyReportPayload(next) {
   syncServerClock(next);
   payload = next;
   hasValidData = true;
   admin = Array.isArray(payload.reports);
   reports = admin ? payload.reports : [payload];
+  normalizeActiveFilters();
   const nowMs = serverNowMs();
   if (anyFamilyRefreshing() || (activeCooldownUntil > 0 && activeCooldownUntil <= nowMs)) {
     activeCooldownUntil = 0;
@@ -8280,7 +8297,6 @@ function renderMembersView(selected) {
     addDotLegend(pRight, [["var(--input)", "输入"], ["var(--output)", "输出"], ["var(--cache)", "缓存"]]);
     const panels = add(panelCard, "div", "", "mem-panels");
     for (const entry of activeEntries.sort((a, b) => b.usd - a.usd)) {
-      if (search && ![entry.report.group, entry.member.name, memberDisplayName(entry.member)].join(" ").toLowerCase().includes(search.toLowerCase())) continue;
       renderActiveMemberPanel(panels, entry.report, entry.pool, entry.member, { estimates: entry.estimates, memberColor: entry.memberColor, showGroupBadge: admin });
     }
   }
@@ -8297,7 +8313,6 @@ function renderMembersView(selected) {
   }
   const tbody = add(table, "tbody");
   for (const row of [...rows.values()].sort((a, b) => (usd(b.amount) ?? -1) - (usd(a.amount) ?? -1))) {
-    if (search && ![row.group, row.name, row.display].join(" ").toLowerCase().includes(search.toLowerCase())) continue;
     const tr = add(tbody, "tr");
     if (admin) add(tr, "td", row.group, "identity-cell");
     const tdName = add(tr, "td", row.display + (row.display !== row.name ? ` (${maskEmail(row.name)})` : ""), "identity-cell");
@@ -8392,7 +8407,6 @@ function renderModelsView(selected) {
   }
   const tbody = add(table, "tbody");
   for (const row of [...rows.values()].sort((a, b) => ((usd(b.amount) ?? -1) - (usd(a.amount) ?? -1)) || ((b.amount.unpriced || 0) - (a.amount.unpriced || 0)))) {
-    if (search && ![row.group, row.member, row.rawMember, row.model].join(" ").toLowerCase().includes(search.toLowerCase())) continue;
     const tr = add(tbody, "tr");
     if (admin) add(tr, "td", row.group, "identity-cell");
     add(tr, "td", row.member, "identity-cell");
@@ -8559,6 +8573,7 @@ function draw(opts = {}) {
   let built = false;
   root = nextRoot;
   try {
+    normalizeActiveFilters();
     const selected = reports.filter(r => !group || r.group === group);
     if (!reports.length || payload.setup === "group") {
       const hdr = add(root, "header", "", "topbar");
