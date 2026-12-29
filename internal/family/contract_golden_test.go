@@ -531,7 +531,7 @@ func TestContractGoldenMatrixAndBidirectionalDecode(t *testing.T) {
 			t.Fatalf("legacy strict decode failed: %v", err)
 		}
 		var current redemption
-		if err := decodeResponse(injectFutureUnknownFields(t, body), &current); err != nil {
+		if err := decodeForwardCompat(injectFutureUnknownFields(t, body), &current); err != nil {
 			t.Fatalf("permissive decode failed: %v", err)
 		}
 		if current.Permit.HistoryFrom != 0 {
@@ -554,7 +554,7 @@ func TestContractGoldenMatrixAndBidirectionalDecode(t *testing.T) {
 			t.Fatalf("expected non-zero historyFrom with X-Magpie-Family-History: allow")
 		}
 		var tolerant redemption
-		if err := decodeResponse(injectFutureUnknownFields(t, body), &tolerant); err != nil {
+		if err := decodeForwardCompat(injectFutureUnknownFields(t, body), &tolerant); err != nil {
 			t.Fatalf("permissive decode failed: %v", err)
 		}
 		if tolerant.Permit.HistoryFrom != current.Permit.HistoryFrom {
@@ -571,7 +571,7 @@ func TestContractGoldenMatrixAndBidirectionalDecode(t *testing.T) {
 			t.Fatalf("legacy base strict decode failed: %v", err)
 		}
 		var tolerant memberReport
-		if err := decodeResponse(injectFutureUnknownFields(t, body), &tolerant); err != nil {
+		if err := decodeForwardCompat(injectFutureUnknownFields(t, body), &tolerant); err != nil {
 			t.Fatalf("permissive decode failed: %v", err)
 		}
 	})
@@ -709,7 +709,7 @@ func TestContractGoldenMatrixAndBidirectionalDecode(t *testing.T) {
 			}
 		}
 		var tolerant memberReport
-		if err := decodeResponse(injectFutureUnknownFields(t, body), &tolerant); err != nil {
+		if err := decodeForwardCompat(injectFutureUnknownFields(t, body), &tolerant); err != nil {
 			t.Fatalf("permissive decode failed: %v", err)
 		}
 		if tolerant.Pools[0].EarlyResetCount != rep.Pools[0].EarlyResetCount {
@@ -759,7 +759,7 @@ func TestContractGoldenMatrixAndBidirectionalDecode(t *testing.T) {
 			t.Fatalf("unexpected manual-target policy: %+v", current)
 		}
 		var tolerant clientPolicy
-		if err := decodeResponse(injectFutureUnknownFields(t, body), &tolerant); err != nil {
+		if err := decodeForwardCompat(injectFutureUnknownFields(t, body), &tolerant); err != nil {
 			t.Fatalf("permissive policy decode failed: %v", err)
 		}
 		if !tolerant.ManualTarget || tolerant.TargetVersion != "0.4.22" {
