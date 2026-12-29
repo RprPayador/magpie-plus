@@ -5,10 +5,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -260,124 +258,41 @@ func OwnerHomeKey(email string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-type agyUsageCLIOutput struct {
-	Status  string `json:"status"`
-	Command struct {
-		Name string `json:"name"`
-		Data struct {
-			Groups []struct {
-				Name    string `json:"name"`
-				Buckets []struct {
-					ID                string  `json:"id"`
-					Name              string  `json:"name"`
-					Window            string  `json:"window"`
-					RemainingFraction float64 `json:"remaining_fraction"`
-					ResetTime         string  `json:"reset_time"`
-				} `json:"buckets"`
-			} `json:"groups"`
-		} `json:"data"`
-	} `json:"command"`
-}
-
 // ParseAgyUsageJSON parses the official `agy usage --output-format json` stdout
-// into non-sensitive numeric LocalAccountQuota entries.
+// into non-sensitive numeric LocalAccountQuota entries using the shared parser in internal/family.
 func ParseAgyUsageJSON(email string, raw []byte, readAt time.Time) ([]LocalAccountQuota, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" {
 		return nil, errors.New("missing owner email")
 	}
-	trimmed := bytes.TrimSpace(raw)
-	if idx := bytes.IndexByte(trimmed, '{'); idx > 0 {
-		trimmed = trimmed[idx:]
-	}
-	var payload agyUsageCLIOutput
-	if err := json.Unmarshal(trimmed, &payload); err != nil {
+	snaps, err := family.ParseVPSAgyUsageJSON("", raw, readAt)
+	if err != nil {
+		if errors.Is(err, family.ErrNoValidAgyQuotaPools) {
+			return nil, ErrNoQuota
+		}
 		return nil, err
 	}
-	if !strings.EqualFold(payload.Status, "SUCCESS") && len(payload.Command.Data.Groups) == 0 {
-		return nil, errors.New("agy usage did not succeed")
-	}
-	readMS := readAt.UnixMilli()
-	type poolAcc struct {
-		hasWeekly    bool
-		used         float64
-		reset        int64
-		sessionUsed  *float64
-		sessionReset int64
-	}
-	byPool := map[string]*poolAcc{}
-	getAcc := func(pool string) *poolAcc {
-		acc := byPool[pool]
-		if acc == nil {
-			acc = &poolAcc{}
-			byPool[pool] = acc
+	out := make([]LocalAccountQuota, 0, len(snaps))
+	for _, s := range snaps {
+		var used float64
+		if s.Used != nil {
+			used = *s.Used
 		}
-		return acc
-	}
-	parseReset := func(s string) int64 {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			return 0
-		}
-		parsed, err := time.Parse(time.RFC3339, s)
-		if err != nil || parsed.Year() <= 1971 {
-			return 0
-		}
-		return parsed.UnixMilli()
-	}
-	clampUsed := func(remaining float64) float64 {
-		if math.IsNaN(remaining) || math.IsInf(remaining, 0) {
-			return 0
-		}
-		rem := math.Max(0, math.Min(1, remaining))
-		used := (1 - rem) * 100
-		return math.Round(used*100) / 100
-	}
-	for _, grp := range payload.Command.Data.Groups {
-		for _, b := range grp.Buckets {
-			pool, isSession := orcaBucketPoolAndKind(b.ID, grp.Name, 0)
-			if pool == "" {
-				continue
-			}
-			win := strings.ToLower(strings.TrimSpace(b.Window))
-			if win == "5h" {
-				isSession = true
-			} else if win == "weekly" {
-				isSession = false
-			}
-			acc := getAcc(pool)
-			used := clampUsed(b.RemainingFraction)
-			resetMS := parseReset(b.ResetTime)
-			if isSession {
-				v := used
-				acc.sessionUsed = &v
-				acc.sessionReset = resetMS
-			} else {
-				acc.hasWeekly = true
-				acc.used = used
-				acc.reset = resetMS
-			}
-		}
-	}
-	out := make([]LocalAccountQuota, 0, len(byPool))
-	for _, pool := range []string{"Gemini", "Claude & GPT", "Claude", "GPT"} {
-		acc := byPool[pool]
-		if acc == nil || !acc.hasWeekly {
-			continue
+		var sessionUsed *float64
+		if s.SessionUsed != nil {
+			v := *s.SessionUsed
+			sessionUsed = &v
 		}
 		out = append(out, LocalAccountQuota{
 			Email:        email,
-			Pool:         pool,
-			Used:         acc.used,
-			Reset:        acc.reset,
-			Read:         readMS,
-			SessionUsed:  acc.sessionUsed,
-			SessionReset: acc.sessionReset,
+			Pool:         s.Pool,
+			Used:         used,
+			Reset:        s.Reset,
+			Read:         s.Read,
+			SessionUsed:  sessionUsed,
+			SessionReset: s.SessionReset,
 			Source:       "agy-live",
 		})
-	}
-	if len(out) == 0 {
-		return nil, ErrNoQuota
 	}
 	return out, nil
 }
@@ -544,7 +459,6 @@ func RefreshAllQuotas(ctx context.Context) (RefreshAllResult, error) {
 		byEmail[k] = append(byEmail[k], item)
 	}
 
-	nowMS := time.Now().UnixMilli()
 	var snapshots []family.QuotaSnapshot
 	statuses := map[string]family.FamilyRefreshStatus{}
 
@@ -574,13 +488,17 @@ func RefreshAllQuotas(ctx context.Context) (RefreshAllResult, error) {
 				})
 			}
 			msg := "已通过隔离官方 AGY 实时刷新"
-			updatedAt := nowMS
+			var updatedAt int64
+			if !readAt.IsZero() {
+				updatedAt = readAt.UnixMilli()
+			} else {
+				updatedAt = time.Now().UnixMilli()
+			}
 			cooldown := false
 			var cooldownUntil int64
 			if reused {
 				msg = "防风控冷却期内复用本地新鲜官方读数"
 				if !readAt.IsZero() {
-					updatedAt = readAt.UnixMilli()
 					cooldown = true
 					cooldownUntil = readAt.Add(provider.LocalAgyManualCooldown).UnixMilli()
 				}
@@ -664,7 +582,7 @@ func RefreshAllQuotas(ctx context.Context) (RefreshAllResult, error) {
 		}
 		statuses[fam] = family.FamilyRefreshStatus{
 			Mode:       mode,
-			UpdatedAt:  nowMS,
+			UpdatedAt:  time.Now().UnixMilli(),
 			NeedsLogin: !signedIn,
 			Message:    msg,
 		}
@@ -695,7 +613,7 @@ func RefreshAllQuotas(ctx context.Context) (RefreshAllResult, error) {
 	}
 	result.OK = true
 	result.Synced = len(snapshots)
-	result.CompletedAt = nowMS
+	result.CompletedAt = time.Now().UnixMilli()
 	total := result.LiveCount + result.CachedCount
 	parts := []string{}
 	if result.LiveCount > 0 {

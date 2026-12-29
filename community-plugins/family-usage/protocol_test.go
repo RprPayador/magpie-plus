@@ -10,6 +10,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -584,12 +586,25 @@ func TestLocalAutoUpgradePreferences(test *testing.T) {
 	if dirs.localAutoUpgradeEnabled() {
 		test.Fatal("corrupted preferences.json must fail-safe to false")
 	}
-	// Unknown field -> strict decode rejects -> fail-safe OFF.
-	if err := os.WriteFile(prefsPath, []byte(`{"autoUpgrade":true,"extra":1}`), 0600); err != nil {
+	// Unknown future fields -> forward-compatible decode preserves autoUpgrade value.
+	if err := os.WriteFile(prefsPath, []byte(`{"autoUpgrade":true,"extra":1,"futureObj":{"k":"v"}}`), 0600); err != nil {
+		test.Fatal(err)
+	}
+	if !dirs.localAutoUpgradeEnabled() {
+		test.Fatal("preferences.json with unknown field must preserve autoUpgrade=true")
+	}
+	if err := os.WriteFile(prefsPath, []byte(`{"autoUpgrade":false,"extra":1}`), 0600); err != nil {
 		test.Fatal(err)
 	}
 	if dirs.localAutoUpgradeEnabled() {
-		test.Fatal("preferences.json with unknown field must fail-safe to false")
+		test.Fatal("preferences.json with unknown field must preserve autoUpgrade=false")
+	}
+	// Trailing JSON value -> fail-safe OFF.
+	if err := os.WriteFile(prefsPath, []byte(`{"autoUpgrade":true}{"extra":1}`), 0600); err != nil {
+		test.Fatal(err)
+	}
+	if dirs.localAutoUpgradeEnabled() {
+		test.Fatal("preferences.json with trailing JSON value must fail-safe to false")
 	}
 	// Non-regular target (directory) -> setLocalAutoUpgrade fails & read fails safe OFF.
 	if err := os.Remove(prefsPath); err != nil {
@@ -705,4 +720,335 @@ func TestControllerSetAutoUpgradeAndUpgradeActions(test *testing.T) {
 
 	cancel()
 	<-done
+}
+
+func TestReportPresenceHeaderAndStrictDecode(test *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC).UnixMilli()
+	twoMinAgo := now - 2*60*1000
+	upload := strings.Repeat("b", 64)
+	var gotPresence string
+	payload := fmt.Sprintf(`{
+		"group":"Presence-Group",
+		"now":%d,
+		"uploadAllowed":true,
+		"pools":[{"name":"Gemini","read":%d,"reset":%d}],
+		"members":[
+			{"name":"成员甲","you":true,"online":true,"lastSeen":%d,"clientState":"online","usage":[]},
+			{"name":"成员乙","online":true,"lastSeen":%d,"clientState":"evidence","usage":[]},
+			{"name":"成员丙","online":false,"clientState":"offline","usage":[]}
+		]
+	}`, now, now, now+7*24*3600*1000, twoMinAgo, twoMinAgo)
+
+	remote := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		gotPresence = request.Header.Get("X-Magpie-Family-Presence")
+		writer.Header().Set("Content-Type", reportMediaType)
+		writer.Write([]byte(payload))
+	}))
+	defer remote.Close()
+
+	member := membership{Server: remote.URL, redemption: redemption{Upload: upload}}
+	report, err := member.report(test.Context())
+	if err != nil {
+		test.Fatalf("report() failed: %v", err)
+	}
+	if gotPresence != "1" {
+		test.Fatalf("X-Magpie-Family-Presence = %q, want 1", gotPresence)
+	}
+	var strictGot familyReport
+	if !strict([]byte(payload), &strictGot) {
+		test.Fatalf("strict() failed to decode presence memberRow payload")
+	}
+	if len(report.Members) != 3 {
+		test.Fatalf("members len = %d, want 3", len(report.Members))
+	}
+	if report.Members[1].Online == nil || !*report.Members[1].Online || report.Members[1].LastSeen != twoMinAgo || report.Members[1].ClientState != "evidence" {
+		test.Fatalf("member 1 presence lost: %+v", report.Members[1])
+	}
+	if report.Members[2].Online == nil || *report.Members[2].Online || report.Members[2].ClientState != "offline" {
+		test.Fatalf("member 2 offline presence lost: %+v", report.Members[2])
+	}
+	encoded := mustJSON(test, report)
+	for _, key := range []string{`"online"`, `"lastSeen"`, `"clientState"`} {
+		if !bytes.Contains(encoded, []byte(key)) {
+			test.Fatalf("re-encoded report lost key %s: %s", key, encoded)
+		}
+	}
+}
+
+func writeSealedRaw(test *testing.T, dirs paths, name string, plain []byte) []byte {
+	test.Helper()
+	sealed, err := protect(plain, true)
+	if err != nil {
+		test.Fatalf("protect(%s) failed: %v", name, err)
+	}
+	path := filepath.Join(dirs.data, name)
+	if err := os.WriteFile(path, sealed, 0600); err != nil {
+		test.Fatalf("write %s failed: %v", name, err)
+	}
+	return sealed
+}
+
+func TestLocalStorageForwardCompatibleDecode(test *testing.T) {
+	dirs := testPaths(test)
+	now := time.Now().Truncate(time.Second)
+	grant := testPermit(now)
+	upload := strings.Repeat("e", 64)
+	member := membership{
+		Server:     "https://example.invalid",
+		Scope:      scope{CLI: true, Desktop: true},
+		redemption: redemption{Permit: grant, Upload: upload},
+	}
+
+	// membership.dat with future unknown fields must decode cleanly.
+	memberRaw := map[string]any{
+		"permit":                grant,
+		"upload":                upload,
+		"Server":                member.Server,
+		"Scope":                 member.Scope,
+		"futureMembershipField": true,
+		"futureNested":          map[string]any{"v": 2},
+	}
+	writeSealedRaw(test, dirs, authorizationFile, mustJSON(test, memberRaw))
+
+	var loadedMember membership
+	if err := dirs.load(authorizationFile, &loadedMember); err != nil {
+		test.Fatalf("dirs.load(membership.dat) rejected unknown fields: %v", err)
+	}
+	if loadedMember != member {
+		test.Fatalf("loaded membership mismatch: got %+v, want %+v", loadedMember, member)
+	}
+
+	// readings.dat with PR #75 fields (AvailableUpdate, ManualTarget, ServerAutoUpgrade)
+	// and future unknown fields must decode cleanly and preserve all history on restore().
+	binding := digest(upload)
+	manualReading := reading{Pool: "Gemini", Read: now.UnixMilli(), Reset: now.Add(time.Hour).UnixMilli(), Used: 42.5}
+	desktopEvidence := evidence{"resp-1": {From: now.Add(-time.Minute).UnixNano(), At: now.UnixNano(), Until: now.Add(time.Minute).UnixNano()}}
+	historyRaw := map[string]any{
+		"Binding":            binding,
+		"Manual":             []reading{manualReading},
+		"Desktop":            desktopEvidence,
+		"Sent":               now.Add(-time.Minute).UnixMilli(),
+		"Interval":           180,
+		"Update":             "1.2.6",
+		"AvailableUpdate":    "1.2.9",
+		"ManualTarget":       true,
+		"ServerAutoUpgrade":  false,
+		"State":              "sent",
+		"FutureHistoryField": "v2-extra",
+		"FutureArray":        []int{1, 2, 3},
+	}
+	writeSealedRaw(test, dirs, historyFile, mustJSON(test, historyRaw))
+
+	worker := controller{dirs: dirs}
+	worker.restore()
+	if worker.status.State != "waiting" {
+		test.Fatalf("restore() state = %q, want waiting", worker.status.State)
+	}
+	if worker.historyReadOnly {
+		test.Fatal("restore() unexpectedly marked valid forward-compatible history read-only")
+	}
+	if worker.history.Binding != binding || len(worker.history.Manual) != 1 ||
+		worker.history.Manual[0].Pool != manualReading.Pool ||
+		worker.history.Manual[0].Read != manualReading.Read ||
+		worker.history.Manual[0].Reset != manualReading.Reset ||
+		worker.history.Manual[0].Used != manualReading.Used {
+		test.Fatalf("restore() lost Manual readings: %+v", worker.history)
+	}
+	if worker.history.Desktop["resp-1"] != desktopEvidence["resp-1"] {
+		test.Fatalf("restore() lost Desktop evidence: %+v", worker.history.Desktop)
+	}
+	if worker.history.AvailableUpdate != "1.2.9" || !worker.history.ManualTarget ||
+		worker.history.ServerAutoUpgrade == nil || *worker.history.ServerAutoUpgrade != false {
+		test.Fatalf("restore() lost PR #75 history fields: %+v", worker.history)
+	}
+	if worker.status.AvailableUpdate != "1.2.9" || !worker.status.ManualTarget ||
+		worker.status.ServerAutoUpgrade == nil || *worker.status.ServerAutoUpgrade != false {
+		test.Fatalf("restore() status did not reflect PR #75 fields: %+v", worker.status)
+	}
+
+	// Malformed JSON, wrong field type, and trailing JSON value must still return invalidStorage.
+	for name, badPlain := range map[string][]byte{
+		"malformed":  []byte(`{"Binding":`),
+		"wrong-type": []byte(`{"Binding":12345}`),
+		"trailing":   append(mustJSON(test, historyRaw), []byte(`{"extra":1}`)...),
+	} {
+		writeSealedRaw(test, dirs, historyFile, badPlain)
+		var out localHistory
+		if err := dirs.load(historyFile, &out); !errors.Is(err, invalidStorage) {
+			test.Fatalf("dirs.load(%s) = %v, want invalidStorage", name, err)
+		}
+	}
+}
+
+func TestRestoreProtectsCorruptedHistoryFromPersist(test *testing.T) {
+	dirs := testPaths(test)
+	grant := testPermit(time.Now())
+	upload := strings.Repeat("c", 64)
+	member := membership{
+		Server:     "https://example.invalid",
+		Scope:      scope{CLI: true, Desktop: true},
+		redemption: redemption{Permit: grant, Upload: upload},
+	}
+	if err := dirs.save(authorizationFile, member); err != nil {
+		test.Fatal(err)
+	}
+
+	historyPath := filepath.Join(dirs.data, historyFile)
+
+	// 1. Unparseable readings.dat (sealed malformed JSON): restore() + persist() must NOT overwrite it.
+	sealedBad := writeSealedRaw(test, dirs, historyFile, []byte(`{"Binding":"broken"`))
+	worker := controller{dirs: dirs}
+	worker.restore()
+	if !worker.historyReadOnly {
+		test.Fatal("restore() must mark corrupted readings.dat as read-only")
+	}
+	worker.persist()
+	afterPersist, err := os.ReadFile(historyPath)
+	if err != nil {
+		test.Fatalf("readings.dat disappeared after persist(): %v", err)
+	}
+	if !bytes.Equal(afterPersist, sealedBad) {
+		test.Fatal("persist() overwrote corrupted readings.dat")
+	}
+
+	// 2. Tampered ciphertext (simulating DPAPI failure): restore() + persist() must NOT overwrite it.
+	tampered := bytes.Clone(sealedBad)
+	tampered[len(tampered)-1] ^= 0xff
+	if err := os.WriteFile(historyPath, tampered, 0600); err != nil {
+		test.Fatal(err)
+	}
+	worker = controller{dirs: dirs}
+	worker.restore()
+	if !worker.historyReadOnly {
+		test.Fatal("restore() must mark tampered readings.dat as read-only")
+	}
+	worker.persist()
+	afterTamperedPersist, err := os.ReadFile(historyPath)
+	if err != nil || !bytes.Equal(afterTamperedPersist, tampered) {
+		test.Fatal("persist() overwrote tampered readings.dat")
+	}
+
+	// 3. Explicit stop() still cleans up both membership.dat and readings.dat.
+	worker.stop("off")
+	for _, name := range []string{authorizationFile, historyFile} {
+		if _, err := os.Stat(filepath.Join(dirs.data, name)); !errors.Is(err, os.ErrNotExist) {
+			test.Fatalf("stop() left %s on disk: %v", name, err)
+		}
+	}
+
+	// 4. Valid readings.dat from a different enrollment binding: must not leak data,
+	//    and persist() may cleanly write the current member's new history.
+	if err := dirs.save(authorizationFile, member); err != nil {
+		test.Fatal(err)
+	}
+	otherHistory := localHistory{
+		Binding: digest(strings.Repeat("d", 64)),
+		Manual:  []reading{{Pool: "Gemini", Used: 99}},
+		Desktop: evidence{"other-resp": {From: 1, At: 2, Until: 3}},
+		Sent:    99999,
+	}
+	if err := dirs.save(historyFile, otherHistory); err != nil {
+		test.Fatal(err)
+	}
+	worker = controller{dirs: dirs}
+	worker.restore()
+	if worker.historyReadOnly {
+		test.Fatal("different valid binding must not lock current member out of persisting")
+	}
+	if len(worker.history.Manual) != 0 || len(worker.history.Desktop) != 0 || worker.history.Sent != 0 {
+		test.Fatalf("restore() leaked history from another binding: %+v", worker.history)
+	}
+	worker.history.Sent = 555
+	worker.persist()
+	var saved localHistory
+	if err := dirs.load(historyFile, &saved); err != nil {
+		test.Fatalf("persist() failed after binding switch: %v", err)
+	}
+	if saved.Binding != digest(upload) || saved.Sent != 555 {
+		test.Fatalf("unexpected persisted history after binding switch: %+v", saved)
+	}
+}
+
+func TestPanelReportStateAndStrictInput(test *testing.T) {
+	address := "127.0.0.1:48662"
+	key := "secret-key"
+	dirs := testPaths(test)
+	handler := panel(address, key, dirs, make(chan action, 1))
+
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "http://"+address+"/member", strings.NewReader(body))
+		req.Header.Set("Origin", "null")
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. /member HTTP entry must still reject unknown fields with HTTP 400.
+	for _, badBody := range []string{
+		`{"op":"status","unknownField":true}`,
+		`{"op":"report","extra":1}`,
+		`{"op":"report"}{"extra":1}`,
+	} {
+		rec := post(badBody)
+		if rec.Code != http.StatusBadRequest {
+			test.Fatalf("POST /member with %s returned %d, want 400", badBody, rec.Code)
+		}
+	}
+
+	// 2. op: "report" with missing membership.dat -> {"state":"off"}.
+	rec := post(`{"op":"report"}`)
+	if rec.Code != http.StatusOK {
+		test.Fatalf("report (missing) status = %d, want 200", rec.Code)
+	}
+	var resp map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp["state"] != "off" {
+		test.Fatalf("report (missing) body = %s, want state=off", rec.Body.String())
+	}
+
+	// 3. op: "report" with corrupted membership.dat (tampered, malformed JSON, trailing JSON, empty Upload) -> {"state":"storage"}.
+	authPath := filepath.Join(dirs.data, authorizationFile)
+	cases := []struct {
+		name  string
+		write func()
+	}{
+		{
+			name: "tampered-ciphertext",
+			write: func() {
+				if err := os.WriteFile(authPath, []byte("not-valid-ciphertext"), 0600); err != nil {
+					test.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "malformed-json",
+			write: func() {
+				writeSealedRaw(test, dirs, authorizationFile, []byte(`{"upload":`))
+			},
+		},
+		{
+			name: "trailing-json",
+			write: func() {
+				writeSealedRaw(test, dirs, authorizationFile, []byte(`{"upload":"`+strings.Repeat("a", 64)+`"}{"extra":1}`))
+			},
+		},
+		{
+			name: "empty-upload",
+			write: func() {
+				writeSealedRaw(test, dirs, authorizationFile, []byte(`{}`))
+			},
+		},
+	}
+	for _, tc := range cases {
+		tc.write()
+		rec := post(`{"op":"report"}`)
+		if rec.Code != http.StatusOK {
+			test.Fatalf("report (%s) status = %d, want 200", tc.name, rec.Code)
+		}
+		resp = nil
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp["state"] != "storage" {
+			test.Fatalf("report (%s) body = %s, want state=storage", tc.name, rec.Body.String())
+		}
+	}
 }

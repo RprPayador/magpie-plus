@@ -1150,3 +1150,178 @@ func TestMemberReportEarlyResetHeaderGatingAndLegacyStrictDecode(t *testing.T) {
 		}
 	}
 }
+
+func TestMemberReportPresenceHeaderAndPrivacy(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	twoMinAgo := now.Add(-2 * time.Minute).UnixMilli()
+	threeHrsAgo := now.Add(-3 * time.Hour).UnixMilli()
+
+	dir := t.TempDir()
+	cfg := []group{{
+		Name:    "Ultra-Presence",
+		Owner:   "alice@secret-domain.invalid",
+		Viewers: []string{digest(strings.Repeat("v", 64))},
+		Members: []memberSpec{
+			{Name: "alice@secret-domain.invalid", Alias: "成员甲"},
+			{Name: "bob@secret-domain.invalid", Alias: "成员乙"},
+			{Name: "carol@secret-domain.invalid", Alias: "成员丙"},
+			{Name: "dave@secret-domain.invalid", Alias: "成员丁"},
+		},
+	}}
+	cfgBytes, _ := json.Marshal(cfg)
+	srv, err := NewServer(cfgBytes, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.capacities = map[string]map[string]float64{"Ultra-Presence": {"Gemini": 20}}
+	srv.Now = func() time.Time { return now }
+	permit := Permit{
+		Salt:  strings.Repeat("1", 64),
+		Code:  strings.Repeat("2", 16),
+		From:  now.Add(-24 * time.Hour).UnixMilli(),
+		Until: now.Add(24 * time.Hour).UnixMilli(),
+	}
+	aliceToken := strings.Repeat("a", 64)
+	records := map[string]authorization{
+		(memberSpec{Name: "alice@secret-domain.invalid"}).id("Ultra-Presence"): {
+			Devices: []deviceAccess{{
+				DeviceID:    "dev-alice-secret-host",
+				Label:       "Alice-Workstation",
+				Upload:      digest(aliceToken),
+				Permit:      permit,
+				PlusVersion: "1.0.0",
+				PlusState:   "sent",
+				PlusSeen:    twoMinAgo,
+			}},
+		},
+		(memberSpec{Name: "bob@secret-domain.invalid"}).id("Ultra-Presence"): {
+			Devices: []deviceAccess{{
+				DeviceID: "dev-bob-secret-host",
+				Label:    "Bob-Workstation",
+				Upload:   randomKey(),
+				Permit:   permit,
+				Client:   "agy-usage",
+				Version:  "0.4.99-secret",
+				State:    "evidence",
+				LastSeen: twoMinAgo,
+			}},
+		},
+		(memberSpec{Name: "carol@secret-domain.invalid"}).id("Ultra-Presence"): {
+			Devices: []deviceAccess{{
+				DeviceID: "dev-carol-secret-host",
+				Label:    "Carol-Workstation",
+				Upload:   randomKey(),
+				Permit:   permit,
+				Client:   "agy-usage",
+				Version:  "0.4.99-secret",
+				State:    "sent",
+				LastSeen: threeHrsAgo,
+			}},
+		},
+		(memberSpec{Name: "dave@secret-domain.invalid"}).id("Ultra-Presence"): {
+			Devices: []deviceAccess{{
+				DeviceID: "dev-dave-secret-host",
+				Label:    "Dave-Workstation",
+				Upload:   randomKey(),
+				Permit:   permit,
+				Client:   "agy-usage",
+				Version:  "0.4.99-secret",
+				State:    "proxy-env-blocked",
+				LastSeen: twoMinAgo,
+			}},
+		},
+	}
+	if err := srv.storeAccess(records); err != nil {
+		t.Fatal(err)
+	}
+
+	doCheck := func(headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+		req.Header.Set("Authorization", "Bearer "+aliceToken)
+		req.Header.Set("Accept", "application/vnd.magpie.family-report+json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /v1/check status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		return rec
+	}
+
+	// 1. Legacy client without X-Magpie-Family-Presence must decode strictly without presence keys.
+	legacyRec := doCheck(map[string]string{
+		"X-Magpie-Family-Metrics": "1",
+	})
+	for _, forbidden := range []string{`"online"`, `"lastSeen"`, `"clientState"`} {
+		if bytes.Contains(legacyRec.Body.Bytes(), []byte(forbidden)) {
+			t.Fatalf("legacy /v1/check response unexpectedly contained %s: %s", forbidden, legacyRec.Body.String())
+		}
+	}
+	type legacyMemberRow struct {
+		Name          string        `json:"name"`
+		You           bool          `json:"you,omitempty"`
+		ViewOnly      bool          `json:"viewOnly,omitempty"`
+		QuotaLimitX   float64       `json:"quotaLimitX,omitempty"`
+		QuotaLimitPct float64       `json:"quotaLimitPct,omitempty"`
+		DeviceCount   int           `json:"deviceCount,omitempty"`
+		Usage         []memberUsage `json:"usage"`
+	}
+	type legacyReport struct {
+		Group         string                 `json:"group"`
+		Now           int64                  `json:"now"`
+		UploadAllowed bool                   `json:"uploadAllowed"`
+		Pools         []memberPool           `json:"pools"`
+		Members       []legacyMemberRow      `json:"members"`
+		Limits        map[string]memberLimit `json:"limits,omitempty"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(legacyRec.Body.Bytes()))
+	dec.DisallowUnknownFields()
+	var legacyGot legacyReport
+	if err := dec.Decode(&legacyGot); err != nil {
+		t.Fatalf("legacy DisallowUnknownFields decode failed: %v\nbody=%s", err, legacyRec.Body.String())
+	}
+
+	// 2. Client with X-Magpie-Family-Metrics: 1 + X-Magpie-Family-Presence: 1 gets sanitized presence tuple and zero PII.
+	presRec := doCheck(map[string]string{
+		"X-Magpie-Family-Metrics": "1",
+		hdrPresence:               "1",
+	})
+	rawBody := presRec.Body.String()
+	for _, pii := range []string{
+		"secret-domain.invalid",
+		"dev-alice-secret-host",
+		"dev-bob-secret-host",
+		"Alice-Workstation",
+		"0.4.99-secret",
+		"proxy-env-blocked",
+	} {
+		if strings.Contains(rawBody, pii) {
+			t.Fatalf("/v1/check presence response leaked PII/raw diagnostic %q: %s", pii, rawBody)
+		}
+	}
+	var got memberReport
+	if err := json.Unmarshal(presRec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal presence report: %v", err)
+	}
+	if len(got.Members) != 4 {
+		t.Fatalf("members len = %d, want 4", len(got.Members))
+	}
+	// 成员甲: online/sent -> online=true, clientState="online"
+	if got.Members[0].Online == nil || !*got.Members[0].Online || got.Members[0].LastSeen != twoMinAgo || got.Members[0].ClientState != "online" {
+		t.Fatalf("member 0 presence = %+v, want online=true lastSeen=%d clientState=online", got.Members[0], twoMinAgo)
+	}
+	// 成员乙: online/evidence -> online=true, clientState="evidence"
+	if got.Members[1].Online == nil || !*got.Members[1].Online || got.Members[1].LastSeen != twoMinAgo || got.Members[1].ClientState != "evidence" {
+		t.Fatalf("member 1 presence = %+v, want online=true lastSeen=%d clientState=evidence", got.Members[1], twoMinAgo)
+	}
+	// 成员丙: stale 3h ago -> online=false, clientState="offline"
+	if got.Members[2].Online == nil || *got.Members[2].Online || got.Members[2].LastSeen != threeHrsAgo || got.Members[2].ClientState != "offline" {
+		t.Fatalf("member 2 presence = %+v, want online=false lastSeen=%d clientState=offline", got.Members[2], threeHrsAgo)
+	}
+	// 成员丁: online/non-whitelisted proxy-env-blocked -> sanitized to "online"
+	if got.Members[3].Online == nil || !*got.Members[3].Online || got.Members[3].LastSeen != twoMinAgo || got.Members[3].ClientState != "online" {
+		t.Fatalf("member 3 presence = %+v, want online=true lastSeen=%d clientState=online", got.Members[3], twoMinAgo)
+	}
+}
