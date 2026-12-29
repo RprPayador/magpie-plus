@@ -227,6 +227,16 @@ func computeEarlyResetFloorMS(lastHighRead, firstLowRead int64) int64 {
 	return firstLowRead
 }
 
+// isBucketBeforeEarlyResetFloor is the single authoritative predicate deciding
+// whether a 30-minute usage bucket belongs to the pre-reset archive.
+// When floorMS is aligned to a 30-minute boundary this is equivalent to
+// bucketAtSec*1000+earlyResetBucketMS <= floorMS; when a same-bucket early
+// reset leaves floorMS unaligned inside a bucket, the straddling bucket is
+// assigned consistently to the pre-reset archive across all read/aggregate paths.
+func isBucketBeforeEarlyResetFloor(bucketAtSec, floorMS int64) bool {
+	return floorMS > 0 && bucketAtSec*1000 < floorMS
+}
+
 // detectOfficialEarlyResets scans quota-official-*.jsonl for conservative
 // full-pool resets occurring under the same natural Reset timestamp after
 // afterFloorMS (prevUsed >= 10%, curUsed <= 5%, drop >= 10%).
@@ -331,7 +341,7 @@ func splitSampleAtFloor(s sample, floorMS int64, preModels []ModelAmount, preUnp
 	if len(s.Buckets) > 0 {
 		var preBuckets, postBuckets []UsageBucket
 		for _, b := range s.Buckets {
-			if b.At*1000+earlyResetBucketMS <= floorMS {
+			if isBucketBeforeEarlyResetFloor(b.At, floorMS) {
 				preBuckets = append(preBuckets, b)
 			} else {
 				postBuckets = append(postBuckets, b)
@@ -707,7 +717,7 @@ func (book *ledger) buildMemberPostResetView(memberKey string, fullDevs map[stri
 	if !hasPre && len(fullEntry.Buckets) > 0 {
 		var preBuckets []UsageBucket
 		for _, b := range fullEntry.Buckets {
-			if b.At*1000+earlyResetBucketMS <= poolFloor {
+			if isBucketBeforeEarlyResetFloor(b.At, poolFloor) {
 				preBuckets = append(preBuckets, b)
 			}
 		}
@@ -718,6 +728,7 @@ func (book *ledger) buildMemberPostResetView(memberKey string, fullDevs map[stri
 	}
 
 	if len(fullDevs) > 0 {
+		fullDevs = dedupRevokedOverlapDevices(fullDevs)
 		postDevs = make(map[string]sample, len(fullDevs))
 		for devID, devSample := range fullDevs {
 			cs, _ := clipSampleUsageSinceWithFloor(devSample, effSince, poolFloor)
@@ -850,6 +861,7 @@ func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName str
 		if len(devs) == 0 {
 			continue
 		}
+		devs = dedupRevokedOverlapDevices(devs)
 		var preModels []ModelAmount
 		var preUnpriced int
 		var hasPreSnap bool
@@ -871,7 +883,7 @@ func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName str
 			var hasPreB, hasPostB bool
 			var preBucketUSD float64
 			for _, b := range segSample.Buckets {
-				if b.At*1000+earlyResetBucketMS <= ev.FloorMS {
+				if isBucketBeforeEarlyResetFloor(b.At, ev.FloorMS) {
 					hasPreB = true
 					preBucketUSD += b.USD()
 				} else {

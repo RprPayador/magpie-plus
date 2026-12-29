@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -238,5 +240,225 @@ func TestLocalQuotaCommandsUseProc(t *testing.T) {
 		if !strings.Contains(text, "proc.CommandContext(") {
 			t.Fatalf("%s expected to invoke proc.CommandContext", rel)
 		}
+	}
+}
+
+func TestParseAgyUsageJSONParityWithSharedParser(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	raw := []byte("\xef\xbb\xbfnotice: header\n" + `{
+  "status": "SUCCESS",
+  "command": {
+    "name": "usage",
+    "data": {
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "buckets": [
+            {
+              "id": "gemini-5h",
+              "window": "5h",
+              "remaining_fraction": 0.9810498952865601,
+              "reset_time": "2026-12-29T17:00:00Z"
+            },
+            {
+              "id": "gemini-weekly",
+              "window": "weekly",
+              "remaining_fraction": 0.9662105441093445,
+              "reset_time": "2027-01-05T00:00:00Z"
+            },
+            {
+              "id": "gemini-disabled",
+              "window": "weekly",
+              "remaining_fraction": 0.1,
+              "disabled": true
+            }
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "buckets": [
+            {
+              "id": "3p-5h",
+              "window": "5h",
+              "reset_time": "2026-12-29T17:00:00Z"
+            },
+            {
+              "id": "3p-weekly",
+              "window": "7d",
+              "remaining_fraction": 0,
+              "reset_time": "2027-01-05T00:00:00Z"
+            }
+          ]
+        },
+        {
+          "name": "GPT",
+          "buckets": [
+            {
+              "id": "gpt-weekly",
+              "window": "weekly"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}`)
+
+	vpsSnaps, err := family.ParseVPSAgyUsageJSON("Fam-Parity", raw, now)
+	if err != nil {
+		t.Fatalf("ParseVPSAgyUsageJSON failed: %v", err)
+	}
+	localItems, err := ParseAgyUsageJSON("Owner@Example.com", raw, now)
+	if err != nil {
+		t.Fatalf("ParseAgyUsageJSON failed: %v", err)
+	}
+	if len(localItems) != len(vpsSnaps) || len(localItems) != 2 {
+		t.Fatalf("parity mismatch: vps=%d local=%d", len(vpsSnaps), len(localItems))
+	}
+	for i := range vpsSnaps {
+		if localItems[i].Pool != vpsSnaps[i].Pool {
+			t.Fatalf("pool[%d] mismatch: local=%q vps=%q", i, localItems[i].Pool, vpsSnaps[i].Pool)
+		}
+		if localItems[i].Source != "agy-live" {
+			t.Fatalf("expected Source=agy-live, got %q", localItems[i].Source)
+		}
+		if vpsSnaps[i].Used == nil || math.Abs(localItems[i].Used-*vpsSnaps[i].Used) > 1e-9 {
+			t.Fatalf("used[%d] mismatch: local=%v vps=%v", i, localItems[i].Used, vpsSnaps[i].Used)
+		}
+		if localItems[i].Reset != vpsSnaps[i].Reset || localItems[i].Read != vpsSnaps[i].Read || localItems[i].SessionReset != vpsSnaps[i].SessionReset {
+			t.Fatalf("timestamps[%d] mismatch: local=%+v vps=%+v", i, localItems[i], vpsSnaps[i])
+		}
+		if (localItems[i].SessionUsed == nil) != (vpsSnaps[i].SessionUsed == nil) {
+			t.Fatalf("sessionUsed presence[%d] mismatch: local=%v vps=%v", i, localItems[i].SessionUsed, vpsSnaps[i].SessionUsed)
+		}
+		if localItems[i].SessionUsed != nil && math.Abs(*localItems[i].SessionUsed-*vpsSnaps[i].SessionUsed) > 1e-9 {
+			t.Fatalf("sessionUsed[%d] mismatch: local=%v vps=%v", i, *localItems[i].SessionUsed, *vpsSnaps[i].SessionUsed)
+		}
+	}
+	if localItems[0].Used != 3.3789 || *localItems[0].SessionUsed != 1.895 {
+		t.Fatalf("unexpected 4-decimal precision on Gemini: %+v", localItems[0])
+	}
+	if localItems[1].Used != 100 || localItems[1].SessionUsed != nil {
+		t.Fatalf("unexpected explicit-zero / missing-5h result on Claude & GPT: %+v", localItems[1])
+	}
+
+	noValid := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini","buckets":[{"id":"gemini-weekly","window":"weekly"},{"id":"gemini-disabled","window":"weekly","remaining_fraction":0.2,"disabled":true}]}]}}}`)
+	if _, err := ParseAgyUsageJSON("owner@example.com", noValid, now); !errors.Is(err, ErrNoQuota) {
+		t.Fatalf("expected ErrNoQuota when no valid weekly pools exist, got %v", err)
+	}
+}
+
+func TestRefreshAllQuotasTimestampsReflectCompletion(t *testing.T) {
+	home := t.TempDir()
+	testenv.SetHome(t, home)
+	dir := t.TempDir()
+	manager, err := family.NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(manager)
+	defer srv.Close()
+
+	keyBytes, err := os.ReadFile(filepath.Join(dir, "admin.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminKey := string(keyBytes)
+	viewHash := sha256.Sum256([]byte("family-view:" + adminKey))
+	cfg, _ := json.Marshal(map[string]string{
+		"server": srv.URL,
+		"admin":  adminKey,
+		"view":   hex.EncodeToString(viewHash[:]),
+	})
+	if err := os.WriteFile(filepath.Join(home, ".magpie-family.json"), cfg, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	strPtr := func(s string) *string { return &s }
+	if _, err := family.Admin(t.Context(), "", "", family.AdminRequest{Action: "create", Name: "Fam-TS-Live", OwnerEmail: strPtr("ts-live@example.invalid")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := family.Admin(t.Context(), "", "", family.AdminRequest{Action: "create", Revision: 1, Name: "Fam-TS-NoLogin", OwnerEmail: strPtr("ts-nologin@example.invalid")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := family.Admin(t.Context(), "", "", family.AdminRequest{Action: "create", Revision: 2, Name: "Fam-TS-Err", OwnerEmail: strPtr("ts-err@example.invalid")}); err != nil {
+		t.Fatal(err)
+	}
+
+	prevHas := HasLocalQuotaSources
+	prevIso := runIsolatedAgyUsage
+	prevOrca := runOrcaAccountList
+	t.Cleanup(func() {
+		HasLocalQuotaSources = prevHas
+		runIsolatedAgyUsage = prevIso
+		runOrcaAccountList = prevOrca
+	})
+
+	HasLocalQuotaSources = func() bool { return true }
+	runOrcaAccountList = func(ctx context.Context) ([]byte, error) {
+		return nil, ErrNoQuota
+	}
+
+	resetMS := time.Now().Add(3 * 24 * time.Hour).UnixMilli()
+	var liveDoneMS, noLoginDoneMS, errDoneMS atomic.Int64
+	runIsolatedAgyUsage = func(ctx context.Context, email string) ([]LocalAccountQuota, bool, error) {
+		time.Sleep(35 * time.Millisecond)
+		doneMS := time.Now().UnixMilli()
+		switch email {
+		case "ts-live@example.invalid":
+			liveDoneMS.Store(doneMS)
+			return []LocalAccountQuota{{
+				Email:  email,
+				Pool:   "Gemini",
+				Used:   12.5,
+				Reset:  resetMS,
+				Read:   doneMS,
+				Source: "agy-live",
+			}}, true, nil
+		case "ts-nologin@example.invalid":
+			noLoginDoneMS.Store(doneMS)
+			return nil, false, nil
+		case "ts-err@example.invalid":
+			errDoneMS.Store(doneMS)
+			return nil, true, errors.New("simulated agy failure")
+		default:
+			return nil, false, nil
+		}
+	}
+
+	startMS := time.Now().UnixMilli()
+	res, err := RefreshAllQuotas(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.OK || res.LiveCount != 1 || res.NeedsLoginCount != 1 {
+		t.Fatalf("unexpected refresh result: %+v", res)
+	}
+
+	client, err := family.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reports, err := client.Reports(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stLive := reports.RefreshStatuses["Fam-TS-Live"]
+	stNoLogin := reports.RefreshStatuses["Fam-TS-NoLogin"]
+	stErr := reports.RefreshStatuses["Fam-TS-Err"]
+
+	if stLive.UpdatedAt < liveDoneMS.Load() || stLive.UpdatedAt <= startMS {
+		t.Fatalf("Fam-TS-Live UpdatedAt=%d should be >= liveDoneMS=%d and > startMS=%d", stLive.UpdatedAt, liveDoneMS.Load(), startMS)
+	}
+	if stNoLogin.UpdatedAt < noLoginDoneMS.Load() {
+		t.Fatalf("Fam-TS-NoLogin UpdatedAt=%d should be >= noLoginDoneMS=%d", stNoLogin.UpdatedAt, noLoginDoneMS.Load())
+	}
+	if stErr.UpdatedAt < errDoneMS.Load() {
+		t.Fatalf("Fam-TS-Err UpdatedAt=%d should be >= errDoneMS=%d", stErr.UpdatedAt, errDoneMS.Load())
+	}
+	maxDone := max(liveDoneMS.Load(), max(noLoginDoneMS.Load(), errDoneMS.Load()))
+	if res.CompletedAt < maxDone {
+		t.Fatalf("CompletedAt=%d should be >= latest family completion=%d", res.CompletedAt, maxDone)
 	}
 }

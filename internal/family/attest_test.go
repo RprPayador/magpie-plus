@@ -998,3 +998,87 @@ func TestAttestV1UsageUploadErrorsBeforeIntegrity(t *testing.T) {
 		}
 	}
 }
+
+func TestChallengeStorePerSlotQuotaIsolatesOtherDevices(t *testing.T) {
+	cs := newChallengeStore()
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+	// Pre-issue active nonces for two normal devices.
+	victim1 := cs.issue("acc-normal-1", "dev-1", now, true)
+	victim2 := cs.issue("acc-normal-2", "dev-2", now.Add(time.Second), true)
+
+	// Single abusive (accessID, deviceID) issues 5000 challenges rapidly.
+	var lastAbuser issuedChallenge
+	for i := range 5000 {
+		lastAbuser = cs.issue("acc-abuser", "dev-spam", now.Add(time.Duration(i+2)*time.Millisecond), false)
+	}
+
+	cs.mu.Lock()
+	abuserCount := 0
+	totalCount := len(cs.entries)
+	for _, entry := range cs.entries {
+		if entry.accessID == "acc-abuser" && entry.deviceID == "dev-spam" {
+			abuserCount++
+		}
+	}
+	cs.mu.Unlock()
+
+	if abuserCount != defaultMaxChallengesPerSlot {
+		t.Fatalf("abuser slot count = %d, want %d", abuserCount, defaultMaxChallengesPerSlot)
+	}
+	if totalCount != defaultMaxChallengesPerSlot+2 {
+		t.Fatalf("total challengeStore entries = %d, want %d", totalCount, defaultMaxChallengesPerSlot+2)
+	}
+
+	// Both normal devices' pre-issued active nonces must still consume cleanly.
+	if res, salt := cs.consume(victim1.nonce, "acc-normal-1", "dev-1", now.Add(10*time.Second)); res != challengeConsumeOK || salt != victim1.sessionSalt {
+		t.Fatalf("normal device 1 consume got (%v, %q), want (OK, %q)", res, salt, victim1.sessionSalt)
+	}
+	if res, salt := cs.consume(victim2.nonce, "acc-normal-2", "dev-2", now.Add(10*time.Second)); res != challengeConsumeOK || salt != victim2.sessionSalt {
+		t.Fatalf("normal device 2 consume got (%v, %q), want (OK, %q)", res, salt, victim2.sessionSalt)
+	}
+	// The abuser's most recent nonce is still valid.
+	if res, _ := cs.consume(lastAbuser.nonce, "acc-abuser", "dev-spam", now.Add(10*time.Second)); res != challengeConsumeOK {
+		t.Fatalf("abuser latest nonce consume got %v, want OK", res)
+	}
+}
+
+func TestChallengeStoreGlobalEvictionTargetsHeaviestSlotsFirst(t *testing.T) {
+	cs := newChallengeStore()
+	cs.maxEntries = 10
+	cs.maxPerSlot = 4
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+	// Two normal devices each hold 1 active nonce with the EARLIEST expiresAt.
+	normal1 := cs.issue("acc-normal-1", "dev-1", now, true)
+	normal2 := cs.issue("acc-normal-2", "dev-2", now.Add(time.Second), true)
+
+	// Multi-device abusive member fills remaining 8 global slots across 2 devices (4 each)
+	// with later expiresAt timestamps.
+	for i := range 4 {
+		cs.issue("acc-abuser", "dev-a", now.Add(time.Duration(10+i)*time.Second), false)
+	}
+	for i := range 4 {
+		cs.issue("acc-abuser", "dev-b", now.Add(time.Duration(20+i)*time.Second), false)
+	}
+
+	// Now issue 4 more challenges from new devices, forcing global eviction multiple times.
+	for i := range 4 {
+		cs.issue("acc-extra", "dev-extra-"+strconv.Itoa(i), now.Add(time.Duration(30+i)*time.Second), false)
+	}
+
+	cs.mu.Lock()
+	total := len(cs.entries)
+	cs.mu.Unlock()
+	if total > cs.maxEntries {
+		t.Fatalf("challengeStore exceeded maxEntries: got %d, max %d", total, cs.maxEntries)
+	}
+
+	// Single-nonce normal devices MUST NOT have been evicted even though they had the earliest expiresAt.
+	if res, salt := cs.consume(normal1.nonce, "acc-normal-1", "dev-1", now.Add(40*time.Second)); res != challengeConsumeOK || salt != normal1.sessionSalt {
+		t.Fatalf("normal1 evicted under global pressure: res=%v salt=%q", res, salt)
+	}
+	if res, salt := cs.consume(normal2.nonce, "acc-normal-2", "dev-2", now.Add(40*time.Second)); res != challengeConsumeOK || salt != normal2.sessionSalt {
+		t.Fatalf("normal2 evicted under global pressure: res=%v salt=%q", res, salt)
+	}
+}

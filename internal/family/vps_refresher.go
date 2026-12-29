@@ -102,6 +102,7 @@ type vpsRefreshJob struct {
 	owner    string
 	reason   string // "manual", "stale", "behind_usage", "usage_event", "auto_hourly"
 	isManual bool
+	seq      uint64
 }
 
 // VPSRefresher executes official isolated `agy usage --output-format json`
@@ -117,6 +118,7 @@ type VPSRefresher struct {
 	onDone          func(familyName string, snapshots []QuotaSnapshot, status FamilyRefreshStatus)
 	onAttempt       func(owner string, attemptAt time.Time)
 	mu              sync.Mutex
+	nextSeq         uint64
 	running         bool
 	idleCh          chan struct{}
 	pending         map[string]vpsRefreshJob
@@ -446,7 +448,7 @@ func (r *VPSRefresher) StatusOverlay(familyName, owner string, existing *FamilyR
 				if existing != nil {
 					st.RequestedAt = existing.RequestedAt
 					st.CompletedAt = existing.CompletedAt
-					if existing.Mode != "" {
+					if existing.Mode != "" && existing.Mode != "refreshing" && !existing.Refreshing {
 						st.Mode = existing.Mode
 						if existing.Source != "" {
 							st.Source = existing.Source
@@ -525,6 +527,7 @@ func (r *VPSRefresher) Enqueue(familyName, owner, reason string, existing *Famil
 			r.promoteToManualLocked(familyName)
 		}
 		st := r.refreshingStatus(existing, job.reason, now)
+		st.refreshSeq = job.seq
 		if isManual {
 			st.RequestedAt = now.UnixMilli()
 		}
@@ -544,11 +547,14 @@ func (r *VPSRefresher) Enqueue(familyName, owner, reason string, existing *Famil
 		}
 	}
 
+	r.nextSeq++
+	seq := r.nextSeq
 	r.pending[familyName] = vpsRefreshJob{
 		family:   familyName,
 		owner:    normOwner,
 		reason:   reason,
 		isManual: isManual,
+		seq:      seq,
 	}
 	if isManual {
 		r.manualOrder = append(r.manualOrder, familyName)
@@ -562,6 +568,7 @@ func (r *VPSRefresher) Enqueue(familyName, owner, reason string, existing *Famil
 	}
 	st := r.refreshingStatus(existing, reason, now)
 	st.RequestedAt = now.UnixMilli()
+	st.refreshSeq = seq
 	return st, true
 }
 
@@ -829,57 +836,68 @@ func (r *VPSRefresher) drain() {
 		r.active[fam] = job.reason
 		r.mu.Unlock()
 
-		var snaps []QuotaSnapshot
-		var status FamilyRefreshStatus
-		now := r.cfg.Now()
+		func() {
+			defer func() {
+				r.mu.Lock()
+				delete(r.active, fam)
+				r.mu.Unlock()
+			}()
 
-		if cached, hit := passResults[job.owner]; hit {
-			for _, s := range cached.snaps {
-				copied := s
-				copied.Family = job.family
-				copied.Used = cloneFloat(s.Used)
-				copied.SessionUsed = cloneFloat(s.SessionUsed)
-				snaps = append(snaps, copied)
-			}
-			status = cached.status
-		} else if !r.HasCredentials(job.owner) {
-			status = r.UnauthenticatedStatus(job.owner, nil, now)
-		} else {
-			if executed > 0 {
-				if jitter := r.nextJitter(); jitter > 0 {
-					_ = r.cfg.Sleep(context.Background(), jitter)
+			var snaps []QuotaSnapshot
+			var status FamilyRefreshStatus
+			now := r.cfg.Now()
+
+			if cached, hit := passResults[job.owner]; hit {
+				for _, s := range cached.snaps {
+					copied := s
+					copied.Family = job.family
+					copied.Used = cloneFloat(s.Used)
+					copied.SessionUsed = cloneFloat(s.SessionUsed)
+					snaps = append(snaps, copied)
 				}
-			}
-			executed++
-			// Record attempt time right before execution so concurrent triggers
-			// immediately respect per-owner cooldown.
-			attemptAt := r.cfg.Now()
-			ownerKey := OwnerHomeKey(job.owner)
-			r.mu.Lock()
-			if attemptAt.After(r.lastRun[ownerKey]) {
-				r.lastRun[ownerKey] = attemptAt
-			}
-			onAttempt := r.onAttempt
-			r.mu.Unlock()
-			if onAttempt != nil {
-				onAttempt(job.owner, attemptAt)
+				status = cached.status
+				status.Reason = job.reason
+				if status.Mode == "live-agy" {
+					status.Message = r.liveAgyMessage(job.reason)
+				}
+			} else if !r.HasCredentials(job.owner) {
+				status = r.UnauthenticatedStatus(job.owner, nil, now)
+			} else {
+				if executed > 0 {
+					if jitter := r.nextJitter(); jitter > 0 {
+						_ = r.cfg.Sleep(context.Background(), jitter)
+					}
+				}
+				executed++
+				// Record attempt time right before execution so concurrent triggers
+				// immediately respect per-owner cooldown.
+				attemptAt := r.cfg.Now()
+				ownerKey := OwnerHomeKey(job.owner)
+				r.mu.Lock()
+				if attemptAt.After(r.lastRun[ownerKey]) {
+					r.lastRun[ownerKey] = attemptAt
+				}
+				onAttempt := r.onAttempt
+				r.mu.Unlock()
+				if onAttempt != nil {
+					onAttempt(job.owner, attemptAt)
+				}
+
+				snaps, status = r.executeOne(job)
+				r.recordOutcome(job.owner, status, r.cfg.Now())
+				passResults[job.owner] = struct {
+					snaps  []QuotaSnapshot
+					status FamilyRefreshStatus
+				}{snaps: snaps, status: status}
 			}
 
-			snaps, status = r.executeOne(job)
-			r.recordOutcome(job.owner, status, r.cfg.Now())
-			passResults[job.owner] = struct {
-				snaps  []QuotaSnapshot
-				status FamilyRefreshStatus
-			}{snaps: snaps, status: status}
-		}
-
-		r.mu.Lock()
-		delete(r.active, fam)
-		r.mu.Unlock()
-
-		if r.onDone != nil {
-			r.onDone(job.family, snaps, status)
-		}
+			// Persist snapshot/status before clearing r.active[fam] (via defer above)
+			// while holding neither r.mu nor Managed.mu across callbacks.
+			status.refreshSeq = job.seq
+			if r.onDone != nil {
+				r.onDone(job.family, snaps, status)
+			}
+		}()
 	}
 }
 
@@ -948,18 +966,21 @@ func (r *VPSRefresher) executeOne(job vpsRefreshJob) ([]QuotaSnapshot, FamilyRef
 			Message:   "VPS 官方额度解析失败：" + sanitizeRefreshError(parseErr.Error()),
 		}
 	}
-	msg := fmt.Sprintf("已通过 VPS 美区出口 (%s) 官方 AGY 直刷", r.cfg.EgressLabel)
-	if job.reason == "auto_hourly" {
-		msg = fmt.Sprintf("每小时自动巡检：已通过 VPS 美区出口 (%s) 官方 AGY 直刷", r.cfg.EgressLabel)
-	}
 	return snaps, FamilyRefreshStatus{
 		Mode:      "live-agy",
 		Source:    vpsQuotaSource,
 		UpdatedAt: now.UnixMilli(),
 		Reason:    job.reason,
 		Egress:    r.cfg.EgressLabel,
-		Message:   msg,
+		Message:   r.liveAgyMessage(job.reason),
 	}
+}
+
+func (r *VPSRefresher) liveAgyMessage(reason string) string {
+	if reason == "auto_hourly" {
+		return fmt.Sprintf("每小时自动巡检：已通过 VPS 美区出口 (%s) 官方 AGY 直刷", r.cfg.EgressLabel)
+	}
+	return fmt.Sprintf("已通过 VPS 美区出口 (%s) 官方 AGY 直刷", r.cfg.EgressLabel)
 }
 
 func defaultRunVPSAgy(ctx context.Context, bin, homeDir, httpProxy, socksProxy string) ([]byte, error) {
@@ -1084,6 +1105,10 @@ func vpsBucketPoolAndKind(id, group, window, name string) (pool string, isSessio
 	return pool, isSession
 }
 
+// ErrNoValidAgyQuotaPools is returned when official `agy usage --output-format json`
+// parses cleanly but contains no enabled weekly quota pools with a valid remaining_fraction.
+var ErrNoValidAgyQuotaPools = errors.New("agy usage contained no valid weekly quota pools")
+
 // ParseVPSAgyUsageJSON parses official `agy usage --output-format json` stdout
 // preserving exact floating-point remaining_fraction precision into QuotaSnapshots.
 func ParseVPSAgyUsageJSON(familyName string, raw []byte, readAt time.Time) ([]QuotaSnapshot, error) {
@@ -1129,11 +1154,7 @@ func ParseVPSAgyUsageJSON(familyName string, raw []byte, readAt time.Time) ([]Qu
 		}
 		return parsed.UnixMilli()
 	}
-	usedFromRemaining := func(remPtr *float64) float64 {
-		if remPtr == nil {
-			return 100
-		}
-		rem := *remPtr
+	usedFromRemaining := func(rem float64) float64 {
 		if math.IsNaN(rem) || math.IsInf(rem, 0) {
 			return 0
 		}
@@ -1145,7 +1166,7 @@ func ParseVPSAgyUsageJSON(familyName string, raw []byte, readAt time.Time) ([]Qu
 
 	for _, grp := range payload.Command.Data.Groups {
 		for _, b := range grp.Buckets {
-			if b.Disabled {
+			if b.Disabled || b.RemainingFraction == nil {
 				continue
 			}
 			pool, isSession := vpsBucketPoolAndKind(b.ID, grp.Name, b.Window, b.Name)
@@ -1153,7 +1174,7 @@ func ParseVPSAgyUsageJSON(familyName string, raw []byte, readAt time.Time) ([]Qu
 				continue
 			}
 			acc := getAcc(pool)
-			used := usedFromRemaining(b.RemainingFraction)
+			used := usedFromRemaining(*b.RemainingFraction)
 			resetMS := parseReset(b.ResetTime)
 			if isSession {
 				v := used
@@ -1186,7 +1207,7 @@ func ParseVPSAgyUsageJSON(familyName string, raw []byte, readAt time.Time) ([]Qu
 		})
 	}
 	if len(out) == 0 {
-		return nil, errors.New("agy usage contained no valid weekly quota pools")
+		return nil, ErrNoValidAgyQuotaPools
 	}
 	return out, nil
 }

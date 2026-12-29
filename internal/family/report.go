@@ -223,6 +223,7 @@ type FamilyRefreshStatus struct {
 	Cooldown      bool   `json:"cooldown,omitempty"`
 	CooldownUntil int64  `json:"cooldownUntil,omitempty"`
 	Egress        string `json:"egress,omitempty"`
+	refreshSeq    uint64
 }
 
 type MemberPoint struct {
@@ -356,6 +357,7 @@ type MemberDeviceUsage struct {
 	Unpriced             int                  `json:"unpriced,omitempty"`
 	UnpricedModels       []UnpricedModelCount `json:"unpricedModels,omitempty"`
 	LastReportAt         int64                `json:"lastReportAt,omitempty"`
+	RevokedAt            int64                `json:"revokedAt,omitempty"`
 	Online               bool                 `json:"online"`
 	Client               string               `json:"client,omitempty"`
 	Version              string               `json:"version,omitempty"`
@@ -371,6 +373,8 @@ type MemberDeviceUsage struct {
 	atRead               float64
 	lastUsageAt          int64
 	buckets              []UsageBucket
+	frozen               bool
+	backfillFrom         int64
 }
 
 func (d MemberDeviceUsage) effectiveUSD() float64 {
@@ -393,6 +397,7 @@ type Member struct {
 	TermEnd                 string              `json:"termEnd,omitempty"`
 	Client                  string              `json:"client,omitempty"`
 	ClientState             string              `json:"clientState,omitempty"`
+	Online                  bool                `json:"online,omitempty"`
 	LastSeen                int64               `json:"lastSeen,omitempty"`
 	AccessState             string              `json:"accessState,omitempty"`
 	IntegrityStatus         string              `json:"integrityStatus,omitempty"`
@@ -519,10 +524,9 @@ func decode(data []byte, into any) error {
 	return nil
 }
 
-// decodeResponse decodes a server HTTP JSON response forward-compatibly
-// (ignoring unknown future fields) while still validating UTF-8 and ensuring
-// exactly one JSON value with no trailing data.
-func decodeResponse(data []byte, into any) error {
+// decodeForwardCompat decodes HTTP responses and persisted state files while
+// ignoring unknown future fields, preserving UTF-8 and single-value checks.
+func decodeForwardCompat(data []byte, into any) error {
 	if !utf8.Valid(data) {
 		return errors.New("invalid family data")
 	}
