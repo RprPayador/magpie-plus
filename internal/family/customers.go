@@ -665,12 +665,9 @@ func (manager *Managed) onVPSRefreshDone(familyName string, snaps []QuotaSnapsho
 			}
 		}
 	}
-	manager.mu.RLock()
-	svc := manager.service
-	manager.mu.RUnlock()
 	now := manager.now()
-	if svc != nil && svc.Now != nil {
-		now = svc.Now()
+	if manager.service != nil && manager.service.Now != nil {
+		now = manager.service.Now()
 	}
 	nowMS := now.UnixMilli()
 	seq := status.refreshSeq
