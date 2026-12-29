@@ -53,6 +53,11 @@ func TestManagedMemberPolicy(t *testing.T) {
 	const alice = "alice@example.invalid"
 	const bob = "bob@example.invalid"
 	term := Term{Start: "2026-12-01", End: "2027-01-01", Product: "AGY 家庭组"}
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.SetReleasePublicKey(hex.EncodeToString(pub))
 	for _, person := range []struct {
 		Group, Email, Client string
 		ViewOnly             bool
@@ -60,12 +65,33 @@ func TestManagedMemberPolicy(t *testing.T) {
 		change(AdminRequest{Action: "create", Name: person.Group})
 		change(AdminRequest{Action: "add", Email: person.Email, Source: "闲鱼", Intent: "待跟进",
 			Term: term, Family: &person.Group, ViewOnly: &person.ViewOnly})
-		program := []byte(person.Client + " executable fixture")
-		release := updateRelease{Client: person.Client, Version: "0.4.5",
-			Size: int64(len(program)), SHA256: digest(string(program)), Signature: strings.Repeat("b", 128)}
-		raw, _ := json.Marshal(release)
 		folder := filepath.Join(dir, "updates", person.Client)
-		if os.MkdirAll(folder, 0700) != nil || os.WriteFile(filepath.Join(folder, "0.4.5.exe"), program, 0600) != nil ||
+		if os.MkdirAll(folder, 0700) != nil {
+			t.Fatal("mkdir updates")
+		}
+		if person.Client == "agy" {
+			v044 := []byte("agy 0.4.4 executable fixture")
+			sha044 := digest(string(v044))
+			rel044 := updateRelease{
+				Client:    person.Client,
+				Version:   "0.4.4",
+				Size:      int64(len(v044)),
+				SHA256:    sha044,
+				Signature: hex.EncodeToString(ed25519.Sign(priv, releaseSignMessage(person.Client, "0.4.4", int64(len(v044)), sha044))),
+			}
+			raw044, _ := json.Marshal(rel044)
+			if os.WriteFile(filepath.Join(folder, "0.4.4.exe"), v044, 0600) != nil ||
+				os.WriteFile(filepath.Join(folder, "0.4.4.json"), raw044, 0600) != nil {
+				t.Fatal("write 0.4.4 release fixture")
+			}
+		}
+		program := []byte(person.Client + " executable fixture")
+		sha045 := digest(string(program))
+		release := updateRelease{Client: person.Client, Version: "0.4.5",
+			Size: int64(len(program)), SHA256: sha045,
+			Signature: hex.EncodeToString(ed25519.Sign(priv, releaseSignMessage(person.Client, "0.4.5", int64(len(program)), sha045)))}
+		raw, _ := json.Marshal(release)
+		if os.WriteFile(filepath.Join(folder, "0.4.5.exe"), program, 0600) != nil ||
 			os.WriteFile(filepath.Join(folder, "0.4.5.json"), raw, 0600) != nil {
 			t.Fatal("write release fixture")
 		}
@@ -509,6 +535,7 @@ func TestPolicyContentTypeParsing(t *testing.T) {
 		t.Fatalf("redeem returned %d", redeemOut.Code)
 	}
 
+	seedRaceReleases(t, manager, dir, "0.4.4")
 	payload, _ := json.Marshal(clientHello{Client: "agy", Version: "0.4.4", State: "waiting"})
 	cases := []struct {
 		name        string
