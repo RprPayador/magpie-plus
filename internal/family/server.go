@@ -741,7 +741,7 @@ func (srv *Server) readActiveDeviceIDs(current *group, now time.Time) map[string
 		return nil
 	}
 	var records map[string]authorization
-	if decode(raw, &records) != nil || records == nil {
+	if decodeForwardCompat(raw, &records) != nil || records == nil {
 		return nil
 	}
 	out := make(map[string]map[string]bool, len(current.Members))
