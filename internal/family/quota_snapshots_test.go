@@ -1,6 +1,7 @@
 package family
 
 import (
+	"math"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -304,5 +305,423 @@ func TestEnrichReportsPropagatesAudit(t *testing.T) {
 	}
 	if len(m.Devices) != 1 || m.Devices[0].State != "proxy-env-blocked" || !slices.Equal(m.Devices[0].Audit, wantAudit) {
 		t.Fatalf("MemberDeviceUsage state/audit = %q %v", m.Devices[0].State, m.Devices[0].Audit)
+	}
+}
+
+func TestFuseQuotaSnapshotsTimeGatingAndOldCycleRejection(t *testing.T) {
+	base := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	reset := base.Add(4 * 24 * time.Hour).UnixMilli()
+	sResetOld := base.Add(2 * time.Hour).UnixMilli()
+	sResetNew := base.Add(4 * time.Hour).UnixMilli()
+
+	t.Run("older_snapshot_does_not_overwrite_session_or_quota_read", func(t *testing.T) {
+		memberRead := base.Add(30 * time.Minute).UnixMilli()
+		snapRead := base.UnixMilli()
+		rep := Report{
+			Group: "Family-Gate",
+			Pools: []Pool{{
+				Name:         "Gemini",
+				Start:        reset - weekMS,
+				Reset:        reset,
+				Read:         memberRead,
+				Used:         floatPtr(32.5),
+				SessionUsed:  floatPtr(18.0),
+				SessionReset: sResetNew,
+				QuotaRead:    memberRead,
+				QuotaSource:  obsSourceMember,
+			}},
+		}
+		fuseQuotaSnapshots(&rep, directory{}, map[string]QuotaSnapshot{
+			"Gemini": {
+				Family:       "Family-Gate",
+				Pool:         "Gemini",
+				Used:         floatPtr(28.0),
+				Reset:        reset,
+				Read:         snapRead,
+				SessionUsed:  floatPtr(4.0),
+				SessionReset: sResetOld,
+				Source:       vpsQuotaSource,
+			},
+		})
+		pool := rep.Pools[0]
+		if pool.Used == nil || *pool.Used != 32.5 || pool.Read != memberRead {
+			t.Fatalf("7d reading unexpectedly changed: used=%v read=%d", pool.Used, pool.Read)
+		}
+		if pool.SessionUsed == nil || *pool.SessionUsed != 18.0 || pool.SessionReset != sResetNew {
+			t.Fatalf("older snapshot overwrote 5h reading: sessionUsed=%v sessionReset=%d", pool.SessionUsed, pool.SessionReset)
+		}
+		if pool.QuotaRead != memberRead {
+			t.Fatalf("older snapshot overwrote QuotaRead: got %d, want %d", pool.QuotaRead, memberRead)
+		}
+	})
+
+	t.Run("newer_snapshot_without_session_clears_stale_session", func(t *testing.T) {
+		oldRead := base.UnixMilli()
+		newRead := base.Add(10 * time.Minute).UnixMilli()
+		rep := Report{
+			Group: "Family-Gate",
+			Pools: []Pool{{
+				Name:         "Gemini",
+				Start:        reset - weekMS,
+				Reset:        reset,
+				Read:         oldRead,
+				Used:         floatPtr(30.0),
+				SessionUsed:  floatPtr(15.0),
+				SessionReset: sResetOld,
+				QuotaRead:    oldRead,
+				QuotaSource:  obsSourceMember,
+			}},
+		}
+		fuseQuotaSnapshots(&rep, directory{}, map[string]QuotaSnapshot{
+			"Gemini": {
+				Family:      "Family-Gate",
+				Pool:        "Gemini",
+				Used:        floatPtr(34.0),
+				Reset:       reset,
+				Read:        newRead,
+				SessionUsed: nil,
+				Source:      vpsQuotaSource,
+			},
+		})
+		pool := rep.Pools[0]
+		if pool.Used == nil || *pool.Used != 34.0 || pool.Read != newRead || pool.QuotaRead != newRead {
+			t.Fatalf("newer snapshot not applied: used=%v read=%d quotaRead=%d", pool.Used, pool.Read, pool.QuotaRead)
+		}
+		if pool.SessionUsed != nil || pool.SessionReset != 0 {
+			t.Fatalf("stale 5h reading not cleared on newer 7d snapshot: sessionUsed=%v sessionReset=%d", pool.SessionUsed, pool.SessionReset)
+		}
+	})
+
+	t.Run("equal_read_backfills_missing_session", func(t *testing.T) {
+		sameRead := base.UnixMilli()
+		rep := Report{
+			Group: "Family-Gate",
+			Pools: []Pool{{
+				Name:        "Gemini",
+				Start:       reset - weekMS,
+				Reset:       reset,
+				Read:        sameRead,
+				Used:        floatPtr(30.0),
+				QuotaRead:   sameRead,
+				QuotaSource: obsSourceMember,
+			}},
+		}
+		fuseQuotaSnapshots(&rep, directory{}, map[string]QuotaSnapshot{
+			"Gemini": {
+				Family:       "Family-Gate",
+				Pool:         "Gemini",
+				Used:         floatPtr(29.0),
+				Reset:        reset,
+				Read:         sameRead,
+				SessionUsed:  floatPtr(7.5),
+				SessionReset: sResetNew,
+				Source:       "orca",
+			},
+		})
+		pool := rep.Pools[0]
+		if pool.Used == nil || *pool.Used != 30.0 {
+			t.Fatalf("equal-timestamp snapshot unexpectedly changed 7d used: %v", pool.Used)
+		}
+		if pool.SessionUsed == nil || *pool.SessionUsed != 7.5 || pool.SessionReset != sResetNew {
+			t.Fatalf("equal-timestamp snapshot failed to backfill 5h reading: sessionUsed=%v sessionReset=%d", pool.SessionUsed, pool.SessionReset)
+		}
+	})
+
+	t.Run("old_cycle_snapshot_rejected_completely", func(t *testing.T) {
+		oldReset := reset - int64(10*time.Minute/time.Millisecond)
+		memberRead := base.UnixMilli()
+		laterRead := base.Add(20 * time.Minute).UnixMilli()
+		rep := Report{
+			Group: "Family-Gate",
+			Pools: []Pool{{
+				Name:         "Gemini",
+				Start:        reset - weekMS,
+				Reset:        reset,
+				Read:         memberRead,
+				Used:         floatPtr(12.0),
+				SessionUsed:  floatPtr(3.0),
+				SessionReset: sResetNew,
+				QuotaRead:    memberRead,
+				QuotaSource:  obsSourceMember,
+			}},
+		}
+		fuseQuotaSnapshots(&rep, directory{}, map[string]QuotaSnapshot{
+			"Gemini": {
+				Family:       "Family-Gate",
+				Pool:         "Gemini",
+				Used:         floatPtr(95.0),
+				Reset:        oldReset,
+				Read:         laterRead,
+				SessionUsed:  floatPtr(80.0),
+				SessionReset: sResetOld,
+				Source:       vpsQuotaSource,
+			},
+		})
+		pool := rep.Pools[0]
+		if pool.Reset != reset || pool.Read != memberRead || pool.QuotaRead != memberRead ||
+			pool.Used == nil || *pool.Used != 12.0 ||
+			pool.SessionUsed == nil || *pool.SessionUsed != 3.0 || pool.SessionReset != sResetNew {
+			t.Fatalf("old-cycle snapshot mutated pool: %+v", pool)
+		}
+	})
+}
+
+func TestFuseQuotaSnapshotsCrossCycleArchiveAndReset(t *testing.T) {
+	base := time.Date(2026, 12, 27, 23, 55, 0, 0, time.UTC)
+	oldReset := base.Add(5 * time.Minute).UnixMilli()
+	oldStart := oldReset - weekMS
+	oldRead := base.Add(-20 * time.Minute).UnixMilli()
+	memberAt := base.Add(-15 * time.Minute).UnixMilli()
+	nextReset := oldReset + weekMS
+	snapRead := base.UnixMilli()
+	snapSessionReset := base.Add(5 * time.Hour).UnixMilli()
+
+	cycleTotal := Amount{Input: 450}
+	preResetAmt := Amount{Input: 50}
+	existingHistory := make([]Closed, historyLimit)
+	for i := range existingHistory {
+		existingHistory[i] = Closed{
+			Start:  oldStart - int64(i+1)*weekMS,
+			End:    oldReset - int64(i+1)*weekMS,
+			Reset:  oldReset - int64(i+1)*weekMS,
+			Amount: Amount{Input: float64(100 + i)},
+		}
+	}
+
+	rep := Report{
+		Group: "Ultra-CrossCycle",
+		Now:   snapRead,
+		Pools: []Pool{{
+			Name:                "Gemini",
+			Start:               oldStart,
+			Reset:               oldReset,
+			Read:                oldRead,
+			Used:                floatPtr(45.0),
+			SessionUsed:         floatPtr(22.0),
+			SessionReset:        base.Add(time.Hour).UnixMilli(),
+			QuotaRead:           oldRead,
+			QuotaSource:         obsSourceMember,
+			LastUsageAt:         memberAt / 1000,
+			AtRead:              450.0,
+			Estimate:            1000.0,
+			SinglePoolEstimate:  1000.0,
+			CycleEstimate:       1000.0,
+			ArchivedPreResetUSD: 50.0,
+			CycleStart:          oldStart,
+			CycleTotal:          &cycleTotal,
+			EarlyResets:         []int64{oldStart + 3600_000},
+			earlyResetFloorMS:   oldStart + 3600_000,
+			UsageTimeline:       []MemberPoint{{At: memberAt, USD: 450}},
+			Total:               Amount{Input: 450},
+			Coverage:            "complete",
+			Reason:              "",
+			History:             existingHistory,
+			Members: []Member{
+				{
+					Name:        "alice@example.invalid",
+					Alias:       "Alice",
+					At:          memberAt,
+					Coverage:    "complete",
+					Amount:      Amount{Input: 300},
+					AtRead:      300,
+					read:        oldRead,
+					Devices:     []MemberDeviceUsage{{DeviceID: "d1", USD: 300}},
+					Timeline:    []MemberPoint{{At: memberAt, USD: 300}},
+					buckets:     []UsageBucket{{At: memberAt / 1000, Input: 300}},
+					fullBuckets: []UsageBucket{{At: memberAt / 1000, Input: 300}},
+					PreReset:    &preResetAmt,
+				},
+				{
+					Name:     "bob@example.invalid",
+					Alias:    "Bob",
+					At:       memberAt,
+					Coverage: "complete",
+					Amount:   Amount{Input: 150},
+					AtRead:   150,
+					read:     oldRead,
+				},
+				{
+					Name:     "viewer@example.invalid",
+					Alias:    "Viewer",
+					Coverage: "exempt",
+					Reasons:  []string{"exempt"},
+				},
+			},
+		}},
+	}
+
+	fuseQuotaSnapshots(&rep, directory{}, map[string]QuotaSnapshot{
+		"Gemini": {
+			Family:       "Ultra-CrossCycle",
+			Pool:         "Gemini",
+			Used:         floatPtr(1.0),
+			Reset:        nextReset,
+			Read:         snapRead,
+			SessionUsed:  floatPtr(2.0),
+			SessionReset: snapSessionReset,
+			Source:       vpsQuotaSource,
+		},
+	})
+
+	pool := &rep.Pools[0]
+
+	// 1. Old cycle archived at History[0] and truncated to historyLimit.
+	if len(pool.History) != historyLimit {
+		t.Fatalf("pool.History len = %d, want %d", len(pool.History), historyLimit)
+	}
+	arch := pool.History[0]
+	if arch.Start != oldStart || arch.End != oldReset || arch.Reset != oldReset {
+		t.Fatalf("unexpected archived cycle bounds: %+v", arch)
+	}
+	if arch.PrevUsed != 45.0 || arch.Estimate != 1000.0 || math.Abs(arch.USD()-450.0) > 1e-6 {
+		t.Fatalf("unexpected archived metrics: prevUsed=%v estimate=%v usd=%v", arch.PrevUsed, arch.Estimate, arch.USD())
+	}
+	if len(arch.Members) != 2 {
+		t.Fatalf("archived members count = %d, want 2: %+v", len(arch.Members), arch.Members)
+	}
+
+	// 2. New cycle state is clean and quota-only waiting.
+	if pool.Reset != nextReset || pool.Start != nextReset-weekMS {
+		t.Fatalf("new cycle bounds = [%d, %d], want [%d, %d]", pool.Start, pool.Reset, nextReset-weekMS, nextReset)
+	}
+	if !pool.QuotaOnly || pool.Reason != "quota-only" || pool.Coverage != "waiting" || !slices.Equal(pool.Issues, []string{"waiting"}) {
+		t.Fatalf("unexpected quota-only waiting state: quotaOnly=%v reason=%q cov=%q issues=%v",
+			pool.QuotaOnly, pool.Reason, pool.Coverage, pool.Issues)
+	}
+	if pool.Total.USD() != 0 || pool.CycleTotal != nil || pool.CycleStart != 0 ||
+		len(pool.EarlyResets) != 0 || pool.earlyResetFloorMS != 0 || pool.LastUsageAt != 0 ||
+		pool.AtRead != 0 || pool.Estimate != 0 || pool.SinglePoolEstimate != 0 ||
+		pool.CycleEstimate != 0 || pool.ArchivedPreResetUSD != 0 || len(pool.UsageTimeline) != 0 {
+		t.Fatalf("stale old-cycle pool fields not cleared: %+v", pool)
+	}
+	if pool.Used == nil || *pool.Used != 1.0 || pool.SessionUsed == nil || *pool.SessionUsed != 2.0 || pool.SessionReset != snapSessionReset || pool.QuotaRead != snapRead {
+		t.Fatalf("new-cycle snapshot readings not applied: used=%v session=%v sReset=%d qRead=%d",
+			pool.Used, pool.SessionUsed, pool.SessionReset, pool.QuotaRead)
+	}
+
+	// 3. Members rebuilt: non-exempt waiting & zeroed, exempt preserved.
+	if len(pool.Members) != 3 {
+		t.Fatalf("members len = %d, want 3", len(pool.Members))
+	}
+	for i := 0; i < 2; i++ {
+		m := pool.Members[i]
+		if m.At != 0 || m.USD() != 0 || m.AtRead != 0 || m.read != 0 ||
+			len(m.Devices) != 0 || len(m.Timeline) != 0 || len(m.buckets) != 0 || len(m.fullBuckets) != 0 || m.PreReset != nil ||
+			m.Coverage != "waiting" || !slices.Equal(m.Reasons, []string{"waiting"}) {
+			t.Fatalf("tracked member[%d] not reset cleanly: %+v", i, m)
+		}
+	}
+	if pool.Members[2].Coverage != "exempt" || !slices.Equal(pool.Members[2].Reasons, []string{"exempt"}) {
+		t.Fatalf("exempt member not preserved: %+v", pool.Members[2])
+	}
+
+	// 4. Integration: populatePoolAlignment + detectPrejoinPollution must produce AtRead==0, no estimate spike, no prejoin_pollution.
+	(*Server)(nil).populatePoolAlignment("Ultra-CrossCycle", pool)
+	if pool.AtRead != 0 || pool.Estimate != 0 {
+		t.Fatalf("after populatePoolAlignment: AtRead=%v Estimate=%v, want (0, 0)", pool.AtRead, pool.Estimate)
+	}
+	suspects := detectPrejoinPollution(
+		pool.Members,
+		pool.Start,
+		pool.Reset,
+		pool.Read,
+		pool.Used,
+		pool.QuotaBehindUsage,
+		pool.Total.USD(),
+		1000.0,
+		pool.Observations,
+		nil,
+		"owner@example.invalid",
+	)
+	if len(suspects) != 0 {
+		t.Fatalf("cross-cycle fused pool triggered false prejoin_pollution: %+v", suspects)
+	}
+}
+
+func TestFuseQuotaSnapshotsResetJitterTolerance(t *testing.T) {
+	base := time.Date(2026, 12, 27, 15, 0, 0, 0, time.UTC)
+	oldReset := base.Add(3 * 24 * time.Hour).UnixMilli()
+	oldStart := oldReset - weekMS
+	oldRead := base.Add(-10 * time.Minute).UnixMilli()
+	snapRead := base.UnixMilli()
+
+	for _, jitter := range []time.Duration{3 * time.Minute, 5 * time.Minute} {
+		rep := Report{
+			Group: "Family-Jitter",
+			Pools: []Pool{{
+				Name:        "Gemini",
+				Start:       oldStart,
+				Reset:       oldReset,
+				Read:        oldRead,
+				Used:        floatPtr(20.0),
+				QuotaRead:   oldRead,
+				QuotaSource: obsSourceMember,
+				Total:       Amount{Input: 200},
+				Coverage:    "complete",
+				Members: []Member{{
+					Name:     "alice@example.invalid",
+					At:       oldRead,
+					Coverage: "complete",
+					Amount:   Amount{Input: 200},
+				}},
+			}},
+		}
+		fuseQuotaSnapshots(&rep, directory{}, map[string]QuotaSnapshot{
+			"Gemini": {
+				Family: "Family-Jitter",
+				Pool:   "Gemini",
+				Used:   floatPtr(22.0),
+				Reset:  oldReset + int64(jitter/time.Millisecond),
+				Read:   snapRead,
+				Source: vpsQuotaSource,
+			},
+		})
+		pool := rep.Pools[0]
+		if len(pool.History) != 0 {
+			t.Fatalf("jitter=%v falsely archived history: %+v", jitter, pool.History)
+		}
+		if pool.QuotaOnly || math.Abs(pool.Total.USD()-200) > 1e-6 || math.Abs(pool.Members[0].USD()-200) > 1e-6 {
+			t.Fatalf("jitter=%v falsely reset current-cycle spend: quotaOnly=%v total=%v member=%v",
+				jitter, pool.QuotaOnly, pool.Total.USD(), pool.Members[0].USD())
+		}
+		if pool.Used == nil || *pool.Used != 22.0 || pool.Read != snapRead || pool.QuotaRead != snapRead {
+			t.Fatalf("jitter=%v failed to update quota readings: used=%v read=%d quotaRead=%d",
+				jitter, pool.Used, pool.Read, pool.QuotaRead)
+		}
+	}
+}
+
+func TestAlignedMemberUSDAtReadCycleLowerBound(t *testing.T) {
+	base := time.Date(2026, 12, 28, 0, 10, 0, 0, time.UTC)
+	cycleStart := base.Add(-10 * time.Minute).UnixMilli()
+	cycleReset := cycleStart + weekMS
+	readMS := base.UnixMilli()
+
+	staleMember := Member{
+		Name:     "alice@example.invalid",
+		At:       cycleStart - int64(5*time.Minute/time.Millisecond),
+		Coverage: "complete",
+		Amount:   Amount{Input: 400},
+	}
+	freshMember := Member{
+		Name:     "bob@example.invalid",
+		At:       readMS,
+		Coverage: "complete",
+		Amount:   Amount{Input: 25},
+	}
+
+	// Guard using pool.Start directly.
+	poolWithStart := &Pool{Name: "Gemini", Start: cycleStart, Reset: cycleReset, Read: readMS}
+	if usd, ok := (*Server)(nil).alignedMemberUSDAtRead("Family-Bound", poolWithStart, staleMember, readMS); !ok || usd != 0 {
+		t.Fatalf("alignedMemberUSDAtRead(staleMember, pool.Start) = (%v, %v), want (0, true)", usd, ok)
+	}
+	if usd, ok := (*Server)(nil).alignedMemberUSDAtRead("Family-Bound", poolWithStart, freshMember, readMS); !ok || math.Abs(usd-25) > 1e-6 {
+		t.Fatalf("alignedMemberUSDAtRead(freshMember, pool.Start) = (%v, %v), want (25, true)", usd, ok)
+	}
+
+	// Guard falling back to pool.Reset - weekMS when pool.Start == 0.
+	poolWithResetOnly := &Pool{Name: "Gemini", Reset: cycleReset, Read: readMS}
+	if usd, ok := (*Server)(nil).alignedMemberUSDAtRead("Family-Bound", poolWithResetOnly, staleMember, readMS); !ok || usd != 0 {
+		t.Fatalf("alignedMemberUSDAtRead(staleMember, pool.Reset-weekMS) = (%v, %v), want (0, true)", usd, ok)
 	}
 }
