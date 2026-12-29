@@ -24,7 +24,186 @@ const (
 	earlyResetFullLiveCleanUsedPct   = 3.0
 	earlyResetHighReserveRatio       = 0.60
 	earlyResetHighReserveMaxCleanPct = 2.0
+	duplicateEarlyResetMaxGapMS      = int64(3 * time.Hour / time.Millisecond)
+	duplicateEarlyResetPrevUsedTol   = 5.0
 )
+
+// earlyResetReadFloor returns the authoritative post-reset read timestamp floor
+// for a cycle that has already applied an early reset. Because CycleFloorMS is
+// snapped to an earlier 30-minute bucket boundary (<= FirstLowReadMS), a
+// pre-reset reading from another source can fall in [CycleFloorMS, FirstLowReadMS).
+// Once an early reset has been applied, cycle.FirstRead records FirstLowReadMS,
+// so max(CycleFloorMS, FirstRead) separates pre-reset from post-reset readings.
+func earlyResetReadFloor(cycle period) int64 {
+	if cycle.CycleFloorMS <= 0 {
+		return 0
+	}
+	if cycle.FirstRead > cycle.CycleFloorMS {
+		return cycle.FirstRead
+	}
+	return cycle.CycleFloorMS
+}
+
+func archiveIsEmpty(h archive) bool {
+	const tol = 1e-6
+	if h.Estimate > tol {
+		return false
+	}
+	for _, e := range h.Entries {
+		if e.USD() > tol || e.TotalTokens() > 0 || e.Unpriced > 0 {
+			return false
+		}
+	}
+	for _, devs := range h.DeviceEntries {
+		for _, e := range devs {
+			if e.USD() > tol || e.TotalTokens() > 0 || e.Unpriced > 0 {
+				return false
+			}
+		}
+	}
+	for _, m := range h.Members {
+		if m.USD() > tol || m.TotalTokens > 0 || m.Amount.TotalTokens() > 0 || m.Unpriced > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isDuplicateEmptyEarlyResetPair(newer, older archive) bool {
+	if newer.Reason != earlyResetReason || older.Reason != earlyResetReason {
+		return false
+	}
+	if newer.Reset <= 0 || newer.Reset != older.Reset {
+		return false
+	}
+	if newer.Start != older.End || newer.End <= newer.Start {
+		return false
+	}
+	if newer.End-newer.Start > duplicateEarlyResetMaxGapMS {
+		return false
+	}
+	if !archiveIsEmpty(newer) {
+		return false
+	}
+	if older.PrevUsed <= 0 || newer.PrevUsed <= 0 {
+		return false
+	}
+	return math.Abs(newer.PrevUsed-older.PrevUsed) <= duplicateEarlyResetPrevUsedTol
+}
+
+func (book *ledger) hasDuplicateEmptyEarlyReset() bool {
+	if book == nil || len(book.History) < 2 {
+		return false
+	}
+	for i := 0; i < len(book.History)-1; i++ {
+		if isDuplicateEmptyEarlyResetPair(book.History[i], book.History[i+1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// compactDuplicateEmptyEarlyResets collapses contiguous empty same-reset
+// early_reset archives caused by staggered official vs member reads during a
+// single platform reset, extending the real pre-reset archive's End to match
+// the newer boundary so CycleFloorMS and History stay contiguous.
+func (book *ledger) compactDuplicateEmptyEarlyResets() bool {
+	if !book.hasDuplicateEmptyEarlyReset() {
+		return false
+	}
+	// Walk oldest-to-newest (book.History is newest-first) so consecutive
+	// duplicate empty slices fold cleanly into the preceding real archive.
+	merged := make([]archive, 0, len(book.History))
+	for i := len(book.History) - 1; i >= 0; i-- {
+		cur := book.History[i]
+		if len(merged) > 0 && isDuplicateEmptyEarlyResetPair(cur, merged[len(merged)-1]) {
+			merged[len(merged)-1].End = cur.End
+			continue
+		}
+		merged = append(merged, cur)
+	}
+	if len(merged) == len(book.History) {
+		return false
+	}
+	slices.Reverse(merged)
+	book.History = merged
+	return true
+}
+
+// refineOfficialEarlyResetWithLedger tightens an official early-reset boundary
+// when the ledger already holds a verified non-conflicting pre-reset high
+// member reading strictly between ev.PrevReadMS and the earliest observed
+// post-reset low reading. This keeps pre-reset spend inside the pre-reset
+// archive when official polling lags behind the actual reset boundary.
+func refineOfficialEarlyResetWithLedger(book *ledger, ev earlyResetEvent) earlyResetEvent {
+	if book == nil || ev.PrevReadMS <= 0 || ev.FirstLowReadMS <= ev.PrevReadMS {
+		return ev
+	}
+	firstLowBound := ev.FirstLowReadMS
+	if book.Current.hasValidPendingEarlyReset() &&
+		book.Current.PendingLowAt > ev.PrevReadMS &&
+		book.Current.PendingLowAt < firstLowBound &&
+		book.Current.PendingLowMin <= earlyResetMaxCurUsed {
+		firstLowBound = book.Current.PendingLowAt
+	}
+	considerLow := func(s sample) {
+		if s.Used == nil || s.Conflict {
+			return
+		}
+		if s.Read > ev.PrevReadMS && s.Read < firstLowBound &&
+			*s.Used <= earlyResetMaxCurUsed && ev.PrevUsed-*s.Used >= earlyResetMinDrop {
+			firstLowBound = s.Read
+		}
+	}
+	for _, entry := range book.Current.Entries {
+		considerLow(entry)
+	}
+	for _, devs := range book.Current.DeviceEntries {
+		for _, dev := range devs {
+			considerLow(dev)
+		}
+	}
+
+	bestHighRead := ev.PrevReadMS
+	bestHighUsed := ev.PrevUsed
+	considerHigh := func(readMS int64, used float64) {
+		if readMS <= bestHighRead || readMS >= firstLowBound {
+			return
+		}
+		if !(used >= earlyResetMinPrevUsed && used <= 100) || math.IsNaN(used) || math.IsInf(used, 0) {
+			return
+		}
+		if used-ev.FirstLowUsed < earlyResetMinDrop {
+			return
+		}
+		bestHighRead = readMS
+		bestHighUsed = used
+	}
+	if !book.Current.Conflict {
+		considerHigh(book.Current.Read, book.Current.Used)
+	}
+	if book.Current.hasValidPendingEarlyReset() {
+		considerHigh(book.Current.PendingHighRead, book.Current.PendingHighUsed)
+	}
+	for _, entry := range book.Current.Entries {
+		if entry.Used != nil && !entry.Conflict {
+			considerHigh(entry.Read, *entry.Used)
+		}
+	}
+	for _, devs := range book.Current.DeviceEntries {
+		for _, dev := range devs {
+			if dev.Used != nil && !dev.Conflict {
+				considerHigh(dev.Read, *dev.Used)
+			}
+		}
+	}
+	if bestHighRead > ev.PrevReadMS {
+		ev.PrevReadMS = bestHighRead
+		ev.PrevUsed = bestHighUsed
+		ev.FloorMS = computeEarlyResetFloorMS(bestHighRead, firstLowBound)
+	}
+	return ev
+}
 
 type earlyResetEvent struct {
 	FloorMS        int64
@@ -631,6 +810,14 @@ func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName str
 		}
 		return false
 	}
+	if readFloor := earlyResetReadFloor(book.Current); readFloor > 0 {
+		if ev.FloorMS <= book.Current.CycleFloorMS {
+			return false
+		}
+		if ev.PrevReadMS > 0 && ev.PrevReadMS <= readFloor {
+			return false
+		}
+	}
 	cycle := book.Current
 	prevStart := cycle.CycleFloorMS
 	if prevStart <= 0 {
@@ -784,22 +971,21 @@ func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName str
 	next.Recovered = false
 	next.Conflict = false
 	next.clearPendingEarlyReset()
-	if next.FirstRead < ev.FloorMS {
-		next.FirstRead = ev.FirstLowReadMS
-	}
-	if next.Read < ev.FloorMS {
-		next.Read = ev.FirstLowReadMS
+	resetBound := max(ev.FloorMS, ev.FirstLowReadMS)
+	next.FirstRead = resetBound
+	if next.Read < resetBound || (next.Read == resetBound && next.Used >= earlyResetMinPrevUsed) {
+		next.Read = resetBound
 		next.Used = ev.FirstLowUsed
-		// A member reading at or after ev.FloorMS may have been held back from
-		// updating cycle.Read/Used while waiting for early-reset confirmation.
-		// Once the early reset is applied, promote the latest valid post-reset
-		// member reading so cycle.Read/Used stay current.
+		// A member reading strictly after resetBound may have been held back
+		// from updating cycle.Read/Used while waiting for early-reset
+		// confirmation. Once the early reset is applied, promote the latest
+		// valid post-reset member reading so cycle.Read/Used stay current.
 		bestRead := next.Read
 		bestUsed := next.Used
 		bestFound := false
 		bestConflict := false
 		for _, entry := range next.Entries {
-			if entry.Used == nil || entry.Conflict || entry.Read < ev.FloorMS || entry.Read <= next.Read {
+			if entry.Used == nil || entry.Conflict || entry.Read <= next.Read {
 				continue
 			}
 			switch {
@@ -824,15 +1010,19 @@ func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName str
 }
 
 func (srv *Server) reconcileLedgerEarlyResets(groupName, poolName string, book *ledger, groupSpec *group, capX float64) bool {
-	if srv == nil || srv.dir == "" || book == nil || book.Current.Reset <= 0 {
+	if book == nil || book.Current.Reset <= 0 {
 		return false
 	}
-	events := detectOfficialEarlyResets(srv.dir, groupName, poolName, book.Current.Reset, book.Current.CycleFloorMS)
+	changed := book.compactDuplicateEmptyEarlyResets()
+	if srv == nil || srv.dir == "" {
+		return changed
+	}
+	events := detectOfficialEarlyResets(srv.dir, groupName, poolName, book.Current.Reset, earlyResetReadFloor(book.Current))
 	if len(events) == 0 {
-		return false
+		return changed
 	}
-	changed := false
 	for _, ev := range events {
+		ev = refineOfficialEarlyResetWithLedger(book, ev)
 		if book.applyEarlyResetToLedger(srv, groupName, poolName, groupSpec, capX, ev) {
 			changed = true
 		}
