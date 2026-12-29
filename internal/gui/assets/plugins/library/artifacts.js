@@ -92,6 +92,8 @@ function artifactsPage() {
 
   function closePreview() {
     if (!active) return;
+    frameMountSeq++;
+    lastAppearance = "";
     active = null;
     frameURL = "";
     const stage = main?.querySelector("#artStage");
@@ -102,6 +104,9 @@ function artifactsPage() {
   let refreshingQuotas = false;
   let familyPollFlight = null;
   let familyReportSeq = 0;
+  let frameMountSeq = 0;
+  let lastAppearance = "";
+  const appearanceKey = (a) => `${a.theme}|${a.contrast}|${a.colorblind}`;
 
   const isValidFamilyReport = (r) =>
     !!r && typeof r === "object" && !r.error && (Array.isArray(r.reports) || Array.isArray(r.pools));
@@ -317,12 +322,13 @@ function artifactsPage() {
     if (!stage) return;
     const src = previewSrc(a);
     if (!force && src === frameURL && stage.querySelector("iframe.art-frame")) return;
+    const mountSeq = ++frameMountSeq;
     if (a === family) {
       const existing = stage.querySelector("#artFrame[sandbox][srcdoc]");
       if (force && existing && existing.dataset.loaded === "1" && existing.dataset.hasError !== "1") {
         stage.classList.add("loading");
         softUpdateFamilyReport(existing, { force: true, fromPoll: false }).finally(() => {
-          stage.classList.remove("loading");
+          if (mountSeq === frameMountSeq) stage.classList.remove("loading");
         });
         return;
       }
@@ -336,7 +342,7 @@ function artifactsPage() {
       stage.classList.add("loading");
       if (!existing) stage.replaceChildren(bar, f);
       api("artifacts/family").then((page) => {
-        if (!stage.isConnected || activeItem() !== family) return;
+        if (mountSeq !== frameMountSeq || !stage.isConnected || activeItem() !== family) return;
         if (!page?.html) throw new Error();
         const hasValid = isValidFamilyReport(page?.report);
         if (existing && !hasValid && existing.dataset.loaded === "1" && existing.dataset.hasError !== "1") {
@@ -350,7 +356,9 @@ function artifactsPage() {
         const target = existing || f;
         target.dataset.hasError = hasValid ? "" : "1";
         target.dataset.loaded = "1";
-        const { theme, contrast, colorblind } = familyAppearance();
+        const appearance = familyAppearance();
+        const { theme, contrast, colorblind } = appearance;
+        lastAppearance = appearanceKey(appearance);
         const rootAttrs = [
           theme === "dark" || theme === "light" ? `data-theme="${theme}"` : "",
           contrast === "more" || contrast === "normal" ? `data-contrast="${contrast}"` : "",
@@ -361,7 +369,7 @@ function artifactsPage() {
           : page.html;
         if (!existing) stage.replaceChildren(bar, target);
       }).catch(() => {
-        if (!stage.isConnected || activeItem() !== family) return;
+        if (mountSeq !== frameMountSeq || !stage.isConnected || activeItem() !== family) return;
         if (existing && existing.dataset.loaded === "1" && existing.dataset.hasError !== "1") {
           existing.contentWindow?.postMessage({
             type: "family:report-update-error",
@@ -372,7 +380,7 @@ function artifactsPage() {
         }
         stage.replaceChildren(el("div", "empty-state", t("Family report unavailable. Check viewing access and refresh.")));
       }).finally(() => {
-        stage.classList.remove("loading");
+        if (mountSeq === frameMountSeq) stage.classList.remove("loading");
       });
       return;
     }
@@ -383,8 +391,8 @@ function artifactsPage() {
     f.title = a.title || t("Artifacts");
     f.setAttribute("allow", "autoplay; clipboard-write; fullscreen; microphone");
     f.setAttribute("referrerpolicy", "no-referrer");
-    f.onload = () => stage.classList.remove("loading");
-    f.onerror = () => stage.classList.remove("loading");
+    f.onload = () => { if (mountSeq === frameMountSeq) stage.classList.remove("loading"); };
+    f.onerror = () => { if (mountSeq === frameMountSeq) stage.classList.remove("loading"); };
     stage.classList.add("loading");
     f.src = src;
     stage.replaceChildren(bar, f);
@@ -581,6 +589,8 @@ function artifactsPage() {
       await api("artifacts/delete", { id: a.id });
       list = list.filter((x) => x.id !== a.id);
       if (active?.id === a.id) {
+        frameMountSeq++;
+        lastAppearance = "";
         active = null;
         frameURL = "";
         main?.querySelector("#artStage")?.replaceChildren();
@@ -599,6 +609,8 @@ function artifactsPage() {
     const view = main.querySelector("#artView");
     const cur = activeItem();
     if (active && !cur) {
+      frameMountSeq++;
+      lastAppearance = "";
       active = null;
       frameURL = "";
       main.querySelector("#artStage")?.replaceChildren();
@@ -1375,7 +1387,7 @@ function artifactsPage() {
         } else find(".fd-code").value = "";
         render();
         if (auth.key) load();
-        if (activeItem() === family && ["create","add","delete-family","family-owner","profile","set-member-limit","set-member-auto-upgrade"].includes(request.action)) mountFrame(family, true);
+        if (activeItem() === family && ["create","add","edit","renew","delete-family","family-owner","profile","set-member-limit","set-member-auto-upgrade","invite","revoke","policy","upgrade","cancel-upgrade"].includes(request.action)) mountFrame(family, true);
       } catch (err) {
         if (!book && canJoin) connection.hidden = false;
         const fallback = book
@@ -1832,11 +1844,14 @@ function artifactsPage() {
         headObserver = null;
       }
       if (typeof MutationObserver === "function") {
-        let lastAppearance = "";
+        lastAppearance = "";
         const syncAppearance = () => {
-          if (!main?.isConnected || main.hidden || activeItem() !== family) return;
+          if (!main?.isConnected || main.hidden || activeItem() !== family) {
+            lastAppearance = "";
+            return;
+          }
           const next = familyAppearance();
-          const key = `${next.theme}|${next.contrast}|${next.colorblind}`;
+          const key = appearanceKey(next);
           if (key === lastAppearance) return;
           lastAppearance = key;
           const frame = main.querySelector("#artStage > #artFrame[sandbox][srcdoc]");
@@ -2233,6 +2248,8 @@ function artifactsPage() {
       }
     },
     unmount() {
+      frameMountSeq++;
+      lastAppearance = "";
       if (themeObserver) {
         themeObserver.disconnect();
         themeObserver = null;
