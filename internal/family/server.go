@@ -27,7 +27,17 @@ import (
 const (
 	hdrEstimateMeta = "X-Magpie-Family-Estimate-Meta"
 	hdrEarlyReset   = "X-Magpie-Family-Early-Reset"
+	hdrPresence     = "X-Magpie-Family-Presence"
 )
+
+func isTruthyHeader(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
 
 type group struct {
 	Name    string       `json:"name"`
@@ -135,7 +145,7 @@ func validName(name string) bool {
 func NewServer(config []byte, dir string) (*Server, error) {
 	var groups []group
 	bad := errors.New("invalid family groups or duplicate grant")
-	if decode(config, &groups) != nil || len(groups) == 0 {
+	if decodeForwardCompat(config, &groups) != nil || len(groups) == 0 {
 		return nil, bad
 	}
 	srv := &Server{dir: dir, grants: map[string]grant{}, people: map[string]grant{}, groups: map[string]*group{}, Now: time.Now, limiter: newRateLimiter(), challenges: newChallengeStore(), mu: &sync.RWMutex{}}
@@ -268,13 +278,14 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		rw.WriteHeader(http.StatusForbidden)
 		return
 	}
+	isMemberAPIRoute := req.URL.Path == "/v1/check" || req.URL.Path == "/v1/usage" || req.URL.Path == "/v1/policy"
 	if req.URL.Path == "/v1/redeem" {
-		if srv.limiter != nil && !srv.limiter.allowAndRecord("redeem", clientIP, redeemRateLimitPerMin, now) {
+		if srv.limiter != nil && !srv.limiter.allowAndRecord(rateScopeRedeem, clientIP, redeemRateLimitPerMin, now) {
 			writeRateLimited(rw)
 			return
 		}
-	} else if req.URL.Path == "/v1/check" || req.URL.Path == "/v1/usage" || req.URL.Path == "/v1/policy" {
-		if srv.limiter != nil && srv.limiter.isBlocked("member-auth", clientIP, memberAuthFailLimitPerMin, now) {
+	} else if isMemberAPIRoute {
+		if srv.limiter != nil && srv.limiter.isBlocked(rateScopeMemberAuth, clientIP, memberAuthFailLimitPerMin, now) {
 			writeRateLimited(rw)
 			return
 		}
@@ -282,12 +293,17 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 	token, status := requestToken(req)
 	if status != 0 {
 		if status == http.StatusUnauthorized && srv.limiter != nil && req.URL.Path != "/v1/redeem" && req.URL.Path != "/v1/report" {
-			srv.limiter.recordFailure("member-auth", clientIP, now)
+			srv.limiter.recordFailure(rateScopeMemberAuth, clientIP, now)
 		}
 		rw.WriteHeader(status)
 		return
 	}
-	access := srv.grants[digest(token)]
+	tokenHash := digest(token)
+	if isMemberAPIRoute && srv.limiter != nil && srv.limiter.isBlocked(rateScopeMemberAPI, tokenHash, memberAPIRateLimitPerMin, now) {
+		writeRateLimited(rw)
+		return
+	}
+	access := srv.grants[tokenHash]
 	var permit Permit
 	var reportRecords map[string]authorization
 	var activeDevs int
@@ -317,9 +333,13 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		access, accessID, deviceID, activeSlot = srv.memberAccess(records, token, now)
 		if access.group == nil {
 			if srv.limiter != nil && req.URL.Path != "/v1/redeem" && req.URL.Path != "/v1/report" {
-				srv.limiter.recordFailure("member-auth", clientIP, now)
+				srv.limiter.recordFailure(rateScopeMemberAuth, clientIP, now)
 			}
 			rw.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if isMemberAPIRoute && srv.limiter != nil && !srv.limiter.allowAndRecord(rateScopeMemberAPI, tokenHash, memberAPIRateLimitPerMin, now) {
+			writeRateLimited(rw)
 			return
 		}
 		permit = activeSlot.Permit
@@ -386,7 +406,13 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		includeDevicesJSON := metricsHeader == "2" || req.Header.Get("X-Magpie-Family-Devices") == "1"
 		includeEstimateMeta := req.Header.Get(hdrEstimateMeta) == "1"
 		includeEarlyReset := req.Header.Get(hdrEarlyReset) == "1"
-		report, myDeviceCount, err := srv.memberReportWithRecords(access, now, includeLimits && !includeMetrics, includeMetrics, includeDevicesJSON, includeEstimateMeta, includeEarlyReset, reportRecords)
+		// Gating contract for Limits + Metrics:
+		//   - (Metrics=0, Limits=0): legacy base report; omits both pool.Audit and report.Limits.
+		//   - (Metrics=0, Limits=1): legacy limits/audit report; emits pool.Audit and report.Limits without full metrics.
+		//   - (Metrics=1|2, Limits=0|1): metrics report; omits pool.Audit (includeAudit=false) and emits full metrics + report.Limits.
+		includeAudit := includeLimits && !includeMetrics
+		includePresence := includeMetrics && isTruthyHeader(req.Header.Get(hdrPresence))
+		report, myDeviceCount, err := srv.memberReportWithRecords(access, now, includeAudit, includeMetrics, includeDevicesJSON, includeEstimateMeta, includeEarlyReset, includePresence, reportRecords)
 		if err != nil {
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
@@ -426,7 +452,7 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 			rw.WriteHeader(http.StatusForbidden)
 			return
 		}
-		if err := srv.saveDevice(access, deviceID, snap, permit.UsageFrom()); err != nil {
+		if err := srv.saveDeviceWithBackfill(access, deviceID, snap, permit.UsageFrom(), permit.HistoryFrom); err != nil {
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
 		}
@@ -461,7 +487,7 @@ func (srv *Server) read(path string) (map[string]*ledger, error) {
 		return map[string]*ledger{}, nil
 	}
 	var pools map[string]*ledger
-	if err != nil || decode(data, &pools) != nil || pools == nil {
+	if err != nil || decodeForwardCompat(data, &pools) != nil || pools == nil {
 		return nil, errors.New("unreadable family ledger")
 	}
 	for name, book := range pools {
@@ -477,6 +503,10 @@ func (srv *Server) save(access grant, snap Snapshot, coverageFrom int64) error {
 }
 
 func (srv *Server) saveDevice(access grant, deviceID string, snap Snapshot, coverageFrom int64) error {
+	return srv.saveDeviceWithBackfill(access, deviceID, snap, coverageFrom, 0)
+}
+
+func (srv *Server) saveDeviceWithBackfill(access grant, deviceID string, snap Snapshot, coverageFrom int64, backfillFrom int64) error {
 	if deviceID == "" {
 		deviceID = defaultDeviceID
 	}
@@ -515,7 +545,7 @@ func (srv *Server) saveDevice(access grant, deviceID string, snap Snapshot, cove
 			// upload so pre-reset buckets (< floorMS) can never bounce back.
 			srv.reconcileLedgerEarlyResets(access.group.Name, window.Pool, book, access.group, srv.capacities[access.group.Name][window.Pool])
 			prevUSD := book.Current.Entries[memberKey].USD()
-			accepted := book.acceptDeviceWithGroup(memberKey, deviceID, snap.At, window, usageSince, access.group)
+			accepted := book.acceptDeviceWithGroupAndBackfill(memberKey, deviceID, snap.At, window, usageSince, access.group, backfillFrom)
 			// Populate member breakdown if acceptDeviceWithSince just triggered a member-side early reset.
 			if len(book.History) > 0 && book.History[0].Reason == earlyResetReason && book.History[0].Reset == book.Current.Reset && len(book.History[0].Members) == 0 {
 				book.History[0].Members = buildArchiveMembers(book.History[0], access.group, srv.capacities[access.group.Name][window.Pool], book.History[0].Estimate)
@@ -628,10 +658,131 @@ func (srv *Server) scrubMemberUsageSince(groupName, memberName string, usageSinc
 	return ledgerChanged || historyChanged, nil
 }
 
+// markDevicesRevoked records RevokedAt metadata on the specified device
+// entries in the member's current (and pending) weekly ledger without deleting
+// or modifying historical usage. Callers MUST NOT hold access.json.lock.
+func (srv *Server) markDevicesRevoked(groupName, memberName string, deviceIDs []string, revokedAtMS int64) error {
+	if srv == nil || srv.dir == "" || groupName == "" || memberName == "" || len(deviceIDs) == 0 || revokedAtMS <= 0 {
+		return nil
+	}
+	targets := make(map[string]bool, len(deviceIDs))
+	for _, id := range deviceIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			id = defaultDeviceID
+		}
+		targets[id] = true
+	}
+	mu := srv.ledgerLock()
+	mu.Lock()
+	defer mu.Unlock()
+	path := srv.path(groupName)
+	pools, err := srv.read(path)
+	if err != nil {
+		return err
+	}
+	if len(pools) == 0 {
+		return nil
+	}
+	memberKey := digest(memberName)
+	fresh := freshMS
+	if policy, pErr := srv.readPolicy(); pErr == nil {
+		fresh = freshWindow(policy.IntervalSeconds)
+	}
+	markPeriod := func(cycle *period) bool {
+		if cycle == nil {
+			return false
+		}
+		periodChanged := false
+		if cycle.DeviceEntries != nil {
+			if devs := cycle.DeviceEntries[memberKey]; len(devs) > 0 {
+				for devID := range targets {
+					if s, ok := devs[devID]; ok && s.RevokedAt == 0 {
+						s.RevokedAt = revokedAtMS
+						devs[devID] = s
+						periodChanged = true
+					}
+				}
+				if periodChanged {
+					cycle.Entries[memberKey] = mergeDeviceSamplesWithFresh(devs, fresh)
+				}
+				return periodChanged
+			}
+		}
+		if targets[defaultDeviceID] {
+			if legacy, ok := cycle.Entries[memberKey]; ok && legacy.RevokedAt == 0 {
+				legacy.RevokedAt = revokedAtMS
+				if cycle.DeviceEntries == nil {
+					cycle.DeviceEntries = map[string]map[string]sample{}
+				}
+				cycle.DeviceEntries[memberKey] = map[string]sample{defaultDeviceID: legacy}
+				cycle.Entries[memberKey] = legacy
+				return true
+			}
+		}
+		return false
+	}
+	changed := false
+	for _, book := range pools {
+		if book == nil {
+			continue
+		}
+		if markPeriod(&book.Current) {
+			changed = true
+		}
+		if markPeriod(book.Pending) {
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	data, err := json.Marshal(pools)
+	if err != nil {
+		return err
+	}
+	return srv.writeLedgerFile(path, data, 0600)
+}
+
+// readActiveDeviceIDs reads a lock-free snapshot of access.json (written
+// atomically via steady.WriteFile) and returns each member's active/pending
+// device IDs keyed by digest(member.Name). Must be called before ledgerMu.RLock().
+func (srv *Server) readActiveDeviceIDs(current *group, now time.Time) map[string]map[string]bool {
+	if srv == nil || srv.dir == "" || current == nil {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(srv.dir, "access.json"))
+	if err != nil {
+		return nil
+	}
+	var records map[string]authorization
+	if decodeForwardCompat(raw, &records) != nil || records == nil {
+		return nil
+	}
+	out := make(map[string]map[string]bool, len(current.Members))
+	for _, person := range current.Members {
+		pid := person.id(current.Name)
+		memberKey := digest(person.Name)
+		activeSet := map[string]bool{}
+		if rec, ok := records[pid]; ok {
+			for _, slot := range rec.liveSlots(now) {
+				devID := slot.DeviceID
+				if devID == "" {
+					devID = defaultDeviceID
+				}
+				activeSet[devID] = true
+			}
+		}
+		out[memberKey] = activeSet
+	}
+	return out
+}
+
 func (srv *Server) report(current *group, now time.Time) (Report, error) {
 	if err := srv.reconcileGroupEarlyResets(current); err != nil {
 		log.Printf("family-usage: reconcile early resets for family %s failed: %v", current.Name, err)
 	}
+	activeByMember := srv.readActiveDeviceIDs(current, now)
 	mu := srv.ledgerLock()
 	mu.RLock()
 	defer mu.RUnlock()
@@ -645,7 +796,7 @@ func (srv *Server) report(current *group, now time.Time) (Report, error) {
 		fresh = freshWindow(policy.IntervalSeconds)
 	}
 	for _, name := range slices.Sorted(maps.Keys(pools)) {
-		report.Pools = append(report.Pools, pools[name].reportWithFresh(name, current, report.Now, fresh))
+		report.Pools = append(report.Pools, pools[name].reportWithFreshAndActive(name, current, report.Now, fresh, activeByMember))
 	}
 	return report, nil
 }

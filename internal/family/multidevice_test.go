@@ -434,6 +434,7 @@ func TestMultiDeviceConcurrentMergingAndAntiRollback(t *testing.T) {
 		t.Fatalf("create customer failed: %d", rw.Code)
 	}
 	env.bindClock()
+	seedRaceReleases(t, env.manager, env.dir, "0.4.5")
 
 	issueAndRedeem := func(label string) (string, redemption) {
 		t.Helper()

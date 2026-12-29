@@ -350,19 +350,26 @@ label.switch-row input[type=checkbox] { margin: 0; accent-color: var(--accent); 
 .chart-tip-sep { height: 1px; background: var(--line-2); margin: 3px 0 }
 .heartbeat-strip { padding-top: 6px; border-top: 1px solid var(--line-2); display: grid; gap: 4px }
 .heartbeat-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; font-size: 11px; color: var(--muted) }
-.heartbeat-stage { position: relative; width: 100%; height: 14px; outline: none; cursor: crosshair; user-select: none; touch-action: pan-y }
+.heartbeat-stage { position: relative; width: 100%; min-height: 14px; outline: none; cursor: crosshair; user-select: none; touch-action: pan-y }
 .heartbeat-stage:focus-visible { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); border-radius: 6px }
 .heartbeat-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block }
 .heartbeat-tip { min-width: 148px }
 .heartbeat-tip-list { display: flex; flex-wrap: wrap; gap: 3px 8px; margin-top: 2px }
-.heartbeat-tip-item { display: inline-flex; align-items: center; gap: 4px; color: var(--fg-2); line-height: 1.45; max-width: 100% }
+.heartbeat-tip-item { display: inline-flex; align-items: center; gap: 4px; color: var(--fg-2); line-height: 1.45; max-width: 100%; border-radius: 4px }
+.heartbeat-tip-item.is-hovered { color: var(--fg); font-weight: 600; background: var(--pill); padding: 0 4px }
 .heartbeat-tip-item i { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex: none }
 .heartbeat-tip-empty { color: var(--muted); line-height: 1.45 }
+.heartbeat-tip-empty.is-hovered { color: var(--fg); font-weight: 600 }
 
 .mem-list { display: grid; gap: 8px }
 .mem-card { background: var(--card-2); border: 1px solid var(--line); border-radius: 9px; padding: 10px 11px; display: grid; gap: 7px; min-width: 0 }
 .mem-card.is-you { border-color: color-mix(in srgb, var(--accent) 42%, var(--line)) }
 .mem-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none }
+.mem-presence { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); white-space: nowrap }
+.presence-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex: none; background: var(--faint) }
+.presence-dot.online { background: var(--good) }
+.presence-dot.warn { background: var(--warn) }
+.presence-dot.offline { background: var(--faint) }
 .mem-win-bar { display: grid; gap: 4px; min-width: 0 }
 .mem-win-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 3px 8px; font-size: 11px; color: var(--muted) }
 .mem-win-track-wrap { position: relative; padding-top: 0 }
@@ -842,6 +849,7 @@ const messages = {
   rejected: "本机上报快照被服务端校验拒绝（常见原因为系统时间偏差或快照数据异常），已跳过无效缓存，将在下次同步重新采集。",
   "proxy-env-blocked": "检测到异常的 API 端点覆盖或 hosts 劫持配置，已暂停采集与上报。请清理异常环境变量或 hosts 条目后重试。",
   "update-failed": "插件自动升级失败，将在后续同步中重试；如持续失败请检查网络连接或手动重新安装官方版本。",
+  "restart-required": "插件已自动升级至新版本，请重启 Antigravity 或重载 MCP 插件后刷新查看，无需重新输入邀请码。",
   integrity: "客户端完整性校验未通过（疑似修改或非官方构建）。请前往 https://github.com/RprPayador/agy-family-usage 重新安装官方签名版本，如需功能改进欢迎提交 Issue 或 PR。",
   busy: "插件正在同步，请稍后刷新。"
 };
@@ -955,6 +963,16 @@ const shortDay = (t, includeYear = false) => {
   const p = shanghaiParts(t);
   if (!p) return "—";
   return (includeYear ? `${p.year}/` : "") + `${p.month}/${p.day}`;
+};
+const relAgo = (ms, now) => {
+  if (!numeric(ms) || ms <= 0 || !numeric(now)) return "";
+  const diff = Math.max(0, now - ms);
+  const mins = Math.floor(diff / 60000);
+  if (mins < 1) return "刚刚";
+  if (mins < 60) return `${mins}分钟前`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 48) return `${hrs}小时前`;
+  return `${Math.floor(hrs / 24)}天前`;
 };
 const money = v => numeric(v) && v >= 0 ? (v > 0 && v < .0001 ? "<$0.0001" : "$" + v.toFixed(v && v < .01 ? 4 : 2)) : "—";
 const moneyAxis = (v, maxRef = null) => {
@@ -1340,10 +1358,36 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
     const postMinAt = validTime(pool?.start) ? pool.start : (hasEarly && earlyResetMarkersAll.length ? earlyResetMarkersAll.at(-1) : 0);
     const minAt = useFull ? (validTime(pool?.cycleStart) ? pool.cycleStart : 0) : postMinAt;
     const members = [];
-    for (const m of list(report.members)) {
+    const heartbeatMembers = [];
+    const rawMembers = list(report.members);
+    for (let rawIdx = 0; rawIdx < rawMembers.length; rawIdx++) {
+      const m = rawMembers[rawIdx];
       if (m.viewOnly) continue;
       const use = list(m.usage).find(u => u.pool === pool.name);
-      if (!use) continue;
+      const key = memberColorKey(m, rawIdx);
+      const displayName = m.name + (m.you ? " (我)" : "");
+      const color = resolveMemberColor(colorMap, m, rawIdx);
+      const lastSeen = numeric(m.lastSeen) && m.lastSeen > 0 ? m.lastSeen : 0;
+      const clientState = typeof m.clientState === "string" ? m.clientState : "";
+      const hasPresenceHeartbeat = m.online === true || lastSeen > 0 || clientState.toLowerCase() === "evidence";
+      if (!use) {
+        if (hasPresenceHeartbeat) {
+          heartbeatMembers.push({
+            key,
+            name: displayName,
+            color,
+            totalUsd: 0,
+            isBuckets: false,
+            hasNative: false,
+            pts: [],
+            at: 0,
+            online: m.online,
+            lastSeen,
+            clientState
+          });
+        }
+        continue;
+      }
       const rawSrc = useFull && Array.isArray(use.cycleTimeline) && use.cycleTimeline.length > 0
         ? use.cycleTimeline
         : list(use.timeline);
@@ -1356,19 +1400,42 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
       const baseUsd = useUsd(use);
       const preUsd = useFull ? useUsd(use.preReset) : 0;
       const totalUsd = useFull ? Math.max(baseUsd + preUsd, rawPts.length ? rawPts.at(-1).usd : 0) : baseUsd;
-      if (totalUsd <= 0 && !rawPts.length) continue;
-      members.push({
-        key: memberColorKey(m, members.length),
-        name: m.name + (m.you ? " (我)" : ""),
-        color: resolveMemberColor(colorMap, m, members.length),
+      if (totalUsd <= 0 && !rawPts.length) {
+        if (hasPresenceHeartbeat) {
+          heartbeatMembers.push({
+            key,
+            name: displayName,
+            color,
+            totalUsd: 0,
+            isBuckets: false,
+            hasNative: false,
+            pts: [],
+            at: use.at || 0,
+            online: m.online,
+            lastSeen,
+            clientState
+          });
+        }
+        continue;
+      }
+      const entry = {
+        key,
+        name: displayName,
+        color,
         totalUsd,
         isBuckets: useFull && Array.isArray(use.cycleTimeline) && use.cycleTimeline.length > 0 ? true : use.timelineSource === "buckets",
         hasNative: rawPts.length >= 1,
         pts: rawPts,
-        at: use.at || 0
-      });
+        at: use.at || 0,
+        online: m.online,
+        lastSeen,
+        clientState
+      };
+      members.push(entry);
+      heartbeatMembers.push(entry);
     }
     members.sort((a, b) => b.totalUsd - a.totalUsd);
+    heartbeatMembers.sort((a, b) => b.totalUsd - a.totalUsd);
     const srcObs = useFull && Array.isArray(pool.cycleObservations) && pool.cycleObservations.length > 0
       ? pool.cycleObservations
       : list(pool.observations);
@@ -1410,7 +1477,7 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
     const isSleep = grid.map((g, i) => i > 0 && g.at - grid[i - 1].at > SLEEP_GAP_MS);
     const usedPts = obs.filter(r => numeric(r.used)).map(r => ({ at: r.at, val: r.used }));
     const hasUsed = usedPts.length >= 1, hasUsd = members.length > 0 && grid.some(g => g.total > 0);
-    return { useFull, members, obs, times, grid, isSleep, usedPts, hasUsed, hasUsd };
+    return { useFull, members, heartbeatMembers, obs, times, grid, isSleep, usedPts, hasUsed, hasUsd };
   };
 
   const initFull = hasEarly ? buildScopeData("full") : null;
@@ -1437,7 +1504,7 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
     queueMicrotask(sweepChartObservers);
 
     const data = buildScopeData(sc);
-    const { useFull, members, obs, grid, isSleep, usedPts, hasUsed, hasUsd } = data;
+    const { useFull, members, heartbeatMembers, obs, grid, isSleep, usedPts, hasUsed, hasUsd } = data;
     if (members.length > 1 && hasUsd) title.append(mk("span", `${members.length} 人堆叠`, "tag"));
 
     if (hasEarly) {
@@ -1729,8 +1796,10 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
 
       // Colored Member Heartbeat Strip
       const cycleStart = validTime(pool.start) ? pool.start : (validTime(pool.reset) ? pool.reset - week : 0);
+      const hbMembers = Array.isArray(heartbeatMembers) ? heartbeatMembers : members;
       const events = [];
-      for (const m of members) {
+      for (const m of hbMembers) {
+        const seenAt = new Set();
         for (let i = 0; i < m.pts.length; i++) {
           const p = m.pts[i], delta = numeric(p.deltaUsd) ? p.deltaUsd : (i > 0 ? Math.max(0, p.usd - m.pts[i - 1].usd) : 0);
           if (m.isBuckets) {
@@ -1738,18 +1807,59 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
           } else if (i === 0 && m.pts.length > 1 && p.usd === 0 && cycleStart > 0 && Math.abs(p.at - cycleStart) < minute) {
             continue;
           }
-          events.push({ key: m.key, label: m.name, at: p.at, color: m.color, strong: delta > 0.5 });
+          seenAt.add(p.at);
+          events.push({ key: m.key, label: m.name, at: p.at, color: m.color, strong: delta > 0.5, source: "usage" });
         }
-        if (!m.pts.length && validTime(m.at)) events.push({ key: m.key, label: m.name, at: m.at, color: m.color, strong: m.totalUsd > 0.5 });
+        if (!m.pts.length && validTime(m.at)) {
+          seenAt.add(m.at);
+          events.push({ key: m.key, label: m.name, at: m.at, color: m.color, strong: m.totalUsd > 0.5, source: "usage" });
+        }
+        if (validTime(m.lastSeen) && !seenAt.has(m.lastSeen)) {
+          seenAt.add(m.lastSeen);
+          const stateLow = String(m.clientState || "").toLowerCase();
+          const stateLabel = stateLow === "evidence" ? "待核验" : (m.online === true ? "在线" : "离线");
+          events.push({ key: m.key, label: m.name, at: m.lastSeen, color: m.color, strong: false, source: "heartbeat", stateLabel });
+        }
       }
       if (events.length || obs.length) {
+        const activeEventKeys = new Set();
+        for (const ev of events) if (ev.at >= first && (ev.source === "heartbeat" || ev.at <= last)) activeEventKeys.add(ev.key);
+        const laneMembers = [];
+        const laneIndexByKey = new Map();
+        for (const m of hbMembers) {
+          if (!activeEventKeys.has(m.key) || laneIndexByKey.has(m.key)) continue;
+          laneIndexByKey.set(m.key, laneMembers.length);
+          laneMembers.push({ key: m.key, color: m.color, label: m.name });
+        }
+        const padTop = 2, padBottom = 2, obsGap = 2, obsBandH = 4;
+        const laneCount = laneMembers.length;
+        let laneH = 0, laneGap = 0, stageH = 14;
+        if (laneCount >= 1) {
+          if (laneCount <= 4) { laneH = 5; laneGap = 2; }
+          else if (laneCount <= 8) { laneH = 4; laneGap = 2; }
+          else { laneH = 3.5; laneGap = 1.5; }
+          const rawStageH = Math.max(14, Math.ceil(padTop + laneCount * laneH + (laneCount - 1) * laneGap + obsGap + obsBandH + padBottom));
+          const maxStageH = 120;
+          if (rawStageH > maxStageH) {
+            const avail = maxStageH - padTop - obsGap - obsBandH - padBottom;
+            const step = avail / laneCount;
+            laneGap = Math.min(1.5, step * 0.25);
+            laneH = Math.max(2, step - laneGap);
+            stageH = maxStageH;
+          } else {
+            stageH = rawStageH;
+          }
+        }
+        const obsY = stageH - padBottom - obsBandH;
+
         const hb = mk("div", "", "heartbeat-strip"), hbH = mk("div", "", "heartbeat-head");
-        hbH.append(mk("span", members.length > 1 ? "成员采样心跳（留白 = 休眠无新采样）" : "采样心跳（留白 = 休眠无新采样）"), mk("span", grid.length === 1 ? shortDate(first, false, crossYear) : `${shortDate(first, false, crossYear)} → ${shortDate(last, false, crossYear)}`));
+        hbH.append(mk("span", hbMembers.length > 1 ? "成员采样心跳（留白 = 休眠无新采样）" : "采样心跳（留白 = 休眠无新采样）"), mk("span", grid.length === 1 ? shortDate(first, false, crossYear) : `${shortDate(first, false, crossYear)} → ${shortDate(last, false, crossYear)}`));
         hb.append(hbH);
         const hbStage = mk("div", "", "heartbeat-stage");
+        hbStage.style.height = `${stageH}px`;
         hbStage.tabIndex = 0;
         hbStage.setAttribute("role", "slider");
-        hbStage.setAttribute("aria-label", members.length > 1 ? "查看成员采样心跳" : "查看采样心跳");
+        hbStage.setAttribute("aria-label", hbMembers.length > 1 ? "查看成员采样心跳" : "查看采样心跳");
         hbStage.setAttribute("aria-valuemin", 1);
         const hbTip = mk("div", "", "chart-tip heartbeat-tip"); hbTip.hidden = true;
         hb.append(hbStage);
@@ -1757,6 +1867,7 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
 
         let hbState = null;
         let activeBin = -1;
+        let activeLane = -1;
         let hbTipVisible = false;
         let hbAnchor = { x: 0, y: 0 };
         const formatRange = (sMs, eMs) => {
@@ -1764,26 +1875,57 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
           const s = shortDate(sMs, false, rangeCrossYear), e = shortDate(eMs, false, rangeCrossYear);
           return isSameShanghaiDay(sMs, eMs) ? `${s} – ${shortDate(eMs, true)}` : `${s} – ${e}`;
         };
-        const drawHb = (BW, BH) => {
+        const updateHoverLane = (state, hoveredLaneIdx) => {
+          if (!state?.hoverLaneLine) return;
+          if (hoveredLaneIdx >= 0 && hoveredLaneIdx < state.laneMembers.length) {
+            const cy = state.padTop + hoveredLaneIdx * (state.laneH + state.laneGap) + state.laneH / 2;
+            state.hoverLaneLine.setAttribute("y1", cy.toFixed(1));
+            state.hoverLaneLine.setAttribute("y2", cy.toFixed(1));
+            state.hoverLaneLine.setAttribute("stroke", state.laneMembers[hoveredLaneIdx].color);
+            state.hoverLaneLine.setAttribute("stroke-width", (state.laneH + 1).toFixed(1));
+            state.hoverLaneLine.setAttribute("stroke-opacity", "0.16");
+          } else if (hoveredLaneIdx === -2) {
+            const cy = state.obsY + state.obsBandH / 2;
+            state.hoverLaneLine.setAttribute("y1", cy.toFixed(1));
+            state.hoverLaneLine.setAttribute("y2", cy.toFixed(1));
+            state.hoverLaneLine.setAttribute("stroke", "var(--tone-5)");
+            state.hoverLaneLine.setAttribute("stroke-width", (state.obsBandH + 1).toFixed(1));
+            state.hoverLaneLine.setAttribute("stroke-opacity", "0.18");
+          } else {
+            state.hoverLaneLine.setAttribute("stroke-opacity", "0");
+          }
+        };
+        const drawHb = BW => {
+          const BH = stageH;
           hbStage.querySelector("svg")?.remove();
           const plotL = curPadL, plotR = curPadR, plotW = Math.max(40, BW - plotL - plotR);
           const BINS = Math.max(40, Math.min(260, Math.floor(plotW / 4.5)));
           const hbSvg = svgEl(null, "svg", { viewBox: `0 0 ${BW} ${BH}`, width: BW, height: BH, class: "heartbeat-svg" });
           hbStage.prepend(hbSvg);
-          svgEl(hbSvg, "line", { x1: plotL.toFixed(1), y1: BH - 0.5, x2: (plotL + plotW).toFixed(1), y2: BH - 0.5, stroke: "var(--line)", "stroke-width": 1 });
+          for (let l = 0; l < laneCount; l++) {
+            const cy = padTop + l * (laneH + laneGap) + laneH / 2;
+            svgEl(hbSvg, "line", { x1: plotL.toFixed(1), y1: cy.toFixed(1), x2: (plotL + plotW).toFixed(1), y2: cy.toFixed(1), stroke: "var(--line-2)", "stroke-width": 1, "stroke-opacity": "0.55" });
+          }
+          const obsCy = obsY + obsBandH / 2;
+          svgEl(hbSvg, "line", { x1: plotL.toFixed(1), y1: obsCy.toFixed(1), x2: (plotL + plotW).toFixed(1), y2: obsCy.toFixed(1), stroke: "var(--line-2)", "stroke-width": 1, "stroke-opacity": "0.55" });
+          svgEl(hbSvg, "line", { x1: plotL.toFixed(1), y1: (BH - 0.5).toFixed(1), x2: (plotL + plotW).toFixed(1), y2: (BH - 0.5).toFixed(1), stroke: "var(--line)", "stroke-width": 1 });
           const bins = Array.from({ length: BINS }, () => ({ members: new Map(), hasObs: false }));
           const binOf = at => last > first
             ? Math.max(0, Math.min(BINS - 1, Math.floor(((at - first) / (last - first)) * BINS)))
             : Math.floor(BINS / 2);
           for (const r of obs) if (r.at >= first && r.at <= last) bins[binOf(r.at)].hasObs = true;
           for (const ev of events) {
-            if (ev.at >= first && ev.at <= last) {
-              const b = bins[binOf(ev.at)];
+            if (ev.at >= first && (ev.source === "heartbeat" || ev.at <= last)) {
+              const b = bins[binOf(Math.min(ev.at, last))];
               const prev = b.members.get(ev.key);
-              if (!prev || ev.strong) b.members.set(ev.key, ev);
+              if (!prev || ev.strong || (prev.source === "heartbeat" && ev.source !== "heartbeat")) b.members.set(ev.key, ev);
             }
           }
           const slotW = plotW / BINS, barW = Math.max(1.6, Math.min(2.6, slotW * 0.62));
+          const hoverLaneLine = svgEl(hbSvg, "line", {
+            x1: plotL.toFixed(1), y1: "0", x2: (plotL + plotW).toFixed(1), y2: "0",
+            stroke: "var(--fg)", "stroke-width": Math.max(laneH, obsBandH).toFixed(1), "stroke-opacity": "0"
+          });
           const hoverRect = svgEl(hbSvg, "rect", {
             x: plotL.toFixed(1), y: "0", width: Math.max(2, slotW).toFixed(1), height: Math.max(1, BH - 1).toFixed(1),
             rx: "1", fill: "var(--fg)", opacity: "0"
@@ -1791,40 +1933,40 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
           bins.forEach((bin, i) => {
             const x = plotL + i * slotW + (slotW - barW) / 2;
             if (bin.members.size) {
-              const items = [...bin.members.values()], cnt = items.length, availH = Math.max(1, BH - 2);
-              let gapY = 0, segH;
-              if (cnt === 1) {
-                segH = Math.min(availH, items[0].strong ? 10.5 : 6.5);
-              } else {
-                gapY = (availH - 0.9 * (cnt - 1)) / cnt >= 2.2 ? 0.9 : Math.min(0.9, (availH * 0.25) / (cnt - 1));
-                segH = (availH - gapY * (cnt - 1)) / cnt;
+              for (const it of bin.members.values()) {
+                const laneIdx = laneIndexByKey.get(it.key);
+                if (laneIdx === undefined) continue;
+                const laneTop = padTop + laneIdx * (laneH + laneGap);
+                const segH = it.strong ? laneH : Math.max(2.5, laneH * 0.72);
+                const y = it.strong ? laneTop : laneTop + (laneH - segH) / 2;
+                const rx = Math.min(0.8, segH / 2);
+                svgEl(hbSvg, "rect", { x: x.toFixed(1), y: y.toFixed(2), width: barW.toFixed(1), height: segH.toFixed(2), rx: rx.toFixed(2), fill: it.color, opacity: it.strong ? "0.92" : "0.68" });
               }
-              const rx = Math.min(0.7, segH / 2);
-              let curB = BH - 1;
-              for (const it of items) {
-                const y = Math.max(0.5, curB - segH);
-                svgEl(hbSvg, "rect", { x: x.toFixed(1), y: y.toFixed(1), width: barW.toFixed(1), height: segH.toFixed(2), rx: rx.toFixed(2), fill: it.color, opacity: it.strong ? "0.92" : "0.68" });
-                curB = y - gapY;
-              }
-            } else if (bin.hasObs) {
-              svgEl(hbSvg, "rect", { x: x.toFixed(1), y: (BH - 5).toFixed(1), width: (barW * 0.85).toFixed(1), height: "4", rx: 0.6, fill: "var(--tone-5)", opacity: "0.3" });
+            }
+            if (bin.hasObs) {
+              svgEl(hbSvg, "rect", { x: x.toFixed(1), y: obsY.toFixed(1), width: (barW * 0.85).toFixed(1), height: String(obsBandH), rx: "0.6", fill: "var(--tone-5)", opacity: "0.72" });
             }
           });
-          hbState = { BW, BH, plotL, plotW, BINS, slotW, bins, hoverRect };
+          hbState = { BW, BH, plotL, plotW, BINS, slotW, bins, hoverRect, hoverLaneLine, laneMembers, padTop, laneH, laneGap, obsY, obsBandH };
           hbStage.setAttribute("aria-valuemax", BINS);
           if (activeBin >= BINS) activeBin = BINS - 1;
           if (hbTipVisible && activeBin >= 0) {
             hoverRect.setAttribute("x", (plotL + activeBin * slotW).toFixed(1));
             hoverRect.setAttribute("opacity", "0.1");
+            updateHoverLane(hbState, activeLane);
           }
         };
         onPadChange = () => { if (hbStage.isConnected && hbState) drawHb(hbState.BW, hbState.BH); };
-        watchChartBox(hbStage, drawHb, 300, 14, 180, 14);
+        watchChartBox(hbStage, drawHb, 300, stageH, 180, stageH);
 
         const hideHbTip = () => {
           hbTipVisible = false;
+          activeLane = -1;
           hideChartTip(hbTip);
-          if (hbState) hbState.hoverRect.setAttribute("opacity", "0");
+          if (hbState) {
+            hbState.hoverRect.setAttribute("opacity", "0");
+            updateHoverLane(hbState, -1);
+          }
           if (!tipVisible) show(grid.length - 1, false, false, false);
         };
 
@@ -1836,38 +1978,68 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
           return Math.min(BINS - 1, Math.floor(frac * BINS));
         };
 
-        const showHbBin = rawIdx => {
+        const laneIdxFromClientY = clientY => {
+          if (!hbState || !numeric(clientY)) return -1;
+          const { BH, laneMembers: lanes, padTop: top, laneH: lh, laneGap: lg, obsY: oy, obsBandH: oh } = hbState;
+          const rect = hbStage.getBoundingClientRect();
+          const relY = (clientY - rect.top) * (BH / Math.max(1, rect.height));
+          if (relY >= oy - 1 && relY <= oy + oh + 2) return -2;
+          if (!lanes.length) return -1;
+          const step = lh + lg;
+          const idx = Math.floor((relY - top + lg / 2) / step);
+          if (idx >= 0 && idx < lanes.length) {
+            const laneTop = top + idx * step;
+            if (relY >= laneTop - lg / 2 && relY <= laneTop + lh + lg / 2) return idx;
+          }
+          return -1;
+        };
+
+        const showHbBin = (rawIdx, hoveredLaneIdx = -1) => {
           if (!hbState) return;
           const { BW, plotL, BINS, slotW, bins, hoverRect } = hbState;
           const binIdx = Math.max(0, Math.min(BINS - 1, rawIdx));
           activeBin = binIdx;
+          activeLane = hoveredLaneIdx;
           hbTipVisible = true;
           const bin = bins[binIdx];
-          const binStart = first + (binIdx / BINS) * span;
-          const binEnd = first + ((binIdx + 1) / BINS) * span;
+          const binStart = Math.round(first + (binIdx / BINS) * span);
+          const binEnd = Math.round(first + ((binIdx + 1) / BINS) * span);
           const binMid = (binStart + binEnd) / 2;
           const rangeText = formatRange(binStart, binEnd);
 
           hoverRect.setAttribute("x", (plotL + binIdx * slotW).toFixed(1));
           hoverRect.setAttribute("opacity", "0.1");
+          updateHoverLane(hbState, hoveredLaneIdx);
 
           hbTip.replaceChildren(mk("b", rangeText));
           let summaryText = "";
+          const hoveredMemberKey = hoveredLaneIdx >= 0 && hoveredLaneIdx < laneMembers.length ? laneMembers[hoveredLaneIdx].key : null;
           if (bin.members.size) {
             const wrap = mk("div", "", "heartbeat-tip-list");
             const names = [];
             for (const it of bin.members.values()) {
               const chip = mk("span", "", "heartbeat-tip-item"), d = mk("i");
+              if (hoveredMemberKey && it.key === hoveredMemberKey) chip.classList.add("is-hovered");
               d.style.background = it.color;
-              chip.append(d, it.label);
+              const display = it.source === "heartbeat"
+                ? `${it.label}（最近心跳${it.stateLabel ? " · " + it.stateLabel : ""}）`
+                : it.label;
+              chip.append(d, display);
               wrap.append(chip);
-              names.push(it.label);
+              names.push(display);
             }
             hbTip.append(wrap);
             summaryText = names.join("、");
+            if (bin.hasObs) {
+              const obsNote = mk("div", "含系统观测采样", "heartbeat-tip-empty");
+              if (hoveredLaneIdx === -2) obsNote.classList.add("is-hovered");
+              hbTip.append(obsNote);
+            }
           } else if (bin.hasObs) {
             summaryText = "系统观测采样（无成员新增）";
-            hbTip.append(mk("div", summaryText, "heartbeat-tip-empty"));
+            const obsNote = mk("div", summaryText, "heartbeat-tip-empty");
+            if (hoveredLaneIdx === -2) obsNote.classList.add("is-hovered");
+            hbTip.append(obsNote);
           } else {
             summaryText = "休眠时段（无新采样）";
             hbTip.append(mk("div", summaryText, "heartbeat-tip-empty"));
@@ -1888,16 +2060,17 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
           show(findClosestIdx(binMid), false, false, true);
           positionChartTip(hbStage, hbTip, hbAnchor.x, hbAnchor.y);
         };
-        let hbTouchPendingToggle = false, hbTouchPendingTap = false, hbTouchDownX = 0, hbTouchDownY = 0, hbTouchDragged = false, hbTouchDownBin = -1;
+        let hbTouchPendingToggle = false, hbTouchPendingTap = false, hbTouchDownX = 0, hbTouchDownY = 0, hbTouchDragged = false, hbTouchDownBin = -1, hbTouchDownLane = -1;
         hbStage.onpointerdown = ev => {
           if (!hbState) return;
           const binIdx = binIdxFromClientX(ev.clientX);
+          const laneIdx = laneIdxFromClientY(ev.clientY);
           if (ev.pointerType === "touch") {
-            hbTouchDownX = ev.clientX; hbTouchDownY = ev.clientY; hbTouchDragged = false; hbTouchDownBin = binIdx;
+            hbTouchDownX = ev.clientX; hbTouchDownY = ev.clientY; hbTouchDragged = false; hbTouchDownBin = binIdx; hbTouchDownLane = laneIdx;
             if (hbTipVisible && binIdx === activeBin) { hbTouchPendingToggle = true; hbTouchPendingTap = false; }
             else { hbTouchPendingToggle = false; hbTouchPendingTap = true; }
           } else {
-            showHbBin(binIdx);
+            showHbBin(binIdx, laneIdx);
           }
         };
         hbStage.onpointermove = ev => {
@@ -1905,20 +2078,20 @@ function renderFamilyTrend(host, report, pool, colorMap, onScopeChange) {
           if (ev.pointerType === "touch") {
             const dx = Math.abs(ev.clientX - hbTouchDownX), dy = Math.abs(ev.clientY - hbTouchDownY);
             if (dx > 6 || dy > 6) { hbTouchDragged = true; hbTouchPendingToggle = false; hbTouchPendingTap = false; }
-            if (hbTouchDragged && dx >= dy) showHbBin(binIdxFromClientX(ev.clientX));
+            if (hbTouchDragged && dx >= dy) showHbBin(binIdxFromClientX(ev.clientX), laneIdxFromClientY(ev.clientY));
             return;
           }
-          showHbBin(binIdxFromClientX(ev.clientX));
+          showHbBin(binIdxFromClientX(ev.clientX), laneIdxFromClientY(ev.clientY));
         };
         hbStage.onpointerup = ev => {
           if (ev.pointerType === "touch" && !hbTouchDragged) {
             if (hbTouchPendingToggle) hideHbTip();
-            else if (hbTouchPendingTap && hbTouchDownBin >= 0) showHbBin(hbTouchDownBin);
+            else if (hbTouchPendingTap && hbTouchDownBin >= 0) showHbBin(hbTouchDownBin, hbTouchDownLane);
           }
-          hbTouchPendingToggle = false; hbTouchPendingTap = false; hbTouchDragged = false; hbTouchDownBin = -1;
+          hbTouchPendingToggle = false; hbTouchPendingTap = false; hbTouchDragged = false; hbTouchDownBin = -1; hbTouchDownLane = -1;
         };
         hbStage.onpointercancel = () => {
-          hbTouchPendingToggle = false; hbTouchPendingTap = false; hbTouchDragged = false; hbTouchDownBin = -1;
+          hbTouchPendingToggle = false; hbTouchPendingTap = false; hbTouchDragged = false; hbTouchDownBin = -1; hbTouchDownLane = -1;
         };
         hbStage.onpointerleave = bindTipHoverBridge(hbStage, hbTip, hideHbTip);
         hbStage.onkeydown = ev => {
@@ -2277,6 +2450,22 @@ function renderSelectedPoolView(report, pools, members, now) {
       if (!member.viewOnly) { const d = mk("i", "", "mem-dot"); d.style.background = col; idL.append(d); }
       idL.append(mk("strong", member.name));
       if (member.you) idL.append(mk("span", "我", "tag"));
+      const presenceState = typeof member.clientState === "string" ? member.clientState.trim().toLowerCase() : "";
+      const hasPresence = !member.viewOnly && (typeof member.online === "boolean" || (numeric(member.lastSeen) && member.lastSeen > 0) || Boolean(presenceState));
+      const isOnline = member.online === true;
+      const isEvidence = presenceState === "evidence";
+      if (hasPresence) {
+        const pres = mk("span", "", "mem-presence");
+        const dotCls = "presence-dot " + (isOnline ? (isEvidence ? "warn" : "online") : "offline");
+        pres.append(mk("i", "", dotCls));
+        const ago = numeric(member.lastSeen) && member.lastSeen > 0 ? relAgo(member.lastSeen, now) : "";
+        const stateText = isOnline ? (isEvidence ? "在线 · 待核验" : "在线") : "离线";
+        pres.append(mk("span", ago ? `${stateText} · ${ago}` : stateText));
+        if (numeric(member.lastSeen) && member.lastSeen > 0) {
+          pres.title = `${stateText} · 最后心跳 ${date(member.lastSeen)}${ago ? ` (${ago})` : ""}`;
+        }
+        idL.append(pres);
+      }
       if (softLimit) {
         idL.append(mk("span", softLimit.over ? `超限 · ${softLimit.shortTag}` : softLimit.shortTag, "tag " + (softLimit.over ? "danger" : "warning")));
       }
@@ -2319,7 +2508,9 @@ function renderSelectedPoolView(report, pools, members, now) {
         ? "无需上报"
         : focusUse
           ? money(displayUsd)
-          : (usage.length ? (pools.length > 1 ? "本池暂无消耗" : money(totalUsd)) : "本周暂无上报");
+          : (usage.length
+            ? (pools.length > 1 ? "本池暂无消耗" : money(totalUsd))
+            : (isEvidence ? "已在线 · 待核验" : (isOnline ? "已在线 · 本周暂无消费" : "本周暂无上报")));
       const idR = mk("span", "", "row");
       idR.append(mk("strong", statusText));
       if (focusUse && displayTokens > 0) idR.append(mk("small", `${formatTok(displayTokens, displayEstimatedTokens)} tok`));
@@ -2685,7 +2876,7 @@ function render(data, fromPoll = false) {
   get("familyReport").hidden = !data.server;
   get("readFamily").hidden = !data.server;
   get("syncBtn").hidden = !data.server || data.state === "view-only";
-  get("setup").hidden = !!data.server || data.state === "storage";
+  get("setup").hidden = !!data.server || data.state === "storage" || data.state === "restart-required";
   get("stopBox").hidden = !data.server && data.state !== "storage";
   if (pendingJoin) {
     if (data.server) {

@@ -64,7 +64,7 @@ func readQuotaRefreshState(dir string) (quotaRefreshState, error) {
 		return quotaRefreshState{}, errUnavailable
 	}
 	var state quotaRefreshState
-	if decode(data, &state) != nil {
+	if decodeForwardCompat(data, &state) != nil {
 		return quotaRefreshState{}, errUnavailable
 	}
 	return state, nil
@@ -194,7 +194,7 @@ func readQuotaSnapshots(dir string) (quotaSnapshotStore, error) {
 		return nil, errUnavailable
 	}
 	var store quotaSnapshotStore
-	if decode(data, &store) != nil || store == nil {
+	if decodeForwardCompat(data, &store) != nil || store == nil {
 		return nil, errUnavailable
 	}
 	return store, nil
@@ -632,32 +632,46 @@ func enrichAdminReport(report *Report, book directory, records map[string]author
 			member.IntegrityRejectCount = worstRejCnt
 			member.Audit = aggregateDeviceAudit(rec.slots(), now)
 			if primary := rec.primaryClientSlot(now, interval); primary != nil {
-				clientName, version, _, lastSeen, online := primary.clientInfo(now, interval)
+				clientName, version, st, lastSeen, online := primary.clientInfo(now, interval)
 				if clientName != "" {
 					member.Client = strings.TrimSpace(clientName + " " + version)
 					member.LastSeen = lastSeen
+					member.Online = online
 					if online {
-						member.ClientState = "online"
+						if st != "" && st != "sent" && st != "ok" && st != "online" {
+							member.ClientState = st
+						} else {
+							member.ClientState = "online"
+						}
 					} else {
 						member.ClientState = "offline"
 					}
 				}
 			}
-			if len(member.Devices) > 0 {
-				slotByID := make(map[string]deviceAccess)
-				for _, slot := range rec.slots() {
+			slots := rec.slots()
+			hadUsageDevices := len(member.Devices) > 0
+			seenDeviceIDs := make(map[string]bool, len(member.Devices))
+			if hadUsageDevices {
+				slotByID := make(map[string]deviceAccess, len(slots))
+				for _, slot := range slots {
 					slotByID[slot.DeviceID] = slot
 				}
 				for dIdx := range member.Devices {
 					dev := &member.Devices[dIdx]
+					seenDeviceIDs[dev.DeviceID] = true
 					if slot, ok := slotByID[dev.DeviceID]; ok {
 						dev.Label = displayDeviceLabel(slot.DeviceID, slot.Label)
 						clientName, version, st, lastSeen, online := slot.clientInfo(now, interval)
 						dev.Client = clientName
 						dev.Version = version
-						dev.State = st
+						if slot.Revoked {
+							dev.State = "reported"
+							dev.Online = false
+						} else {
+							dev.State = st
+							dev.Online = online
+						}
 						dev.LastSeen = lastSeen
-						dev.Online = online
 						dev.IntegrityStatus = slot.IntegrityStatus
 						dev.IntegrityReason = slot.IntegrityReason
 						dev.IntegrityHash = slot.IntegrityHash
@@ -665,8 +679,40 @@ func enrichAdminReport(report *Report, book directory, records map[string]author
 						dev.Audit = slices.Clone(slot.Audit)
 					} else {
 						dev.Label = displayDeviceLabel(dev.DeviceID, dev.Label)
+						dev.State = "reported"
+						dev.Online = false
 					}
 				}
+			}
+			for _, slot := range slots {
+				if slot.Revoked || seenDeviceIDs[slot.DeviceID] {
+					continue
+				}
+				clientName, version, st, lastSeen, online := slot.clientInfo(now, interval)
+				includeSlot := false
+				if !hadUsageDevices {
+					includeSlot = lastSeen > 0 || online || (st != "" && st != "uninstalled")
+				} else {
+					includeSlot = online || (st != "" && st != "offline" && st != "uninstalled")
+				}
+				if !includeSlot {
+					continue
+				}
+				member.Devices = append(member.Devices, MemberDeviceUsage{
+					DeviceID:             slot.DeviceID,
+					Label:                displayDeviceLabel(slot.DeviceID, slot.Label),
+					Online:               online,
+					Client:               clientName,
+					Version:              version,
+					State:                st,
+					LastSeen:             lastSeen,
+					IntegrityStatus:      slot.IntegrityStatus,
+					IntegrityReason:      slot.IntegrityReason,
+					IntegrityHash:        slot.IntegrityHash,
+					IntegrityRejectCount: slot.IntegrityRejectCount,
+					Audit:                slices.Clone(slot.Audit),
+				})
+				seenDeviceIDs[slot.DeviceID] = true
 			}
 		}
 		for hIdx := range pool.History {

@@ -102,6 +102,7 @@ type vpsRefreshJob struct {
 	owner    string
 	reason   string // "manual", "stale", "behind_usage", "usage_event", "auto_hourly"
 	isManual bool
+	seq      uint64
 }
 
 // VPSRefresher executes official isolated `agy usage --output-format json`
@@ -117,6 +118,7 @@ type VPSRefresher struct {
 	onDone          func(familyName string, snapshots []QuotaSnapshot, status FamilyRefreshStatus)
 	onAttempt       func(owner string, attemptAt time.Time)
 	mu              sync.Mutex
+	nextSeq         uint64
 	running         bool
 	idleCh          chan struct{}
 	pending         map[string]vpsRefreshJob
@@ -446,7 +448,7 @@ func (r *VPSRefresher) StatusOverlay(familyName, owner string, existing *FamilyR
 				if existing != nil {
 					st.RequestedAt = existing.RequestedAt
 					st.CompletedAt = existing.CompletedAt
-					if existing.Mode != "" {
+					if existing.Mode != "" && existing.Mode != "refreshing" && !existing.Refreshing {
 						st.Mode = existing.Mode
 						if existing.Source != "" {
 							st.Source = existing.Source
@@ -525,6 +527,7 @@ func (r *VPSRefresher) Enqueue(familyName, owner, reason string, existing *Famil
 			r.promoteToManualLocked(familyName)
 		}
 		st := r.refreshingStatus(existing, job.reason, now)
+		st.refreshSeq = job.seq
 		if isManual {
 			st.RequestedAt = now.UnixMilli()
 		}
@@ -544,11 +547,14 @@ func (r *VPSRefresher) Enqueue(familyName, owner, reason string, existing *Famil
 		}
 	}
 
+	r.nextSeq++
+	seq := r.nextSeq
 	r.pending[familyName] = vpsRefreshJob{
 		family:   familyName,
 		owner:    normOwner,
 		reason:   reason,
 		isManual: isManual,
+		seq:      seq,
 	}
 	if isManual {
 		r.manualOrder = append(r.manualOrder, familyName)
@@ -562,6 +568,7 @@ func (r *VPSRefresher) Enqueue(familyName, owner, reason string, existing *Famil
 	}
 	st := r.refreshingStatus(existing, reason, now)
 	st.RequestedAt = now.UnixMilli()
+	st.refreshSeq = seq
 	return st, true
 }
 
@@ -886,6 +893,7 @@ func (r *VPSRefresher) drain() {
 
 			// Persist snapshot/status before clearing r.active[fam] (via defer above)
 			// while holding neither r.mu nor Managed.mu across callbacks.
+			status.refreshSeq = job.seq
 			if r.onDone != nil {
 				r.onDone(job.family, snaps, status)
 			}
