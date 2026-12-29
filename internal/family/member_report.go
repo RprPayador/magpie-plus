@@ -221,7 +221,7 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 			}
 			srv.enrichMemberMetrics(full.Group, pool)
 			if pool.Estimate <= 0 {
-				srv.applyPlanHistoryEstimateForPool(full.Group, pool, now)
+				srv.applyPlanHistoryEstimateForPool(full.Group, pool, now, true)
 			}
 		}
 	} else {
@@ -235,7 +235,7 @@ func (srv *Server) memberReportWithRecords(access grant, now time.Time, includeA
 			srv.populatePoolAlignment(full.Group, pool)
 			applyEstimateToPool(pool, srv.resolvePoolEstimateLocal(full.Group, pool))
 			if pool.Estimate <= 0 {
-				srv.applyPlanHistoryEstimateForPool(full.Group, pool, now)
+				srv.applyPlanHistoryEstimateForPool(full.Group, pool, now, false)
 			}
 		}
 	}
