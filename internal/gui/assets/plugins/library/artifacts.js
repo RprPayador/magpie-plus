@@ -395,6 +395,10 @@ function artifactsPage() {
           contrast === "more" || contrast === "normal" ? `data-contrast="${contrast}"` : "",
           colorblind === "1" ? 'data-colorblind="1"' : "",
         ].filter(Boolean).join(" ");
+        target.onload = () => {
+          if (mountSeq !== frameMountSeq || !target.isConnected || !main?.isConnected || activeItem() !== family) return;
+          target.contentWindow?.postMessage({ type: "family:visibility", visible: !main.hidden }, "*");
+        };
         target.srcdoc = rootAttrs
           ? page.html.replace('<html lang="zh-CN">', `<html lang="zh-CN" ${rootAttrs}>`)
           : page.html;

@@ -2001,8 +2001,8 @@ func Admin(ctx context.Context, address, key string, input AdminRequest) (AdminR
 		return result, err
 	}
 	defer res.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(res.Body, 4<<20))
-	if err != nil || res.StatusCode != 200 || decode(raw, &result) != nil {
+	raw, err := io.ReadAll(io.LimitReader(res.Body, (4<<20)+1))
+	if err != nil || len(raw) > 4<<20 || res.StatusCode != 200 || decodeResponse(raw, &result) != nil {
 		return result, errUnavailable
 	}
 	if connect {
