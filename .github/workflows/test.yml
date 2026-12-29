@@ -172,9 +172,9 @@ jobs:
           go test -timeout 10m -tags "${{ steps.tags.outputs.tags }}" ./internal/plugin/... -run '^TestFlowBigReplyProd$' -count=1
 
       # community-plugins/family-usage is a standalone Go submodule whose
-      # production code is Windows-only while frontend_test.go runs on all
-      # platforms. Run the cross-platform test suite and cross-vet the
-      # Windows target on Linux.
+      # production binary is Windows-only while its unit and frontend tests run
+      # on non-Windows platforms via local_unix_test.go. Run the cross-platform
+      # test suite and cross-vet the Windows target on Linux.
       - name: Family usage plugin (Linux)
         if: runner.os == 'Linux' && matrix.part == ''
         working-directory: community-plugins/family-usage
