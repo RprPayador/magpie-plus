@@ -1466,3 +1466,344 @@ func TestDualBasisAnomalyCheckStillCatchesRealHistoricalPollution(t *testing.T) 
 		t.Fatalf("real historical pollution (rawEst > 1.30x baseline) must still trigger estimate_anomaly, got %+v", audit.Signals)
 	}
 }
+
+func TestDetectLeakRiskPrevWindowUsesIndependentReserveSnapshot(t *testing.T) {
+	sr1 := bjtMS(12, 24, 19, 0)
+	sr2 := bjtMS(12, 25, 0, 0)
+	t0 := bjtMS(12, 24, 18, 0)
+
+	// Prev window (sr1): clean rest anchor at 20% ($440 -> fRest = $2200), then
+	// +2.5% real unreported leak (+10.0% sessionUsed) with 0 active reserve.
+	// Current window (sr2): opens 2.0% active reserve (+2.0% used, +2.0% session).
+	// Previously, curWindowReserve (2.0) + reserveMargin (0.75) = 2.75 > 2.5 suppressed sr1's leak.
+	samples := []officialQuotaSample{
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 20.0, SessionUsed: f64(0.0), SessionReset: sr1},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 15*60000, Used: 20.0, SessionUsed: f64(0.0), SessionReset: sr1},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 45*60000, Used: 22.5, SessionUsed: f64(10.0), SessionReset: sr1},
+		// Transition to sr2 and open 2.0% active reserve.
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 70*60000, Used: 22.5, SessionUsed: f64(0.2), SessionReset: sr2},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 85*60000, Used: 22.5, SessionUsed: f64(0.2), SessionReset: sr2},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 100*60000, Used: 24.5, SessionUsed: f64(2.2), SessionReset: sr2},
+	}
+
+	t.Run("current_window_reserve_does_not_suppress_prev_window_leak", func(t *testing.T) {
+		obs := []QuotaObservation{
+			{At: t0, Used: 20.0, USD: f64(440.0)},
+			{At: t0 + 45*60000, Used: 22.5, USD: f64(440.0)},
+			{At: t0 + 100*60000, Used: 24.5, USD: f64(440.0)},
+		}
+		pool := Pool{
+			Name: "Gemini", Reset: testCycleReset, Read: t0 + 100*60000, Used: f64(24.5),
+			AtRead: 440.0, Coverage: "complete", Members: makeSpenders(), Observations: obs,
+		}
+		res := analyzeReserve(samples, &pool)
+		if !res.leakSuspect || res.total != 0 || !strings.Contains(res.leakDetail, "前序5h窗口") {
+			t.Fatalf("expected prev-window leak to fire despite curWindowReserve=2%%, got %+v", res)
+		}
+		if res.leakDeltaUsed < 2.4 || res.leakGapUSD < 50 || res.leakGapUSD > 60 {
+			t.Fatalf("unexpected prev-window leak metrics: deltaUsed=%.2f gapUSD=%.2f detail=%q", res.leakDeltaUsed, res.leakGapUSD, res.leakDetail)
+		}
+	})
+
+	t.Run("delayed_usd_upload_still_absorbs_prev_window_leak", func(t *testing.T) {
+		// Delayed upload in sr2 brings USD to $440 + $99 (= 4.5% implied: covers 2.0% postUsedDelta + 2.5% prev gap).
+		obsAbsorbed := []QuotaObservation{
+			{At: t0, Used: 20.0, USD: f64(440.0)},
+			{At: t0 + 45*60000, Used: 22.5, USD: f64(440.0)},
+			{At: t0 + 100*60000, Used: 24.5, USD: f64(539.0)},
+		}
+		pool := Pool{
+			Name: "Gemini", Reset: testCycleReset, Read: t0 + 100*60000, Used: f64(24.5),
+			AtRead: 539.0, Coverage: "complete", Members: makeSpenders(), Observations: obsAbsorbed,
+		}
+		res := analyzeReserve(samples, &pool)
+		if res.leakSuspect {
+			t.Fatalf("expected delayed USD absorption to clear prev-window leak, got %+v", res)
+		}
+		if res.same != 2 || res.total != 2 {
+			t.Fatalf("expected current window reserve=2%% preserved after absorption, got %+v", res)
+		}
+	})
+}
+
+func TestDetectLeakRiskMixedWindowLinearDecomposition(t *testing.T) {
+	sr := bjtMS(12, 24, 23, 0)
+	t0 := bjtMS(12, 24, 18, 0)
+	fRest := 2200.0
+
+	t.Run("2pct_real_leak_plus_2pct_reserve_2.5x_detected", func(t *testing.T) {
+		// du = 4.0%, ds = 10.0% (2.5x) -> realUsedDelta = 2.0%, impliedReserve = 2.0%.
+		samples := []officialQuotaSample{
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 20.0, SessionUsed: f64(0.0), SessionReset: sr},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 15*60000, Used: 20.0, SessionUsed: f64(0.0), SessionReset: sr},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 30*60000, Used: 24.0, SessionUsed: f64(10.0), SessionReset: sr},
+		}
+		obs := []QuotaObservation{
+			{At: t0, Used: 20.0, USD: f64(440.0)},
+			{At: t0 + 30*60000, Used: 24.0, USD: f64(440.0)},
+		}
+		suspect, excess, ds, gap, detail := detectLeakRiskWithUSD(samples, obsUSDLookup(obs), fRest, 2.0)
+		if !suspect || math.Abs(excess-2.0) > 0.05 || math.Abs(ds-10.0) > 0.05 || gap < 42 || gap > 46 {
+			t.Fatalf("expected 2%% leak + 2%% reserve to fire, got suspect=%v excess=%v ds=%v gap=%v detail=%q", suspect, excess, ds, gap, detail)
+		}
+		if !strings.Contains(detail, "隐含预扣约 +2.00%") {
+			t.Fatalf("expected impliedReserve in detail, got %q", detail)
+		}
+	})
+
+	t.Run("2pct_real_leak_plus_3pct_reserve_2.2x_detected", func(t *testing.T) {
+		// du = 5.0%, ds = 11.0% (2.2x) -> realUsedDelta = 2.0%, impliedReserve = 3.0%.
+		samples := []officialQuotaSample{
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 20.0, SessionUsed: f64(0.0), SessionReset: sr},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 15*60000, Used: 20.0, SessionUsed: f64(0.0), SessionReset: sr},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 30*60000, Used: 25.0, SessionUsed: f64(11.0), SessionReset: sr},
+		}
+		obs := []QuotaObservation{
+			{At: t0, Used: 20.0, USD: f64(440.0)},
+			{At: t0 + 30*60000, Used: 25.0, USD: f64(440.0)},
+		}
+		suspect, excess, ds, gap, detail := detectLeakRiskWithUSD(samples, obsUSDLookup(obs), fRest, 3.0)
+		if !suspect || math.Abs(excess-2.0) > 0.05 || math.Abs(ds-11.0) > 0.05 || gap < 42 || gap > 46 {
+			t.Fatalf("expected 2%% leak + 3%% reserve to fire, got suspect=%v excess=%v ds=%v gap=%v detail=%q", suspect, excess, ds, gap, detail)
+		}
+		if !strings.Contains(detail, "隐含预扣约 +3.00%") {
+			t.Fatalf("expected impliedReserve in detail, got %q", detail)
+		}
+	})
+
+	t.Run("pure_reserve_no_false_positive", func(t *testing.T) {
+		// du = 3.0%, ds = 3.0% -> realUsedDelta = 0.0%.
+		samples := []officialQuotaSample{
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 20.0, SessionUsed: f64(0.0), SessionReset: sr},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 30*60000, Used: 23.0, SessionUsed: f64(3.0), SessionReset: sr},
+		}
+		obs := []QuotaObservation{
+			{At: t0, Used: 20.0, USD: f64(440.0)},
+			{At: t0 + 30*60000, Used: 23.0, USD: f64(440.0)},
+		}
+		if suspect, _, _, _, detail := detectLeakRiskWithUSD(samples, obsUSDLookup(obs), fRest, 3.0); suspect {
+			t.Fatalf("pure reserve falsely flagged: %q", detail)
+		}
+	})
+
+	t.Run("reported_spend_plus_reserve_no_false_positive", func(t *testing.T) {
+		// 2.0% reported real spend ($44 at $2200) + 3.0% active reserve -> realExcess = 0%.
+		samples := []officialQuotaSample{
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 20.0, SessionUsed: f64(0.0), SessionReset: sr},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 30*60000, Used: 25.0, SessionUsed: f64(11.0), SessionReset: sr},
+		}
+		obs := []QuotaObservation{
+			{At: t0, Used: 20.0, USD: f64(440.0)},
+			{At: t0 + 30*60000, Used: 25.0, USD: f64(484.0)},
+		}
+		if suspect, _, _, _, detail := detectLeakRiskWithUSD(samples, obsUSDLookup(obs), fRest, 3.0); suspect {
+			t.Fatalf("reported spend + reserve falsely flagged: %q", detail)
+		}
+	})
+
+	t.Run("mixed_interval_below_minExcess_no_false_positive", func(t *testing.T) {
+		// 1.2% real + 2.0% reserve -> du = 3.2%, ds = 6.8% -> realUsedDelta = 1.2% < 1.5%.
+		samples := []officialQuotaSample{
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 20.0, SessionUsed: f64(0.0), SessionReset: sr},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 30*60000, Used: 23.2, SessionUsed: f64(6.8), SessionReset: sr},
+		}
+		obs := []QuotaObservation{
+			{At: t0, Used: 20.0, USD: f64(440.0)},
+			{At: t0 + 30*60000, Used: 23.2, USD: f64(440.0)},
+		}
+		if suspect, _, _, _, detail := detectLeakRiskWithUSD(samples, obsUSDLookup(obs), fRest, 2.0); suspect {
+			t.Fatalf("mixed interval with realUsedDelta=1.2%% (<1.5%%) falsely flagged: %q", detail)
+		}
+	})
+
+	t.Run("anomalous_upward_session_spike_skipped", func(t *testing.T) {
+		// du = 2.0%, ds = 12.0% > 4*2.0 + 2.5 = 10.5% -> skipped by upward deviation guard.
+		samples := []officialQuotaSample{
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 20.0, SessionUsed: f64(0.0), SessionReset: sr},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 30*60000, Used: 22.0, SessionUsed: f64(12.0), SessionReset: sr},
+		}
+		obs := []QuotaObservation{
+			{At: t0, Used: 20.0, USD: f64(440.0)},
+			{At: t0 + 30*60000, Used: 22.0, USD: f64(440.0)},
+		}
+		if suspect, _, _, _, detail := detectLeakRiskWithUSD(samples, obsUSDLookup(obs), fRest, 0); suspect {
+			t.Fatalf("anomalous upward session spike falsely flagged: %q", detail)
+		}
+	})
+}
+
+func TestCrossWindowCarryFIFOTTL(t *testing.T) {
+	const hourMS = int64(60 * 60 * 1000)
+	t0 := bjtMS(12, 24, 10, 0) // t = 0h
+	sr1 := t0 + 1*hourMS
+	sr2 := t0 + 6*hourMS
+	sr3 := t0 + 11*hourMS
+	sr4 := t0 + 16*hourMS
+
+	samples := []officialQuotaSample{
+		// W1 (ends at t = 0h): open 1% reserve -> carried into W2 with fromRead = t0.
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 - 30*60000, Used: 30.0, SessionUsed: f64(1.0), SessionReset: sr1},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 - 15*60000, Used: 30.0, SessionUsed: f64(1.0), SessionReset: sr1},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 31.0, SessionUsed: f64(2.0), SessionReset: sr1},
+		// W2 (ends at t = 5h): carries W1's 1%, opens another 1% reserve -> carried into W3 with fromRead = t0+5h.
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 2*hourMS, Used: 31.0, SessionUsed: f64(1.0), SessionReset: sr2},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 3*hourMS, Used: 31.0, SessionUsed: f64(1.0), SessionReset: sr2},
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 5*hourMS, Used: 32.0, SessionUsed: f64(2.0), SessionReset: sr2},
+		// W3 at t = 6.5h: W1 lot (age 6.5h > 6h) expires, W2 lot (age 1.5h <= 6h) stays alive -> carry = 1%.
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 6*hourMS + 30*60000, Used: 32.0, SessionUsed: f64(1.0), SessionReset: sr3},
+		// W3 at t = 10.5h: W2 lot (age 5.5h <= 6h) still alive -> carry = 1%.
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 10*hourMS + 30*60000, Used: 32.0, SessionUsed: f64(1.0), SessionReset: sr3},
+		// W4 at t = 11.5h: W2 lot (age 6.5h > 6h) independently expires -> carry = 0%.
+		{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 11*hourMS + 30*60000, Used: 32.0, SessionUsed: f64(1.0), SessionReset: sr4},
+	}
+
+	states := buildReserveTimeline(samples, nil, 0)
+	if len(states) != len(samples) {
+		t.Fatalf("expected %d states, got %d", len(samples), len(states))
+	}
+	if states[5].same != 1 || states[5].carry != 1 || states[5].total != 2 {
+		t.Fatalf("W2 end (t=5h): got same=%v carry=%v total=%v, want 1/1/2", states[5].same, states[5].carry, states[5].total)
+	}
+	if states[6].carry != 1 || states[6].total != 1 {
+		t.Fatalf("W3 at t=6.5h (W1 expired, W2 alive): got carry=%v total=%v, want 1/1", states[6].carry, states[6].total)
+	}
+	if states[7].carry != 1 || states[7].total != 1 {
+		t.Fatalf("W3 at t=10.5h (W2 still within 6h TTL): got carry=%v total=%v, want 1/1", states[7].carry, states[7].total)
+	}
+	if states[8].carry != 0 || states[8].total != 0 {
+		t.Fatalf("W4 at t=11.5h (W2 expired): got carry=%v total=%v, want 0/0", states[8].carry, states[8].total)
+	}
+}
+
+func TestCrossWindowCarryFIFORefundAbsorptionAndCap(t *testing.T) {
+	const hourMS = int64(60 * 60 * 1000)
+	t0 := bjtMS(12, 24, 10, 0)
+
+	t.Run("single_refund_releases_oldest_lot_preserving_newer_ttl", func(t *testing.T) {
+		sr1 := t0 + 1*hourMS
+		sr2 := t0 + 5*hourMS
+		sr3 := t0 + 10*hourMS
+		sr4 := t0 + 15*hourMS
+		samples := []officialQuotaSample{
+			// W1 (ends t=0h): open 1% reserve -> Lot 1 (fromRead = t0).
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 - 30*60000, Used: 30.0, SessionUsed: f64(1.0), SessionReset: sr1},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 - 15*60000, Used: 30.0, SessionUsed: f64(1.0), SessionReset: sr1},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 31.0, SessionUsed: f64(2.0), SessionReset: sr1},
+			// W2 (ends t=4h): open 1% reserve -> Lot 2 (fromRead = t0+4h).
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 2*hourMS, Used: 31.0, SessionUsed: f64(1.0), SessionReset: sr2},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 3*hourMS, Used: 31.0, SessionUsed: f64(1.0), SessionReset: sr2},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 4*hourMS, Used: 32.0, SessionUsed: f64(2.0), SessionReset: sr2},
+			// W3 at t=5h: both lots alive -> carry = 2%.
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 5*hourMS, Used: 32.0, SessionUsed: f64(2.2), SessionReset: sr3},
+			// W3 at t=5.5h: single -1% refund consumes oldest Lot 1 (t=0h), leaving Lot 2 (t=4h).
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 5*hourMS + 30*60000, Used: 31.0, SessionUsed: f64(1.2), SessionReset: sr3},
+			// W3 at t=7h: past Lot 1's 6h TTL, but Lot 2 is only 3h old -> carry must stay 1%.
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 7*hourMS, Used: 31.0, SessionUsed: f64(1.2), SessionReset: sr3},
+			// W4 at t=10.5h: Lot 2 is now 6.5h old -> expires to 0%.
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 10*hourMS + 30*60000, Used: 31.0, SessionUsed: f64(1.2), SessionReset: sr4},
+		}
+		states := buildReserveTimeline(samples, nil, 0)
+		if states[6].carry != 2 {
+			t.Fatalf("at t=5h: got carry=%v, want 2", states[6].carry)
+		}
+		if states[7].carry != 1 {
+			t.Fatalf("at t=5.5h after -1%% refund: got carry=%v, want 1", states[7].carry)
+		}
+		if states[8].carry != 1 {
+			t.Fatalf("at t=7h (Lot 2 still within TTL): got carry=%v, want 1", states[8].carry)
+		}
+		if states[9].carry != 0 {
+			t.Fatalf("at t=10.5h (Lot 2 expired): got carry=%v, want 0", states[9].carry)
+		}
+	})
+
+	t.Run("usd_absorption_fifo_consumes_oldest_lot_first", func(t *testing.T) {
+		sr1 := t0 + 1*hourMS
+		sr2 := t0 + 5*hourMS
+		sr3 := t0 + 10*hourMS
+		// W1 (ends t=0h): open 2% -> Lot 1 (2%@0h, fromUsed=32, fromUSD=600).
+		// W2 (ends t=4h): open 1% -> Lot 2 (1%@4h, fromUsed=33, fromUSD=600).
+		// W3 at t=5h: carry = 3%.
+		// W3 at t=5.5h: +$40 ($600 -> $640 = +2% implied vs +1% actualRise since Lot 1 -> 1% absorbed)
+		//   releases 1% from Lot 1 (Lot 1: 2% -> 1%, carry: 3% -> 2%).
+		// W3 at t=6.5h: Lot 1's remaining 1% expires (age 6.5h > 6h), Lot 2 (1%@4h) survives -> carry = 1%.
+		// W3 at t=7.5h: +$20 ($640 -> $660) with used flat at 33 -> absorbs Lot 2 -> carry = 0%.
+		samples := []officialQuotaSample{
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 - 30*60000, Used: 30.0, SessionUsed: f64(1.0), SessionReset: sr1},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 - 15*60000, Used: 30.0, SessionUsed: f64(1.0), SessionReset: sr1},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 32.0, SessionUsed: f64(3.0), SessionReset: sr1},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 2*hourMS, Used: 32.0, SessionUsed: f64(1.0), SessionReset: sr2},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 3*hourMS, Used: 32.0, SessionUsed: f64(1.0), SessionReset: sr2},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 4*hourMS, Used: 33.0, SessionUsed: f64(2.0), SessionReset: sr2},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 5*hourMS, Used: 33.0, SessionUsed: f64(1.0), SessionReset: sr3},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 5*hourMS + 30*60000, Used: 33.0, SessionUsed: f64(5.0), SessionReset: sr3},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 6*hourMS + 30*60000, Used: 33.0, SessionUsed: f64(5.0), SessionReset: sr3},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 7*hourMS + 30*60000, Used: 33.0, SessionUsed: f64(9.0), SessionReset: sr3},
+		}
+		obs := []QuotaObservation{
+			{At: t0, Used: 32.0, USD: f64(600.0)},
+			{At: t0 + 4*hourMS, Used: 33.0, USD: f64(600.0)},
+			{At: t0 + 5*hourMS, Used: 33.0, USD: f64(600.0)},
+			{At: t0 + 5*hourMS + 30*60000, Used: 33.0, USD: f64(640.0)},
+			{At: t0 + 6*hourMS + 30*60000, Used: 33.0, USD: f64(640.0)},
+			{At: t0 + 7*hourMS + 30*60000, Used: 33.0, USD: f64(660.0)},
+		}
+		states := buildReserveTimeline(samples, obs, 2000.0)
+		if states[6].carry != 3 {
+			t.Fatalf("at t=5h before USD absorption: got carry=%v, want 3", states[6].carry)
+		}
+		if states[7].carry != 2 {
+			t.Fatalf("at t=5.5h after 1%% absorbed from Lot 1: got carry=%v, want 2", states[7].carry)
+		}
+		if states[8].carry != 1 {
+			t.Fatalf("at t=6.5h after Lot 1 remaining 1%% expires and Lot 2 survives: got carry=%v, want 1", states[8].carry)
+		}
+		if states[9].carry != 0 || states[9].total != 0 {
+			t.Fatalf("at t=7.5h after Lot 2 absorbed by USD: got carry=%v total=%v, want 0/0", states[9].carry, states[9].total)
+		}
+	})
+
+	t.Run("cap_above_maxActiveReserve_trims_oldest_and_keeps_newest_lots", func(t *testing.T) {
+		sr1 := t0 + 1*hourMS
+		sr2 := t0 + 4*hourMS
+		sr3 := t0 + 6*hourMS
+		sr4 := t0 + 10*hourMS
+		sr5 := t0 + 14*hourMS
+		samples := []officialQuotaSample{
+			// W1 (ends t=0h): open 2% -> Lot 1 (2%@0h).
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 - 30*60000, Used: 30.0, SessionUsed: f64(1.0), SessionReset: sr1},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 - 15*60000, Used: 30.0, SessionUsed: f64(1.0), SessionReset: sr1},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0, Used: 32.0, SessionUsed: f64(3.0), SessionReset: sr1},
+			// W2 (ends t=3h): open 2% -> Lot 2 (2%@3h).
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 1*hourMS, Used: 32.0, SessionUsed: f64(1.0), SessionReset: sr2},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 2*hourMS, Used: 32.0, SessionUsed: f64(1.0), SessionReset: sr2},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 3*hourMS, Used: 34.0, SessionUsed: f64(3.0), SessionReset: sr2},
+			// W3 (ends t=5.5h): open 2% -> pushed into W4 as Lot 3 (2%@5.5h).
+			// Total before cap = 6% > maxActiveReserve(5%) -> FIFO trims 1% from oldest Lot 1 -> [1%@0h, 2%@3h, 2%@5.5h].
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 4*hourMS, Used: 34.0, SessionUsed: f64(1.0), SessionReset: sr3},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 4*hourMS + 30*60000, Used: 34.0, SessionUsed: f64(1.0), SessionReset: sr3},
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 5*hourMS + 30*60000, Used: 36.0, SessionUsed: f64(3.0), SessionReset: sr3},
+			// W4 at t=5.8h: all three lots within TTL -> carry = 5% (capped).
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 5*hourMS + 48*60000, Used: 36.0, SessionUsed: f64(1.0), SessionReset: sr4},
+			// W4 at t=6.5h: Lot 1 (1%@0h) expires; newest Lot 2 (2%@3h) + Lot 3 (2%@5.5h) remain -> carry = 4%.
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 6*hourMS + 30*60000, Used: 36.0, SessionUsed: f64(1.0), SessionReset: sr4},
+			// W4 at t=9.5h: Lot 2 (2%@3h) expires; newest Lot 3 (2%@5.5h) remains -> carry = 2%.
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 9*hourMS + 30*60000, Used: 36.0, SessionUsed: f64(1.0), SessionReset: sr4},
+			// W5 at t=12h: Lot 3 (2%@5.5h) expires -> carry = 0%.
+			{Pool: "Gemini", Reset: testCycleReset, Read: t0 + 12*hourMS, Used: 36.0, SessionUsed: f64(1.0), SessionReset: sr5},
+		}
+		states := buildReserveTimeline(samples, nil, 0)
+		if states[9].carry != 5 || states[9].total != 5 {
+			t.Fatalf("at t=5.8h (capped at maxActiveReserve): got carry=%v total=%v, want 5/5", states[9].carry, states[9].total)
+		}
+		if states[10].carry != 4 || states[10].total != 4 {
+			t.Fatalf("at t=6.5h (oldest trimmed 1%% expired, newest 4%% kept): got carry=%v total=%v, want 4/4", states[10].carry, states[10].total)
+		}
+		if states[11].carry != 2 || states[11].total != 2 {
+			t.Fatalf("at t=9.5h (Lot 2 expired, newest 2%% kept): got carry=%v total=%v, want 2/2", states[11].carry, states[11].total)
+		}
+		if states[12].carry != 0 || states[12].total != 0 {
+			t.Fatalf("at t=12h (all lots expired): got carry=%v total=%v, want 0/0", states[12].carry, states[12].total)
+		}
+	})
+}
