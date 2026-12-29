@@ -843,3 +843,98 @@ func TestEnrichAdminReportZeroUsageEvidenceDeviceSynthesis(t *testing.T) {
 		t.Fatalf("active member secondary zero-usage device unexpected: %+v", activeM.Devices[1])
 	}
 }
+
+func TestEnrichAdminReportMarksRevokedAndRemovedDevicesReported(t *testing.T) {
+	manager, err := NewManaged(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+
+	group := "Family-Archived"
+	email := "member@example.invalid"
+	if _, err := manager.handle(AdminRequest{Action: "create", Name: group}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.handle(AdminRequest{
+		Action: "add", Revision: manager.book.Revision, Email: email,
+		Source: "web", Intent: "active", Family: &group,
+		Term: Term{Start: "2026-12-01", End: "2027-01-01"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manager.service.Now = func() time.Time { return now }
+
+	records, unlock, err := manager.service.lockAccess()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := manager.book.Customers[0].person().id(group)
+	permit := Permit{
+		Salt:  strings.Repeat("a", 64),
+		Code:  strings.Repeat("b", 16),
+		From:  now.Add(-time.Hour).UnixMilli(),
+		Until: now.Add(24 * time.Hour).UnixMilli(),
+	}
+	records[id] = authorization{
+		Devices: []deviceAccess{
+			{
+				DeviceID: "d-active", Label: "Workstation", Upload: "u-active", Permit: permit,
+				Client: "agy-family-usage", Version: "0.4.25", State: "restart-required", LastSeen: now.UnixMilli(),
+			},
+			{
+				DeviceID: "d-revoked", Label: "Old Laptop", Upload: "u-revoked", Permit: permit,
+				Revoked: true,
+				Client:  "agy-family-usage", Version: "0.4.20", State: "sent", LastSeen: now.UnixMilli(),
+			},
+		},
+	}
+	if err := manager.service.storeAccess(records); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	unlock()
+
+	report := Report{
+		Basis: Basis,
+		Group: group,
+		Now:   now.UnixMilli(),
+		Pools: []Pool{{
+			Name: "Gemini",
+			Members: []Member{{
+				Name: email,
+				Devices: []MemberDeviceUsage{
+					{DeviceID: "d-active"},
+					{DeviceID: "d-revoked"},
+					{DeviceID: "d-removed", Label: "Retired PC", State: "sent", Online: true},
+				},
+			}},
+		}},
+	}
+	recordsSnapshot, unlockRead, err := manager.service.lockAccess()
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrichAdminReport(&report, manager.book, recordsSnapshot, storedPolicy{IntervalSeconds: defaultSyncSeconds}, true, quotaRefreshState{}, now)
+	unlockRead()
+
+	devs := report.Pools[0].Members[0].Devices
+	if len(devs) != 3 {
+		t.Fatalf("want 3 devices, got %d", len(devs))
+	}
+
+	// Active slot passes through its real clientInfo state (restart-required) and stays online.
+	if devs[0].State != "restart-required" || !devs[0].Online || devs[0].Label != "Workstation" || devs[0].Client != "agy-family-usage" || devs[0].Version != "0.4.25" {
+		t.Fatalf("active device mismatch: %+v", devs[0])
+	}
+
+	// Revoked slot preserves historical label/client/version/lastSeen but forces State="reported" and Online=false.
+	if devs[1].State != "reported" || devs[1].Online || devs[1].Label != "Old Laptop" || devs[1].Client != "agy-family-usage" || devs[1].Version != "0.4.20" || devs[1].LastSeen != now.UnixMilli() {
+		t.Fatalf("revoked device mismatch: %+v", devs[1])
+	}
+
+	// Removed slot (missing from slotByID) preserves label and forces State="reported" and Online=false.
+	if devs[2].State != "reported" || devs[2].Online || devs[2].Label != "Retired PC" {
+		t.Fatalf("removed device mismatch: %+v", devs[2])
+	}
+}

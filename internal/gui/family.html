@@ -2687,6 +2687,20 @@ const clientDiagDict = {
     rank: 1,
     detail: "已授权，等待首次同步。"
   },
+  "restart-required": {
+    short: "待重启生效",
+    group: "info",
+    tone: "accent",
+    rank: 1,
+    detail: "插件已自动升级至新版本，请重启 Antigravity 或重载 MCP 插件后刷新生效，无需重新输入邀请码。"
+  },
+  reported: {
+    short: "历史归档",
+    group: "normal",
+    tone: "",
+    rank: 0,
+    detail: "已撤销或已移除设备的历史归档贡献记录。"
+  },
   sent: { short: "正常", group: "normal", tone: "", rank: 0, detail: "" },
   ok: { short: "正常", group: "normal", tone: "", rank: 0, detail: "" },
   online: { short: "在线", group: "normal", tone: "", rank: 0, detail: "" },
@@ -5510,6 +5524,8 @@ const localSyncText = {
   evidence: "待核验记录",
   refresh: "额度刷新失败",
   "update-failed": "插件升级失败",
+  "restart-required": "待重启生效",
+  reported: "历史归档",
   storage: "授权数据异常",
   identity: "账号未匹配",
   integrity: "完整性校验失败",
