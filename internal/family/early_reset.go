@@ -718,6 +718,7 @@ func (book *ledger) buildMemberPostResetView(memberKey string, fullDevs map[stri
 	}
 
 	if len(fullDevs) > 0 {
+		fullDevs = dedupRevokedOverlapDevices(fullDevs)
 		postDevs = make(map[string]sample, len(fullDevs))
 		for devID, devSample := range fullDevs {
 			cs, _ := clipSampleUsageSinceWithFloor(devSample, effSince, poolFloor)
@@ -850,6 +851,7 @@ func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName str
 		if len(devs) == 0 {
 			continue
 		}
+		devs = dedupRevokedOverlapDevices(devs)
 		var preModels []ModelAmount
 		var preUnpriced int
 		var hasPreSnap bool
