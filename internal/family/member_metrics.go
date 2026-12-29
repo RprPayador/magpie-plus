@@ -430,6 +430,7 @@ func (srv *Server) populatePoolAlignment(group string, pool *Pool) {
 			if !ok {
 				pool.Members[i].AtRead = 0
 				pool.Members[i].atReadGrace = false
+				pool.Members[i].read = 0
 				allAligned = false
 				continue
 			}
@@ -439,6 +440,7 @@ func (srv *Server) populatePoolAlignment(group string, pool *Pool) {
 			if pool.Members[i].AtRead <= 0 || m.At > pool.Read || (m.read > 0 && m.read != pool.Read) {
 				pool.Members[i].AtRead = v
 				pool.Members[i].atReadGrace = grace
+				pool.Members[i].read = pool.Read
 			}
 			alignedSum += v
 		}
