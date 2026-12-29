@@ -300,6 +300,8 @@ func syncUsageWith(ctx context.Context, identity func() string, cards quotaSourc
 		state = "sent"
 	case family.ErrDenied:
 		state = "identity"
+	case family.ErrViewOnly:
+		state = "view-only"
 	case ErrNoQuota, ErrPartialQuota:
 		state = "quota"
 	}
@@ -361,7 +363,7 @@ func scheduleWith(ctx context.Context, wake <-chan struct{}, syncNow func() erro
 					delay = configured
 				}
 			}
-		case family.ErrDenied:
+		case family.ErrDenied, family.ErrViewOnly:
 			retry = 0
 		default:
 			retry = min(5*time.Minute, max(15*time.Second, 2*retry))

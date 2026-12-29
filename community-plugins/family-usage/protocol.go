@@ -180,12 +180,9 @@ type quotaObservation struct {
 }
 
 type memberLimit struct {
-	Reset         int64   `json:"reset"`
-	CapacityX     float64 `json:"capacityX,omitempty"`
-	Estimate      float64 `json:"estimate,omitempty"`
-	EstimateBasis string  `json:"estimateBasis,omitempty"`
-	EstimateBias  string  `json:"estimateBias,omitempty"`
-	EstimateNote  string  `json:"estimateNote,omitempty"`
+	Reset     int64   `json:"reset"`
+	CapacityX float64 `json:"capacityX,omitempty"`
+	Estimate  float64 `json:"estimate,omitempty"`
 }
 
 type memberPool struct {

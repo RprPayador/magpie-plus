@@ -80,6 +80,7 @@ type Client struct {
 }
 
 var ErrDenied = errors.New("family access denied")
+var ErrViewOnly = errors.New("family access view-only")
 var errUnavailable = errors.New("family service unavailable")
 
 type MemberPolicy struct {
@@ -924,6 +925,10 @@ func (client Client) requestAt(ctx context.Context, base, pinnedCert, method, pa
 	res, err := sender.Do(req)
 	if err != nil {
 		return nil, errUnavailable
+	}
+	if res.StatusCode == http.StatusForbidden && strings.EqualFold(strings.TrimSpace(res.Header.Get("X-Magpie-Family-Mode")), "view-only") {
+		res.Body.Close()
+		return nil, ErrViewOnly
 	}
 	if res.StatusCode == http.StatusForbidden || res.StatusCode == http.StatusUnauthorized {
 		res.Body.Close()

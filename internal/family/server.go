@@ -406,8 +406,13 @@ func (srv *Server) serve(rw http.ResponseWriter, req *http.Request, upload []byt
 		includeDevicesJSON := metricsHeader == "2" || req.Header.Get("X-Magpie-Family-Devices") == "1"
 		includeEstimateMeta := req.Header.Get(hdrEstimateMeta) == "1"
 		includeEarlyReset := req.Header.Get(hdrEarlyReset) == "1"
+		// Gating contract for Limits + Metrics:
+		//   - (Metrics=0, Limits=0): legacy base report; omits both pool.Audit and report.Limits.
+		//   - (Metrics=0, Limits=1): legacy limits/audit report; emits pool.Audit and report.Limits without full metrics.
+		//   - (Metrics=1|2, Limits=0|1): metrics report; omits pool.Audit (includeAudit=false) and emits full metrics + report.Limits.
+		includeAudit := includeLimits && !includeMetrics
 		includePresence := includeMetrics && isTruthyHeader(req.Header.Get(hdrPresence))
-		report, myDeviceCount, err := srv.memberReportWithRecords(access, now, includeLimits && !includeMetrics, includeMetrics, includeDevicesJSON, includeEstimateMeta, includeEarlyReset, includePresence, reportRecords)
+		report, myDeviceCount, err := srv.memberReportWithRecords(access, now, includeAudit, includeMetrics, includeDevicesJSON, includeEstimateMeta, includeEarlyReset, includePresence, reportRecords)
 		if err != nil {
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
