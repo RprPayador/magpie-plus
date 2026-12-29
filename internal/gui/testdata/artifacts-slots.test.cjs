@@ -472,16 +472,36 @@ function buildArtifactsMain(doc) {
   return {
     main, toolbar, desk, officeBtn, memberSettingsBtn, join, form, serverInput, inviteInput, consentInput, submitBtn,
     identity, progress, slotsBox, manage, stopBtn, configureBtn, refreshBtn, syncBtn, statusSpan, checkBtn,
-    artQ, artList, artView, artStage
+    artQ, artList, artView, artBar, artStage
   };
 }
 
 function bootArtifacts(apiHandler, opts = {}) {
   const windowListeners = new Map();
+  const observers = [];
   const timers = [];
   let nextTimerId = 1;
   let execCopyResult = opts.execCopyResult ?? true;
   let clipboardImpl = opts.clipboard;
+
+  class FakeMutationObserver {
+    constructor(cb) {
+      this._cb = cb;
+      this._targets = [];
+      observers.push(this);
+    }
+    observe(target, options) {
+      this._targets.push({ target, options });
+    }
+    disconnect() {
+      this._targets = [];
+    }
+    trigger(target) {
+      if (this._targets.some(t => t.target === target)) {
+        this._cb([{ target }], this);
+      }
+    }
+  }
 
   const statusErrors = [];
   const doc = {
@@ -523,6 +543,7 @@ function bootArtifacts(apiHandler, opts = {}) {
     COPY_ICON: "",
     location: { search: "", origin: "http://127.0.0.1:7863", href: "http://127.0.0.1:7863/" },
     document: doc,
+    MutationObserver: FakeMutationObserver,
     navigator: {
       get clipboard() { return clipboardImpl; }
     },
@@ -587,6 +608,24 @@ function bootArtifacts(apiHandler, opts = {}) {
     ...refs,
     setExecCopyResult(v) { execCopyResult = v; },
     setClipboard(impl) { clipboardImpl = impl; },
+    triggerRootMutation() {
+      for (const obs of [...observers]) obs.trigger(doc.documentElement);
+    },
+    setHostAppearance({ theme, contrast, colorblind } = {}) {
+      if (theme !== undefined) {
+        if (theme) doc.documentElement.dataset.theme = theme;
+        else delete doc.documentElement.dataset.theme;
+      }
+      if (contrast !== undefined) {
+        if (contrast) doc.documentElement.dataset.contrast = contrast;
+        else delete doc.documentElement.dataset.contrast;
+      }
+      if (colorblind !== undefined) {
+        if (colorblind) doc.documentElement.dataset.colorblind = colorblind;
+        else delete doc.documentElement.dataset.colorblind;
+      }
+      for (const obs of [...observers]) obs.trigger(doc.documentElement);
+    },
     async dispatchWindowMessage(event) {
       for (const fn of [...(windowListeners.get("message") || [])]) {
         await fn(event);
@@ -1028,6 +1067,325 @@ test("artifacts.js #familyDesk per-member silent auto-upgrade toggle defaults ON
   const afterOnToggles = getToggles();
   assert.equal(afterOnToggles[0].checked, true);
   assert.equal(getBadges().includes("已关闭静默升级"), false);
+
+  env.page.unmount();
+});
+
+test("artifacts.js mountFrame uses frameMountSeq to discard stale out-of-order responses/errors and preserve loading", async () => {
+  const pending = [];
+  const env = bootArtifacts(endpoint => {
+    if (endpoint === "artifacts") {
+      return { family: true, familyAdmin: true, familyJoin: true, artifacts: [] };
+    }
+    if (endpoint === "artifacts/family") {
+      const d = deferred();
+      pending.push(d);
+      return d.promise;
+    }
+    return {};
+  });
+
+  await env.page.open();
+  const familyRow = env.artList.querySelector(".art-row");
+  assert.ok(familyRow, "expected built-in family row");
+
+  // 1. Concurrent mountFrame calls: newer fast response wins; late stale success must not overwrite.
+  familyRow.click();
+  assert.equal(pending.length, 1);
+  assert.equal(env.artStage.classList.contains("loading"), true);
+
+  const refreshBtn = env.artBar.querySelector(".art-refresh");
+  assert.ok(refreshBtn, "expected preview refresh button");
+  refreshBtn.click();
+  assert.equal(pending.length, 2);
+  assert.equal(env.artStage.classList.contains("loading"), true);
+
+  pending[1].resolve({
+    html: '<html lang="zh-CN"><body>newer-v2</body></html>',
+    report: { group: "晴空家庭", pools: [] }
+  });
+  await flushMicrotasks();
+
+  let frame = env.artStage.querySelector("#artFrame[sandbox][srcdoc]");
+  assert.ok(frame, "expected mounted iframe after newer response");
+  assert.match(frame.srcdoc, /newer-v2/);
+  assert.equal(env.artStage.classList.contains("loading"), false);
+
+  // Stale request #1 resolves later -> must be ignored completely.
+  pending[0].resolve({
+    html: '<html lang="zh-CN"><body>stale-v1</body></html>',
+    report: { group: "晴空家庭", pools: [] }
+  });
+  await flushMicrotasks();
+
+  frame = env.artStage.querySelector("#artFrame[sandbox][srcdoc]");
+  assert.ok(frame);
+  assert.match(frame.srcdoc, /newer-v2/, "stale success must not overwrite newer iframe");
+  assert.doesNotMatch(frame.srcdoc, /stale-v1/);
+
+  // 2. Stale error settling while newer request is still pending must neither show empty-state nor clear loading;
+  //    and stale error settling after newer success must not wipe the rendered iframe.
+  const backBtn = env.artBar.querySelector(".art-back");
+  backBtn.click();
+  assert.equal(env.artStage.children.length, 0);
+
+  familyRow.click(); // pending[2] (stale)
+  env.artBar.querySelector(".art-refresh").click(); // pending[3] (newer)
+  assert.equal(pending.length, 4);
+  assert.equal(env.artStage.classList.contains("loading"), true);
+
+  // Stale request #2 rejects while #3 is still in flight -> loading must stay true and no empty-state shown.
+  pending[2].reject(new Error("stale network error"));
+  await flushMicrotasks();
+  assert.equal(env.artStage.classList.contains("loading"), true, "stale rejection must not clear loading of newer request");
+  assert.equal(env.artStage.querySelector(".empty-state"), null, "stale rejection must not render empty-state");
+
+  // Newer request #3 resolves -> renders cleanly and clears loading.
+  pending[3].resolve({
+    html: '<html lang="zh-CN"><body>newer-v3</body></html>',
+    report: { group: "晴空家庭", pools: [] }
+  });
+  await flushMicrotasks();
+  frame = env.artStage.querySelector("#artFrame[sandbox][srcdoc]");
+  assert.ok(frame);
+  assert.match(frame.srcdoc, /newer-v3/);
+  assert.equal(env.artStage.classList.contains("loading"), false);
+
+  // 3. Stale rejection arriving AFTER newer success must not wipe rendered iframe.
+  env.artBar.querySelector(".art-back").click();
+  familyRow.click(); // pending[4] (stale)
+  env.artBar.querySelector(".art-refresh").click(); // pending[5] (newer)
+  assert.equal(pending.length, 6);
+
+  pending[5].resolve({
+    html: '<html lang="zh-CN"><body>newer-v4</body></html>',
+    report: { group: "晴空家庭", pools: [] }
+  });
+  await flushMicrotasks();
+  pending[4].reject(new Error("late stale failure"));
+  await flushMicrotasks();
+
+  frame = env.artStage.querySelector("#artFrame[sandbox][srcdoc]");
+  assert.ok(frame, "late stale failure must not replace rendered iframe with error");
+  assert.match(frame.srcdoc, /newer-v4/);
+  assert.equal(env.artStage.querySelector(".empty-state"), null);
+
+  // 4. closePreview() increments frameMountSeq and invalidates in-flight mountFrame.
+  env.artBar.querySelector(".art-back").click();
+  familyRow.click(); // pending[6]
+  assert.equal(pending.length, 7);
+  env.artBar.querySelector(".art-back").click(); // closePreview() while pending[6] is in flight
+  pending[6].resolve({
+    html: '<html lang="zh-CN"><body>after-close</body></html>',
+    report: { group: "晴空家庭", pools: [] }
+  });
+  await flushMicrotasks();
+  assert.equal(env.artStage.children.length, 0, "in-flight mountFrame resolved after closePreview must not touch stage");
+
+  env.page.unmount();
+});
+
+test("artifacts.js syncAppearance resets lastAppearance on closePreview/hide and syncs with mountFrame srcdoc", async () => {
+  const env = bootArtifacts(endpoint => {
+    if (endpoint === "artifacts") {
+      return { family: true, familyAdmin: true, familyJoin: true, artifacts: [] };
+    }
+    if (endpoint === "artifacts/family") {
+      return {
+        html: '<html lang="zh-CN"><body>family-ok</body></html>',
+        report: { group: "晴空家庭", pools: [] }
+      };
+    }
+    return {};
+  });
+
+  // Start in dark theme.
+  env.doc.documentElement.dataset.theme = "dark";
+  await env.page.open();
+
+  const familyRow = env.artList.querySelector(".art-row");
+  assert.ok(familyRow);
+
+  // 1. Open family preview in dark theme -> srcdoc gets data-theme="dark".
+  familyRow.click();
+  await flushMicrotasks();
+  const frame1 = env.artStage.querySelector("#artFrame[sandbox][srcdoc]");
+  assert.ok(frame1);
+  assert.match(frame1.srcdoc, /data-theme="dark"/);
+
+  // 2. Close preview -> switch host to light -> reopen preview (light) -> switch host back to dark.
+  env.artBar.querySelector(".art-back").click();
+  env.setHostAppearance({ theme: "light" });
+
+  familyRow.click();
+  await flushMicrotasks();
+  const frame2 = env.artStage.querySelector("#artFrame[sandbox][srcdoc]");
+  assert.ok(frame2);
+  assert.match(frame2.srcdoc, /data-theme="light"/);
+  assert.equal(frame2._posted.length, 0);
+
+  // Switching back to dark MUST post family:theme with dark theme (not swallowed by stale dark cache).
+  env.setHostAppearance({ theme: "dark" });
+  const darkMsg = frame2._posted.find(p => p.msg?.type === "family:theme");
+  assert.ok(darkMsg, "expected family:theme postMessage after close -> light -> reopen -> dark");
+  assert.deepEqual({ ...darkMsg.msg }, { type: "family:theme", theme: "dark", contrast: "", colorblind: "" });
+
+  // 3. Contrast and colorblind changes also sync; hiding main clears cache so returning and toggling works.
+  env.setHostAppearance({ contrast: "more", colorblind: "1" });
+  assert.deepEqual({ ...frame2._posted.at(-1).msg }, { type: "family:theme", theme: "dark", contrast: "more", colorblind: "1" });
+
+  env.main.hidden = true;
+  env.setHostAppearance({ theme: "light" }); // while hidden, resets lastAppearance and does not post
+  const postedBeforeShow = frame2._posted.length;
+  env.main.hidden = false;
+  env.setHostAppearance({ theme: "light" }); // cache was cleared while hidden -> posts current light theme
+  assert.equal(frame2._posted.length, postedBeforeShow + 1);
+  assert.deepEqual({ ...frame2._posted.at(-1).msg }, { type: "family:theme", theme: "light", contrast: "more", colorblind: "1" });
+
+  env.page.unmount();
+});
+
+test("artifacts.js familyOffice refreshes active family dashboard on all write actions but skips read-only list", async () => {
+  let familyFetchCount = 0;
+  const adminActions = [];
+  let revision = 20;
+  let manualTarget = "";
+
+  const makeBook = () => ({
+    revision,
+    families: ["Family-A"],
+    owners: { "Family-A": "owner@example.invalid" },
+    policy: { intervalSeconds: 300, autoUpgrade: true, releases: {}, selected: {}, latest: {} },
+    customers: [
+      {
+        email: "alice@example.invalid",
+        family: "Family-A",
+        alias: "Alice",
+        terms: [{ start: "2026-12-01", end: "2027-01-01", fen: 3000, product: "AGY 家庭组" }]
+      }
+    ],
+    access: { "alice@example.invalid": "active" },
+    until: { "alice@example.invalid": Date.UTC(2027, 0, 1) },
+    devices: {},
+    clients: {
+      "alice@example.invalid": {
+        client: "magpie-plus",
+        available: "1.2.0",
+        manualTarget: Boolean(manualTarget),
+        targetVersion: manualTarget
+      }
+    }
+  });
+
+  const env = bootArtifacts((endpoint, body) => {
+    if (endpoint === "artifacts") {
+      return { family: true, familyAdmin: true, familyJoin: true, artifacts: [] };
+    }
+    if (endpoint === "artifacts/family") {
+      familyFetchCount++;
+      return {
+        html: `<html lang="zh-CN"><body>family-${familyFetchCount}</body></html>`,
+        report: { group: "Family-A", pools: [] }
+      };
+    }
+    if (endpoint === "artifacts/family/admin") {
+      const action = body?.request?.action;
+      adminActions.push(action);
+      if (action === "upgrade") manualTarget = "1.2.0";
+      if (action === "cancel-upgrade") manualTarget = "";
+      if (action && action !== "list") revision++;
+      const res = makeBook();
+      if (action === "invite") res.invite = "https://family.example#code-1";
+      return res;
+    }
+    return {};
+  });
+
+  await env.page.open();
+  const familyRow = env.artList.querySelector(".art-row");
+  familyRow.click();
+  await flushMicrotasks();
+  assert.equal(familyFetchCount, 1, "opening family preview should fetch once");
+
+  // 1. Opening #familyDesk sends read-only "list" -> must NOT trigger extra family refresh.
+  env.officeBtn.click();
+  await flushMicrotasks();
+  assert.equal(adminActions.at(-1), "list");
+  assert.equal(familyFetchCount, 1, "read-only list on open must not refresh family dashboard");
+
+  // Clicking desk refresh button sends "list" -> must NOT trigger extra family refresh.
+  env.desk.querySelector(".fd-refresh").click();
+  await flushMicrotasks();
+  assert.equal(adminActions.at(-1), "list");
+  assert.equal(familyFetchCount, 1, "read-only list on refresh click must not refresh family dashboard");
+
+  const editor = env.desk.querySelector(".fd-editor");
+  const confirmYes = env.desk.querySelector(".fd-yes");
+  const tbody = env.desk.querySelector("tbody");
+  const policyForm = env.desk.querySelector(".fd-policy");
+
+  // 2. edit (order edit) -> refreshes family dashboard.
+  const editOrderBtn = tbody.querySelectorAll("button").find(b => b.textContent === "编辑订单");
+  assert.ok(editOrderBtn, "expected 编辑订单 button");
+  editOrderBtn.click();
+  editor.onsubmit({ preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(adminActions.at(-1), "edit");
+  assert.equal(familyFetchCount, 2, "edit action must refresh active family dashboard");
+
+  // 3. renew -> refreshes family dashboard.
+  editor.dataset.action = "renew";
+  editor.onsubmit({ preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(adminActions.at(-1), "renew");
+  assert.equal(familyFetchCount, 3, "renew action must refresh active family dashboard");
+
+  // Switch to plugins mode to test invite, revoke, upgrade, cancel-upgrade, and policy.
+  env.desk.close();
+  env.memberSettingsBtn.click();
+  await flushMicrotasks();
+  assert.equal(adminActions.at(-1), "list");
+  assert.equal(familyFetchCount, 3, "reopening desk with list must not refresh family dashboard");
+
+  // 4. invite -> refreshes family dashboard.
+  const inviteBtn = tbody.querySelectorAll("button").find(b => b.textContent === "邀请");
+  assert.ok(inviteBtn, "expected 邀请 button");
+  inviteBtn.click();
+  confirmYes.click();
+  await flushMicrotasks();
+  assert.equal(adminActions.at(-1), "invite");
+  assert.equal(familyFetchCount, 4, "invite action must refresh active family dashboard");
+
+  // 5. revoke -> refreshes family dashboard.
+  const revokeBtn = tbody.querySelectorAll("button").find(b => b.textContent === "撤销");
+  assert.ok(revokeBtn, "expected 撤销 button");
+  revokeBtn.click();
+  confirmYes.click();
+  await flushMicrotasks();
+  assert.equal(adminActions.at(-1), "revoke");
+  assert.equal(familyFetchCount, 5, "revoke action must refresh active family dashboard");
+
+  // 6. policy -> refreshes family dashboard.
+  policyForm.onsubmit({ preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(adminActions.at(-1), "policy");
+  assert.equal(familyFetchCount, 6, "policy action must refresh active family dashboard");
+
+  // 7. upgrade -> refreshes family dashboard.
+  const upgradeBtn = tbody.querySelectorAll("button").find(b => b.textContent.startsWith("升级到"));
+  assert.ok(upgradeBtn, "expected 升级到 button");
+  upgradeBtn.click();
+  await flushMicrotasks();
+  assert.equal(adminActions.at(-1), "upgrade");
+  assert.equal(familyFetchCount, 7, "upgrade action must refresh active family dashboard");
+
+  // 8. cancel-upgrade -> refreshes family dashboard.
+  const cancelUpgradeBtn = tbody.querySelectorAll("button").find(b => b.textContent === "取消升级");
+  assert.ok(cancelUpgradeBtn, "expected 取消升级 button");
+  cancelUpgradeBtn.click();
+  await flushMicrotasks();
+  assert.equal(adminActions.at(-1), "cancel-upgrade");
+  assert.equal(familyFetchCount, 8, "cancel-upgrade action must refresh active family dashboard");
 
   env.page.unmount();
 });
@@ -1528,4 +1886,3 @@ test("artifacts.js load() discards stale out-of-order responses, preserves activ
   await p4;
   assert.equal(env.statusErrors.length, 0, "post-unmount load() error must be ignored");
 });
-
