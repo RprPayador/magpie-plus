@@ -2,6 +2,8 @@ package family
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -10,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -267,6 +270,33 @@ func newContractFixtureEnv(t *testing.T) contractFixtureEnv {
 	if err := os.MkdirAll(relDir, 0700); err != nil {
 		t.Fatal(err)
 	}
+	// Seed signed 0.4.5 release so PR #88's fail-closed empty-allowlist guard
+	// accepts the legacy 0.4.5 client while keeping 0.4.22's golden fixture exact.
+	priv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x42}, ed25519.SeedSize))
+	pubHex := hex.EncodeToString(priv.Public().(ed25519.PublicKey))
+	var pubPtr atomic.Pointer[string]
+	pubPtr.Store(&pubHex)
+	srv.releasePublicKey = &pubPtr
+	v045Bin := []byte("contract-fixture-0.4.5")
+	v045SHA := digest(string(v045Bin))
+	rel045 := updateRelease{
+		Client:    "agy",
+		Version:   "0.4.5",
+		SHA256:    v045SHA,
+		Size:      int64(len(v045Bin)),
+		Signature: hex.EncodeToString(ed25519.Sign(priv, releaseSignMessage("agy", "0.4.5", int64(len(v045Bin)), v045SHA))),
+	}
+	rel045Bytes, err := json.Marshal(rel045)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(relDir, "0.4.5.json"), rel045Bytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(relDir, "0.4.5.exe"), v045Bin, 0600); err != nil {
+		t.Fatal(err)
+	}
+
 	binData := []byte("contract-fixture-binary")
 	rel := updateRelease{
 		Client:    "agy",
