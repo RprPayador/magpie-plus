@@ -16,6 +16,7 @@ function artifactsPage() {
   let active = null, frameURL = "";
   const family = { id: "builtin:family", versions: [] };
   let canJoin = false, canAdmin = false, locked = false;
+  let loadSeq = 0;
   let savingCapacity = false;
   let capacityBound = false, keydownBound = false, themeObserver = null, headObserver = null, familyPollCleanup = null, familyRelang = null;
   const onKeydown = (e) => {
@@ -684,8 +685,10 @@ function artifactsPage() {
   }
 
   async function load() {
+    const seq = ++loadSeq;
     try {
       const r = await api("artifacts");
+      if (seq !== loadSeq || !main?.isConnected) return;
       canJoin = r?.familyJoin === true;
       canAdmin = r?.familyAdmin === true;
       locked = r?.familyLocked === true;
@@ -699,7 +702,9 @@ function artifactsPage() {
         setup = false;
         main.querySelector("#artFamily").open = true;
       }
-    } catch (e) { statusErr(e); }
+    } catch (e) {
+      if (seq === loadSeq && main?.isConnected) statusErr(e);
+    }
   }
 
   function familyOffice() {
@@ -2133,10 +2138,12 @@ function artifactsPage() {
         const current = ++revision;
         clearTimeout(timer);
         timer = null;
-        if (!join.open || busy) return;
+        if (!join.open || busy) return false;
+        let refreshed = false;
         try {
           const info = await api("artifacts/family/manage", {action:"status"});
-          if (current !== revision || !join.open) return;
+          if (current !== revision || !join.open) return false;
+          const prevUploading = status?.uploading;
           if (reset || status?.uploading !== info.uploading) {
             renewing = false;
             armedUnbind = "";
@@ -2155,6 +2162,7 @@ function artifactsPage() {
           submit.disabled = !info.signedIn;
           manage.hidden = !info.uploading;
           if (message.textContent === text || message.textContent === identity.textContent) message.textContent = "";
+          refreshed = prevUploading !== undefined && prevUploading !== info.uploading;
         } catch {
           if (current === revision) {
             identity.textContent = t("Action failed. Check the connection and retry.");
@@ -2168,6 +2176,8 @@ function artifactsPage() {
             stopPoll();
           }
         }
+        if (refreshed) await load();
+        return refreshed;
       }
       join.querySelector("#familyCheck").onclick = () => check(false);
       join.ontoggle = () => {
@@ -2203,6 +2213,7 @@ function artifactsPage() {
         join.querySelectorAll("button").forEach(button => { button.disabled = true; });
         message.textContent = "";
         let reset = false;
+        let needRefresh = false;
         try {
           if (action === "join") {
             const payload = { server: server.value.trim(), invite: invite.value.trim(), consent: consent.checked, options: options() };
@@ -2211,12 +2222,14 @@ function artifactsPage() {
             invite.value = "";
             consent.checked = false;
             reset = true;
+            needRefresh = true;
             message.textContent = result.configured ? t("Uploads enabled for the verified AGY account.") :
               t("Invitation redeemed. Check account and permissions, then save again.");
           } else if (action === "stop-slot") {
             const result = await api("artifacts/family/manage", {action: "stop", binding: targetBinding});
             if (result?.state !== "stopped") throw new Error("stop-slot failed");
             reset = true;
+            needRefresh = true;
             message.textContent = t("Account slot unbound.");
           } else {
             const result = await api("artifacts/family/manage", action === "configure" ? {action, options: options()} : {action});
@@ -2225,6 +2238,7 @@ function artifactsPage() {
               manage.hidden = true;
               manage.querySelector("details").open = false;
               showInvite(true);
+              if (result?.state === "stopped") needRefresh = true;
             }
             const text = resolveSyncState(result?.state) || t("Action failed. Check the connection and retry.");
             if (action === "refresh" || action === "sync") {
@@ -2241,7 +2255,8 @@ function artifactsPage() {
           busy = false;
           join.querySelectorAll("button").forEach(button => { button.disabled = false; });
           submit.disabled = true;
-          await check(reset);
+          const refreshed = await check(reset);
+          if (needRefresh && !refreshed) await load();
         }
       }
       manage.onclick = event => {
@@ -2260,6 +2275,7 @@ function artifactsPage() {
       }
     },
     unmount() {
+      ++loadSeq;
       if (themeObserver) {
         themeObserver.disconnect();
         themeObserver = null;
