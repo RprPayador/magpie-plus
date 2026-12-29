@@ -434,7 +434,16 @@ function buildArtifactsMain(doc) {
   slotsBox.id = "familySlots";
   slotsBox.hidden = true;
   const stopDetails = new FakeElement("details", doc);
-  manage.append(inactive, progress, slotsBox, stopDetails);
+  const stopBtn = new FakeElement("button", doc);
+  stopBtn.dataset.action = "stop";
+  const configureBtn = new FakeElement("button", doc);
+  configureBtn.dataset.action = "configure";
+  const refreshBtn = new FakeElement("button", doc);
+  refreshBtn.dataset.action = "refresh";
+  const syncBtn = new FakeElement("button", doc);
+  syncBtn.dataset.action = "sync";
+  stopDetails.append(stopBtn);
+  manage.append(inactive, progress, slotsBox, configureBtn, refreshBtn, syncBtn, stopDetails);
 
   const statusSpan = new FakeElement("span", doc);
   statusSpan.setAttribute("role", "status");
@@ -460,7 +469,11 @@ function buildArtifactsMain(doc) {
   artView.append(artBar, artStage);
 
   main.append(toolbar, lockedDiv, desk, join, artHead, artList, artView);
-  return { main, desk, officeBtn, memberSettingsBtn, join, identity, progress, slotsBox, manage, statusSpan, checkBtn, artList, artStage };
+  return {
+    main, toolbar, desk, officeBtn, memberSettingsBtn, join, form, serverInput, inviteInput, consentInput, submitBtn,
+    identity, progress, slotsBox, manage, stopBtn, configureBtn, refreshBtn, syncBtn, statusSpan, checkBtn,
+    artQ, artList, artView, artStage
+  };
 }
 
 function bootArtifacts(apiHandler, opts = {}) {
@@ -470,6 +483,7 @@ function bootArtifacts(apiHandler, opts = {}) {
   let execCopyResult = opts.execCopyResult ?? true;
   let clipboardImpl = opts.clipboard;
 
+  const statusErrors = [];
   const doc = {
     hidden: false,
     documentElement: null,
@@ -536,7 +550,7 @@ function bootArtifacts(apiHandler, opts = {}) {
     copy() {},
     intlLang: () => "en-US",
     status() {},
-    statusErr() {},
+    statusErr(e) { statusErrors.push(e); },
     api(endpoint, body) {
       return Promise.resolve(apiHandler(endpoint, body));
     },
@@ -569,6 +583,7 @@ function bootArtifacts(apiHandler, opts = {}) {
     page,
     doc,
     timers,
+    statusErrors,
     ...refs,
     setExecCopyResult(v) { execCopyResult = v; },
     setClipboard(impl) { clipboardImpl = impl; },
@@ -586,8 +601,8 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-async function flushMicrotasks() {
-  for (let i = 0; i < 6; i++) await Promise.resolve();
+async function flushMicrotasks(n = 16) {
+  for (let i = 0; i < n; i++) await Promise.resolve();
 }
 
 test("artifacts.js renderSlots renders active, standby, expired, and revoked slots and hides when empty", async () => {
@@ -1016,3 +1031,501 @@ test("artifacts.js #familyDesk per-member silent auto-upgrade toggle defaults ON
 
   env.page.unmount();
 });
+
+test("artifacts.js perform('join') refreshes /api/artifacts once on success and skips refresh on failure", async () => {
+  let joined = false;
+  let artifactsCalls = 0;
+  let joinShouldSucceed = false;
+
+  const env = bootArtifacts((endpoint, body) => {
+    if (endpoint === "artifacts") {
+      artifactsCalls++;
+      return {
+        family: joined,
+        familyJoin: true,
+        familyAdmin: !joined,
+        familyUploading: joined,
+        artifacts: [
+          { id: "art-1", title: "Weekly Report", url: "http://127.0.0.1:7863/a/art-1", versions: [{ n: 1, url: "http://127.0.0.1:7863/a/art-1" }] }
+        ]
+      };
+    }
+    if (endpoint === "artifacts/family/manage" && body?.action === "status") {
+      return {
+        signedIn: true,
+        activeAccount: "member@example.invalid",
+        uploading: joined,
+        matched: joined,
+        running: true,
+        desktop: true,
+        cli: false,
+        available: true,
+        tray: true,
+        slots: joined ? [{ binding: "a".repeat(64), code: "11223344", state: "active", active: true }] : []
+      };
+    }
+    if (endpoint === "artifacts/family/join") {
+      if (!joinShouldSucceed) return { joined: false };
+      joined = true;
+      return { joined: true, configured: true };
+    }
+    return {};
+  });
+
+  await env.page.open();
+  assert.equal(artifactsCalls, 1);
+  assert.equal(env.toolbar.hidden, false, "initial non-member without admin key sees .family-toolbar");
+  assert.equal(env.manage.hidden, true);
+  assert.equal(env.artList.querySelectorAll(".art-row").length, 1);
+  assert.doesNotMatch(env.artList.textContent, /Family usage/);
+
+  // Opening #artFamily for the first time (prevUploading === undefined) must NOT trigger an extra load().
+  env.join.open = true;
+  await env.join.ontoggle();
+  assert.equal(artifactsCalls, 1, "initial panel open must not redundantly call api('artifacts')");
+
+  // Failed join must NOT trigger load() and must keep form editable.
+  env.serverInput.value = "https://family.example";
+  env.inviteInput.value = "BAD-CODE";
+  env.consentInput.checked = true;
+  env.form.onsubmit({ preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(artifactsCalls, 1, "failed join must not call api('artifacts')");
+  assert.equal(env.inviteInput.value, "BAD-CODE", "failed join must preserve invite input");
+  assert.equal(env.toolbar.hidden, false);
+
+  // Successful join must deduplicate with check() and call api('artifacts') exactly once.
+  joinShouldSucceed = true;
+  env.inviteInput.value = "GOOD-CODE";
+  env.consentInput.checked = true;
+  env.form.onsubmit({ preventDefault() {} });
+  await flushMicrotasks();
+
+  assert.equal(artifactsCalls, 2, "successful join must refresh /api/artifacts exactly once");
+  const rows = env.artList.querySelectorAll(".art-row");
+  assert.equal(rows.length, 2, "builtin:family should appear alongside existing artifact");
+  assert.match(rows[0].textContent, /Family usage/, "builtin:family must be prepended at top of list");
+  assert.equal(env.toolbar.hidden, true, ".family-toolbar must hide after member joins");
+  assert.equal(env.manage.hidden, false, "#artFamilyManage must show after member joins");
+
+  env.page.unmount();
+});
+
+test("artifacts.js perform('stop') refreshes /api/artifacts once, removes builtin:family, and exits stale family preview", async () => {
+  let uploading = true;
+  let stopState = "error";
+  let artifactsCalls = 0;
+
+  const env = bootArtifacts((endpoint, body) => {
+    if (endpoint === "artifacts") {
+      artifactsCalls++;
+      return {
+        family: uploading,
+        familyJoin: true,
+        familyAdmin: !uploading,
+        familyUploading: uploading,
+        artifacts: [
+          { id: "art-1", title: "Weekly Report", url: "http://127.0.0.1:7863/a/art-1", versions: [{ n: 1, url: "http://127.0.0.1:7863/a/art-1" }] }
+        ]
+      };
+    }
+    if (endpoint === "artifacts/family") {
+      return { html: "<html><body>family</body></html>", report: { group: "G", pools: [] } };
+    }
+    if (endpoint === "artifacts/family/manage" && body?.action === "status") {
+      return {
+        signedIn: true,
+        activeAccount: "member@example.invalid",
+        uploading,
+        matched: uploading,
+        running: true,
+        slots: uploading ? [{ binding: "a".repeat(64), code: "11223344", state: "active", active: true }] : []
+      };
+    }
+    if (endpoint === "artifacts/family/manage" && body?.action === "stop") {
+      if (stopState === "stopped") uploading = false;
+      return { state: stopState };
+    }
+    return {};
+  });
+
+  await env.page.open();
+  assert.equal(artifactsCalls, 1);
+  assert.equal(env.artList.querySelectorAll(".art-row").length, 2);
+  assert.equal(env.toolbar.hidden, true);
+  assert.equal(env.manage.hidden, false);
+
+  env.join.open = true;
+  await env.join.ontoggle();
+  assert.equal(artifactsCalls, 1);
+
+  // Stop returning non-'stopped' state must NOT trigger load().
+  env.stopBtn.click();
+  await flushMicrotasks();
+  assert.equal(artifactsCalls, 1, "failed stop must not trigger api('artifacts')");
+
+  // Stop succeeding must call api('artifacts') once, remove builtin:family, and restore toolbar/manage visibility.
+  stopState = "stopped";
+  env.stopBtn.click();
+  await flushMicrotasks();
+
+  assert.equal(artifactsCalls, 2, "successful stop must call api('artifacts') exactly once");
+  const rows = env.artList.querySelectorAll(".art-row");
+  assert.equal(rows.length, 1);
+  assert.doesNotMatch(env.artList.textContent, /Family usage/);
+  assert.equal(env.toolbar.hidden, false);
+  assert.equal(env.manage.hidden, true);
+
+  // Also verify exiting builtin:family preview safely when load() removes family.
+  uploading = true;
+  await env.page.reload();
+  const familyRow = env.artList.querySelector(".art-row");
+  assert.match(familyRow.textContent, /Family usage/);
+  familyRow.click();
+  await flushMicrotasks();
+  assert.equal(env.artView.hidden, false, "expected active builtin:family preview");
+  assert.ok(env.artStage.querySelector("#artFrame"), "expected mounted preview iframe");
+
+  uploading = false;
+  await env.page.reload();
+  assert.equal(env.artView.hidden, true, "removing builtin:family must exit stale preview");
+  assert.equal(env.artList.hidden, false);
+  assert.equal(env.artStage.children.length, 0);
+
+  env.page.unmount();
+});
+
+test("artifacts.js perform('stop-slot') refreshes /api/artifacts, keeping builtin:family on non-last slot and removing on last slot", async () => {
+  const bindingA = "a".repeat(64);
+  const bindingB = "b".repeat(64);
+  let slots = [
+    { binding: bindingA, code: "11223344", state: "active", active: true },
+    { binding: bindingB, code: "99aabbcc", state: "standby", active: false }
+  ];
+  let artifactsCalls = 0;
+
+  const env = bootArtifacts((endpoint, body) => {
+    if (endpoint === "artifacts") {
+      artifactsCalls++;
+      const hasSlots = slots.length > 0;
+      return {
+        family: hasSlots,
+        familyJoin: true,
+        familyAdmin: !hasSlots,
+        familyUploading: hasSlots,
+        artifacts: []
+      };
+    }
+    if (endpoint === "artifacts/family/manage" && body?.action === "status") {
+      return {
+        signedIn: true,
+        activeAccount: "member@example.invalid",
+        uploading: slots.length > 0,
+        matched: slots.some(s => s.active),
+        running: true,
+        slots: [...slots]
+      };
+    }
+    if (endpoint === "artifacts/family/manage" && body?.action === "stop") {
+      slots = slots.filter(s => s.binding !== body.binding);
+      return { state: "stopped" };
+    }
+    return {};
+  });
+
+  await env.page.open();
+  assert.equal(artifactsCalls, 1);
+  assert.match(env.artList.textContent, /Family usage/);
+
+  env.join.open = true;
+  await env.join.ontoggle();
+  assert.equal(artifactsCalls, 1);
+
+  // Unbind first of two slots -> uploading stays true, perform() refreshes /api/artifacts once, builtin:family stays.
+  env.slotsBox.querySelectorAll("button.family-slot-unbind")[0].click();
+  await flushMicrotasks();
+  assert.equal(artifactsCalls, 1, "first arm click must not call api('artifacts')");
+  env.slotsBox.querySelectorAll("button.family-slot-unbind")[0].click();
+  await flushMicrotasks();
+
+  assert.equal(artifactsCalls, 2, "unbinding non-last slot must refresh /api/artifacts once");
+  assert.match(env.artList.textContent, /Family usage/, "builtin:family must remain while another slot is bound");
+  assert.equal(env.toolbar.hidden, true);
+  assert.equal(env.manage.hidden, false);
+
+  // Unbind last slot -> uploading flips true -> false, deduplicated to 1 api('artifacts') call, builtin:family removed.
+  env.slotsBox.querySelectorAll("button.family-slot-unbind")[0].click();
+  await flushMicrotasks();
+  env.slotsBox.querySelectorAll("button.family-slot-unbind")[0].click();
+  await flushMicrotasks();
+
+  assert.equal(artifactsCalls, 3, "unbinding last slot must deduplicate /api/artifacts refresh to one call");
+  assert.doesNotMatch(env.artList.textContent, /Family usage/, "builtin:family must be removed when last slot is unbound");
+  assert.equal(env.toolbar.hidden, false);
+  assert.equal(env.manage.hidden, true);
+
+  env.page.unmount();
+});
+
+test("artifacts.js refreshes /api/artifacts after join/stop even if #artFamily is collapsed mid-flight, and load() failure does not block busy unlock", async () => {
+  let uploading = false;
+  let artifactsCalls = 0;
+  let failNextArtifacts = false;
+  let pendingJoin = null;
+  let pendingStop = null;
+
+  const env = bootArtifacts((endpoint, body) => {
+    if (endpoint === "artifacts") {
+      artifactsCalls++;
+      if (failNextArtifacts) {
+        failNextArtifacts = false;
+        return Promise.reject(new Error("network down"));
+      }
+      return {
+        family: uploading,
+        familyJoin: true,
+        familyAdmin: !uploading,
+        familyUploading: uploading,
+        artifacts: []
+      };
+    }
+    if (endpoint === "artifacts/family/manage" && body?.action === "status") {
+      return {
+        signedIn: true,
+        activeAccount: "member@example.invalid",
+        uploading,
+        matched: uploading,
+        running: true,
+        slots: uploading ? [{ binding: "a".repeat(64), code: "11223344", state: "active", active: true }] : []
+      };
+    }
+    if (endpoint === "artifacts/family/join") {
+      pendingJoin = deferred();
+      return pendingJoin.promise;
+    }
+    if (endpoint === "artifacts/family/manage" && body?.action === "stop") {
+      pendingStop = deferred();
+      return pendingStop.promise;
+    }
+    return {};
+  });
+
+  await env.page.open();
+  env.join.open = true;
+  await env.join.ontoggle();
+  assert.equal(artifactsCalls, 1);
+
+  // Start join, collapse #artFamily before join resolves.
+  env.serverInput.value = "https://family.example";
+  env.inviteInput.value = "CODE-1";
+  env.consentInput.checked = true;
+  env.form.onsubmit({ preventDefault() {} });
+  await flushMicrotasks();
+  assert.ok(pendingJoin, "expected in-flight join request");
+
+  env.join.open = false;
+  env.join.ontoggle();
+
+  uploading = true;
+  pendingJoin.resolve({ joined: true, configured: true });
+  await flushMicrotasks();
+
+  assert.equal(artifactsCalls, 2, "join must still call api('artifacts') when panel was collapsed mid-flight");
+  assert.match(env.artList.textContent, /Family usage/);
+  assert.equal(env.toolbar.hidden, true);
+  assert.equal(env.manage.hidden, false);
+
+  // Reopen panel (check() observes uploading false -> true and syncs once), start stop, collapse mid-flight,
+  // and fail /api/artifacts -> busy must still unlock and report error.
+  env.join.open = true;
+  await env.join.ontoggle();
+  const callsBeforeStop = artifactsCalls;
+  env.stopBtn.click();
+  await flushMicrotasks();
+  assert.ok(pendingStop, "expected in-flight stop request");
+
+  env.join.open = false;
+  env.join.ontoggle();
+
+  uploading = false;
+  failNextArtifacts = true;
+  pendingStop.resolve({ state: "stopped" });
+  await flushMicrotasks();
+
+  assert.equal(artifactsCalls, callsBeforeStop + 1, "stop must still call api('artifacts') when panel was collapsed mid-flight");
+  assert.equal(env.statusErrors.length, 1, "load() network failure should be reported via statusErr");
+  assert.equal(env.checkBtn.disabled, false, "load() failure must not leave panel buttons disabled");
+
+  env.page.unmount();
+});
+
+test("artifacts.js check() syncs /api/artifacts on uploading flip (poll & manual) while configure/refresh/sync without flip do not", async () => {
+  let uploading = true;
+  let artifactsCalls = 0;
+
+  const env = bootArtifacts((endpoint, body) => {
+    if (endpoint === "artifacts") {
+      artifactsCalls++;
+      return {
+        family: uploading,
+        familyJoin: true,
+        familyAdmin: !uploading,
+        familyUploading: uploading,
+        artifacts: []
+      };
+    }
+    if (endpoint === "artifacts/family/manage" && body?.action === "status") {
+      return {
+        signedIn: true,
+        activeAccount: "member@example.invalid",
+        uploading,
+        matched: uploading,
+        running: true,
+        slots: uploading ? [{ binding: "a".repeat(64), code: "11223344", state: "active", active: true }] : []
+      };
+    }
+    if (endpoint === "artifacts/family/manage") {
+      return { state: body?.action === "configure" ? "configured" : "sent" };
+    }
+    return {};
+  });
+
+  await env.page.open();
+  assert.equal(artifactsCalls, 1);
+
+  env.join.open = true;
+  await env.join.ontoggle();
+  assert.equal(artifactsCalls, 1, "first open must not call api('artifacts')");
+
+  // Manual check with unchanged uploading -> no load()
+  await env.checkBtn.onclick();
+  assert.equal(artifactsCalls, 1);
+
+  // configure / refresh / sync with unchanged uploading -> no load()
+  env.configureBtn.click();
+  await flushMicrotasks();
+  env.refreshBtn.click();
+  await flushMicrotasks();
+  env.syncBtn.click();
+  await flushMicrotasks();
+  assert.equal(artifactsCalls, 1, "configure/refresh/sync must not trigger load() when uploading is unchanged");
+
+  // Background poll detects uploading flip true -> false -> triggers load() once
+  uploading = false;
+  const pollTimer = env.timers.findLast(t => !t.cleared && t.delay === 5000);
+  assert.ok(pollTimer, "expected active 5000ms poll timer");
+  pollTimer.fn();
+  await flushMicrotasks();
+
+  assert.equal(artifactsCalls, 2, "background poll uploading flip true->false must trigger api('artifacts')");
+  assert.doesNotMatch(env.artList.textContent, /Family usage/);
+  assert.equal(env.toolbar.hidden, false);
+  assert.equal(env.manage.hidden, true);
+
+  // Manual check detects uploading flip false -> true -> triggers load() once
+  uploading = true;
+  await env.checkBtn.onclick();
+  assert.equal(artifactsCalls, 3, "manual check uploading flip false->true must trigger api('artifacts')");
+  assert.match(env.artList.textContent, /Family usage/);
+  assert.equal(env.toolbar.hidden, true);
+  assert.equal(env.manage.hidden, false);
+
+  env.page.unmount();
+});
+
+test("artifacts.js load() discards stale out-of-order responses, preserves active preview/search, and ignores post-unmount responses", async () => {
+  const req1 = deferred();
+  const req2 = deferred();
+  const req3 = deferred();
+  const req4 = deferred();
+  let callCount = 0;
+
+  const art1 = {
+    id: "art-1",
+    title: "Report One",
+    description: "Weekly metrics",
+    url: "http://127.0.0.1:7863/a/art-1",
+    versions: [{ n: 1, url: "http://127.0.0.1:7863/a/art-1" }]
+  };
+
+  const env = bootArtifacts(endpoint => {
+    if (endpoint === "artifacts") {
+      callCount++;
+      if (callCount === 1) return req1.promise;
+      if (callCount === 2) return req2.promise;
+      if (callCount === 3) return req3.promise;
+      return req4.promise;
+    }
+    return {};
+  });
+
+  // Fire two concurrent load() calls
+  const p1 = env.page.open();
+  const p2 = env.page.reload();
+  assert.equal(callCount, 2);
+
+  // Newer response resolves first
+  req2.resolve({
+    family: true,
+    familyJoin: true,
+    familyAdmin: false,
+    familyUploading: true,
+    artifacts: [art1]
+  });
+  await p2;
+
+  assert.equal(env.toolbar.hidden, true);
+  assert.equal(env.manage.hidden, false);
+  assert.equal(env.artList.querySelectorAll(".art-row").length, 2);
+
+  // Set search query and open preview of art-1
+  env.artQ.value = "Report";
+  env.artQ.oninput({ target: env.artQ });
+  const visibleRows = env.artList.querySelectorAll(".art-row");
+  assert.equal(visibleRows.length, 1);
+  visibleRows[0].click();
+  await flushMicrotasks();
+
+  const frameBefore = env.artStage.querySelector("#artFrame");
+  assert.ok(frameBefore, "expected mounted iframe for art-1 preview");
+  assert.equal(env.artView.hidden, false);
+
+  // Older (stale) response resolves later and must be discarded
+  req1.resolve({
+    family: false,
+    familyJoin: true,
+    familyAdmin: true,
+    familyUploading: false,
+    artifacts: []
+  });
+  await p1;
+
+  assert.equal(env.toolbar.hidden, true, "stale load() must not overwrite newer canAdmin/.family-toolbar");
+  assert.equal(env.manage.hidden, false, "stale load() must not overwrite newer #artFamilyManage.hidden");
+  assert.equal(env.artView.hidden, false, "stale load() must not close active preview");
+  assert.strictEqual(env.artStage.querySelector("#artFrame"), frameBefore, "stale load() must not replace preview iframe");
+  assert.equal(env.artQ.value, "Report", "search input must be preserved");
+
+  // Newer load() while still previewing art-1 (still present) must keep iframe untouched and search intact
+  const p3 = env.page.reload();
+  req3.resolve({
+    family: false,
+    familyJoin: true,
+    familyAdmin: true,
+    familyUploading: false,
+    artifacts: [art1]
+  });
+  await p3;
+
+  assert.equal(env.artView.hidden, false, "valid previewed artifact must stay open");
+  assert.strictEqual(env.artStage.querySelector("#artFrame"), frameBefore, "valid preview iframe must not be reloaded");
+  assert.equal(env.artQ.value, "Report");
+
+  // Post-unmount in-flight load() response (and error) must be ignored
+  const p4 = env.page.reload();
+  env.page.unmount();
+  req4.reject(new Error("late failure after unmount"));
+  await p4;
+  assert.equal(env.statusErrors.length, 0, "post-unmount load() error must be ignored");
+});
+
