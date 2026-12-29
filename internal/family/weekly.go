@@ -24,6 +24,9 @@ func freshWindow(intervalSeconds int) int64 {
 type sample struct {
 	At int64
 	Window
+	RevokedAt       int64 `json:"revokedAt,omitempty"`
+	BackfillFrom    int64 `json:"backfillFrom,omitempty"`
+	frozen          bool
 	atReadGrace     bool
 	atReadUnaligned bool
 }
@@ -135,6 +138,8 @@ func mergeDeviceSamplesWithFresh(devices map[string]sample, fresh int64) sample 
 			return cloneSample(only)
 		}
 	}
+	devices = dedupRevokedOverlapDevices(devices)
+	devices = bridgeRevokedCoverage(devices, fresh)
 	devIDs := slices.Sorted(maps.Keys(devices))
 	var merged sample
 	seenCodes := map[string]bool{}
@@ -260,17 +265,22 @@ func memberDeviceUsageFromSample(devID string, devSample sample) MemberDeviceUsa
 		Unpriced:       devSample.Unpriced,
 		UnpricedModels: UnpricedModelCounts(devSample.Models),
 		LastReportAt:   devSample.At,
+		RevokedAt:      devSample.RevokedAt,
 		amount:         cloneAmount(devSample.Amount),
 		read:           devSample.Read,
 		atRead:         devSample.AtRead,
 		lastUsageAt:    devSample.Last,
 		buckets:        buckets,
+		frozen:         devSample.frozen || devSample.RevokedAt > 0,
+		backfillFrom:   devSample.BackfillFrom,
 	}
 }
 
 // alignDevicesAtRead dynamically computes per-device aligned USD at target
-// readMS using the policy freshness window. Every device must either cover
-// readMS or be within fresh of readMS (marking grace).
+// readMS using the policy freshness window. Every active device must either
+// cover readMS or be within fresh of readMS (marking grace). Revoked/frozen
+// devices are exempt from real-time freshness checks because they can no
+// longer produce new spend.
 func alignDevicesAtRead(devices []MemberDeviceUsage, readMS int64, fresh int64) (float64, bool, bool) {
 	if len(devices) == 0 || readMS <= 0 {
 		return 0, false, false
@@ -285,11 +295,14 @@ func alignDevicesAtRead(devices []MemberDeviceUsage, readMS int64, fresh int64) 
 			return 0, false, false
 		}
 		devUSD := d.effectiveUSD()
+		isFrozen := d.frozen || d.RevokedAt > 0
 		if d.LastReportAt < readMS {
-			if readMS-d.LastReportAt > fresh {
-				return 0, false, false
+			if !isFrozen {
+				if readMS-d.LastReportAt > fresh {
+					return 0, false, false
+				}
+				usedGrace = true
 			}
-			usedGrace = true
 			if d.read == readMS && d.atRead >= 0 && d.atRead <= devUSD+1e-6 {
 				sum += d.atRead
 			} else if d.lastUsageAt <= readMS {
@@ -559,7 +572,7 @@ func clipWindowUsageSinceWithFloor(w Window, usageSince, poolFloorMS int64) (Win
 		var droppedUSD float64
 		droppedCount := 0
 		for _, b := range w.Buckets {
-			if b.At*1000+bucketDurMS <= effSince {
+			if isBucketBeforeEarlyResetFloor(b.At, poolFloorMS) || (usageSince > 0 && b.At*1000+bucketDurMS <= usageSince) {
 				droppedUSD += b.USD()
 				droppedCount++
 				continue
@@ -670,8 +683,261 @@ func clipSampleUsageSince(s sample, usageSince int64) (sample, bool) {
 	return copied, clipped
 }
 
+func clipSampleBeforeCutoff(s sample, cutoffMS int64) (sample, bool) {
+	if cutoffMS <= 0 || len(s.Buckets) == 0 {
+		return s, false
+	}
+	const tolerance = 1e-7
+	copied := cloneSample(s)
+	kept := make([]UsageBucket, 0, len(copied.Buckets))
+	droppedCount := 0
+	var droppedUSD float64
+	for _, b := range copied.Buckets {
+		if b.At*1000 < cutoffMS {
+			kept = append(kept, b)
+		} else {
+			droppedUSD += b.USD()
+			droppedCount++
+		}
+	}
+	if droppedCount == 0 && droppedUSD <= 0.005 {
+		return copied, false
+	}
+	var inUSD, outUSD, cacheUSD, atReadUSD float64
+	var inTok, outTok, cacheTok int64
+	var maxBucketAt int64
+	for _, b := range kept {
+		inUSD += b.Input
+		outUSD += b.Output
+		cacheUSD += b.Cache
+		inTok += b.InputTokens
+		outTok += b.OutputTokens
+		cacheTok += b.CacheTokens
+		if copied.Read > 0 && b.At*1000 <= copied.Read {
+			atReadUSD += b.USD()
+		}
+		if b.At > maxBucketAt {
+			maxBucketAt = b.At
+		}
+	}
+	copied.Input = inUSD
+	copied.Output = outUSD
+	copied.Cache = cacheUSD
+	copied.InputTokens = inTok
+	copied.OutputTokens = outTok
+	copied.CacheTokens = cacheTok
+	clippedTotal := copied.USD()
+	if atReadUSD > clippedTotal {
+		atReadUSD = clippedTotal
+	}
+	if copied.Read > 0 {
+		copied.AtRead = atReadUSD
+	} else {
+		copied.AtRead = 0
+	}
+	copied.Unpriced = 0
+	if len(copied.Models) > 0 {
+		var modelSum float64
+		hasModelUnpriced := false
+		for _, m := range copied.Models {
+			modelSum += m.USD()
+			if m.Unpriced > 0 {
+				hasModelUnpriced = true
+			}
+		}
+		if clippedTotal <= tolerance || modelSum > clippedTotal*1.05+0.01 {
+			copied.Models = nil
+		} else if hasModelUnpriced {
+			cleaned := make([]ModelAmount, len(copied.Models))
+			copy(cleaned, copied.Models)
+			for i := range cleaned {
+				cleaned[i].Unpriced = 0
+			}
+			copied.Models = cleaned
+		}
+	}
+	copied.Buckets = kept
+	copied.Retained = false
+	if len(kept) == 0 {
+		copied.Last = 0
+		copied.CoverageFrom = 0
+		copied.Incomplete = false
+		copied.Overlap = false
+	} else if copied.Last <= 0 || copied.Last >= cutoffMS {
+		bucketEnd := maxBucketAt*1000 + int64(BucketSeconds)*1000 - 1
+		if bucketEnd >= cutoffMS {
+			bucketEnd = cutoffMS - 1
+		}
+		copied.Last = bucketEnd
+	}
+	return copied, true
+}
+
+func hasOverlappingBucket(oldBuckets, newBuckets []UsageBucket, cutoffMS int64) bool {
+	if cutoffMS <= 0 || len(oldBuckets) == 0 || len(newBuckets) == 0 {
+		return false
+	}
+	newSet := make(map[int64]bool, len(newBuckets))
+	for _, b := range newBuckets {
+		if b.At*1000 >= cutoffMS && (b.USD() > 0 || b.TotalTokens() > 0) {
+			newSet[b.At] = true
+		}
+	}
+	if len(newSet) == 0 {
+		return false
+	}
+	for _, b := range oldBuckets {
+		if b.At*1000 >= cutoffMS && (b.USD() > 0 || b.TotalTokens() > 0) && newSet[b.At] {
+			return true
+		}
+	}
+	return false
+}
+
+// dedupRevokedOverlapDevices logically clips revoked/frozen transition devices
+// at the earliest matching active backfill device's BackfillFrom when concrete
+// 30-minute bucket overlap exists. Active devices are never deduplicated
+// against each other, and raw DeviceEntries on disk are never mutated.
+func dedupRevokedOverlapDevices(devs map[string]sample) map[string]sample {
+	if len(devs) < 2 {
+		return devs
+	}
+	type backfillEntry struct {
+		devID string
+		s     sample
+	}
+	var backfillDevs []backfillEntry
+	for devID, s := range devs {
+		if s.RevokedAt == 0 && !s.frozen && s.BackfillFrom > 0 && s.At > 0 && (len(s.Buckets) > 0 || s.USD() > 0) {
+			backfillDevs = append(backfillDevs, backfillEntry{devID: devID, s: s})
+		}
+	}
+	if len(backfillDevs) == 0 {
+		return devs
+	}
+	var out map[string]sample
+	ensureOut := func() {
+		if out != nil {
+			return
+		}
+		out = make(map[string]sample, len(devs))
+		for k, v := range devs {
+			out[k] = v
+		}
+	}
+	for devID, oldDev := range devs {
+		if oldDev.RevokedAt == 0 && !oldDev.frozen {
+			continue
+		}
+		var minCutoff int64
+		var matchedNewIDs []string
+		for _, bd := range backfillDevs {
+			newDev := bd.s
+			if oldDev.RevokedAt > 0 && newDev.At < oldDev.RevokedAt {
+				continue
+			}
+			if !hasOverlappingBucket(oldDev.Buckets, newDev.Buckets, newDev.BackfillFrom) {
+				continue
+			}
+			if minCutoff == 0 || newDev.BackfillFrom < minCutoff {
+				minCutoff = newDev.BackfillFrom
+			}
+			matchedNewIDs = append(matchedNewIDs, bd.devID)
+		}
+		if minCutoff <= 0 {
+			continue
+		}
+		clipped, didClip := clipSampleBeforeCutoff(oldDev, minCutoff)
+		if !didClip {
+			continue
+		}
+		ensureOut()
+		out[devID] = clipped
+		// Bridge coverage continuity from the revoked device into the matching
+		// backfill device so the merged view does not falsely flag coverage-start.
+		for _, newID := range matchedNewIDs {
+			nd := out[newID]
+			if nd.CoverageFrom > 0 && (oldDev.CoverageFrom == 0 && !oldDev.Incomplete || (oldDev.CoverageFrom > 0 && oldDev.CoverageFrom < nd.CoverageFrom)) {
+				nd = cloneSample(nd)
+				nd.CoverageFrom = oldDev.CoverageFrom
+				nd.Incomplete = (nd.Reset > 0 && nd.CoverageFrom > 0 && nd.Reset-weekMS < nd.CoverageFrom) || nd.Overlap || nd.Retained
+				out[newID] = nd
+			}
+		}
+	}
+	if out != nil {
+		return out
+	}
+	return devs
+}
+
+// bridgeRevokedCoverage extends continuous coverage from a revoked/frozen
+// predecessor device to an active successor device whose CoverageFrom begins
+// within fresh of the predecessor's final activity/revocation timestamp.
+func bridgeRevokedCoverage(devs map[string]sample, fresh int64) map[string]sample {
+	if len(devs) < 2 {
+		return devs
+	}
+	if fresh <= 0 {
+		fresh = freshMS
+	}
+	var revoked []sample
+	for _, s := range devs {
+		if s.RevokedAt > 0 || s.frozen {
+			revoked = append(revoked, s)
+		}
+	}
+	if len(revoked) == 0 {
+		return devs
+	}
+	var out map[string]sample
+	for devID, s := range devs {
+		if s.RevokedAt > 0 || s.frozen || s.CoverageFrom <= 0 {
+			continue
+		}
+		bestCov := s.CoverageFrom
+		bridged := false
+		for _, oldDev := range revoked {
+			oldEnd := max(oldDev.RevokedAt, oldDev.At)
+			if oldEnd <= 0 || s.CoverageFrom > oldEnd+fresh {
+				continue
+			}
+			if oldDev.CoverageFrom == 0 && !oldDev.Incomplete {
+				bestCov = 0
+				bridged = true
+				break
+			}
+			if oldDev.CoverageFrom > 0 && oldDev.CoverageFrom < bestCov {
+				bestCov = oldDev.CoverageFrom
+				bridged = true
+			}
+		}
+		if !bridged {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]sample, len(devs))
+			for k, v := range devs {
+				out[k] = v
+			}
+		}
+		cp := cloneSample(s)
+		cp.CoverageFrom = bestCov
+		cp.Incomplete = (cp.Reset > 0 && cp.CoverageFrom > 0 && cp.Reset-weekMS < cp.CoverageFrom) || cp.Overlap || cp.Retained
+		out[devID] = cp
+	}
+	if out != nil {
+		return out
+	}
+	return devs
+}
+
 func mergeDeviceSamplesWithSince(devices map[string]sample, usageSince int64) sample {
-	if usageSince <= 0 || len(devices) == 0 {
+	if len(devices) == 0 {
+		return sample{}
+	}
+	devices = dedupRevokedOverlapDevices(devices)
+	if usageSince <= 0 {
 		return mergeDeviceSamples(devices)
 	}
 	cleaned := make(map[string]sample, len(devices))
@@ -695,6 +961,10 @@ func (cycle *period) putDeviceWithSince(member, deviceID string, at int64, windo
 }
 
 func (cycle *period) putDeviceWithSinceHoldWatermark(member, deviceID string, at int64, window Window, usageSince int64, holdWatermark bool) bool {
+	return cycle.putDeviceWithSinceHoldWatermarkAndBackfill(member, deviceID, at, window, usageSince, holdWatermark, 0)
+}
+
+func (cycle *period) putDeviceWithSinceHoldWatermarkAndBackfill(member, deviceID string, at int64, window Window, usageSince int64, holdWatermark bool, backfillFrom int64) bool {
 	if deviceID == "" {
 		deviceID = defaultDeviceID
 	}
@@ -732,7 +1002,16 @@ func (cycle *period) putDeviceWithSinceHoldWatermark(member, deviceID string, at
 		}
 	}
 	window.retain(before.Window)
-	devs[deviceID] = sample{At: at, Window: window}
+	effBackfillFrom := backfillFrom
+	if effBackfillFrom == 0 {
+		effBackfillFrom = before.BackfillFrom
+	}
+	devs[deviceID] = sample{
+		At:           at,
+		Window:       window,
+		RevokedAt:    before.RevokedAt,
+		BackfillFrom: effBackfillFrom,
+	}
 	cycle.Entries[member] = mergeDeviceSamplesWithSince(devs, usageSince)
 	if holdWatermark && !window.Conflict {
 		return true
@@ -766,28 +1045,40 @@ func (cycle period) clippedEntries() map[string]sample {
 	return cycle.clippedEntriesWithGroup(nil)
 }
 
+func (cycle period) hasMultiDeviceEntries() bool {
+	for _, devs := range cycle.DeviceEntries {
+		if len(devs) > 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func (cycle period) clippedEntriesWithGroup(groupSpec *group) map[string]sample {
 	sinceByKey := memberSinceMap(groupSpec)
-	if cycle.CycleFloorMS <= 0 && len(sinceByKey) == 0 {
+	if cycle.CycleFloorMS <= 0 && len(sinceByKey) == 0 && !cycle.hasMultiDeviceEntries() {
 		return cycle.Entries
 	}
 	entries := make(map[string]sample, len(cycle.Entries))
 	for memberKey, entry := range cycle.Entries {
 		effSince := sinceByKey[memberKey]
-		if effSince <= 0 && cycle.CycleFloorMS <= 0 {
-			entries[memberKey] = entry
-			continue
-		}
 		devs := cycle.memberDevices(memberKey)
 		if len(devs) > 0 {
-			clipped := make(map[string]sample, len(devs))
-			for devID, s := range devs {
+			deduped := dedupRevokedOverlapDevices(devs)
+			if effSince <= 0 && cycle.CycleFloorMS <= 0 {
+				entries[memberKey] = mergeDeviceSamples(deduped)
+				continue
+			}
+			clipped := make(map[string]sample, len(deduped))
+			for devID, s := range deduped {
 				cs, _ := clipSampleUsageSinceWithFloor(s, effSince, cycle.CycleFloorMS)
 				clipped[devID] = cs
 			}
 			entries[memberKey] = mergeDeviceSamples(clipped)
-		} else {
+		} else if effSince > 0 || cycle.CycleFloorMS > 0 {
 			entry, _ = clipSampleUsageSinceWithFloor(entry, effSince, cycle.CycleFloorMS)
+			entries[memberKey] = entry
+		} else {
 			entries[memberKey] = entry
 		}
 	}
@@ -858,6 +1149,117 @@ func cycleClosingEstimateWithGroup(cycle period, groupSpec *group) float64 {
 	return est
 }
 
+func sampleHasUsage(s sample) bool {
+	return s.USD() > 0 || s.TotalTokens() > 0 || s.Unpriced > 0
+}
+
+func clipArchivedSampleUsageSince(s sample, usageSince int64) (sample, bool, bool, bool) {
+	if usageSince <= 0 {
+		return s, true, false, false
+	}
+	if len(s.Buckets) > 0 {
+		cs, clipped := clipSampleUsageSince(s, usageSince)
+		if sampleHasUsage(cs) {
+			return cs, true, clipped, false
+		}
+		return sample{}, false, clipped, false
+	}
+	if !sampleHasUsage(s) {
+		return sample{}, false, false, false
+	}
+	if s.Last > 0 && s.Last < usageSince {
+		// Entire bucketless sample occurred before usageSince.
+		return sample{}, false, true, false
+	}
+	if s.CoverageFrom > 0 && s.CoverageFrom < usageSince {
+		// Explicit evidence that this bucketless sample started before
+		// usageSince without per-bucket detail to split it: safely drop
+		// the unproven cross-boundary total and mark incomplete.
+		return sample{}, false, true, true
+	}
+	// Either CoverageFrom >= usageSince or a legacy bucketless archive
+	// with omitted CoverageFrom == 0: preserve conservatively so
+	// legitimate already-clipped archived spend is never wiped.
+	return cloneSample(s), true, false, false
+}
+
+func clipArchivedMemberDevicesSince(devs map[string]sample, usageSince int64) (map[string]sample, sample, bool, bool) {
+	if usageSince <= 0 || len(devs) == 0 {
+		return devs, mergeDeviceSamples(devs), false, false
+	}
+	nextDevs := make(map[string]sample, len(devs))
+	changed := false
+	droppedUnproven := false
+	for devID, s := range devs {
+		cs, keep, devChanged, devDroppedUnproven := clipArchivedSampleUsageSince(s, usageSince)
+		if devChanged {
+			changed = true
+		}
+		if devDroppedUnproven {
+			droppedUnproven = true
+		}
+		if keep {
+			nextDevs[devID] = cs
+		}
+	}
+	if !changed {
+		return devs, mergeDeviceSamples(devs), false, false
+	}
+	var merged sample
+	if len(nextDevs) > 0 {
+		merged = mergeDeviceSamples(nextDevs)
+	}
+	if droppedUnproven {
+		merged.Incomplete = true
+	}
+	return nextDevs, merged, true, droppedUnproven
+}
+
+func recomputeArchiveEstimateAfterClip(prevEstimate, prevUsed, beforeUSD, afterUSD float64, droppedUnproven bool) float64 {
+	if math.IsNaN(prevEstimate) || math.IsInf(prevEstimate, 0) || prevEstimate < 0 {
+		prevEstimate = 0
+	}
+	if validArchivePrevUsed(prevUsed) {
+		if afterUSD > 0 {
+			return roundMoney2(afterUSD / (prevUsed / 100.0))
+		}
+		return 0
+	}
+	if prevEstimate <= 0 {
+		return 0
+	}
+	if afterUSD < beforeUSD-1e-6 {
+		if afterUSD <= 0 || droppedUnproven || beforeUSD <= 0 || prevEstimate < beforeUSD-1e-6 {
+			return 0
+		}
+		scaled := roundMoney2(prevEstimate * (afterUSD / beforeUSD))
+		if floorUSD := roundMoney2(afterUSD); scaled < floorUSD {
+			scaled = floorUSD
+		}
+		return scaled
+	}
+	return prevEstimate
+}
+
+func (past *archive) rawTotalUSD(groupSpec *group) float64 {
+	var totalUSD float64
+	if groupSpec != nil {
+		for _, m := range groupSpec.Members {
+			if m.ViewOnly {
+				continue
+			}
+			if entry, ok := past.Entries[digest(m.Name)]; ok {
+				totalUSD += entry.USD()
+			}
+		}
+		return totalUSD
+	}
+	for _, entry := range past.Entries {
+		totalUSD += entry.USD()
+	}
+	return totalUSD
+}
+
 func (past *archive) totalUSDWithGroup(groupSpec *group) float64 {
 	var totalUSD float64
 	if groupSpec != nil {
@@ -876,20 +1278,10 @@ func (past *archive) totalUSDWithGroup(groupSpec *group) float64 {
 			}
 			if effSince > 0 && past.Start < effSince && effSince < past.End {
 				if devs := past.memberDevices(memberKey); len(devs) > 0 {
-					nextDevs := make(map[string]sample, len(devs))
-					clippedAny := false
-					for devID, s := range devs {
-						cs, clipped := clipSampleUsageSince(s, effSince)
-						if clipped {
-							clippedAny = true
-						}
-						nextDevs[devID] = cs
-					}
+					_, clippedEntry, clippedAny, _ := clipArchivedMemberDevicesSince(devs, effSince)
 					if clippedAny {
-						entry = mergeDeviceSamples(nextDevs)
+						entry = clippedEntry
 					}
-				} else if cs, clipped := clipSampleUsageSince(entry, effSince); clipped {
-					entry = cs
 				}
 			}
 			totalUSD += entry.USD()
@@ -953,7 +1345,8 @@ func (book *ledger) advanceWithGroup(next period, groupSpec *group) {
 	}
 	for member := range cycle.Entries {
 		effSince := sinceByKey[member]
-		for devID, entry := range cycle.memberDevices(member) {
+		devs := dedupRevokedOverlapDevices(cycle.memberDevices(member))
+		for devID, entry := range devs {
 			if effSince > 0 || cycle.CycleFloorMS > 0 {
 				entry, _ = clipSampleUsageSinceWithFloor(entry, effSince, cycle.CycleFloorMS)
 			}
@@ -1028,8 +1421,18 @@ func (past *archive) recordDeviceWithSince(member, deviceID string, entry sample
 	if len(entry.Buckets) > 0 {
 		buckets = slices.Clone(entry.Buckets)
 	}
+	revokedAt := entry.RevokedAt
+	if revokedAt == 0 {
+		revokedAt = before.RevokedAt
+	}
+	backfillFrom := entry.BackfillFrom
+	if backfillFrom == 0 {
+		backfillFrom = before.BackfillFrom
+	}
 	devs[deviceID] = sample{
-		At: entry.At,
+		At:           entry.At,
+		RevokedAt:    revokedAt,
+		BackfillFrom: backfillFrom,
 		Window: Window{
 			CoverageFrom: coverageFrom,
 			Amount:       amount,
@@ -1052,6 +1455,10 @@ func (book *ledger) acceptDeviceWithSince(member, deviceID string, at int64, win
 }
 
 func (book *ledger) acceptDeviceWithGroup(member, deviceID string, at int64, window Window, usageSince int64, groupSpec *group) bool {
+	return book.acceptDeviceWithGroupAndBackfill(member, deviceID, at, window, usageSince, groupSpec, 0)
+}
+
+func (book *ledger) acceptDeviceWithGroupAndBackfill(member, deviceID string, at int64, window Window, usageSince int64, groupSpec *group, backfillFrom int64) bool {
 	if deviceID == "" {
 		deviceID = defaultDeviceID
 	}
@@ -1119,12 +1526,12 @@ func (book *ledger) acceptDeviceWithGroup(member, deviceID string, at int64, win
 			}
 		}
 		holdWatermark := cycle.hasValidPendingEarlyReset()
-		accepted = cycle.putDeviceWithSinceHoldWatermark(member, deviceID, at, window, usageSince, holdWatermark)
+		accepted = cycle.putDeviceWithSinceHoldWatermarkAndBackfill(member, deviceID, at, window, usageSince, holdWatermark, backfillFrom)
 	case window.Conflict || window.Read <= cycle.Read:
 		return false
 	case start >= cycle.Reset:
 		next := newPeriod(window.Reset)
-		accepted = next.putDeviceWithSince(member, deviceID, at, window, usageSince)
+		accepted = next.putDeviceWithSinceHoldWatermarkAndBackfill(member, deviceID, at, window, usageSince, false, backfillFrom)
 		book.advanceWithGroup(next, groupSpec)
 	case start <= cycle.Read || window.Reset-cycle.Reset <= int64(5*time.Minute/time.Millisecond):
 		cycle.Conflict = true
@@ -1139,7 +1546,7 @@ func (book *ledger) acceptDeviceWithGroup(member, deviceID string, at int64, win
 			book.Pending = &next
 			pending = &next
 		}
-		pending.putDeviceWithSince(member, deviceID, at, window, usageSince)
+		pending.putDeviceWithSinceHoldWatermarkAndBackfill(member, deviceID, at, window, usageSince, false, backfillFrom)
 		if pending.Conflict || pending.Recovered || pending.Used >= cycle.Used {
 			return false
 		}
@@ -1233,7 +1640,9 @@ func (book *ledger) scrubMemberUsageSinceWithGroup(memberKey string, usageSince 
 	}
 	for index := range book.History {
 		past := &book.History[index]
+		beforeUSD := past.rawTotalUSD(groupSpec)
 		pastChanged := false
+		droppedUnproven := false
 		if past.End <= usageSince {
 			if _, ok := past.Entries[memberKey]; ok {
 				delete(past.Entries, memberKey)
@@ -1253,38 +1662,12 @@ func (book *ledger) scrubMemberUsageSinceWithGroup(memberKey string, usageSince 
 			}
 		} else if past.Start < usageSince && usageSince < past.End {
 			if devs := past.memberDevices(memberKey); len(devs) > 0 {
-				nextDevs := make(map[string]sample, len(devs))
-				droppedUnproven := false
-				for devID, s := range devs {
-					if len(s.Buckets) > 0 {
-						cs, clipped := clipSampleUsageSince(s, usageSince)
-						if clipped {
-							pastChanged = true
-						}
-						if cs.USD() > 0 || cs.TotalTokens() > 0 || cs.Unpriced > 0 {
-							nextDevs[devID] = cs
-						} else if clipped {
-							pastChanged = true
-						}
-					} else if s.USD() > 0 || s.TotalTokens() > 0 || s.Unpriced > 0 {
-						if s.Last > 0 && s.Last < usageSince {
-							// Entire bucketless sample occurred before usageSince.
-							pastChanged = true
-						} else if s.CoverageFrom > 0 && s.CoverageFrom < usageSince {
-							// Explicit evidence that this bucketless sample started before
-							// usageSince without per-bucket detail to split it: safely drop
-							// the unproven cross-boundary total and mark incomplete.
-							droppedUnproven = true
-							pastChanged = true
-						} else {
-							// Either CoverageFrom >= usageSince or a legacy bucketless archive
-							// with omitted CoverageFrom == 0: preserve conservatively so
-							// legitimate already-clipped archived spend is never wiped.
-							nextDevs[devID] = s
-						}
+				nextDevs, merged, memberChanged, memberDroppedUnproven := clipArchivedMemberDevicesSince(devs, usageSince)
+				if memberChanged {
+					pastChanged = true
+					if memberDroppedUnproven {
+						droppedUnproven = true
 					}
-				}
-				if pastChanged {
 					if len(nextDevs) == 0 {
 						delete(past.Entries, memberKey)
 						if past.DeviceEntries != nil {
@@ -1298,10 +1681,6 @@ func (book *ledger) scrubMemberUsageSinceWithGroup(memberKey string, usageSince 
 						if past.Entries == nil {
 							past.Entries = map[string]sample{}
 						}
-						merged := mergeDeviceSamples(nextDevs)
-						if droppedUnproven {
-							merged.Incomplete = true
-						}
 						past.Entries[memberKey] = merged
 					}
 				}
@@ -1309,28 +1688,8 @@ func (book *ledger) scrubMemberUsageSinceWithGroup(memberKey string, usageSince 
 		}
 		if pastChanged {
 			changed = true
-			var totalUSD float64
-			if groupSpec != nil {
-				for _, m := range groupSpec.Members {
-					if m.ViewOnly {
-						continue
-					}
-					if entry, ok := past.Entries[digest(m.Name)]; ok {
-						totalUSD += entry.USD()
-					}
-				}
-			} else {
-				for _, entry := range past.Entries {
-					totalUSD += entry.USD()
-				}
-			}
-			if past.PrevUsed > 0 && past.PrevUsed <= 100 {
-				if totalUSD > 0 {
-					past.Estimate = roundMoney2(totalUSD / (past.PrevUsed / 100.0))
-				} else {
-					past.Estimate = 0
-				}
-			}
+			totalUSD := past.rawTotalUSD(groupSpec)
+			past.Estimate = recomputeArchiveEstimateAfterClip(past.Estimate, past.PrevUsed, beforeUSD, totalUSD, droppedUnproven)
 			if groupSpec != nil {
 				if len(past.Members) > 0 || past.Reason == earlyResetReason {
 					past.Members = buildArchiveMembers(*past, groupSpec, capX, past.Estimate)
@@ -1341,7 +1700,7 @@ func (book *ledger) scrubMemberUsageSinceWithGroup(memberKey string, usageSince 
 					key := digest(am.Name)
 					if key == memberKey {
 						entry, ok := past.Entries[key]
-						if !ok || (entry.USD() <= 0 && entry.TotalTokens() == 0 && entry.Unpriced == 0) {
+						if !ok || !sampleHasUsage(entry) {
 							continue
 						}
 						am.Amount = cloneAmount(entry.Amount)
@@ -1371,45 +1730,63 @@ func (past archive) summary(group *group) Closed {
 	specByName := make(map[string]memberSpec, len(group.Members))
 	clippedEntries := map[string]sample{}
 	anyFilteredOrClipped := false
+	anyDroppedUnproven := false
+	var beforeUSD float64
 	for _, member := range group.Members {
 		specByName[member.Name] = member
+		memberKey := digest(member.Name)
 		if member.ViewOnly {
+			if !past.Uncertain {
+				if entry, ok := past.Entries[memberKey]; ok && sampleHasUsage(entry) {
+					beforeUSD += entry.USD()
+					anyFilteredOrClipped = true
+				}
+			}
 			continue
 		}
 		effSince := memberEffectiveUsageSince(group, member)
 		if effSince > 0 && past.End <= effSince {
-			if _, existed := past.Entries[digest(member.Name)]; existed {
+			if entry, existed := past.Entries[memberKey]; existed {
+				if !past.Uncertain {
+					beforeUSD += entry.USD()
+				}
 				anyFilteredOrClipped = true
 			}
 			continue
 		}
-		memberKey := digest(member.Name)
 		entry, found := past.Entries[memberKey]
 		if !found || past.Uncertain {
 			closed.Incomplete = true
 			continue
 		}
-		if effSince > 0 && past.Start < effSince && effSince < past.End {
-			devs := past.memberDevices(memberKey)
-			if len(devs) > 0 {
-				nextDevs := make(map[string]sample, len(devs))
-				clippedAny := false
-				for devID, s := range devs {
-					cs, clipped := clipSampleUsageSince(s, effSince)
-					if clipped {
-						clippedAny = true
-					}
-					nextDevs[devID] = cs
-				}
+		beforeUSD += entry.USD()
+		if devs := past.memberDevices(memberKey); len(devs) > 0 {
+			deduped := dedupRevokedOverlapDevices(devs)
+			if effSince > 0 && past.Start < effSince && effSince < past.End {
+				_, clippedEntry, clippedAny, memberDroppedUnproven := clipArchivedMemberDevicesSince(deduped, effSince)
 				if clippedAny {
-					entry = mergeDeviceSamples(nextDevs)
+					entry = clippedEntry
+					clippedEntries[memberKey] = entry
+					anyFilteredOrClipped = true
+				} else if len(devs) > 1 {
+					remerged := mergeDeviceSamples(deduped)
+					if math.Abs(remerged.USD()-entry.USD()) > 1e-6 {
+						entry = remerged
+						clippedEntries[memberKey] = entry
+						anyFilteredOrClipped = true
+					}
+				}
+				if memberDroppedUnproven {
+					anyDroppedUnproven = true
+					closed.Incomplete = true
+				}
+			} else if len(devs) > 1 {
+				remerged := mergeDeviceSamples(deduped)
+				if math.Abs(remerged.USD()-entry.USD()) > 1e-6 {
+					entry = remerged
 					clippedEntries[memberKey] = entry
 					anyFilteredOrClipped = true
 				}
-			} else if cs, clipped := clipSampleUsageSince(entry, effSince); clipped {
-				entry = cs
-				clippedEntries[memberKey] = entry
-				anyFilteredOrClipped = true
 			}
 		}
 		closed.add(entry.Amount)
@@ -1429,7 +1806,7 @@ func (past archive) summary(group *group) Closed {
 			}
 			key := digest(am.Name)
 			if ce, ok := clippedEntries[key]; ok {
-				if ce.USD() <= 0 && ce.TotalTokens() == 0 && ce.Unpriced == 0 {
+				if !sampleHasUsage(ce) {
 					continue
 				}
 				am.Amount = cloneAmount(ce.Amount)
@@ -1440,24 +1817,14 @@ func (past archive) summary(group *group) Closed {
 			filtered = append(filtered, am)
 		}
 		if anyFilteredOrClipped {
-			if past.PrevUsed > 0 && past.PrevUsed <= 100 {
-				if closed.USD() > 0 {
-					closed.Estimate = roundMoney2(closed.USD() / (past.PrevUsed / 100.0))
-				} else {
-					closed.Estimate = 0
-				}
-			}
+			closed.Estimate = recomputeArchiveEstimateAfterClip(closed.Estimate, past.PrevUsed, beforeUSD, closed.USD(), anyDroppedUnproven)
 			recomputeArchivedMemberPcts(filtered, closed.USD(), closed.Estimate)
 		}
 		if len(filtered) > 0 {
 			closed.Members = filtered
 		}
-	} else if anyFilteredOrClipped && past.PrevUsed > 0 && past.PrevUsed <= 100 {
-		if closed.USD() > 0 {
-			closed.Estimate = roundMoney2(closed.USD() / (past.PrevUsed / 100.0))
-		} else {
-			closed.Estimate = 0
-		}
+	} else if anyFilteredOrClipped {
+		closed.Estimate = recomputeArchiveEstimateAfterClip(closed.Estimate, past.PrevUsed, beforeUSD, closed.USD(), anyDroppedUnproven)
 	}
 	if math.IsNaN(closed.Estimate) || math.IsInf(closed.Estimate, 0) || closed.Estimate < 0 {
 		closed.Estimate = 0
@@ -1484,6 +1851,10 @@ func (book *ledger) report(name string, group *group, now int64) Pool {
 }
 
 func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh int64) Pool {
+	return book.reportWithFreshAndActive(name, group, now, fresh, nil)
+}
+
+func (book *ledger) reportWithFreshAndActive(name string, group *group, now int64, fresh int64, activeByMember map[string]map[string]bool) Pool {
 	cycle := book.Current
 	naturalStart := cycle.Reset - weekMS
 	cycleStart := naturalStart
@@ -1557,15 +1928,39 @@ func (book *ledger) reportWithFresh(name string, group *group, now int64, fresh 
 		if found {
 			rawDevs := cycle.memberDevices(memberKey)
 			fullDevs := rawDevs
-			if effSince > 0 && len(rawDevs) > 0 {
-				fullDevs = make(map[string]sample, len(rawDevs))
-				for devID, devSample := range rawDevs {
-					cs, _ := clipSampleUsageSince(devSample, effSince)
-					fullDevs[devID] = cs
+			if activeByMember != nil && len(rawDevs) > 0 {
+				if activeSet, hasMember := activeByMember[memberKey]; hasMember {
+					var cloned map[string]sample
+					for devID, devSample := range rawDevs {
+						if !activeSet[devID] && devSample.RevokedAt == 0 {
+							if cloned == nil {
+								cloned = make(map[string]sample, len(rawDevs))
+								for k, v := range rawDevs {
+									cloned[k] = v
+								}
+							}
+							devSample.frozen = true
+							cloned[devID] = devSample
+						}
+					}
+					if cloned != nil {
+						fullDevs = cloned
+					}
 				}
+			}
+			if len(fullDevs) > 1 {
+				fullDevs = dedupRevokedOverlapDevices(fullDevs)
+			}
+			if effSince > 0 && len(fullDevs) > 0 {
+				clippedDevs := make(map[string]sample, len(fullDevs))
+				for devID, devSample := range fullDevs {
+					cs, _ := clipSampleUsageSince(devSample, effSince)
+					clippedDevs[devID] = cs
+				}
+				fullDevs = clippedDevs
 				fullEntry = mergeDeviceSamplesWithFresh(fullDevs, fresh)
-			} else if len(rawDevs) > 1 {
-				fullEntry = mergeDeviceSamplesWithFresh(rawDevs, fresh)
+			} else if len(fullDevs) > 1 {
+				fullEntry = mergeDeviceSamplesWithFresh(fullDevs, fresh)
 			} else if effSince > 0 {
 				fullEntry, _ = clipSampleUsageSince(entry, effSince)
 			} else {
@@ -1785,6 +2180,9 @@ func memberCoverage(entry sample, devices []MemberDeviceUsage, found bool, cycle
 	var reasons []string
 	if len(devices) > 1 {
 		for _, dev := range devices {
+			if dev.frozen || dev.RevokedAt > 0 {
+				continue
+			}
 			if dev.LastReportAt <= 0 || dev.LastReportAt > now || now-dev.LastReportAt > fresh {
 				reasons = append(reasons, "stale")
 				break

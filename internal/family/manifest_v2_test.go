@@ -1,6 +1,7 @@
 package family
 
 import (
+	"archive/zip"
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -10,6 +11,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -421,6 +424,226 @@ func TestManifestV2CoreEndpointsIntegration(t *testing.T) {
 		}
 		if slot.IntegrityRejectCount != 0 {
 			t.Fatalf("slot IntegrityRejectCount = %d, want 0", slot.IntegrityRejectCount)
+		}
+	})
+}
+
+func writeSignedBundleZipFixture(t *testing.T, dir, version, platform, schema string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	fw, err := zw.Create("manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestJSON, err := json.Marshal(map[string]any{
+		"schema":   schema,
+		"client":   "agy",
+		"version":  version,
+		"platform": effectiveUpdatePlatform(platform),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write(manifestJSON); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bundlePath := filepath.Join(dir, "updates", "agy", updateBundleFile(version, platform))
+	if err := os.WriteFile(bundlePath, buf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestManifestV2BridgeSteppingUpgradeAndAntiDeadlock(t *testing.T) {
+	doPolicy := func(manager *Managed, token, version, platform string, rel updateRelease, sig string, mh string) *httptest.ResponseRecorder {
+		t.Helper()
+		okTrue := true
+		body, _ := json.Marshal(clientHello{
+			Client:     "agy",
+			Version:    version,
+			State:      "sent",
+			BinaryHash: rel.SHA256,
+			ManifestOK: &okTrue,
+		})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3496/v1/policy", bytes.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:50001"
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(hdrClientVersion, version)
+		req.Header.Set(hdrClientPlatform, platform)
+		req.Header.Set(hdrClientHash, rel.SHA256)
+		req.Header.Set(hdrClientManifestHash, mh)
+		req.Header.Set(hdrClientManifestSig, sig)
+		req.Header.Set(hdrManualUpgrade, "1")
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		return rec
+	}
+
+	doUpdate := func(manager *Managed, token, platform string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3496/v1/update", nil)
+		req.RemoteAddr = "127.0.0.1:50001"
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set(hdrClientPlatform, platform)
+		req.Header.Set("Accept", "application/zip, application/octet-stream")
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("two_step_bridge_0.4.21_to_0.4.22_v1_to_0.4.23_v2_all_platforms", func(t *testing.T) {
+		for _, platform := range []string{"windows-amd64", "darwin-arm64", "darwin-amd64"} {
+			t.Run(platform, func(t *testing.T) {
+				manager, priv, _, uploadToken, _ := setupManifestV2IntegrationFixture(t)
+				rel0421 := writeSignedPlatformReleaseFixture(t, manager.dir, "0.4.21", platform, []byte("official-0.4.21-"+platform), priv)
+				rel0422 := writeSignedPlatformReleaseFixture(t, manager.dir, "0.4.22", platform, []byte("official-0.4.22-"+platform), priv)
+				_ = writeSignedPlatformReleaseFixture(t, manager.dir, "0.4.23", platform, []byte("official-0.4.23-"+platform), priv)
+
+				zip0422 := writeSignedBundleZipFixture(t, manager.dir, "0.4.22", platform, "agy-family-usage/manifest/v1")
+				zip0423 := writeSignedBundleZipFixture(t, manager.dir, "0.4.23", platform, manifestSchemaV2)
+
+				// Step 1: 0.4.21 client reports in -> server converges target to 0.4.22 and serves v1 zip.
+				mh21Sum := sha256.Sum256([]byte("manifest-0.4.21-" + platform))
+				mh21 := hex.EncodeToString(mh21Sum[:])
+				sig21 := hex.EncodeToString(ed25519.Sign(priv, manifestSignMessage("agy", "0.4.21", rel0421.SHA256, mh21)))
+
+				polRec1 := doPolicy(manager, uploadToken, "0.4.21", platform, rel0421, sig21, mh21)
+				if polRec1.Code != http.StatusOK {
+					t.Fatalf("0.4.21 /v1/policy got %d: %s", polRec1.Code, polRec1.Body.String())
+				}
+				var pol1 clientPolicy
+				if err := json.Unmarshal(polRec1.Body.Bytes(), &pol1); err != nil {
+					t.Fatal(err)
+				}
+				if pol1.Update == nil || pol1.Update.Version != "0.4.22" {
+					t.Fatalf("0.4.21 /v1/policy Update = %+v, want 0.4.22 bridge", pol1.Update)
+				}
+				if pol1.TargetVersion != "0.4.22" {
+					t.Fatalf("0.4.21 /v1/policy TargetVersion = %q, want 0.4.22", pol1.TargetVersion)
+				}
+
+				updRec1 := doUpdate(manager, uploadToken, platform)
+				if updRec1.Code != http.StatusOK {
+					t.Fatalf("0.4.21 /v1/update got %d, want 200", updRec1.Code)
+				}
+				if updRec1.Header().Get("X-Magpie-Update-Version") != "0.4.22" {
+					t.Fatalf("0.4.21 /v1/update version header = %q, want 0.4.22", updRec1.Header().Get("X-Magpie-Update-Version"))
+				}
+				if updRec1.Header().Get("Content-Type") != "application/zip" {
+					t.Fatalf("0.4.21 /v1/update Content-Type = %q, want application/zip", updRec1.Header().Get("Content-Type"))
+				}
+				if !bytes.Equal(updRec1.Body.Bytes(), zip0422) {
+					t.Fatalf("0.4.21 /v1/update did not return 0.4.22 v1 zip bundle")
+				}
+
+				// Step 2: Same device upgrades to 0.4.22 and reports in -> server offers 0.4.23 and serves v2 zip.
+				mh22Sum := sha256.Sum256([]byte("manifest-0.4.22-" + platform))
+				mh22 := hex.EncodeToString(mh22Sum[:])
+				sig22 := hex.EncodeToString(ed25519.Sign(priv, manifestSignMessage("agy", "0.4.22", rel0422.SHA256, mh22)))
+
+				polRec2 := doPolicy(manager, uploadToken, "0.4.22", platform, rel0422, sig22, mh22)
+				if polRec2.Code != http.StatusOK {
+					t.Fatalf("0.4.22 /v1/policy got %d: %s", polRec2.Code, polRec2.Body.String())
+				}
+				var pol2 clientPolicy
+				if err := json.Unmarshal(polRec2.Body.Bytes(), &pol2); err != nil {
+					t.Fatal(err)
+				}
+				if pol2.Update == nil || pol2.Update.Version != "0.4.23" {
+					t.Fatalf("0.4.22 /v1/policy Update = %+v, want 0.4.23", pol2.Update)
+				}
+				if pol2.TargetVersion != "0.4.23" {
+					t.Fatalf("0.4.22 /v1/policy TargetVersion = %q, want 0.4.23", pol2.TargetVersion)
+				}
+
+				updRec2 := doUpdate(manager, uploadToken, platform)
+				if updRec2.Code != http.StatusOK {
+					t.Fatalf("0.4.22 /v1/update got %d, want 200", updRec2.Code)
+				}
+				if updRec2.Header().Get("X-Magpie-Update-Version") != "0.4.23" {
+					t.Fatalf("0.4.22 /v1/update version header = %q, want 0.4.23", updRec2.Header().Get("X-Magpie-Update-Version"))
+				}
+				if updRec2.Header().Get("Content-Type") != "application/zip" {
+					t.Fatalf("0.4.22 /v1/update Content-Type = %q, want application/zip", updRec2.Header().Get("Content-Type"))
+				}
+				if !bytes.Equal(updRec2.Body.Bytes(), zip0423) {
+					t.Fatalf("0.4.22 /v1/update did not return 0.4.23 v2 zip bundle")
+				}
+			})
+		}
+	})
+
+	t.Run("missing_0.4.22_bridge_blocks_0.4.21_from_receiving_0.4.23_v2_or_raw_fallback", func(t *testing.T) {
+		for _, platform := range []string{"windows-amd64", "darwin-arm64"} {
+			t.Run(platform, func(t *testing.T) {
+				manager, priv, _, uploadToken, _ := setupManifestV2IntegrationFixture(t)
+				rel0421 := writeSignedPlatformReleaseFixture(t, manager.dir, "0.4.21", platform, []byte("official-0.4.21-"+platform), priv)
+				_ = writeSignedPlatformReleaseFixture(t, manager.dir, "0.4.23", platform, []byte("official-0.4.23-"+platform), priv)
+				_ = writeSignedBundleZipFixture(t, manager.dir, "0.4.23", platform, manifestSchemaV2)
+
+				mh21Sum := sha256.Sum256([]byte("manifest-0.4.21-nobridge-" + platform))
+				mh21 := hex.EncodeToString(mh21Sum[:])
+				sig21 := hex.EncodeToString(ed25519.Sign(priv, manifestSignMessage("agy", "0.4.21", rel0421.SHA256, mh21)))
+
+				polRec := doPolicy(manager, uploadToken, "0.4.21", platform, rel0421, sig21, mh21)
+				if polRec.Code != http.StatusOK {
+					t.Fatalf("0.4.21 /v1/policy got %d: %s", polRec.Code, polRec.Body.String())
+				}
+				var pol clientPolicy
+				if err := json.Unmarshal(polRec.Body.Bytes(), &pol); err != nil {
+					t.Fatal(err)
+				}
+				if pol.Update != nil {
+					t.Fatalf("expected nil Update for 0.4.21 when 0.4.22 bridge is missing, got %+v", pol.Update)
+				}
+				if pol.TargetVersion != "" {
+					t.Fatalf("expected empty TargetVersion for 0.4.21 when 0.4.22 bridge is missing, got %q", pol.TargetVersion)
+				}
+
+				updRec := doUpdate(manager, uploadToken, platform)
+				if updRec.Code != http.StatusNotFound {
+					t.Fatalf("0.4.21 /v1/update without 0.4.22 bridge got %d (ct=%q), want 404 (no v2 zip and no raw binary fallback)",
+						updRec.Code, updRec.Header().Get("Content-Type"))
+				}
+			})
+		}
+	})
+
+	t.Run("missigned_0.4.22_manifest_v2_zip_blocked_for_0.4.21_client", func(t *testing.T) {
+		manager, priv, _, uploadToken, _ := setupManifestV2IntegrationFixture(t)
+		rel0421 := writeSignedPlatformReleaseFixture(t, manager.dir, "0.4.21", "windows-amd64", []byte("official-0.4.21-win"), priv)
+		_ = writeSignedPlatformReleaseFixture(t, manager.dir, "0.4.22", "windows-amd64", []byte("official-0.4.22-win"), priv)
+		_ = writeSignedPlatformReleaseFixture(t, manager.dir, "0.4.23", "windows-amd64", []byte("official-0.4.23-win"), priv)
+
+		// Accidentally signed 0.4.22.zip with manifest/v2 instead of manifest/v1.
+		_ = writeSignedBundleZipFixture(t, manager.dir, "0.4.22", "windows-amd64", manifestSchemaV2)
+		_ = writeSignedBundleZipFixture(t, manager.dir, "0.4.23", "windows-amd64", manifestSchemaV2)
+
+		mh21Sum := sha256.Sum256([]byte("manifest-0.4.21-v2bridge"))
+		mh21 := hex.EncodeToString(mh21Sum[:])
+		sig21 := hex.EncodeToString(ed25519.Sign(priv, manifestSignMessage("agy", "0.4.21", rel0421.SHA256, mh21)))
+
+		polRec := doPolicy(manager, uploadToken, "0.4.21", "windows-amd64", rel0421, sig21, mh21)
+		if polRec.Code != http.StatusOK {
+			t.Fatalf("0.4.21 /v1/policy got %d", polRec.Code)
+		}
+		var pol clientPolicy
+		if err := json.Unmarshal(polRec.Body.Bytes(), &pol); err != nil {
+			t.Fatal(err)
+		}
+		if pol.Update != nil {
+			t.Fatalf("expected nil Update when 0.4.22.zip is mis-signed as manifest/v2, got %+v", pol.Update)
+		}
+
+		updRec := doUpdate(manager, uploadToken, "windows-amd64")
+		if updRec.Code != http.StatusNotFound {
+			t.Fatalf("0.4.21 /v1/update with v2-signed 0.4.22.zip got %d (ct=%q), want 404",
+				updRec.Code, updRec.Header().Get("Content-Type"))
 		}
 	})
 }

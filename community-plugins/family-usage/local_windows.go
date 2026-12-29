@@ -120,7 +120,7 @@ func (dirs paths) load(name string, value any) error {
 		return invalidStorage
 	}
 	plain, err := protect(sealed, false)
-	if err != nil || !strict(plain, value) {
+	if err != nil || !decodeStorage(plain, value) {
 		return invalidStorage
 	}
 	return nil

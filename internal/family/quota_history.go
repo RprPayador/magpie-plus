@@ -117,15 +117,28 @@ func recordOfficialQuota(dir string, snap QuotaSnapshot) error {
 	if truncated {
 		log.Printf("family-usage: official quota history for %s/%s exceeded %d bytes; trimming oldest tail", snap.Family, snap.Pool, officialQuotaHistoryBytes)
 	}
-	if len(history) > 0 {
+	skippedCorrupt := 0
+	var firstDecodeErr error
+	defer func() {
+		if skippedCorrupt > 0 {
+			log.Printf("family-usage: skipped %d corrupt leading line(s) in official quota history for %s/%s: %v", skippedCorrupt, snap.Family, snap.Pool, firstDecodeErr)
+		}
+	}()
+	for len(history) > 0 {
 		line, rest, _ := bytes.Cut(history, []byte{'\n'})
 		var latest officialQuotaSample
-		if decodeErr := decode(line, &latest); decodeErr != nil {
-			if truncated {
+		if decodeErr := decodeForwardCompat(line, &latest); decodeErr != nil {
+			if truncated && skippedCorrupt == 0 {
 				return fmt.Errorf("official quota history %s/%s truncated with invalid first line: %w", snap.Family, snap.Pool, errOfficialQuotaTruncated)
 			}
-			history = nil
-		} else if latest.Reset > 0 && snap.Reset > 0 && latest.Reset != snap.Reset {
+			skippedCorrupt++
+			if firstDecodeErr == nil {
+				firstDecodeErr = decodeErr
+			}
+			history = rest
+			continue
+		}
+		if latest.Reset > 0 && snap.Reset > 0 && latest.Reset != snap.Reset {
 			history = nil
 		} else if snap.Reset > 0 && latest.Read < snap.Reset-weekMS {
 			history = nil
@@ -134,6 +147,7 @@ func recordOfficialQuota(dir string, snap QuotaSnapshot) error {
 		} else if snap.Read/60000 == latest.Read/60000 {
 			history = rest
 		}
+		break
 	}
 	entry := officialQuotaSample{
 		Pool:         snap.Pool,
@@ -549,10 +563,25 @@ func (srv *Server) recordQuota(group, member string, entry sample) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if len(history) > 0 {
+	skippedCorrupt := 0
+	var firstDecodeErr error
+	defer func() {
+		if skippedCorrupt > 0 {
+			log.Printf("family-usage: skipped %d corrupt leading line(s) in quota history for %s/%s: %v", skippedCorrupt, group, entry.Pool, firstDecodeErr)
+		}
+	}()
+	for len(history) > 0 {
 		line, rest, _ := bytes.Cut(history, []byte{'\n'})
 		var latest sample
-		if decode(line, &latest) != nil || latest.Reset != entry.Reset {
+		if decodeErr := decodeForwardCompat(line, &latest); decodeErr != nil {
+			skippedCorrupt++
+			if firstDecodeErr == nil {
+				firstDecodeErr = decodeErr
+			}
+			history = rest
+			continue
+		}
+		if latest.Reset != entry.Reset {
 			history = nil
 		} else if entry.At < latest.At {
 			return nil
@@ -564,6 +593,7 @@ func (srv *Server) recordQuota(group, member string, entry sample) error {
 		} else if entry.At/60000 == latest.At/60000 {
 			history = rest
 		}
+		break
 	}
 	entry.Previous = nil
 	entry.Buckets = nil
@@ -789,6 +819,10 @@ func (srv *Server) quotaInput(group string, pool *Pool, capacity float64, interv
 		if srv != nil && srv.groups != nil {
 			usageSince = memberUsageSince(srv.groups[group], member.Name)
 		}
+		var preResetUSD float64
+		if member.PreReset != nil {
+			preResetUSD = member.PreReset.USD()
+		}
 		history, err := readQuotaHistory(srv.quotaPath(group, member.Name, pool.Name))
 		if err != nil {
 			exclude(member.Name, "history_missing")
@@ -811,8 +845,9 @@ func (srv *Server) quotaInput(group string, pool *Pool, capacity float64, interv
 			}
 			if entry.Read < pool.Start {
 				if pool.earlyResetFloorMS > 0 && entry.Reset == pool.Reset {
-					// Pre-reset readings in the same natural Reset are expected after an early reset.
-					break
+					// Pre-reset readings in the same natural Reset are expected after an early reset;
+					// skip them instead of breaking because multi-device writes may arrive out of order.
+					continue
 				}
 				exclude(member.Name, "history_invalid")
 				memberValid = false
@@ -821,7 +856,7 @@ func (srv *Server) quotaInput(group string, pool *Pool, capacity float64, interv
 			if entry.At > member.At {
 				continue
 			}
-			if quotaEntryExcludedByUsageSince(entry, usageSince, member.USD(), true) {
+			if quotaEntryExcludedByUsageSince(entry, usageSince, member.USD()+preResetUSD, true) {
 				continue
 			}
 			if entry.At-entry.Read > int64(2*input.IntervalSeconds)*1000 {

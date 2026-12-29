@@ -539,5 +539,6 @@ func (srv *Server) verifyAttestV1(req *http.Request, slot deviceAccess, base int
 		}
 	}
 
+	base.AttestVersion = attestProtocolVersion
 	return base
 }
