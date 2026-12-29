@@ -522,3 +522,354 @@ func TestVerifiedAgyCallsHeadlessOrcadDotOrca(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifiedAgyCallsDirectoryCoverageAndSymlinkRejection(t *testing.T) {
+	root := t.TempDir()
+	testenv.SetHome(t, root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("ORCA_USER_DATA_PATH", "")
+	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+	t.Setenv("ORCA_USER_DATA", "")
+	t.Setenv("T3CODE_HOME", "")
+
+	const member = "member@example.invalid"
+	now := time.Now().Truncate(time.Second)
+	start := now.Add(-2 * time.Hour)
+
+	// 1. agyAcpDir (~/.gemini/antigravity-acp)
+	acpDir := agyAcpDir()
+	makeVerifiedTestDB(t, filepath.Join(acpDir, "conversations", "conv-acp.db"), "gemini-4-neon", now.Add(-50*time.Minute), "resp-acp-00000001", 10_000, 1_000, 0)
+	writeVerifiedTestLog(t, acpDir, "acp-server-20261223_010000-100.log", member, "resp-acp-00000001")
+
+	// 2. t3AgyDirs (~/.t3/userdata/providers/antigravity/<inst>/antigravity-acp)
+	t3Dir := filepath.Join(root, ".t3", "userdata", "providers", "antigravity", "inst-1", "antigravity-acp")
+	makeVerifiedTestDB(t, filepath.Join(t3Dir, "conversations", "conv-t3.db"), "gemini-4-helium", now.Add(-45*time.Minute), "resp-t3-000000002", 20_000, 2_000, 0)
+	writeVerifiedTestLog(t, t3Dir, "acp-server-20261223_010500-101.log", member, "resp-t3-000000002")
+
+	// 3. ~/.orca-dev/agy-sessions/<non-32-hex-slot>
+	orcaDevSlot := filepath.Join(root, ".orca-dev", "agy-sessions", "dev-slot-custom")
+	makeVerifiedTestDB(t, filepath.Join(orcaDevSlot, "conversations", "conv-orcadev.db"), "gemini-4-argon", now.Add(-40*time.Minute), "resp-orcadev-0003", 30_000, 3_000, 0)
+	writeVerifiedTestLog(t, orcaDevSlot, "acp-server-20261223_011000-102.log", member, "resp-orcadev-0003")
+
+	// 4. antigravity-profiles (~/.gemini/antigravity-profiles/<profile>)
+	profDir := filepath.Join(root, ".gemini", "antigravity-profiles", "work-profile")
+	makeVerifiedTestDB(t, filepath.Join(profDir, "conversations", "conv-prof.db"), "gemini-4-carbon", now.Add(-35*time.Minute), "resp-profile-0004", 40_000, 4_000, 0)
+	writeVerifiedTestLog(t, profDir, "cli-20261223_011500.log", member, "resp-profile-0004")
+
+	// 5. AntigravityInsidersDir (~/.gemini/antigravity-insiders) with desktop ledger proof
+	insidersDir := AntigravityInsidersDir()
+	insidersAt := now.Add(-30 * time.Minute)
+	makeVerifiedTestDB(t, filepath.Join(insidersDir, "conversations", "conv-insiders.db"), "gemini-3.5-flash", insidersAt, "resp-insiders-005", 50_000, 5_000, 0)
+	// Seed desktop ledger for resp-insiders-005.
+	dKey := desktopKey("resp-insiders-005")
+	dLedger := desktopLedger{
+		dKey: {
+			Owner: desktopKey(dKey + member),
+			From:  insidersAt.Add(-time.Minute).UnixNano(),
+			At:    insidersAt.Add(500 * time.Millisecond).UnixNano(),
+			Until: insidersAt.Add(time.Minute).UnixNano(),
+		},
+	}
+	if err := os.MkdirAll(filepath.Dir(desktopLedgerPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dRaw, err := json.Marshal(dLedger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(desktopLedgerPath(), dRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. Symlinked slot dir and symlinked .db file must be rejected fail-closed.
+	extSlot := filepath.Join(root, "external-evil-slot")
+	makeVerifiedTestDB(t, filepath.Join(extSlot, "conversations", "conv-evil-dir.db"), "gemini-4-neon", now.Add(-20*time.Minute), "resp-symlink-dir6", 60_000, 6_000, 0)
+	writeVerifiedTestLog(t, extSlot, "acp-server-20261223_012000-103.log", member, "resp-symlink-dir6")
+	evilSlotLink := filepath.Join(root, ".orca-dev", "agy-sessions", "evil-symlink-slot")
+	if err := os.Symlink(extSlot, evilSlotLink); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	extDB := filepath.Join(root, "external-evil.db")
+	makeVerifiedTestDB(t, extDB, "gemini-4-neon", now.Add(-15*time.Minute), "resp-symlink-db07", 70_000, 7_000, 0)
+	writeVerifiedTestLog(t, acpDir, "acp-server-20261223_012500-104.log", member, "resp-symlink-db07")
+	if err := os.Symlink(extDB, filepath.Join(acpDir, "conversations", "evil-link.db")); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := VerifiedAgyCalls(start, now, member)
+	byID := map[string]Call{}
+	for _, c := range calls {
+		byID[c.ResponseID] = c
+	}
+
+	for _, wantID := range []string{
+		"resp-acp-00000001",
+		"resp-t3-000000002",
+		"resp-orcadev-0003",
+		"resp-profile-0004",
+		"resp-insiders-005",
+	} {
+		if _, ok := byID[wantID]; !ok {
+			t.Errorf("missing expected call %s; got %+v", wantID, byID)
+		}
+	}
+	for _, forbiddenID := range []string{"resp-symlink-dir6", "resp-symlink-db07"} {
+		if _, ok := byID[forbiddenID]; ok {
+			t.Errorf("symlinked source %s was NOT rejected fail-closed", forbiddenID)
+		}
+	}
+}
+
+func TestVerifiedAgyCallsMtimePrioritizedTruncation(t *testing.T) {
+	root := t.TempDir()
+	testenv.SetHome(t, root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("ORCA_USER_DATA_PATH", "")
+	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+	t.Setenv("ORCA_USER_DATA", "")
+	t.Setenv("T3CODE_HOME", "")
+
+	const member = "member@example.invalid"
+	now := time.Now().Truncate(time.Second)
+	start := now.Add(-2 * time.Hour)
+
+	// Subtest 1: slot directory truncation retains newest slots by mtime.
+	t.Run("slots cap keeps newest mtime", func(t *testing.T) {
+		origSlotCap := maxVerifiedCLISessionDirs
+		maxVerifiedCLISessionDirs = 2
+		t.Cleanup(func() { maxVerifiedCLISessionDirs = origSlotCap })
+
+		base := filepath.Join(root, ".orca", "agy-sessions")
+		slots := []struct {
+			name string
+			id   string
+			mod  time.Time
+		}{
+			{"slot-old-1", "resp-slot-old-0001", now.Add(-90 * time.Minute)},
+			{"slot-new-1", "resp-slot-new-0002", now.Add(-5 * time.Minute)},
+			{"slot-old-2", "resp-slot-old-0003", now.Add(-80 * time.Minute)},
+			{"slot-new-2", "resp-slot-new-0004", now.Add(-2 * time.Minute)},
+		}
+		for _, s := range slots {
+			dir := filepath.Join(base, s.name)
+			makeVerifiedTestDB(t, filepath.Join(dir, "conversations", "c.db"), "gemini-4-neon", now.Add(-10*time.Minute), s.id, 10_000, 1_000, 0)
+			writeVerifiedTestLog(t, dir, "acp-server-20261223_020000-200.log", member, s.id)
+			for _, p := range []string{filepath.Join(dir, "conversations"), filepath.Join(dir, "log"), dir} {
+				if err := os.Chtimes(p, s.mod, s.mod); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+
+		calls := VerifiedAgyCalls(start, now, member)
+		byID := map[string]bool{}
+		for _, c := range calls {
+			byID[c.ResponseID] = true
+		}
+		if len(byID) != 2 || !byID["resp-slot-new-0002"] || !byID["resp-slot-new-0004"] {
+			t.Fatalf("expected 2 newest slots retained, got %+v", byID)
+		}
+	})
+
+	// Subtest 2: conversation .db truncation retains newest .db files by mtime.
+	t.Run("conversation dbs cap keeps newest mtime", func(t *testing.T) {
+		subRoot := t.TempDir()
+		testenv.SetHome(t, subRoot)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(subRoot, "config"))
+
+		origDBCap := maxVerifiedConversationDBs
+		maxVerifiedConversationDBs = 2
+		t.Cleanup(func() { maxVerifiedConversationDBs = origDBCap })
+
+		cliDir := AgyDir()
+		dbs := []struct {
+			file string
+			id   string
+			mod  time.Time
+		}{
+			{"a-old.db", "resp-db-old-000001", now.Add(-90 * time.Minute)},
+			{"b-new.db", "resp-db-new-000002", now.Add(-4 * time.Minute)},
+			{"c-old.db", "resp-db-old-000003", now.Add(-70 * time.Minute)},
+			{"d-new.db", "resp-db-new-000004", now.Add(-1 * time.Minute)},
+		}
+		var allIDs []string
+		for _, d := range dbs {
+			allIDs = append(allIDs, d.id)
+			p := filepath.Join(cliDir, "conversations", d.file)
+			makeVerifiedTestDB(t, p, "gemini-4-neon", now.Add(-10*time.Minute), d.id, 10_000, 1_000, 0)
+			if err := os.Chtimes(p, d.mod, d.mod); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeVerifiedTestLog(t, cliDir, "cli-20261223_020500.log", member, allIDs...)
+
+		calls := VerifiedAgyCalls(start, now, member)
+		byID := map[string]bool{}
+		for _, c := range calls {
+			byID[c.ResponseID] = true
+		}
+		if len(byID) != 2 || !byID["resp-db-new-000002"] || !byID["resp-db-new-000004"] {
+			t.Fatalf("expected 2 newest DBs retained, got %+v", byID)
+		}
+	})
+}
+
+func TestAgyVerifiedStepsRowLimitGenBudgetAndActiveWAL(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().Truncate(time.Second)
+	start := now.Add(-2 * time.Hour)
+
+	dbPath := filepath.Join(dir, "multi.db")
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	for _, q := range []string{
+		"PRAGMA journal_mode=WAL",
+		"PRAGMA wal_autocheckpoint=0",
+		"CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)",
+		"CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+	}
+	field := func(num int, data []byte) []byte {
+		tag := binary.AppendUvarint(nil, uint64(num<<3|2))
+		return append(binary.AppendUvarint(tag, uint64(len(data))), data...)
+	}
+	insertCall := func(idx int64, id string, at time.Time, padLen int) {
+		// Add an unknown length-delimited field (num 99) to inflate gen_metadata size.
+		genBlob := field(1, field(19, []byte("gemini-4-neon")))
+		if padLen > 0 {
+			genBlob = append(genBlob, field(99, bytes.Repeat([]byte("p"), padLen))...)
+		}
+		if _, err := db.Exec("INSERT INTO gen_metadata VALUES(?, ?)", idx, genBlob); err != nil {
+			t.Fatal(err)
+		}
+		usage := binary.AppendUvarint([]byte{16}, 1000)
+		usage = binary.AppendUvarint(append(usage, 24), 500)
+		usage = append(usage, field(11, []byte(id))...)
+		stepBlob := field(1, binary.AppendUvarint([]byte{8}, uint64(at.Unix())))
+		stepBlob = append(stepBlob, field(8, binary.AppendUvarint([]byte{8}, uint64(at.Unix()+1)))...)
+		stepBlob = append(stepBlob, field(9, usage)...)
+		stepBlob = append(stepBlob, field(20, binary.AppendUvarint([]byte{24}, uint64(idx)))...)
+		if _, err := db.Exec("INSERT INTO steps VALUES(?, ?)", idx, stepBlob); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertCall(1, "resp-step-000001", now.Add(-40*time.Minute), 40)
+	insertCall(2, "resp-step-000002", now.Add(-30*time.Minute), 40)
+	insertCall(3, "resp-step-000003", now.Add(-20*time.Minute), 40)
+	insertCall(4, "resp-step-000004", now.Add(-10*time.Minute), 40)
+	defer db.Close()
+
+	acceptAll := func(agAppCall) bool { return true }
+
+	// 1. Active WAL (with writer open) reads all 4 calls without lock conflict.
+	all := agyVerifiedSteps(dbPath, acceptAll, start, now)
+	if len(all) != 4 {
+		t.Fatalf("active WAL expected 4 calls, got %d", len(all))
+	}
+
+	// 2. Step row limit retains newest rows (ORDER BY idx DESC).
+	origRowCap := maxVerifiedStepsRows
+	maxVerifiedStepsRows = 2
+	limited := agyVerifiedSteps(dbPath, acceptAll, start, now)
+	maxVerifiedStepsRows = origRowCap
+	if len(limited) != 2 {
+		t.Fatalf("row limit expected 2 calls, got %d: %+v", len(limited), limited)
+	}
+	gotIDs := map[string]bool{limited[0].ResponseID: true, limited[1].ResponseID: true}
+	if !gotIDs["resp-step-000003"] || !gotIDs["resp-step-000004"] {
+		t.Fatalf("row limit should retain newest idx 3 and 4, got %+v", gotIDs)
+	}
+
+	// 3. gen_metadata total byte budget safely truncates and keeps newest generations.
+	origBudget := maxVerifiedGenMetaTotal
+	maxVerifiedGenMetaTotal = 130 // each gen_metadata row is ~62 bytes -> fits 2 rows
+	budgeted := agyVerifiedSteps(dbPath, acceptAll, start, now)
+	maxVerifiedGenMetaTotal = origBudget
+	if len(budgeted) != 2 {
+		t.Fatalf("gen_metadata budget expected 2 calls, got %d: %+v", len(budgeted), budgeted)
+	}
+	gotBudgetIDs := map[string]bool{budgeted[0].ResponseID: true, budgeted[1].ResponseID: true}
+	if !gotBudgetIDs["resp-step-000003"] || !gotBudgetIDs["resp-step-000004"] {
+		t.Fatalf("gen_metadata budget should retain newest generations 3 and 4, got %+v", gotBudgetIDs)
+	}
+}
+
+func TestAgyLogOverlongAuthConflictAndLedgerEviction(t *testing.T) {
+	root := t.TempDir()
+	testenv.SetHome(t, root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("ORCA_USER_DATA_PATH", "")
+	t.Setenv("ORCA_DEV_USER_DATA_PATH", "")
+	t.Setenv("ORCA_USER_DATA", "")
+	t.Setenv("T3CODE_HOME", "")
+
+	const member = "member@example.invalid"
+	const authOwn = "I1222 20:05:22.330498   7340 server_oauth.go:215] applyAuthResult: email=member@example.invalid, authMethod=consumer, quotaProject=\n"
+	const respLine = "I1222 20:05:23.330498   7340 http_helpers.go:92] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: trace-id ResponseID: resp-evict-000001\n"
+
+	// 1. Unit check: applyAuthResult: in a subsequent chunk and spanning 64 KiB boundary.
+	logPath := filepath.Join(root, "boundary.log")
+	// Place "applyAuthResult:" straddling the 64 KiB boundary (65536 - 8).
+	straddle := strings.Repeat("x", verifiedLogBufBytes-8) + "applyAuthResult: email=other@example.invalid" + strings.Repeat("y", 100) + "\n"
+	if err := os.WriteFile(logPath, []byte(authOwn+straddle+respLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ids, valid, conflict := scanAgyLog(logPath, member)
+	if valid || !conflict || len(ids) != 1 || ids[0] != "resp-evict-000001" {
+		t.Fatalf("straddling boundary: ids=%v valid=%v conflict=%v, want [resp-evict-000001], false, true", ids, valid, conflict)
+	}
+
+	// Place "applyAuthResult:" deep in chunk 3 (>130 KiB into the line).
+	deepChunk := strings.Repeat("a", verifiedLogBufBytes*2+500) + "applyAuthResult: email=other@example.invalid\n"
+	if err := os.WriteFile(logPath, []byte(authOwn+deepChunk+respLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ids, valid, conflict = scanAgyLog(logPath, member)
+	if valid || !conflict || len(ids) != 1 || ids[0] != "resp-evict-000001" {
+		t.Fatalf("deep subsequent chunk: ids=%v valid=%v conflict=%v, want [resp-evict-000001], false, true", ids, valid, conflict)
+	}
+
+	// 2. End-to-end ledger eviction: first persist resp-evict-000001 cleanly,
+	// then rewrite the log with an overlong line containing applyAuthResult:
+	// in a later chunk, and verify the call is evicted from both result and
+	// persisted family-verified-calls.json.
+	now := time.Now().Truncate(time.Second)
+	start := now.Add(-2 * time.Hour)
+	cliDir := AgyDir()
+	makeVerifiedTestDB(t, filepath.Join(cliDir, "conversations", "conv-evict.db"), "gemini-4-neon", now.Add(-15*time.Minute), "resp-evict-000001", 50_000, 5_000, 0)
+	writeVerifiedTestLog(t, cliDir, "cli-20261223_030000.log", member, "resp-evict-000001")
+
+	before := VerifiedAgyCalls(start, now, member)
+	if len(before) != 1 || before[0].ResponseID != "resp-evict-000001" {
+		t.Fatalf("expected call persisted initially, got %+v", before)
+	}
+
+	// Overwrite log with overlong line carrying applyAuthResult: in a subsequent chunk.
+	if err := os.WriteFile(filepath.Join(cliDir, "log", "cli-20261223_030000.log"), []byte(authOwn+respLine+deepChunk), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	after := VerifiedAgyCalls(start, now, member)
+	if len(after) != 0 {
+		t.Fatalf("expected conflicted call to be evicted from VerifiedAgyCalls, got %+v", after)
+	}
+
+	rawLedger, err := os.ReadFile(verifiedCallsPath())
+	if err != nil {
+		t.Fatalf("reading ledger after eviction: %v", err)
+	}
+	var ledger verifiedCallsLedger
+	if err := json.Unmarshal(rawLedger, &ledger); err != nil {
+		t.Fatalf("unmarshaling ledger: %v", err)
+	}
+	if _, stillPresent := ledger.Accounts[verifiedCallsBinding(member)]["resp-evict-000001"]; stillPresent {
+		t.Fatalf("conflicted response was not evicted from persisted family-verified-calls.json: %+v", ledger)
+	}
+}
