@@ -711,6 +711,7 @@ func enrichAdminReport(report *Report, book directory, records map[string]author
 					IntegrityHash:        slot.IntegrityHash,
 					IntegrityRejectCount: slot.IntegrityRejectCount,
 					Audit:                slices.Clone(slot.Audit),
+					presenceOnly:         true,
 				})
 				seenDeviceIDs[slot.DeviceID] = true
 			}

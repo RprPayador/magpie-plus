@@ -290,7 +290,12 @@ func alignDevicesAtRead(devices []MemberDeviceUsage, readMS int64, fresh int64) 
 	}
 	var sum float64
 	usedGrace := false
+	alignedCount := 0
 	for _, d := range devices {
+		if d.presenceOnly {
+			continue
+		}
+		alignedCount++
 		if d.LastReportAt <= 0 {
 			return 0, false, false
 		}
@@ -347,6 +352,9 @@ func alignDevicesAtRead(devices []MemberDeviceUsage, readMS int64, fresh int64) 
 		default:
 			return 0, false, false
 		}
+	}
+	if alignedCount == 0 {
+		return 0, false, false
 	}
 	return math.Round(sum*10000) / 10000, true, usedGrace
 }

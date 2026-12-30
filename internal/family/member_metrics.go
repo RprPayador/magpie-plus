@@ -277,7 +277,13 @@ func (srv *Server) alignedMemberUSDAtReadWithGrace(group string, pool *Pool, mem
 	if fresh <= 0 {
 		fresh = freshMS
 	}
-	if len(member.Devices) > 1 {
+	usageDevices := 0
+	for _, d := range member.Devices {
+		if !d.presenceOnly {
+			usageDevices++
+		}
+	}
+	if usageDevices > 1 {
 		if readMS <= 0 {
 			return 0, false, false
 		}
@@ -1444,8 +1450,13 @@ func (srv *Server) enrichMemberMetrics(group string, pool *Pool) {
 		if len(member.Devices) > 0 {
 			var devInSum, devOutSum, devCacheSum, devTotalSum int64
 			anyDevEstimated := false
+			usageDevices := 0
 			for dIdx := range member.Devices {
 				dev := &member.Devices[dIdx]
+				if dev.presenceOnly {
+					continue
+				}
+				usageDevices++
 				di, do, dc, dt, dest := resolveAmountTokens(dev.amount, pool.Name)
 				dev.TotalTokens = dt
 				dev.EstimatedTokens = dest
@@ -1457,7 +1468,7 @@ func (srv *Server) enrichMemberMetrics(group string, pool *Pool) {
 					anyDevEstimated = true
 				}
 			}
-			if len(member.Devices) > 1 && anyDevEstimated {
+			if usageDevices > 1 && anyDevEstimated {
 				inTok, outTok, cacheTok, totalTok, estimated = devInSum, devOutSum, devCacheSum, devTotalSum, true
 			}
 		}
