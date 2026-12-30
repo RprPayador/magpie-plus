@@ -861,7 +861,6 @@ func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName str
 		if len(devs) == 0 {
 			continue
 		}
-		devs = dedupRevokedOverlapDevices(devs)
 		var preModels []ModelAmount
 		var preUnpriced int
 		var hasPreSnap bool
@@ -928,7 +927,7 @@ func (book *ledger) applyEarlyResetToLedger(srv *Server, groupName, poolName str
 					soleMixed := mixedDevIDs[0]
 					if mixedPre, ok := mPreDevs[soleMixed]; ok && mixedPre.USD() > 1e-6 {
 						var others Amount
-						for otherID, otherPre := range mPreDevs {
+						for otherID, otherPre := range dedupRevokedOverlapDevices(mPreDevs) {
 							if otherID == soleMixed {
 								continue
 							}

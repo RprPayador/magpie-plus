@@ -1086,3 +1086,508 @@ func TestRevokedDeviceConcurrencyNoDeadlockOrRace(t *testing.T) {
 		}
 	}
 }
+
+// Adversarial test: replace + backfill with a tiny single overlapping bucket must NOT wipe out
+// old device spend or falsely bridge CoverageFrom.
+func TestRevokedDeviceAdversarialTinyBucketCannotWipeout(t *testing.T) {
+	weekStart := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	t14 := weekStart.Add(14 * time.Hour)
+	t15 := weekStart.Add(15 * time.Hour)
+	t16 := weekStart.Add(16 * time.Hour)
+	t17 := weekStart.Add(17 * time.Hour)
+	reset := weekStart.Add(Week).UnixMilli()
+
+	clock := weekStart
+	srv, _, grp := newRevokedTestServer(t, &clock, 0)
+	alicePID := personID(grp.Name, "alice@example.invalid")
+
+	aliceOld, err := srv.issueDeviceWithHistory(alicePID, "alice@example.invalid", false, false, 0, time.Hour, inviteModeAddDevice, "old-pc", false)
+	if err != nil {
+		t.Fatalf("issue alice old: %v", err)
+	}
+	aliceOldRed := redeemInviteCode(t, srv, aliceOld.Code, "alice@example.invalid", false)
+
+	clock = t16
+	used40 := 40.0
+	uploadSnapshotHTTP(t, srv, aliceOldRed.Upload, Snapshot{
+		Basis: Basis,
+		At:    t16.UnixMilli(),
+		Windows: []Window{{
+			Pool:   "Gemini",
+			Codes:  []string{aliceOldRed.Permit.Code},
+			Read:   t16.UnixMilli(),
+			Reset:  reset,
+			Used:   &used40,
+			Last:   t15.Add(20 * time.Minute).UnixMilli(),
+			AtRead: 200,
+			Buckets: []UsageBucket{
+				makeBucket(t14, 100, 10000),
+				makeBucket(t15, 100, 10000),
+			},
+			Amount: Amount{
+				Input:       200,
+				InputTokens: 20000,
+				Models:      []ModelAmount{{Model: "gemini-2.5-pro", Amount: Amount{Input: 200, InputTokens: 20000}}},
+			},
+		}},
+	})
+
+	// Replace with HistoryFrom=14:00, then upload only a tiny $0.01 / 1-token bucket at 15:00.
+	clock = t16.Add(time.Minute)
+	aliceNew, err := srv.issueDeviceWithHistory(alicePID, "alice@example.invalid", false, true, t14.UnixMilli(), time.Hour, inviteModeReplace, "new-pc", false)
+	if err != nil {
+		t.Fatalf("issue alice replace: %v", err)
+	}
+	aliceNewRed := redeemInviteCode(t, srv, aliceNew.Code, "alice@example.invalid", true)
+
+	clock = t17
+	uploadSnapshotHTTP(t, srv, aliceNewRed.Upload, Snapshot{
+		Basis: Basis,
+		At:    t17.UnixMilli(),
+		Windows: []Window{{
+			Pool:   "Gemini",
+			Codes:  []string{aliceNewRed.Permit.Code},
+			Read:   t17.UnixMilli(),
+			Reset:  reset,
+			Used:   &used40,
+			Last:   t15.Add(10 * time.Minute).UnixMilli(),
+			AtRead: 0.01,
+			Buckets: []UsageBucket{
+				makeBucket(t15, 0.01, 1),
+			},
+			Amount: Amount{
+				Input:       0.01,
+				InputTokens: 1,
+				Incomplete:  true,
+			},
+		}},
+	})
+
+	rep, err := srv.report(grp, t17.Add(5*time.Minute))
+	if err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	alice := findMember(t, rep.Pools[0], "alice@example.invalid")
+	if math.Abs(alice.USD()-200) > 1e-6 {
+		t.Fatalf("alice USD = %v, want 200 (tiny bucket must not wipe out historical spend)", alice.USD())
+	}
+	if alice.Amount.TotalTokens() != 20000 {
+		t.Fatalf("alice TotalTokens = %d, want 20000", alice.Amount.TotalTokens())
+	}
+	if len(alice.buckets) != 2 {
+		t.Fatalf("alice buckets len = %d, want 2 (14:00 and 15:00)", len(alice.buckets))
+	}
+	for _, b := range alice.buckets {
+		if b.At == t14.Unix() && (math.Abs(b.USD()-100) > 1e-6 || b.TotalTokens() != 10000) {
+			t.Fatalf("bucket 14:00 = ($%v, %d tok), want ($100, 10000 tok)", b.USD(), b.TotalTokens())
+		}
+		if b.At == t15.Unix() && (math.Abs(b.USD()-100) > 1e-6 || b.TotalTokens() != 10000) {
+			t.Fatalf("bucket 15:00 = ($%v, %d tok), want ($100, 10000 tok)", b.USD(), b.TotalTokens())
+		}
+	}
+	if alice.Coverage == "complete" {
+		t.Fatalf("alice.Coverage = %q, want incomplete (CoverageFrom must not be bridged when backfill has uncovered residual)", alice.Coverage)
+	}
+
+	// Verify mergeDeviceSamplesWithFresh also preserves CoverageFrom and Incomplete on the new device.
+	pools, err := srv.read(srv.path(grp.Name))
+	if err != nil {
+		t.Fatalf("read ledger: %v", err)
+	}
+	rawDevs := pools["Gemini"].Current.DeviceEntries[digest("alice@example.invalid")]
+	deduped := dedupRevokedOverlapDevices(rawDevs)
+	if deduped[aliceNew.DeviceID].CoverageFrom != t14.UnixMilli() {
+		t.Fatalf("new device CoverageFrom = %d, want %d (must not be bridged)", deduped[aliceNew.DeviceID].CoverageFrom, t14.UnixMilli())
+	}
+	merged := mergeDeviceSamplesWithFresh(rawDevs, freshMS)
+	if merged.CoverageFrom != t14.UnixMilli() || !merged.Incomplete {
+		t.Fatalf("merged CoverageFrom=%d Incomplete=%v, want (%d, true)", merged.CoverageFrom, merged.Incomplete, t14.UnixMilli())
+	}
+}
+
+// Normal partial local logs replacement: old device has 10:00, 12:00, 14:00, 15:00;
+// new device with HistoryFrom=14:00 only recovered 15:00 (same amount) + 16:00 (new spend).
+func TestRevokedDevicePartialLocalLogsReplacement(t *testing.T) {
+	weekStart := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	t10 := weekStart.Add(10 * time.Hour)
+	t12 := weekStart.Add(12 * time.Hour)
+	t14 := weekStart.Add(14 * time.Hour)
+	t15 := weekStart.Add(15 * time.Hour)
+	t16 := weekStart.Add(16 * time.Hour)
+	t17 := weekStart.Add(17 * time.Hour)
+	reset := weekStart.Add(Week).UnixMilli()
+
+	clock := weekStart
+	srv, _, grp := newRevokedTestServer(t, &clock, 0)
+	alicePID := personID(grp.Name, "alice@example.invalid")
+	bobPID := personID(grp.Name, "bob@example.invalid")
+
+	aliceOld, err := srv.issueDeviceWithHistory(alicePID, "alice@example.invalid", false, false, 0, time.Hour, inviteModeAddDevice, "old-pc", false)
+	if err != nil {
+		t.Fatalf("issue alice old: %v", err)
+	}
+	aliceOldRed := redeemInviteCode(t, srv, aliceOld.Code, "alice@example.invalid", false)
+
+	bobDev, err := srv.issueDeviceWithHistory(bobPID, "bob@example.invalid", false, false, 0, time.Hour, inviteModeAddDevice, "bob-pc", false)
+	if err != nil {
+		t.Fatalf("issue bob: %v", err)
+	}
+	bobRed := redeemInviteCode(t, srv, bobDev.Code, "bob@example.invalid", false)
+
+	clock = t16
+	used30 := 30.0
+	uploadSnapshotHTTP(t, srv, aliceOldRed.Upload, Snapshot{
+		Basis: Basis,
+		At:    t16.UnixMilli(),
+		Windows: []Window{{
+			Pool:   "Gemini",
+			Codes:  []string{aliceOldRed.Permit.Code},
+			Read:   t16.UnixMilli(),
+			Reset:  reset,
+			Used:   &used30,
+			Last:   t15.Add(20 * time.Minute).UnixMilli(),
+			AtRead: 60,
+			Buckets: []UsageBucket{
+				makeBucket(t10, 20, 2000),
+				makeBucket(t12, 20, 2000),
+				makeBucket(t14, 10, 1000),
+				makeBucket(t15, 10, 1000),
+			},
+			Amount: Amount{Input: 60, InputTokens: 6000},
+		}},
+	})
+
+	clock = t16.Add(time.Minute)
+	if _, err := srv.revokeDevice(alicePID, aliceOld.DeviceID); err != nil {
+		t.Fatalf("revoke alice old: %v", err)
+	}
+	aliceNew, err := srv.issueDeviceWithHistory(alicePID, "alice@example.invalid", false, true, t14.UnixMilli(), time.Hour, inviteModeAddDevice, "new-pc", false)
+	if err != nil {
+		t.Fatalf("issue alice new: %v", err)
+	}
+	aliceNewRed := redeemInviteCode(t, srv, aliceNew.Code, "alice@example.invalid", true)
+
+	// New device only has 15:00 ($10, overlapping) and 16:00 ($15, new); 14:00 log is missing locally.
+	clock = t17
+	used50 := 50.0
+	uploadSnapshotHTTP(t, srv, aliceNewRed.Upload, Snapshot{
+		Basis: Basis,
+		At:    t17.UnixMilli(),
+		Windows: []Window{{
+			Pool:   "Gemini",
+			Codes:  []string{aliceNewRed.Permit.Code},
+			Read:   t17.UnixMilli(),
+			Reset:  reset,
+			Used:   &used50,
+			Last:   t16.Add(45 * time.Minute).UnixMilli(),
+			AtRead: 25,
+			Buckets: []UsageBucket{
+				makeBucket(t15, 10, 1000),
+				makeBucket(t16, 15, 1500),
+			},
+			Amount: Amount{Input: 25, InputTokens: 2500, Incomplete: true},
+		}},
+	})
+	uploadSnapshotHTTP(t, srv, bobRed.Upload, Snapshot{
+		Basis: Basis,
+		At:    t17.UnixMilli(),
+		Windows: []Window{{
+			Pool:    "Gemini",
+			Codes:   []string{bobRed.Permit.Code},
+			Read:    t17.UnixMilli(),
+			Reset:   reset,
+			Used:    &used50,
+			Last:    t16.Add(30 * time.Minute).UnixMilli(),
+			AtRead:  75,
+			Buckets: []UsageBucket{makeBucket(t10, 75, 7500)},
+			Amount:  Amount{Input: 75, InputTokens: 7500},
+		}},
+	})
+
+	rep, err := srv.report(grp, t17.Add(5*time.Minute))
+	if err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	pool := rep.Pools[0]
+	alice := findMember(t, pool, "alice@example.invalid")
+	// 10:00 ($20) + 12:00 ($20) + 14:00 ($10 preserved) + 15:00 ($10 deduped) + 16:00 ($15 new) = $75.
+	if math.Abs(alice.USD()-75) > 1e-6 {
+		t.Fatalf("alice USD = %v, want 75", alice.USD())
+	}
+	if alice.Amount.TotalTokens() != 7500 {
+		t.Fatalf("alice TotalTokens = %d, want 7500", alice.Amount.TotalTokens())
+	}
+	if len(alice.buckets) != 5 {
+		t.Fatalf("alice buckets len = %d, want 5 (10,12,14,15,16)", len(alice.buckets))
+	}
+	for _, b := range alice.buckets {
+		if b.At == t14.Unix() && (math.Abs(b.USD()-10) > 1e-6 || b.TotalTokens() != 1000) {
+			t.Fatalf("bucket 14:00 = ($%v, %d tok), want ($10, 1000 tok) preserved", b.USD(), b.TotalTokens())
+		}
+		if b.At == t15.Unix() && (math.Abs(b.USD()-10) > 1e-6 || b.TotalTokens() != 1000) {
+			t.Fatalf("bucket 15:00 = ($%v, %d tok), want ($10, 1000 tok) deduped", b.USD(), b.TotalTokens())
+		}
+	}
+	if alice.atReadUnaligned {
+		t.Fatalf("alice.atReadUnaligned = true, want false")
+	}
+	if math.Abs(pool.AtRead-150) > 1e-4 {
+		t.Fatalf("pool.AtRead = %v, want 150", pool.AtRead)
+	}
+	if alice.Coverage == "complete" {
+		t.Fatalf("alice.Coverage = %q, want incomplete because 14:00 was missing on backfill device", alice.Coverage)
+	}
+}
+
+// Idempotency and cross-restart archive test: repeated dedup calls, nested mergeDeviceSamplesWithFresh,
+// advanceWithGroup, and applyEarlyResetToLedger must produce zero drift after JSON round-trip.
+func TestRevokedDeviceDedupIdempotencyAndCrossRestartArchive(t *testing.T) {
+	weekStart := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	t14 := weekStart.Add(14 * time.Hour)
+	t15 := weekStart.Add(15 * time.Hour)
+	t16 := weekStart.Add(16 * time.Hour)
+	t17 := weekStart.Add(17 * time.Hour)
+	reset := weekStart.Add(Week).UnixMilli()
+	nextReset := weekStart.Add(2 * Week).UnixMilli()
+	used40 := 40.0
+	used10 := 10.0
+	aliceKey := digest("alice@example.invalid")
+	grp := &group{
+		Name:    "Family-Idempotent",
+		Members: []memberSpec{{Name: "alice@example.invalid"}},
+	}
+
+	makeDevs := func() map[string]sample {
+		oldDev := sample{
+			At:        t15.Add(30 * time.Minute).UnixMilli(),
+			RevokedAt: t16.UnixMilli(),
+			Window: Window{
+				Pool:   "Gemini",
+				Read:   t15.Add(30 * time.Minute).UnixMilli(),
+				Reset:  reset,
+				Used:   &used40,
+				Last:   t15.Add(20 * time.Minute).UnixMilli(),
+				AtRead: 200,
+				Buckets: []UsageBucket{
+					makeBucket(t14, 100, 10000),
+					makeBucket(t15, 100, 10000),
+				},
+				Amount: Amount{Input: 200, InputTokens: 20000},
+			},
+		}
+		newDev := sample{
+			At:           t17.UnixMilli(),
+			BackfillFrom: t14.UnixMilli(),
+			Window: Window{
+				Pool:         "Gemini",
+				Read:         t17.UnixMilli(),
+				Reset:        reset,
+				Used:         &used40,
+				Last:         t16.Add(30 * time.Minute).UnixMilli(),
+				AtRead:       15.01,
+				CoverageFrom: t14.UnixMilli(),
+				Buckets: []UsageBucket{
+					makeBucket(t15, 0.01, 1), // partial overlap with oldDev
+					makeBucket(t16, 15, 1500),
+				},
+				Amount: Amount{Input: 15.01, InputTokens: 1501, Incomplete: true},
+			},
+		}
+		return map[string]sample{"old": oldDev, "new": newDev}
+	}
+
+	t.Run("repeated_dedup_and_nested_merge", func(t *testing.T) {
+		devs := makeDevs()
+		once := dedupRevokedOverlapDevices(devs)
+		twice := dedupRevokedOverlapDevices(once)
+		if math.Abs(once["old"].USD()-twice["old"].USD()) > 1e-9 || once["old"].TotalTokens() != twice["old"].TotalTokens() {
+			t.Fatalf("second dedup mutated old device: once=($%v,%d) twice=($%v,%d)", once["old"].USD(), once["old"].TotalTokens(), twice["old"].USD(), twice["old"].TotalTokens())
+		}
+		m1 := mergeDeviceSamplesWithFresh(devs, freshMS)
+		m2 := mergeDeviceSamplesWithFresh(once, freshMS)
+		if math.Abs(m1.USD()-215) > 1e-6 || math.Abs(m2.USD()-215) > 1e-6 {
+			t.Fatalf("merged USD m1=%v m2=%v, want 215", m1.USD(), m2.USD())
+		}
+		if m1.TotalTokens() != 21500 || m2.TotalTokens() != 21500 {
+			t.Fatalf("merged tokens m1=%d m2=%d, want 21500", m1.TotalTokens(), m2.TotalTokens())
+		}
+	})
+
+	t.Run("advanceWithGroup_cross_restart_zero_drift", func(t *testing.T) {
+		devs := makeDevs()
+		book := &ledger{
+			Current: period{
+				Reset:         reset,
+				Read:          t17.UnixMilli(),
+				Used:          used40,
+				Entries:       map[string]sample{aliceKey: mergeDeviceSamples(devs)},
+				DeviceEntries: map[string]map[string]sample{aliceKey: devs},
+			},
+		}
+		next := newPeriod(nextReset)
+		next.putDevice(aliceKey, "new", weekStart.Add(Week+time.Hour).UnixMilli(), Window{
+			Pool:   "Gemini",
+			Read:   weekStart.Add(Week + time.Hour).UnixMilli(),
+			Reset:  nextReset,
+			Used:   &used10,
+			Last:   weekStart.Add(Week + 30*time.Minute).UnixMilli(),
+			AtRead: 5,
+			Amount: Amount{Input: 5},
+		})
+		book.advanceWithGroup(next, grp)
+		if len(book.History) == 0 {
+			t.Fatalf("expected archived week")
+		}
+		beforeRestart := book.History[0].summary(grp)
+		if math.Abs(beforeRestart.USD()-215) > 1e-6 {
+			t.Fatalf("beforeRestart USD = %v, want 215", beforeRestart.USD())
+		}
+		// Raw DeviceEntries in archive must stay un-deducted ($200 on old device).
+		if math.Abs(book.History[0].DeviceEntries[aliceKey]["old"].USD()-200) > 1e-6 {
+			t.Fatalf("archive DeviceEntries[old] USD = %v, want 200 (raw audit record)", book.History[0].DeviceEntries[aliceKey]["old"].USD())
+		}
+
+		// Simulate service restart via JSON marshal + unmarshal.
+		raw, err := json.Marshal(book.History[0])
+		if err != nil {
+			t.Fatalf("marshal archive: %v", err)
+		}
+		var reloaded archive
+		if err := json.Unmarshal(raw, &reloaded); err != nil {
+			t.Fatalf("unmarshal archive: %v", err)
+		}
+		afterRestart := reloaded.summary(grp)
+		if math.Abs(afterRestart.USD()-beforeRestart.USD()) > 1e-9 || afterRestart.TotalTokens() != beforeRestart.TotalTokens() {
+			t.Fatalf("cross-restart drift: before=($%v,%d) after=($%v,%d)", beforeRestart.USD(), beforeRestart.TotalTokens(), afterRestart.USD(), afterRestart.TotalTokens())
+		}
+	})
+
+	t.Run("applyEarlyResetToLedger_cross_restart_zero_drift", func(t *testing.T) {
+		clock := t17
+		srv, _, grpSrv := newRevokedTestServer(t, &clock, 0)
+		devs := makeDevs()
+		book := &ledger{
+			Current: period{
+				Reset:         reset,
+				Read:          t17.UnixMilli(),
+				Used:          used40,
+				Entries:       map[string]sample{aliceKey: mergeDeviceSamples(devs)},
+				DeviceEntries: map[string]map[string]sample{aliceKey: devs},
+			},
+		}
+		ev := earlyResetEvent{
+			FloorMS:    t16.UnixMilli(),
+			PrevUsed:   40,
+			PrevReadMS: t15.Add(30 * time.Minute).UnixMilli(),
+		}
+		if !book.applyEarlyResetToLedger(srv, grpSrv.Name, "Gemini", grpSrv, 0, ev) {
+			t.Fatalf("applyEarlyResetToLedger returned false")
+		}
+		if len(book.History) == 0 {
+			t.Fatalf("expected early-reset archive")
+		}
+		beforeRestart := book.History[0].summary(grpSrv)
+		// Pre-reset (< 16:00): 14:00 ($100) + 15:00 ($99.99 old + $0.01 new) = $200.
+		if math.Abs(beforeRestart.USD()-200) > 1e-6 {
+			t.Fatalf("early reset beforeRestart USD = %v, want 200", beforeRestart.USD())
+		}
+		if math.Abs(book.History[0].DeviceEntries[aliceKey]["old"].USD()-200) > 1e-6 {
+			t.Fatalf("early reset archive DeviceEntries[old] USD = %v, want 200 (raw audit record)", book.History[0].DeviceEntries[aliceKey]["old"].USD())
+		}
+
+		raw, err := json.Marshal(book.History[0])
+		if err != nil {
+			t.Fatalf("marshal early-reset archive: %v", err)
+		}
+		var reloaded archive
+		if err := json.Unmarshal(raw, &reloaded); err != nil {
+			t.Fatalf("unmarshal early-reset archive: %v", err)
+		}
+		afterRestart := reloaded.summary(grpSrv)
+		if math.Abs(afterRestart.USD()-beforeRestart.USD()) > 1e-9 || afterRestart.TotalTokens() != beforeRestart.TotalTokens() {
+			t.Fatalf("early reset cross-restart drift: before=($%v,%d) after=($%v,%d)", beforeRestart.USD(), beforeRestart.TotalTokens(), afterRestart.USD(), afterRestart.TotalTokens())
+		}
+	})
+}
+
+// Multiple active backfill devices overlapping the same revoked device in the same bucket:
+// old device deduction must never exceed its original bucket amount, and merged total must be >= max(old, new1, new2).
+func TestRevokedDeviceMultipleBackfillDevicesSameBucket(t *testing.T) {
+	t14 := time.Date(2026, 12, 22, 14, 0, 0, 0, time.UTC)
+	t15 := t14.Add(time.Hour)
+	t16 := t14.Add(2 * time.Hour)
+	reset := t14.Add(5 * 24 * time.Hour).UnixMilli()
+	used40 := 40.0
+
+	oldDev := sample{
+		At:        t15.Add(30 * time.Minute).UnixMilli(),
+		RevokedAt: t15.Add(45 * time.Minute).UnixMilli(),
+		Window: Window{
+			Pool:   "Gemini",
+			Read:   t15.Add(30 * time.Minute).UnixMilli(),
+			Reset:  reset,
+			Used:   &used40,
+			Last:   t15.Add(20 * time.Minute).UnixMilli(),
+			AtRead: 60,
+			Buckets: []UsageBucket{
+				makeBucket(t14, 30, 3000),
+				makeBucket(t15, 30, 3000),
+			},
+			Amount: Amount{Input: 60, InputTokens: 6000},
+		},
+	}
+	newDev1 := sample{
+		At:           t16.UnixMilli(),
+		BackfillFrom: t14.UnixMilli(),
+		Window: Window{
+			Pool:   "Gemini",
+			Read:   t16.UnixMilli(),
+			Reset:  reset,
+			Used:   &used40,
+			Last:   t15.Add(20 * time.Minute).UnixMilli(),
+			AtRead: 25,
+			Buckets: []UsageBucket{
+				makeBucket(t14, 20, 2000), // combined with newDev2 ($25) = $45 > old ($30)
+				makeBucket(t15, 5, 500),   // combined with newDev2 ($10) = $15 < old ($30)
+			},
+			Amount: Amount{Input: 25, InputTokens: 2500},
+		},
+	}
+	newDev2 := sample{
+		At:           t16.UnixMilli(),
+		BackfillFrom: t14.UnixMilli(),
+		Window: Window{
+			Pool:   "Gemini",
+			Read:   t16.UnixMilli(),
+			Reset:  reset,
+			Used:   &used40,
+			Last:   t15.Add(20 * time.Minute).UnixMilli(),
+			AtRead: 35,
+			Buckets: []UsageBucket{
+				makeBucket(t14, 25, 2500),
+				makeBucket(t15, 10, 1000),
+			},
+			Amount: Amount{Input: 35, InputTokens: 3500},
+		},
+	}
+
+	devs := map[string]sample{"old": oldDev, "new-1": newDev1, "new-2": newDev2}
+	deduped := dedupRevokedOverlapDevices(devs)
+	// Old device 14:00 ($30 - $45 clamped to $0, removed), 15:00 ($30 - $15 = $15).
+	if math.Abs(deduped["old"].USD()-15) > 1e-6 || deduped["old"].TotalTokens() != 1500 {
+		t.Fatalf("deduped old = ($%v, %d tok), want ($15, 1500 tok)", deduped["old"].USD(), deduped["old"].TotalTokens())
+	}
+	merged := mergeDeviceSamplesWithFresh(devs, freshMS)
+	// 14:00 = $45 ($20+$25, >= max(30,20,25)), 15:00 = $30 ($15+$5+$10, >= max(30,5,10)) => total $75.
+	if math.Abs(merged.USD()-75) > 1e-6 || merged.TotalTokens() != 7500 {
+		t.Fatalf("merged = ($%v, %d tok), want ($75, 7500 tok)", merged.USD(), merged.TotalTokens())
+	}
+	for _, b := range merged.Buckets {
+		if b.At == t14.Unix() && math.Abs(b.USD()-45) > 1e-6 {
+			t.Fatalf("merged 14:00 bucket = %v, want 45", b.USD())
+		}
+		if b.At == t15.Unix() && math.Abs(b.USD()-30) > 1e-6 {
+			t.Fatalf("merged 15:00 bucket = %v, want 30", b.USD())
+		}
+	}
+}
