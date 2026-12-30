@@ -29,6 +29,7 @@ type sample struct {
 	frozen          bool
 	atReadGrace     bool
 	atReadUnaligned bool
+	overlapDeduped  bool
 }
 
 type period struct {
@@ -683,25 +684,48 @@ func clipSampleUsageSince(s sample, usageSince int64) (sample, bool) {
 	return copied, clipped
 }
 
-func clipSampleBeforeCutoff(s sample, cutoffMS int64) (sample, bool) {
-	if cutoffMS <= 0 || len(s.Buckets) == 0 {
+func hasResidualBucketFrom(buckets []UsageBucket, fromMS int64) bool {
+	const tolerance = 1e-7
+	for _, b := range buckets {
+		if b.At*1000 >= fromMS && (b.USD() > tolerance || b.TotalTokens() > 0) {
+			return true
+		}
+	}
+	return false
+}
+
+func deductOverlappingBuckets(s sample, contrib map[int64]UsageBucket) (sample, bool) {
+	if len(s.Buckets) == 0 || len(contrib) == 0 {
 		return s, false
 	}
 	const tolerance = 1e-7
 	copied := cloneSample(s)
 	kept := make([]UsageBucket, 0, len(copied.Buckets))
-	droppedCount := 0
-	var droppedUSD float64
+	deducted := false
 	for _, b := range copied.Buckets {
-		if b.At*1000 < cutoffMS {
+		c, hasContrib := contrib[b.At]
+		if !hasContrib || (b.USD() <= tolerance && b.TotalTokens() == 0) {
 			kept = append(kept, b)
-		} else {
-			droppedUSD += b.USD()
-			droppedCount++
+			continue
 		}
+		rem := b
+		rem.Input = max(0.0, b.Input-c.Input)
+		rem.Output = max(0.0, b.Output-c.Output)
+		rem.Cache = max(0.0, b.Cache-c.Cache)
+		rem.InputTokens = max(int64(0), b.InputTokens-c.InputTokens)
+		rem.OutputTokens = max(int64(0), b.OutputTokens-c.OutputTokens)
+		rem.CacheTokens = max(int64(0), b.CacheTokens-c.CacheTokens)
+		if rem.Input < b.Input || rem.Output < b.Output || rem.Cache < b.Cache ||
+			rem.InputTokens < b.InputTokens || rem.OutputTokens < b.OutputTokens || rem.CacheTokens < b.CacheTokens {
+			deducted = true
+		}
+		if rem.USD() <= tolerance && rem.TotalTokens() == 0 {
+			continue
+		}
+		kept = append(kept, rem)
 	}
-	if droppedCount == 0 && droppedUSD <= 0.005 {
-		return copied, false
+	if !deducted {
+		return s, false
 	}
 	var inUSD, outUSD, cacheUSD, atReadUSD float64
 	var inTok, outTok, cacheTok int64
@@ -763,52 +787,37 @@ func clipSampleBeforeCutoff(s sample, cutoffMS int64) (sample, bool) {
 		copied.CoverageFrom = 0
 		copied.Incomplete = false
 		copied.Overlap = false
-	} else if copied.Last <= 0 || copied.Last >= cutoffMS {
+		copied.Models = nil
+	} else {
 		bucketEnd := maxBucketAt*1000 + int64(BucketSeconds)*1000 - 1
-		if bucketEnd >= cutoffMS {
-			bucketEnd = cutoffMS - 1
+		if copied.Last <= 0 || copied.Last > bucketEnd {
+			copied.Last = bucketEnd
 		}
-		copied.Last = bucketEnd
 	}
+	copied.overlapDeduped = true
 	return copied, true
 }
 
-func hasOverlappingBucket(oldBuckets, newBuckets []UsageBucket, cutoffMS int64) bool {
-	if cutoffMS <= 0 || len(oldBuckets) == 0 || len(newBuckets) == 0 {
-		return false
-	}
-	newSet := make(map[int64]bool, len(newBuckets))
-	for _, b := range newBuckets {
-		if b.At*1000 >= cutoffMS && (b.USD() > 0 || b.TotalTokens() > 0) {
-			newSet[b.At] = true
-		}
-	}
-	if len(newSet) == 0 {
-		return false
-	}
-	for _, b := range oldBuckets {
-		if b.At*1000 >= cutoffMS && (b.USD() > 0 || b.TotalTokens() > 0) && newSet[b.At] {
-			return true
-		}
-	}
-	return false
-}
-
-// dedupRevokedOverlapDevices logically clips revoked/frozen transition devices
-// at the earliest matching active backfill device's BackfillFrom when concrete
-// 30-minute bucket overlap exists. Active devices are never deduplicated
-// against each other, and raw DeviceEntries on disk are never mutated.
+// dedupRevokedOverlapDevices deducts overlapping 30-minute buckets from
+// revoked/frozen transition devices using the actual amounts and tokens
+// reported by matching active backfill devices within [BackfillFrom, ∞).
+// Uncovered buckets on revoked devices are preserved in full, active devices
+// are never deduplicated against each other, and raw DeviceEntries on disk are
+// never mutated.
 func dedupRevokedOverlapDevices(devs map[string]sample) map[string]sample {
 	if len(devs) < 2 {
 		return devs
 	}
+	const tolerance = 1e-7
 	type backfillEntry struct {
 		devID string
 		s     sample
 	}
+	devIDs := slices.Sorted(maps.Keys(devs))
 	var backfillDevs []backfillEntry
-	for devID, s := range devs {
-		if s.RevokedAt == 0 && !s.frozen && s.BackfillFrom > 0 && s.At > 0 && (len(s.Buckets) > 0 || s.USD() > 0) {
+	for _, devID := range devIDs {
+		s := devs[devID]
+		if s.RevokedAt == 0 && !s.frozen && s.BackfillFrom > 0 && s.At > 0 && len(s.Buckets) > 0 {
 			backfillDevs = append(backfillDevs, backfillEntry{devID: devID, s: s})
 		}
 	}
@@ -825,43 +834,71 @@ func dedupRevokedOverlapDevices(devs map[string]sample) map[string]sample {
 			out[k] = v
 		}
 	}
-	for devID, oldDev := range devs {
-		if oldDev.RevokedAt == 0 && !oldDev.frozen {
+	for _, devID := range devIDs {
+		oldDev := devs[devID]
+		if (oldDev.RevokedAt == 0 && !oldDev.frozen) || oldDev.overlapDeduped || len(oldDev.Buckets) == 0 {
 			continue
 		}
-		var minCutoff int64
-		var matchedNewIDs []string
+		oldBucketSet := make(map[int64]bool, len(oldDev.Buckets))
+		for _, b := range oldDev.Buckets {
+			if b.USD() > tolerance || b.TotalTokens() > 0 {
+				oldBucketSet[b.At] = true
+			}
+		}
+		if len(oldBucketSet) == 0 {
+			continue
+		}
+		newContrib := make(map[int64]UsageBucket)
+		var matchedBackfills []backfillEntry
 		for _, bd := range backfillDevs {
 			newDev := bd.s
 			if oldDev.RevokedAt > 0 && newDev.At < oldDev.RevokedAt {
 				continue
 			}
-			if !hasOverlappingBucket(oldDev.Buckets, newDev.Buckets, newDev.BackfillFrom) {
-				continue
+			overlapped := false
+			for _, b := range newDev.Buckets {
+				if b.At*1000 < newDev.BackfillFrom || (b.USD() <= 0 && b.TotalTokens() <= 0) {
+					continue
+				}
+				c := newContrib[b.At]
+				c.At = b.At
+				c.Input += b.Input
+				c.Output += b.Output
+				c.Cache += b.Cache
+				c.InputTokens += b.InputTokens
+				c.OutputTokens += b.OutputTokens
+				c.CacheTokens += b.CacheTokens
+				newContrib[b.At] = c
+				if oldBucketSet[b.At] {
+					overlapped = true
+				}
 			}
-			if minCutoff == 0 || newDev.BackfillFrom < minCutoff {
-				minCutoff = newDev.BackfillFrom
+			if overlapped {
+				matchedBackfills = append(matchedBackfills, bd)
 			}
-			matchedNewIDs = append(matchedNewIDs, bd.devID)
 		}
-		if minCutoff <= 0 {
+		if len(matchedBackfills) == 0 {
 			continue
 		}
-		clipped, didClip := clipSampleBeforeCutoff(oldDev, minCutoff)
-		if !didClip {
+		deducted, didDeduct := deductOverlappingBuckets(oldDev, newContrib)
+		if !didDeduct {
 			continue
 		}
 		ensureOut()
-		out[devID] = clipped
-		// Bridge coverage continuity from the revoked device into the matching
-		// backfill device so the merged view does not falsely flag coverage-start.
-		for _, newID := range matchedNewIDs {
-			nd := out[newID]
+		out[devID] = deducted
+		// Bridge coverage continuity from the revoked device into a matching
+		// backfill device only when the backfill fully covered every non-zero
+		// historical bucket of the revoked device in [BackfillFrom, ∞).
+		for _, bd := range matchedBackfills {
+			if hasResidualBucketFrom(deducted.Buckets, bd.s.BackfillFrom) {
+				continue
+			}
+			nd := out[bd.devID]
 			if nd.CoverageFrom > 0 && (oldDev.CoverageFrom == 0 && !oldDev.Incomplete || (oldDev.CoverageFrom > 0 && oldDev.CoverageFrom < nd.CoverageFrom)) {
 				nd = cloneSample(nd)
 				nd.CoverageFrom = oldDev.CoverageFrom
 				nd.Incomplete = (nd.Reset > 0 && nd.CoverageFrom > 0 && nd.Reset-weekMS < nd.CoverageFrom) || nd.Overlap || nd.Retained
-				out[newID] = nd
+				out[bd.devID] = nd
 			}
 		}
 	}
@@ -900,6 +937,9 @@ func bridgeRevokedCoverage(devs map[string]sample, fresh int64) map[string]sampl
 		for _, oldDev := range revoked {
 			oldEnd := max(oldDev.RevokedAt, oldDev.At)
 			if oldEnd <= 0 || s.CoverageFrom > oldEnd+fresh {
+				continue
+			}
+			if s.BackfillFrom > 0 && hasResidualBucketFrom(oldDev.Buckets, s.BackfillFrom) {
 				continue
 			}
 			if oldDev.CoverageFrom == 0 && !oldDev.Incomplete {
@@ -1345,7 +1385,7 @@ func (book *ledger) advanceWithGroup(next period, groupSpec *group) {
 	}
 	for member := range cycle.Entries {
 		effSince := sinceByKey[member]
-		devs := dedupRevokedOverlapDevices(cycle.memberDevices(member))
+		devs := cycle.memberDevices(member)
 		for devID, entry := range devs {
 			if effSince > 0 || cycle.CycleFloorMS > 0 {
 				entry, _ = clipSampleUsageSinceWithFloor(entry, effSince, cycle.CycleFloorMS)
