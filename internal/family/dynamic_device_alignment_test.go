@@ -577,15 +577,169 @@ func TestMemberDeviceUsageJSONExcludesAlignmentMetadata(t *testing.T) {
 		atRead:       40.0,
 		lastUsageAt:  1699999900000,
 		buckets:      []UsageBucket{{At: 1700000000, Input: 42.5}},
+		presenceOnly: true,
 	}
 	raw, err := json.Marshal(dev)
 	if err != nil {
 		t.Fatalf("json.Marshal(MemberDeviceUsage): %v", err)
 	}
 	s := string(raw)
-	for _, forbidden := range []string{`"read"`, `"atRead"`, `"lastUsageAt"`, `"buckets"`} {
+	for _, forbidden := range []string{`"read"`, `"atRead"`, `"lastUsageAt"`, `"buckets"`, `"presenceOnly"`} {
 		if strings.Contains(s, forbidden) {
 			t.Fatalf("MemberDeviceUsage JSON leaked unexported field %s: %s", forbidden, s)
 		}
+	}
+}
+
+func TestAlignDevicesAtReadSkipsPresenceOnlyDevices(t *testing.T) {
+	readMS := int64(1_700_000_000_000)
+	fresh := int64(30 * time.Minute / time.Millisecond)
+
+	usageOnly := []MemberDeviceUsage{
+		{
+			DeviceID:     "dev-a",
+			USD:          60,
+			LastReportAt: readMS + 5*60*1000,
+			amount:       Amount{Input: 60},
+			read:         readMS,
+			atRead:       50,
+		},
+		{
+			DeviceID:     "dev-b",
+			USD:          25,
+			LastReportAt: readMS - 5*60*1000,
+			amount:       Amount{Input: 25},
+			lastUsageAt:  readMS - 6*60*1000,
+		},
+	}
+
+	wantUSD, wantOK, wantGrace := alignDevicesAtRead(usageOnly, readMS, fresh)
+	if !wantOK || !wantGrace || math.Abs(wantUSD-75) > 1e-6 {
+		t.Fatalf("baseline 2-device alignDevicesAtRead = (%v, %v, %v), want (75, true, true)", wantUSD, wantOK, wantGrace)
+	}
+
+	withPresence := append(append([]MemberDeviceUsage(nil), usageOnly...), MemberDeviceUsage{
+		DeviceID:     "dev-idle",
+		Label:        "Idle-Laptop",
+		Online:       true,
+		State:        "evidence",
+		LastSeen:     readMS + 60_000,
+		presenceOnly: true,
+	})
+	gotUSD, gotOK, gotGrace := alignDevicesAtRead(withPresence, readMS, fresh)
+	if gotOK != wantOK || gotGrace != wantGrace || math.Abs(gotUSD-wantUSD) > 1e-6 {
+		t.Fatalf("with presenceOnly device alignDevicesAtRead = (%v, %v, %v), want (%v, %v, %v)",
+			gotUSD, gotOK, gotGrace, wantUSD, wantOK, wantGrace)
+	}
+
+	// All presenceOnly devices must return unaligned (0, false, false).
+	allPresence := []MemberDeviceUsage{
+		{DeviceID: "idle-1", Online: true, State: "evidence", presenceOnly: true},
+		{DeviceID: "idle-2", Online: true, State: "sent", presenceOnly: true},
+	}
+	if usd, ok, grace := alignDevicesAtRead(allPresence, readMS, fresh); ok || grace || usd != 0 {
+		t.Fatalf("all presenceOnly alignDevicesAtRead = (%v, %v, %v), want (0, false, false)", usd, ok, grace)
+	}
+
+	// Real usage device (presenceOnly: false) with LastReportAt <= 0 must still fail alignment.
+	brokenUsage := append(append([]MemberDeviceUsage(nil), usageOnly...), MemberDeviceUsage{
+		DeviceID:     "dev-broken",
+		USD:          10,
+		LastReportAt: 0,
+		presenceOnly: false,
+	})
+	if usd, ok, grace := alignDevicesAtRead(brokenUsage, readMS, fresh); ok || grace || usd != 0 {
+		t.Fatalf("broken usage device alignDevicesAtRead = (%v, %v, %v), want (0, false, false)", usd, ok, grace)
+	}
+}
+
+func TestAlignedMemberUSDAtReadWithGraceSingleUsagePlusPresenceOnlyUsesSingleDeviceFallback(t *testing.T) {
+	readMS := int64(1_700_000_000_000)
+	laterMS := readMS + 10*60*1000
+	fresh := int64(30 * time.Minute / time.Millisecond)
+
+	pool := &Pool{
+		Name:  "Gemini",
+		Start: readMS - 24*60*60*1000,
+		Reset: readMS + 6*24*60*60*1000,
+		Read:  readMS,
+	}
+
+	// Single real usage device without buckets (relies on single-device Timeline fallback)
+	// plus an injected presenceOnly secondary device.
+	member := Member{
+		Name:     "alice@example.invalid",
+		At:       laterMS,
+		Coverage: "complete",
+		Amount:   Amount{Input: 80},
+		Timeline: []MemberPoint{
+			{At: readMS - 60_000, USD: 45},
+			{At: laterMS, USD: 80},
+		},
+		Devices: []MemberDeviceUsage{
+			{
+				DeviceID:     "dev-main",
+				USD:          80,
+				LastReportAt: laterMS,
+				amount:       Amount{Input: 80},
+			},
+			{
+				DeviceID:     "dev-idle",
+				Online:       true,
+				State:        "evidence",
+				LastSeen:     laterMS,
+				presenceOnly: true,
+			},
+		},
+	}
+
+	usd, ok, grace := (*Server)(nil).alignedMemberUSDAtReadWithGrace("Ultra-Test", pool, member, readMS, fresh)
+	if !ok || grace || math.Abs(usd-45) > 1e-6 {
+		t.Fatalf("alignedMemberUSDAtReadWithGrace(1 usage + 1 presenceOnly) = (%v, %v, %v), want (45, true, false)", usd, ok, grace)
+	}
+}
+
+func TestEnrichMemberMetricsSkipsPresenceOnlyDevicesInTokenSummary(t *testing.T) {
+	nowMS := int64(1_700_000_000_000)
+	used := 20.0
+	pool := &Pool{
+		Name:  "Gemini",
+		Start: nowMS - 24*60*60*1000,
+		Reset: nowMS + 6*24*60*60*1000,
+		Read:  nowMS,
+		Used:  &used,
+		Total: Amount{Input: 100, InputTokens: 5_000_000},
+		Members: []Member{{
+			Name:     "alice@example.invalid",
+			At:       nowMS,
+			Coverage: "complete",
+			Amount:   Amount{Input: 100, InputTokens: 5_000_000},
+			Devices: []MemberDeviceUsage{
+				{
+					DeviceID:     "dev-main",
+					USD:          100,
+					LastReportAt: nowMS,
+					amount:       Amount{Input: 100}, // no raw tokens -> estimated at device level
+				},
+				{
+					DeviceID:     "dev-idle",
+					Online:       true,
+					State:        "evidence",
+					LastSeen:     nowMS,
+					presenceOnly: true,
+				},
+			},
+		}},
+	}
+
+	(*Server)(nil).enrichMemberMetrics("Ultra-Tok", pool)
+	m := pool.Members[0]
+	// With only 1 real usage device, member-level exact tokens must NOT be overwritten
+	// by the multi-device estimated token merge.
+	if m.TotalTokens != 5_000_000 || m.EstimatedTokens {
+		t.Fatalf("member tokens = (%d, estimated=%v), want (5000000, estimated=false)", m.TotalTokens, m.EstimatedTokens)
+	}
+	if m.Devices[1].TotalTokens != 0 || m.Devices[1].EstimatedTokens {
+		t.Fatalf("presenceOnly device tokens = (%d, estimated=%v), want (0, false)", m.Devices[1].TotalTokens, m.Devices[1].EstimatedTokens)
 	}
 }
