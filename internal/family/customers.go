@@ -612,8 +612,10 @@ func (manager *Managed) onVPSRefreshQueuedStatus(familyName string, status Famil
 	prev := state.Families[familyName]
 	// Guard against out-of-order queued callbacks arriving after a fast drain
 	// completion (shared-owner passResults hit, missing creds, or same-ms finish).
+	// When a monotonic refreshSeq is present (seq > 0), sequence order is
+	// authoritative; timestamp fallback only applies when seq == 0.
 	if (seq > 0 && manager.lastDoneSeq[familyName] >= seq) ||
-		(prev.CompletedAt >= requestedAtMS && !prev.Refreshing && prev.Mode != "refreshing") {
+		(seq == 0 && prev.CompletedAt >= requestedAtMS && !prev.Refreshing && prev.Mode != "refreshing") {
 		return prev, true
 	}
 	next := prev
@@ -955,7 +957,10 @@ func (manager *Managed) serveReports(rw http.ResponseWriter, req *http.Request) 
 						if triggerReason != "" {
 							st, queued := refresher.Enqueue(report.Group, owner, triggerReason, report.RefreshStatus)
 							if queued {
-								reqAt := now.UnixMilli()
+								reqAt := st.RequestedAt
+								if reqAt <= 0 {
+									reqAt = now.UnixMilli()
+								}
 								st.RequestedAt = reqAt
 								effective, superseded := manager.onVPSRefreshQueuedStatus(report.Group, st, reqAt)
 								if superseded {
