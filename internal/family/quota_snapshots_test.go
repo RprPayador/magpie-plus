@@ -1,7 +1,10 @@
 package family
 
 import (
+	"bytes"
+	"encoding/json"
 	"math"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -937,4 +940,333 @@ func TestEnrichAdminReportMarksRevokedAndRemovedDevicesReported(t *testing.T) {
 	if devs[2].State != "reported" || devs[2].Online || devs[2].Label != "Retired PC" {
 		t.Fatalf("removed device mismatch: %+v", devs[2])
 	}
+}
+
+func TestPresenceOnlySecondaryDevicePreservesAlignmentAndPrejoinAuditUnderQuotaLag(t *testing.T) {
+	dir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	adminCall := func(req AdminRequest) AdminResult {
+		t.Helper()
+		if req.Action != "list" {
+			req.Revision = manager.book.Revision
+		}
+		res, err := manager.handle(req)
+		if err != nil {
+			t.Fatalf("admin %s failed: %v", req.Action, err)
+		}
+		return res
+	}
+
+	const groupName = "Ultra-PresenceLag"
+	ownerEmail := "owner@example.invalid"
+	suspectEmail := "suspect@example.invalid"
+	suspectAlias := "小陈"
+
+	adminCall(AdminRequest{Action: "create", Name: groupName, OwnerEmail: &ownerEmail})
+	adminCall(AdminRequest{Action: "capacity", Name: groupName, Pool: "Gemini", CapacityX: floatPtr(20.0)})
+
+	fam := groupName
+	term := Term{Start: "2026-12-01", End: "2027-01-01", Fen: 20000, Product: "20x-Ultra"}
+	adminCall(AdminRequest{
+		Action: "add",
+		Email:  ownerEmail,
+		Source: "self",
+		Intent: "active",
+		Family: &fam,
+		Alias:  strPtr("Owner"),
+		Term:   term,
+	})
+	adminCall(AdminRequest{
+		Action: "add",
+		Email:  suspectEmail,
+		Source: "self",
+		Intent: "active",
+		Family: &fam,
+		Alias:  &suspectAlias,
+		Term:   term,
+	})
+
+	httpSrv := httptest.NewServer(manager)
+	defer httpSrv.Close()
+
+	cycleStart := time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC)
+	cycleReset := cycleStart.Add(Week)
+	clock := cycleStart.Add(10 * time.Minute)
+	manager.service.Now = func() time.Time { return clock }
+
+	redeem := func(email string, history bool) redemption {
+		t.Helper()
+		inv := adminCall(AdminRequest{Action: "invite", Email: email, History: history}).Invite
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, httpSrv.URL+"/v1/redeem", nil)
+		req.Header.Set("Authorization", "Bearer "+identityTag(inv[:64], email))
+		if history {
+			req.Header.Set("X-Magpie-Family-History", "allow")
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out redemption
+		if res.StatusCode != http.StatusOK || json.NewDecoder(res.Body).Decode(&out) != nil {
+			t.Fatalf("redeem %s failed: status=%d", email, res.StatusCode)
+		}
+		return out
+	}
+
+	upload := func(token string, snap Snapshot) {
+		t.Helper()
+		raw, _ := json.Marshal(snap)
+		req := httptest.NewRequest(http.MethodPost, "/v1/usage", bytes.NewReader(raw))
+		req.RemoteAddr = "127.0.0.1:50001"
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		manager.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("upload failed: status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+
+	// Owner establishes steady baseline (~$2,000 full window: $200 at 10% used) over 40h.
+	ownerCred := redeem(ownerEmail, true)
+	for step := 1; step <= 10; step++ {
+		clock = cycleStart.Add(time.Duration(step) * 4 * time.Hour)
+		used := float64(step) // 1%..10%
+		usd := float64(step) * 20.0
+		sOwner := weekly(clock, cycleReset, used, usd)
+		sOwner.Windows[0].Codes = []string{ownerCred.Permit.Code}
+		upload(ownerCred.Upload, sOwner)
+	}
+
+	// Suspect joins after prejoinMinJoinDelayMS (50h into cycle).
+	joinTime := cycleStart.Add(50 * time.Hour)
+	clock = joinTime
+	suspectCred := redeem(suspectEmail, true)
+
+	// Record official quota reading at 51h: used grew only from 10% to 12% (+2%).
+	quotaReadTime := joinTime.Add(time.Hour)
+	clock = quotaReadTime
+	sOwnerRead := weekly(quotaReadTime, cycleReset, 12.0, 200.0)
+	sOwnerRead.Windows[0].Codes = []string{ownerCred.Permit.Code}
+	upload(ownerCred.Upload, sOwnerRead)
+
+	// 35 minutes after quotaReadTime (> 60s lag), suspect uploads $400 total with
+	// $300 in a bucket before quotaReadTime and $100 in a bucket after quotaReadTime.
+	// This makes QuotaBehindUsage=true and aligned suspect USD at quotaReadTime = $300.
+	usageTime := quotaReadTime.Add(35 * time.Minute)
+	clock = usageTime
+	used12 := 12.0
+	suspectSnap := Snapshot{
+		Basis: Basis,
+		At:    usageTime.UnixMilli(),
+		Windows: []Window{{
+			Pool:   "Gemini",
+			Codes:  []string{suspectCred.Permit.Code},
+			Read:   quotaReadTime.UnixMilli(),
+			Reset:  cycleReset.UnixMilli(),
+			Used:   &used12,
+			AtRead: 300,
+			Last:   usageTime.UnixMilli(),
+			Amount: Amount{Input: 400},
+			Buckets: []UsageBucket{
+				{At: (quotaReadTime.Add(-30*time.Minute).Unix() / BucketSeconds) * BucketSeconds, Input: 300},
+				{At: (usageTime.Unix() / BucketSeconds) * BucketSeconds, Input: 100},
+			},
+		}},
+	}
+	upload(suspectCred.Upload, suspectSnap)
+
+	// Add an online zero-usage secondary device (state: "evidence") with audit & integrity metadata
+	// to suspect's authorization record.
+	records, unlock, err := manager.service.lockAccess()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var suspectAuthKey string
+	for _, c := range manager.book.Customers {
+		if c.Email == suspectEmail {
+			suspectAuthKey = c.person().id(groupName)
+			break
+		}
+	}
+	if suspectAuthKey == "" {
+		unlock()
+		t.Fatal("failed to locate suspect customer")
+	}
+	authRec := records[suspectAuthKey]
+	wantAudit := []string{"env-check-ok", "proxy-clean"}
+	authRec.Devices = append(authRec.Devices, deviceAccess{
+		DeviceID:             "dev-idle-2",
+		Label:                "Laptop-Idle",
+		Upload:               "upload-token-idle",
+		Permit:               Permit{From: joinTime.UnixMilli(), Until: cycleReset.UnixMilli()},
+		Client:               "agy-usage",
+		Version:              "0.4.25",
+		State:                "evidence",
+		LastSeen:             usageTime.UnixMilli(),
+		IntegrityStatus:      "verified",
+		IntegrityReason:      "sha256-ok",
+		IntegrityHash:        "deadbeef",
+		IntegrityRejectCount: 1,
+		Audit:                wantAudit,
+	})
+	records[suspectAuthKey] = authRec
+	if err := manager.service.storeAccess(records); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	unlock()
+
+	// 1) Admin serveReports
+	adminReq := httptest.NewRequest(http.MethodGet, "/v1/admin/reports", nil)
+	adminReq.RemoteAddr = "127.0.0.1:41000"
+	adminReq.Header.Set("Authorization", "Bearer "+manager.key)
+	adminReq.Header.Set("Accept", auditMediaType)
+	adminRec := httptest.NewRecorder()
+	manager.ServeHTTP(adminRec, adminReq)
+	if adminRec.Code != http.StatusOK {
+		t.Fatalf("serveReports status = %d, body = %s", adminRec.Code, adminRec.Body.String())
+	}
+	if strings.Contains(adminRec.Body.String(), `"presenceOnly"`) {
+		t.Fatalf("serveReports JSON leaked presenceOnly field")
+	}
+	var adminReports AdminReports
+	if err := json.Unmarshal(adminRec.Body.Bytes(), &adminReports); err != nil {
+		t.Fatalf("decode AdminReports: %v", err)
+	}
+	if len(adminReports.Reports) != 1 || len(adminReports.Reports[0].Pools) != 1 {
+		t.Fatalf("unexpected admin reports shape: %+v", adminReports.Reports)
+	}
+	adminPool := adminReports.Reports[0].Pools[0]
+
+	// 2) Agent collectAgentSnapshot
+	agentSnap, err := manager.collectAgentSnapshot()
+	if err != nil {
+		t.Fatalf("collectAgentSnapshot: %v", err)
+	}
+	agentRep, ok := agentSnap.reports[groupName]
+	if !ok || len(agentRep.Pools) != 1 {
+		t.Fatalf("unexpected agent snapshot reports: %+v", agentSnap.reports)
+	}
+	agentPool := agentRep.Pools[0]
+
+	// 3) Member report (does not call enrichAdminReport)
+	memberReq := httptest.NewRequest(http.MethodPost, "/v1/check", nil)
+	memberReq.RemoteAddr = "127.0.0.1:50002"
+	memberReq.Header.Set("Authorization", "Bearer "+suspectCred.Upload)
+	memberReq.Header.Set("Accept", "application/vnd.magpie.family-report+json")
+	memberReq.Header.Set("X-Magpie-Family-Metrics", "1")
+	memberRec := httptest.NewRecorder()
+	manager.ServeHTTP(memberRec, memberReq)
+	if memberRec.Code != http.StatusOK {
+		t.Fatalf("member /v1/check status = %d, body = %s", memberRec.Code, memberRec.Body.String())
+	}
+	var memberRep memberReport
+	if err := json.Unmarshal(memberRec.Body.Bytes(), &memberRep); err != nil {
+		t.Fatalf("decode memberReport: %v", err)
+	}
+	if len(memberRep.Pools) != 1 {
+		t.Fatalf("unexpected member report pools: %+v", memberRep.Pools)
+	}
+	memberPool := memberRep.Pools[0]
+
+	// Verify QuotaBehindUsage is active (>60s lag).
+	if !adminPool.QuotaBehindUsage || !agentPool.QuotaBehindUsage || !memberPool.QuotaBehindUsage {
+		t.Fatalf("expected QuotaBehindUsage=true across all three views, got admin=%v agent=%v member=%v",
+			adminPool.QuotaBehindUsage, agentPool.QuotaBehindUsage, memberPool.QuotaBehindUsage)
+	}
+
+	// Verify pool.AtRead and pool.Estimate match across admin, agent, and member reports.
+	// Expected pool.AtRead = owner(200) + suspect(300) = 500.
+	if math.Abs(adminPool.AtRead-500) > 1e-4 {
+		t.Fatalf("adminPool.AtRead = %v, want 500", adminPool.AtRead)
+	}
+	if math.Abs(agentPool.AtRead-adminPool.AtRead) > 1e-4 || math.Abs(memberPool.AtRead-adminPool.AtRead) > 1e-4 {
+		t.Fatalf("pool.AtRead mismatch: admin=%v agent=%v member=%v", adminPool.AtRead, agentPool.AtRead, memberPool.AtRead)
+	}
+	if adminPool.Estimate <= 0 || math.Abs(agentPool.Estimate-adminPool.Estimate) > 1e-4 || math.Abs(memberPool.Estimate-adminPool.Estimate) > 1e-4 {
+		t.Fatalf("pool.Estimate mismatch: admin=%v agent=%v member=%v", adminPool.Estimate, agentPool.Estimate, memberPool.Estimate)
+	}
+
+	// Also verify in-memory member.AtRead parity between enriched (agent) and un-enriched (member) pipelines.
+	rawMemberRep, err := manager.service.report(manager.service.groups[groupName], clock)
+	if err != nil {
+		t.Fatalf("service.report: %v", err)
+	}
+	manager.service.populatePoolAlignment(groupName, &rawMemberRep.Pools[0])
+	var rawSuspectAtRead float64
+	for _, m := range rawMemberRep.Pools[0].Members {
+		if m.Name == suspectEmail {
+			rawSuspectAtRead = m.AtRead
+			break
+		}
+	}
+	if math.Abs(rawSuspectAtRead-300) > 1e-4 {
+		t.Fatalf("un-enriched member pipeline suspect.AtRead = %v, want 300", rawSuspectAtRead)
+	}
+
+	// Verify suspect member.AtRead and presence-only secondary device preservation in admin & agent reports.
+	checkView := func(label string, pool Pool, checkMemberAtRead bool) {
+		t.Helper()
+		var suspectM *Member
+		for i := range pool.Members {
+			if pool.Members[i].Name == suspectEmail {
+				suspectM = &pool.Members[i]
+				break
+			}
+		}
+		if suspectM == nil {
+			t.Fatalf("%s: suspect member missing", label)
+		}
+		if checkMemberAtRead && math.Abs(suspectM.AtRead-rawSuspectAtRead) > 1e-4 {
+			t.Fatalf("%s: suspect.AtRead = %v, want %v", label, suspectM.AtRead, rawSuspectAtRead)
+		}
+		var idleDev *MemberDeviceUsage
+		for i := range suspectM.Devices {
+			if suspectM.Devices[i].DeviceID == "dev-idle-2" {
+				idleDev = &suspectM.Devices[i]
+				break
+			}
+		}
+		if idleDev == nil {
+			t.Fatalf("%s: presence-only secondary device missing from Devices: %+v", label, suspectM.Devices)
+		}
+		if !idleDev.Online || idleDev.State != "evidence" || idleDev.LastSeen != usageTime.UnixMilli() ||
+			idleDev.IntegrityStatus != "verified" || idleDev.IntegrityReason != "sha256-ok" ||
+			idleDev.IntegrityHash != "deadbeef" || idleDev.IntegrityRejectCount != 1 ||
+			!slices.Equal(idleDev.Audit, wantAudit) {
+			t.Fatalf("%s: presence-only secondary device fields altered: %+v", label, *idleDev)
+		}
+
+		// Verify detectPrejoinPollution Check A and Check C both fired and used member's Alias.
+		if pool.Audit == nil {
+			t.Fatalf("%s: pool.Audit is nil", label)
+		}
+		foundPrejoin := false
+		for _, sig := range pool.Audit.Signals {
+			if sig.Kind == "prejoin_pollution" {
+				foundPrejoin = true
+				if !strings.Contains(sig.Detail, suspectAlias) {
+					t.Fatalf("%s: prejoin_pollution detail missing alias %q: %s", label, suspectAlias, sig.Detail)
+				}
+				if !strings.Contains(sig.Detail, "已超过全组官方已用") {
+					t.Fatalf("%s: prejoin_pollution missing Check A reason: %s", label, sig.Detail)
+				}
+				if !strings.Contains(sig.Detail, "入组后官方已用仅增") {
+					t.Fatalf("%s: prejoin_pollution missing Check C reason: %s", label, sig.Detail)
+				}
+			}
+		}
+		if !foundPrejoin {
+			t.Fatalf("%s: expected prejoin_pollution signal, got signals=%+v", label, pool.Audit.Signals)
+		}
+	}
+
+	checkView("admin", adminPool, false)
+	checkView("agent", agentPool, true)
 }

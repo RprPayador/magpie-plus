@@ -375,6 +375,7 @@ type MemberDeviceUsage struct {
 	buckets              []UsageBucket
 	frozen               bool
 	backfillFrom         int64
+	presenceOnly         bool
 }
 
 func (d MemberDeviceUsage) effectiveUSD() float64 {
