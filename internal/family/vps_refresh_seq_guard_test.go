@@ -336,8 +336,21 @@ func TestVPSRefreshSeqGuardServeReportsBackfillsSupersededTerminalState(t *testi
 		t.Fatal(err)
 	}
 
-	nowVal := time.Date(2026, 4, 20, 14, 0, 0, 0, time.UTC)
-	manager.SetNow(func() time.Time { return nowVal })
+	completedAt := time.Date(2026, 4, 20, 14, 0, 0, 0, time.UTC)
+	reportNow := completedAt.Add(5 * time.Second)
+	var clockMu sync.Mutex
+	curNow := completedAt
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	setNow := func(ts time.Time) {
+		clockMu.Lock()
+		curNow = ts
+		clockMu.Unlock()
+	}
+	manager.SetNow(getNow)
 
 	owner := "serve-backfill@example.com"
 	writeFakeOwnerCred(t, homesDir, owner)
@@ -345,25 +358,20 @@ func TestVPSRefreshSeqGuardServeReportsBackfillsSupersededTerminalState(t *testi
 		t.Fatal(err)
 	}
 
-	// Pre-persist a terminal state completed at the exact same millisecond as nowVal
-	// (no quota_snapshots yet, so serveReports sees newestReadAt==0 -> triggerReason="stale").
-	// When serveReports enqueues and calls onVPSRefreshQueuedStatus at nowVal.UnixMilli(),
-	// the terminal-state guard fires and serveReports must backfill the terminal state
-	// rather than returning the stale refreshing status from Enqueue.
-	if err := writeQuotaRefreshState(dir, quotaRefreshState{
-		CompletedAt: nowVal.UnixMilli(),
-		Families: map[string]FamilyRefreshStatus{
-			"Fam-Backfill": {
-				Mode:        "live-agy",
-				Source:      vpsQuotaSource,
-				UpdatedAt:   nowVal.UnixMilli(),
-				CompletedAt: nowVal.UnixMilli(),
-				Message:     "已通过 VPS 美区出口 (egress) 官方 AGY 直刷",
-			},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	// Advance manager.lastDoneSeq["Fam-Backfill"] to 1 via a real onVPSRefreshDone
+	// completion (with no quota_snapshots yet, so serveReports sees newestReadAt==0
+	// -> triggerReason="stale"). Advance clock past completedAt so backfill is driven
+	// strictly by lastDoneSeq >= seq rather than timestamp comparison.
+	manager.onVPSRefreshDone("Fam-Backfill", nil, FamilyRefreshStatus{
+		Mode:        "live-agy",
+		Source:      vpsQuotaSource,
+		UpdatedAt:   completedAt.UnixMilli(),
+		RequestedAt: completedAt.Add(-time.Second).UnixMilli(),
+		CompletedAt: completedAt.UnixMilli(),
+		Message:     "已通过 VPS 美区出口 (egress) 官方 AGY 直刷",
+		refreshSeq:  1,
+	})
+	setNow(reportNow)
 
 	releaseAgy := make(chan struct{})
 	refresher := NewVPSRefresher(VPSRefresherConfig{
@@ -371,7 +379,7 @@ func TestVPSRefreshSeqGuardServeReportsBackfillsSupersededTerminalState(t *testi
 		HomesDir:  homesDir,
 		MinJitter: 0,
 		MaxJitter: 0,
-		Now:       func() time.Time { return nowVal },
+		Now:       getNow,
 		Sleep:     func(ctx context.Context, d time.Duration) error { return nil },
 		RunAgy: func(ctx context.Context, bin, homeDir, httpProxy, socksProxy string) ([]byte, error) {
 			<-releaseAgy
@@ -380,6 +388,9 @@ func TestVPSRefreshSeqGuardServeReportsBackfillsSupersededTerminalState(t *testi
 	}, manager.onVPSRefreshDone)
 	manager.SetVPSRefresher(refresher)
 
+	// Fresh refresher assigns seq=1 on first Enqueue, which is <= lastDoneSeq(1),
+	// so onVPSRefreshQueuedStatus returns superseded=true and serveReports must
+	// backfill the terminal state instead of returning refreshing.
 	reps := fetchAdminReportsForTest(t, manager)
 	close(releaseAgy)
 	if err := refresher.WaitIdle(t.Context()); err != nil {
@@ -387,14 +398,227 @@ func TestVPSRefreshSeqGuardServeReportsBackfillsSupersededTerminalState(t *testi
 	}
 
 	st := reps.RefreshStatuses["Fam-Backfill"]
-	if st.Refreshing || st.Mode != "live-agy" || st.CompletedAt != nowVal.UnixMilli() {
-		t.Fatalf("expected serveReports to backfill terminal status when superseded, got %+v", st)
+	if st.Refreshing || st.Mode != "live-agy" || st.CompletedAt != completedAt.UnixMilli() {
+		t.Fatalf("expected serveReports to backfill terminal status when superseded by seq, got %+v", st)
 	}
 	if len(reps.Reports) != 1 || reps.Reports[0].RefreshStatus == nil || reps.Reports[0].RefreshStatus.Refreshing {
 		t.Fatalf("expected report.RefreshStatus to be terminal non-refreshing, got %+v", reps.Reports)
 	}
-	if reps.Reports[0].RefreshCompletedAt != nowVal.UnixMilli() {
-		t.Fatalf("expected report.RefreshCompletedAt=%d, got %d", nowVal.UnixMilli(), reps.Reports[0].RefreshCompletedAt)
+	if reps.Reports[0].RefreshCompletedAt != completedAt.UnixMilli() {
+		t.Fatalf("expected report.RefreshCompletedAt=%d, got %d", completedAt.UnixMilli(), reps.Reports[0].RefreshCompletedAt)
+	}
+}
+
+func TestVPSRefreshSeqGuardNewerSeqNotSupersededByTimestamp(t *testing.T) {
+	dir := t.TempDir()
+	manager, err := NewManaged(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 4, 20, 14, 10, 0, 0, time.UTC)
+	manager.SetNow(func() time.Time { return t0 })
+
+	owner := "seq-not-superseded@example.com"
+	if _, err := manager.handle(AdminRequest{Action: "create", Name: "Fam-Seq", OwnerEmail: &owner}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Complete seq=1 at t0.
+	manager.onVPSRefreshDone("Fam-Seq", nil, FamilyRefreshStatus{
+		Mode:        "live-agy",
+		Source:      vpsQuotaSource,
+		UpdatedAt:   t0.UnixMilli(),
+		CompletedAt: t0.UnixMilli(),
+		refreshSeq:  1,
+	})
+
+	// Case 1: seq=2 > lastDoneSeq(1) in the exact same millisecond (prev.CompletedAt == requestedAtMS).
+	eff, superseded := manager.onVPSRefreshQueuedStatus("Fam-Seq", FamilyRefreshStatus{
+		Mode:        "refreshing",
+		Source:      vpsQuotaSource,
+		Refreshing:  true,
+		RequestedAt: t0.UnixMilli(),
+		Reason:      "stale",
+		refreshSeq:  2,
+	}, t0.UnixMilli())
+	if superseded || !eff.Refreshing || eff.Mode != "refreshing" || eff.RequestedAt != t0.UnixMilli() {
+		t.Fatalf("same-ms seq=2 must not be superseded: superseded=%v eff=%+v", superseded, eff)
+	}
+	state, err := readQuotaRefreshState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !state.Families["Fam-Seq"].Refreshing || state.Families["Fam-Seq"].Mode != "refreshing" {
+		t.Fatalf("same-ms seq=2 must persist refreshing state, got %+v", state.Families["Fam-Seq"])
+	}
+
+	// Complete seq=2 at t0+10s, then simulate clock rollback where seq=3 is requested at t0 (< prev.CompletedAt).
+	tFuture := t0.Add(10 * time.Second)
+	manager.SetNow(func() time.Time { return tFuture })
+	manager.onVPSRefreshDone("Fam-Seq", nil, FamilyRefreshStatus{
+		Mode:        "live-agy",
+		Source:      vpsQuotaSource,
+		UpdatedAt:   tFuture.UnixMilli(),
+		CompletedAt: tFuture.UnixMilli(),
+		refreshSeq:  2,
+	})
+
+	manager.SetNow(func() time.Time { return t0 })
+	eff, superseded = manager.onVPSRefreshQueuedStatus("Fam-Seq", FamilyRefreshStatus{
+		Mode:        "refreshing",
+		Source:      vpsQuotaSource,
+		Refreshing:  true,
+		RequestedAt: t0.UnixMilli(),
+		Reason:      "stale",
+		refreshSeq:  3,
+	}, t0.UnixMilli())
+	if superseded || !eff.Refreshing || eff.Mode != "refreshing" || eff.RequestedAt != t0.UnixMilli() {
+		t.Fatalf("clock-rollback seq=3 must not be superseded: superseded=%v eff=%+v", superseded, eff)
+	}
+	state, err = readQuotaRefreshState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !state.Families["Fam-Seq"].Refreshing || state.Families["Fam-Seq"].Mode != "refreshing" {
+		t.Fatalf("clock-rollback seq=3 must persist refreshing state, got %+v", state.Families["Fam-Seq"])
+	}
+}
+
+func TestVPSRefreshSeqGuardServeReportsPreservesEnqueueTimeAndRefreshing(t *testing.T) {
+	base := time.Date(2026, 4, 20, 14, 20, 0, 0, time.UTC)
+
+	tests := []struct {
+		name           string
+		entryNow       time.Time
+		prevCompleted  time.Time
+		enqueueNow     time.Time
+		expectedReqAtM int64
+	}{
+		{
+			name:           "prev completed during report computation window",
+			entryNow:       base,
+			prevCompleted:  base.Add(2 * time.Second),
+			enqueueNow:     base.Add(5 * time.Second),
+			expectedReqAtM: base.Add(5 * time.Second).UnixMilli(),
+		},
+		{
+			name:           "same millisecond completion",
+			entryNow:       base,
+			prevCompleted:  base,
+			enqueueNow:     base,
+			expectedReqAtM: base.UnixMilli(),
+		},
+		{
+			name:           "clock rollback past prev CompletedAt",
+			entryNow:       base,
+			prevCompleted:  base.Add(10 * time.Second),
+			enqueueNow:     base.Add(1 * time.Second),
+			expectedReqAtM: base.Add(1 * time.Second).UnixMilli(),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			homesDir := t.TempDir()
+			manager, err := NewManaged(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var clockMu sync.Mutex
+			mgrNow := tc.prevCompleted
+			manager.SetNow(func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return mgrNow
+			})
+
+			owner := "serve-preserve@example.com"
+			writeFakeOwnerCred(t, homesDir, owner)
+			if _, err := manager.handle(AdminRequest{Action: "create", Name: "Fam-Preserve", OwnerEmail: &owner}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Simulate a prior terminal state completed at tc.prevCompleted with lastDoneSeq=0
+			// (or any lastDoneSeq < next refresher seq=1).
+			if err := writeQuotaRefreshState(dir, quotaRefreshState{
+				CompletedAt: tc.prevCompleted.UnixMilli(),
+				Families: map[string]FamilyRefreshStatus{
+					"Fam-Preserve": {
+						Mode:        "live-agy",
+						Source:      vpsQuotaSource,
+						UpdatedAt:   tc.prevCompleted.UnixMilli(),
+						CompletedAt: tc.prevCompleted.UnixMilli(),
+						Message:     "已通过 VPS 美区出口 (egress) 官方 AGY 直刷",
+					},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Set manager entry clock to tc.entryNow while refresher enqueue clock is tc.enqueueNow.
+			clockMu.Lock()
+			mgrNow = tc.entryNow
+			clockMu.Unlock()
+
+			releaseAgy := make(chan struct{})
+			refresher := NewVPSRefresher(VPSRefresherConfig{
+				AgyBin:    "/fake/agy",
+				HomesDir:  homesDir,
+				MinJitter: 0,
+				MaxJitter: 0,
+				Now:       func() time.Time { return tc.enqueueNow },
+				Sleep:     func(ctx context.Context, d time.Duration) error { return nil },
+				RunAgy: func(ctx context.Context, bin, homeDir, httpProxy, socksProxy string) ([]byte, error) {
+					<-releaseAgy
+					return []byte(sampleVPSAgyJSON), nil
+				},
+			}, manager.onVPSRefreshDone)
+			manager.SetVPSRefresher(refresher)
+
+			reps := fetchAdminReportsForTest(t, manager)
+
+			st := reps.RefreshStatuses["Fam-Preserve"]
+			if !st.Refreshing || st.Mode != "refreshing" {
+				close(releaseAgy)
+				_ = refresher.WaitIdle(t.Context())
+				t.Fatalf("expected serveReports to return refreshing status, got %+v", st)
+			}
+			if st.RequestedAt != tc.expectedReqAtM {
+				close(releaseAgy)
+				_ = refresher.WaitIdle(t.Context())
+				t.Fatalf("expected RefreshStatuses RequestedAt=%d (actual enqueue time), got %d", tc.expectedReqAtM, st.RequestedAt)
+			}
+			if len(reps.Reports) != 1 || reps.Reports[0].RefreshStatus == nil || !reps.Reports[0].RefreshStatus.Refreshing {
+				close(releaseAgy)
+				_ = refresher.WaitIdle(t.Context())
+				t.Fatalf("expected report.RefreshStatus to be refreshing, got %+v", reps.Reports)
+			}
+			if reps.Reports[0].RefreshRequestedAt != tc.expectedReqAtM {
+				close(releaseAgy)
+				_ = refresher.WaitIdle(t.Context())
+				t.Fatalf("expected report.RefreshRequestedAt=%d, got %d", tc.expectedReqAtM, reps.Reports[0].RefreshRequestedAt)
+			}
+
+			persisted, err := readQuotaRefreshState(dir)
+			if err != nil {
+				close(releaseAgy)
+				_ = refresher.WaitIdle(t.Context())
+				t.Fatal(err)
+			}
+			if pSt := persisted.Families["Fam-Preserve"]; !pSt.Refreshing || pSt.Mode != "refreshing" || pSt.RequestedAt != tc.expectedReqAtM {
+				close(releaseAgy)
+				_ = refresher.WaitIdle(t.Context())
+				t.Fatalf("expected persisted refreshing state with RequestedAt=%d, got %+v", tc.expectedReqAtM, pSt)
+			}
+
+			close(releaseAgy)
+			if err := refresher.WaitIdle(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
