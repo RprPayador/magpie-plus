@@ -633,6 +633,20 @@ func TestContractGoldenMatrixAndBidirectionalDecode(t *testing.T) {
 		}
 	})
 
+	t.Run("report_presence_without_metrics", func(t *testing.T) {
+		body := doReport(map[string]string{hdrPresence: "1"})
+		assertOrUpdateGolden(t, "report_presence_without_metrics.golden.json", body)
+		for _, forbidden := range []string{`"online"`, `"lastSeen"`, `"clientState"`} {
+			if bytes.Contains(body, []byte(forbidden)) {
+				t.Fatalf("Presence=1 without Metrics must NOT leak %s: %s", forbidden, body)
+			}
+		}
+		var legacy legacyBaseReport
+		if err := strictDecodeJSON(body, &legacy); err != nil {
+			t.Fatalf("legacy base strict decode failed on Presence=1 without Metrics: %v", err)
+		}
+	})
+
 	var metrics1OnlyBody []byte
 	t.Run("report_metrics1_only", func(t *testing.T) {
 		body := doReport(map[string]string{"X-Magpie-Family-Metrics": "1"})
@@ -744,6 +758,49 @@ func TestContractGoldenMatrixAndBidirectionalDecode(t *testing.T) {
 		}
 		if tolerant.Pools[0].EarlyResetCount != rep.Pools[0].EarlyResetCount {
 			t.Fatalf("permissive decode lost earlyResetCount")
+		}
+	})
+
+	t.Run("report_metrics1_presence1", func(t *testing.T) {
+		body := doReport(map[string]string{
+			"X-Magpie-Family-Metrics": "1",
+			hdrPresence:               "1",
+		})
+		assertOrUpdateGolden(t, "report_metrics1_presence1.golden.json", body)
+		for _, required := range []string{`"online"`, `"lastSeen"`, `"clientState"`} {
+			if !bytes.Contains(body, []byte(required)) {
+				t.Fatalf("report_metrics1_presence1 missing expected key %s", required)
+			}
+		}
+		var legacy legacyMetrics0412Report
+		if err := strictDecodeJSON(body, &legacy); err == nil {
+			t.Fatalf("expected 0.4.12 strict decode to reject Presence=1 fields")
+		}
+		var rep memberReport
+		if err := strictDecodeJSON(body, &rep); err != nil {
+			t.Fatalf("current strict decode failed: %v", err)
+		}
+		if len(rep.Members) < 3 {
+			t.Fatalf("expected at least 3 members, got %d", len(rep.Members))
+		}
+		if rep.Members[0].Online == nil || !*rep.Members[0].Online || rep.Members[0].LastSeen == 0 || rep.Members[0].ClientState != "online" {
+			t.Fatalf("expected online member[0] with lastSeen, got %+v", rep.Members[0])
+		}
+		if rep.Members[1].Online == nil || *rep.Members[1].Online || rep.Members[1].ClientState != "offline" {
+			t.Fatalf("expected offline member[1], got %+v", rep.Members[1])
+		}
+		if rep.Members[2].Online == nil || *rep.Members[2].Online || rep.Members[2].ClientState != "uninstalled" {
+			t.Fatalf("expected uninstalled member[2], got %+v", rep.Members[2])
+		}
+		var tolerant memberReport
+		if err := decodeForwardCompat(injectFutureUnknownFields(t, body), &tolerant); err != nil {
+			t.Fatalf("permissive decode failed: %v", err)
+		}
+		for i, m := range rep.Members {
+			tm := tolerant.Members[i]
+			if tm.Online == nil || *tm.Online != *m.Online || tm.LastSeen != m.LastSeen || tm.ClientState != m.ClientState {
+				t.Fatalf("permissive decode lost presence fields on member[%d]: got %+v want %+v", i, tm, m)
+			}
 		}
 	})
 
