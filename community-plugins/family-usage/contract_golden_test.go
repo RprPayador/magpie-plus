@@ -113,8 +113,8 @@ func TestCommunityPluginContractGoldenMatrix(t *testing.T) {
 		"report_presence_without_metrics.golden.json",
 		"report_metrics1_only.golden.json",
 		"report_metrics1_limits1.golden.json",
-		"report_metrics1_presence1.golden.json",
 		"report_metrics1_estimate_meta.golden.json",
+		"report_metrics1_presence1.golden.json",
 	}
 	for _, name := range strictReportFixtures {
 		t.Run(name, func(t *testing.T) {
@@ -133,7 +133,7 @@ func TestCommunityPluginContractGoldenMatrix(t *testing.T) {
 			if name == "report_presence_without_metrics.golden.json" {
 				for i, m := range strictGot.Members {
 					if m.Online != nil || m.LastSeen != 0 || m.ClientState != "" {
-						t.Fatalf("member[%d] leaked presence without Metrics: %+v", i, m)
+						t.Fatalf("member[%d] leaked presence without Metrics in %s: %+v", i, name, m)
 					}
 				}
 			}
@@ -141,20 +141,23 @@ func TestCommunityPluginContractGoldenMatrix(t *testing.T) {
 				if len(strictGot.Members) < 3 {
 					t.Fatalf("expected at least 3 members in %s, got %d", name, len(strictGot.Members))
 				}
-				if strictGot.Members[0].Online == nil || !*strictGot.Members[0].Online || strictGot.Members[0].LastSeen == 0 || strictGot.Members[0].ClientState != "online" {
-					t.Fatalf("strict decode missing online presence on member[0]: %+v", strictGot.Members[0])
-				}
-				if strictGot.Members[1].Online == nil || *strictGot.Members[1].Online || strictGot.Members[1].ClientState != "offline" {
-					t.Fatalf("strict decode missing offline presence on member[1]: %+v", strictGot.Members[1])
-				}
-				if strictGot.Members[2].Online == nil || *strictGot.Members[2].Online || strictGot.Members[2].ClientState != "uninstalled" {
-					t.Fatalf("strict decode missing uninstalled presence on member[2]: %+v", strictGot.Members[2])
-				}
 				for i, m := range strictGot.Members {
+					if m.Online == nil || m.ClientState == "" {
+						t.Fatalf("expected populated online/clientState on member[%d] in %s, got %+v", i, name, m)
+					}
 					pm := permissiveGot.Members[i]
 					if pm.Online == nil || *pm.Online != *m.Online || pm.LastSeen != m.LastSeen || pm.ClientState != m.ClientState {
-						t.Fatalf("permissive decode lost presence fields on member[%d]: got %+v want %+v", i, pm, m)
+						t.Fatalf("permissive decode lost presence fields on member[%d] in %s: got %+v want %+v", i, name, pm, m)
 					}
+				}
+				if !*strictGot.Members[0].Online || strictGot.Members[0].LastSeen == 0 || strictGot.Members[0].ClientState != "online" {
+					t.Fatalf("expected owner member online with non-zero lastSeen in %s, got %+v", name, strictGot.Members[0])
+				}
+				if *strictGot.Members[1].Online || strictGot.Members[1].ClientState != "offline" {
+					t.Fatalf("expected preOnly member offline in %s, got %+v", name, strictGot.Members[1])
+				}
+				if *strictGot.Members[2].Online || strictGot.Members[2].ClientState != "uninstalled" {
+					t.Fatalf("expected viewOnly member uninstalled in %s, got %+v", name, strictGot.Members[2])
 				}
 			}
 		})
