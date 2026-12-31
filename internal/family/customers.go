@@ -96,6 +96,7 @@ type AdminRequest struct {
 	History              bool                           `json:"history,omitempty"`
 	TTL                  string                         `json:"ttl,omitempty"`
 	TTLMinutes           int                            `json:"ttlMinutes,omitempty"`
+	MaxUses              int                            `json:"maxUses,omitempty"`
 	Mode                 string                         `json:"mode,omitempty"`
 	ReplaceExisting      bool                           `json:"replaceExisting,omitempty"`
 	DeviceID             string                         `json:"deviceId,omitempty"`
@@ -168,6 +169,9 @@ type AdminDeviceStatus struct {
 	IssuedAt                 int64    `json:"issuedAt,omitempty"`
 	RedeemedAt               int64    `json:"redeemedAt,omitempty"`
 	ExpiresAt                int64    `json:"expiresAt,omitempty"`
+	MaxUses                  int      `json:"maxUses,omitempty"`
+	Uses                     *int     `json:"uses,omitempty"`
+	RemainingUses            *int     `json:"remainingUses,omitempty"`
 	Until                    int64    `json:"until,omitempty"`
 	Client                   string   `json:"client,omitempty"`
 	Version                  string   `json:"version,omitempty"`
@@ -193,6 +197,7 @@ type AdminResult struct {
 	Invite               string                         `json:"invite,omitempty"`
 	ExpiresAt            int64                          `json:"expiresAt,omitempty"`
 	TTLMinutes           int                            `json:"ttlMinutes,omitempty"`
+	MaxUses              int                            `json:"maxUses,omitempty"`
 	DeviceID             string                         `json:"deviceId,omitempty"`
 	DeviceLabel          string                         `json:"deviceLabel,omitempty"`
 	Mode                 string                         `json:"mode,omitempty"`
@@ -1123,7 +1128,7 @@ func (manager *Managed) legacyRequest(input *AdminRequest) bool {
 	if input.Salutation != nil || input.Contact != nil || input.OrderStart != "" || input.LedgerOnly {
 		return false
 	}
-	if input.Family != nil || input.Alias != nil || input.ViewOnly != nil || input.History || input.TTL != "" || input.TTLMinutes != 0 ||
+	if input.Family != nil || input.Alias != nil || input.ViewOnly != nil || input.History || input.TTL != "" || input.TTLMinutes != 0 || input.MaxUses != 0 ||
 		input.Mode != "" || input.ReplaceExisting || input.DeviceID != "" || input.DeviceLabel != "" || input.AllowNativeRemote || input.Term.Product != "" ||
 		input.IntervalSeconds != 0 || input.AutoUpgrade != nil || input.ClearAutoUpgrade || input.Client != "" || input.Version != "" || len(input.Selections) != 0 ||
 		input.OwnerEmail != nil || len(input.QuotaSnapshots) != 0 || len(input.RefreshStatuses) != 0 ||
@@ -1194,6 +1199,9 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 	result := AdminResult{Access: map[string]string{}, Until: map[string]int64{}, Clients: map[string]ClientStatus{}}
 	if input.AllowNativeRemote && input.Action != "invite" {
 		return result, fmt.Errorf("%w: allowNativeRemote is only supported for action=invite", errValidation)
+	}
+	if input.MaxUses != 0 && input.Action != "invite" {
+		return result, fmt.Errorf("%w: maxUses is only supported for action=invite", errValidation)
 	}
 	book := cloneDirectory(manager.book)
 	email := strings.ToLower(strings.TrimSpace(input.Email))
@@ -1820,6 +1828,10 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			if ttlErr != nil {
 				return result, ttlErr
 			}
+			maxUses, maxUsesErr := resolveInviteMaxUses(input.MaxUses)
+			if maxUsesErr != nil {
+				return result, maxUsesErr
+			}
 			mode, modeErr := resolveInviteMode(input.Mode, input.ReplaceExisting)
 			if modeErr != nil {
 				return result, modeErr
@@ -1836,7 +1848,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			}
 			customer := book.Customers[index]
 			id := customer.person().id(customer.Family)
-			issued, err := manager.service.issueDeviceWithHistory(id, email, false, input.History && !customer.ViewOnly, 0, ttl, mode, label, input.AllowNativeRemote)
+			issued, err := manager.service.issueDeviceWithOptions(id, email, false, input.History && !customer.ViewOnly, 0, ttl, mode, label, input.AllowNativeRemote, maxUses)
 			if err != nil {
 				return result, err
 			}
@@ -1845,6 +1857,7 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 			result.DeviceLabel = issued.Label
 			result.Mode = issued.Mode
 			result.ActiveDeviceCount = issued.ActiveCount
+			result.MaxUses = issued.MaxUses
 			result.AllowNativeRemote = issued.AllowNativeRemote
 			if customTTL {
 				result.ExpiresAt = issued.ExpiresAt.UnixMilli()
@@ -2021,6 +2034,12 @@ func (manager *Managed) handle(input AdminRequest) (AdminResult, error) {
 					ds.UpgradePending = policy.offerSlotFor(id, slot, customer.AutoUpgrade) != nil
 					ds.ManualTarget = policy.manualSlot(id, slot) && ds.UpgradePending
 				}
+			} else if slot.isPending(now) {
+				uses := slot.Uses
+				rem := slot.remainingUses()
+				ds.MaxUses = slot.effectiveMaxUses()
+				ds.Uses = &uses
+				ds.RemainingUses = &rem
 			}
 			devStatuses = append(devStatuses, ds)
 		}
