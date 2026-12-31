@@ -3,11 +3,13 @@ package family
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -250,7 +252,8 @@ func TestMemberReportMetricsHeaderAndPrivacy(t *testing.T) {
 	aliasA, aliasB := "林尘", "苏砚"
 	salA, contactA := "私密称呼-林先生", "contact_secret_13800138000"
 	salB, contactB := "私密称呼-苏女士", "13900139000"
-	term := Term{Start: "2026-12-01", End: "2027-01-01", Fen: 9900, Product: "20x-Ultra-VIP"}
+	const sentinelFen = int64(87654321)
+	term := Term{Start: "2026-12-01", End: "2027-01-01", Fen: sentinelFen, Product: "20x-Ultra-VIP"}
 	admin(AdminRequest{
 		Action: "add", Email: "linchen@example.invalid", Source: "wechat", Intent: "active",
 		Note: "私密成本备注", Family: &ultra, Alias: &aliasA, Salutation: &salA, Contact: &contactA, Term: term,
@@ -516,13 +519,109 @@ func TestMemberReportMetricsHeaderAndPrivacy(t *testing.T) {
 		for _, forbidden := range []string{
 			"@", "example.invalid", "linchen", "suyan", "owner-secret",
 			salA, salB, contactA, contactB, "13800138000", "13900139000",
-			"私密成本备注", "另一条订单备注", "9900", "20x-Ultra-VIP", `"fen"`,
+			"私密成本备注", "另一条订单备注", strconv.FormatInt(sentinelFen, 10), "20x-Ultra-VIP", `"fen"`,
 			secretGroup, otherAlias,
 			`"audit"`, `"observedX"`, `"explainedX"`, `"unknownX"`, `"signals"`, `"intervals"`, `"rates"`,
 		} {
 			if bytes.Contains(raw, []byte(forbidden)) {
 				t.Fatalf("privacy violation: /v1/check metrics response leaked %q", forbidden)
 			}
+		}
+		if err := checkPrivateJSON(raw, sentinelFen); err != nil {
+			t.Fatalf("privacy violation: /v1/check metrics response failed structured JSON check: %v", err)
+		}
+	}
+}
+
+func checkPrivateJSON(raw []byte, sentinelFen int64) error {
+	forbiddenKeys := map[string]struct{}{
+		"fen":        {},
+		"costFen":    {},
+		"terms":      {},
+		"orders":     {},
+		"email":      {},
+		"contact":    {},
+		"salutation": {},
+		"note":       {},
+		"audit":      {},
+		"observedX":  {},
+		"explainedX": {},
+		"unknownX":   {},
+		"signals":    {},
+		"intervals":  {},
+		"rates":      {},
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return fmt.Errorf("decode JSON: %w", err)
+	}
+
+	var walk func(node any, path string) error
+	walk = func(node any, path string) error {
+		switch v := node.(type) {
+		case map[string]any:
+			for k, child := range v {
+				childPath := path + "." + k
+				if _, bad := forbiddenKeys[k]; bad {
+					return fmt.Errorf("forbidden key %q at %s", k, childPath)
+				}
+				if err := walk(child, childPath); err != nil {
+					return err
+				}
+			}
+		case []any:
+			for i, child := range v {
+				childPath := fmt.Sprintf("%s[%d]", path, i)
+				if err := walk(child, childPath); err != nil {
+					return err
+				}
+			}
+		case json.Number:
+			if n, err := v.Int64(); err == nil && n == sentinelFen {
+				return fmt.Errorf("forbidden sentinel number %d at %s", n, path)
+			}
+			if f, err := v.Float64(); err == nil && f == float64(sentinelFen) {
+				return fmt.Errorf("forbidden sentinel number %s at %s", v.String(), path)
+			}
+		}
+		return nil
+	}
+	return walk(root, "$")
+}
+
+func TestCheckPrivateJSON(t *testing.T) {
+	const sentinelFen = int64(87654321)
+
+	// Bucket end millisecond timestamp containing "9900" must not trigger a false positive.
+	clean := []byte(`{"group":"UltraGroup","pools":[{"name":"Gemini","usageTimeline":[{"end":1798299000000,"total":12.5}]}]}`)
+	if err := checkPrivateJSON(clean, sentinelFen); err != nil {
+		t.Fatalf("clean payload rejected for sentinelFen: %v", err)
+	}
+	if err := checkPrivateJSON(clean, 9900); err != nil {
+		t.Fatalf("clean payload with timestamp containing substring 9900 should not false-positive on exact numeric check: %v", err)
+	}
+
+	// Exact sentinel number leak inside nested array/object must be caught.
+	for _, leakedNum := range [][]byte{
+		[]byte(`{"pools":[{"value":87654321}]}`),
+		[]byte(`{"pools":[{"value":87654321.0}]}`),
+	} {
+		if err := checkPrivateJSON(leakedNum, sentinelFen); err == nil {
+			t.Fatalf("expected sentinel number leak to be rejected: %s", string(leakedNum))
+		}
+	}
+
+	// Every forbidden key must be caught even when nested.
+	for _, key := range []string{
+		"fen", "costFen", "terms", "orders", "email", "contact", "salutation", "note",
+		"audit", "observedX", "explainedX", "unknownX", "signals", "intervals", "rates",
+	} {
+		payload := []byte(fmt.Sprintf(`{"pools":[{"nested":{%q:1}}]}`, key))
+		if err := checkPrivateJSON(payload, sentinelFen); err == nil {
+			t.Fatalf("expected forbidden key %q to be rejected", key)
 		}
 	}
 }
