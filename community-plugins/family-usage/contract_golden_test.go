@@ -69,12 +69,15 @@ func injectContractUnknownFields(t *testing.T, raw []byte) []byte {
 }
 
 func TestCommunityPluginContractGoldenMatrix(t *testing.T) {
-	// Guard against misplaced ghost fields on memberLimit.
+	// Guard against misplaced ghost fields on memberLimit and familyReport.
 	limitType := reflect.TypeOf(memberLimit{})
 	for _, ghost := range []string{"EstimateBasis", "EstimateBias", "EstimateNote"} {
 		if _, found := limitType.FieldByName(ghost); found {
 			t.Fatalf("memberLimit must not define misplaced ghost field %s", ghost)
 		}
+	}
+	if _, found := reflect.TypeOf(familyReport{}).FieldByName("AutoUpgrade"); found {
+		t.Fatal("familyReport must not define ghost field AutoUpgrade")
 	}
 
 	// Redeem fixtures: strict + permissive decode.
@@ -107,9 +110,11 @@ func TestCommunityPluginContractGoldenMatrix(t *testing.T) {
 		"report_legacy_base.golden.json",
 		"report_limits_only.golden.json",
 		"report_devices_without_metrics.golden.json",
+		"report_presence_without_metrics.golden.json",
 		"report_metrics1_only.golden.json",
 		"report_metrics1_limits1.golden.json",
 		"report_metrics1_estimate_meta.golden.json",
+		"report_metrics1_presence1.golden.json",
 	}
 	for _, name := range strictReportFixtures {
 		t.Run(name, func(t *testing.T) {
@@ -122,8 +127,35 @@ func TestCommunityPluginContractGoldenMatrix(t *testing.T) {
 			if !decodeResponse(injectContractUnknownFields(t, raw), &permissiveGot) {
 				t.Fatalf("permissive decode %s failed", name)
 			}
-			if permissiveGot.Group != strictGot.Group || len(permissiveGot.Pools) != len(strictGot.Pools) {
+			if permissiveGot.Group != strictGot.Group || len(permissiveGot.Pools) != len(strictGot.Pools) || len(permissiveGot.Members) != len(strictGot.Members) {
 				t.Fatalf("permissive decode lost known fields for %s", name)
+			}
+			if name == "report_presence_without_metrics.golden.json" {
+				for _, m := range strictGot.Members {
+					if m.Online != nil || m.LastSeen != 0 || m.ClientState != "" {
+						t.Fatalf("expected empty presence fields without Metrics in %s, got %+v", name, m)
+					}
+				}
+			}
+			if name == "report_metrics1_presence1.golden.json" {
+				if len(strictGot.Members) < 2 {
+					t.Fatalf("expected at least 2 members in %s, got %d", name, len(strictGot.Members))
+				}
+				for i, m := range strictGot.Members {
+					if m.Online == nil || m.ClientState == "" {
+						t.Fatalf("expected populated online/clientState on member[%d] in %s, got %+v", i, name, m)
+					}
+					pm := permissiveGot.Members[i]
+					if pm.Online == nil || *pm.Online != *m.Online || pm.LastSeen != m.LastSeen || pm.ClientState != m.ClientState {
+						t.Fatalf("permissive decode lost presence fields on member[%d] in %s: got %+v want %+v", i, name, pm, m)
+					}
+				}
+				if !*strictGot.Members[0].Online || strictGot.Members[0].LastSeen == 0 || strictGot.Members[0].ClientState != "online" {
+					t.Fatalf("expected owner member online with non-zero lastSeen in %s, got %+v", name, strictGot.Members[0])
+				}
+				if *strictGot.Members[1].Online || strictGot.Members[1].ClientState != "offline" {
+					t.Fatalf("expected preOnly member offline in %s, got %+v", name, strictGot.Members[1])
+				}
 			}
 		})
 	}
