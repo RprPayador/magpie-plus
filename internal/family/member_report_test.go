@@ -3,11 +3,13 @@ package family
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -250,7 +252,8 @@ func TestMemberReportMetricsHeaderAndPrivacy(t *testing.T) {
 	aliasA, aliasB := "林尘", "苏砚"
 	salA, contactA := "私密称呼-林先生", "contact_secret_13800138000"
 	salB, contactB := "私密称呼-苏女士", "13900139000"
-	term := Term{Start: "2026-12-01", End: "2027-01-01", Fen: 9900, Product: "20x-Ultra-VIP"}
+	const sentinelFen = int64(87654321)
+	term := Term{Start: "2026-12-01", End: "2027-01-01", Fen: sentinelFen, Product: "20x-Ultra-VIP"}
 	admin(AdminRequest{
 		Action: "add", Email: "linchen@example.invalid", Source: "wechat", Intent: "active",
 		Note: "私密成本备注", Family: &ultra, Alias: &aliasA, Salutation: &salA, Contact: &contactA, Term: term,
@@ -516,13 +519,109 @@ func TestMemberReportMetricsHeaderAndPrivacy(t *testing.T) {
 		for _, forbidden := range []string{
 			"@", "example.invalid", "linchen", "suyan", "owner-secret",
 			salA, salB, contactA, contactB, "13800138000", "13900139000",
-			"私密成本备注", "另一条订单备注", "9900", "20x-Ultra-VIP", `"fen"`,
+			"私密成本备注", "另一条订单备注", strconv.FormatInt(sentinelFen, 10), "20x-Ultra-VIP", `"fen"`,
 			secretGroup, otherAlias,
 			`"audit"`, `"observedX"`, `"explainedX"`, `"unknownX"`, `"signals"`, `"intervals"`, `"rates"`,
 		} {
 			if bytes.Contains(raw, []byte(forbidden)) {
 				t.Fatalf("privacy violation: /v1/check metrics response leaked %q", forbidden)
 			}
+		}
+		if err := checkNoSensitiveJSON(raw, sensitiveMemberReportJSONKeys, sentinelFen); err != nil {
+			t.Fatalf("privacy violation in /v1/check metrics JSON: %v", err)
+		}
+	}
+}
+
+var sensitiveMemberReportJSONKeys = map[string]struct{}{
+	"fen":        {},
+	"costFen":    {},
+	"terms":      {},
+	"orders":     {},
+	"email":      {},
+	"contact":    {},
+	"salutation": {},
+	"note":       {},
+	"audit":      {},
+	"observedX":  {},
+	"explainedX": {},
+	"unknownX":   {},
+	"signals":    {},
+	"intervals":  {},
+	"rates":      {},
+}
+
+func checkNoSensitiveJSON(raw []byte, forbiddenKeys map[string]struct{}, sentinelFen int64) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return fmt.Errorf("decode json: %w", err)
+	}
+	sentinelStr := strconv.FormatInt(sentinelFen, 10)
+	var walk func(node any, path string) error
+	walk = func(node any, path string) error {
+		switch v := node.(type) {
+		case map[string]any:
+			for k, child := range v {
+				childPath := path + "." + k
+				if _, bad := forbiddenKeys[k]; bad {
+					return fmt.Errorf("leaked forbidden key %q at %s", k, childPath)
+				}
+				if err := walk(child, childPath); err != nil {
+					return err
+				}
+			}
+		case []any:
+			for i, child := range v {
+				if err := walk(child, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+					return err
+				}
+			}
+		case json.Number:
+			if v.String() == sentinelStr {
+				return fmt.Errorf("leaked sentinel amount %s at %s", sentinelStr, path)
+			}
+			if n, err := v.Int64(); err == nil && n == sentinelFen {
+				return fmt.Errorf("leaked sentinel amount %d at %s", sentinelFen, path)
+			}
+			if f, err := v.Float64(); err == nil && f == float64(sentinelFen) {
+				return fmt.Errorf("leaked sentinel amount %v at %s", v, path)
+			}
+		}
+		return nil
+	}
+	return walk(root, "$")
+}
+
+func TestCheckNoSensitiveJSON(t *testing.T) {
+	const sentinelFen = int64(87654321)
+
+	// Timestamp containing "9900" (e.g. 1798299000000) and larger numbers containing sentinel substring must pass.
+	clean := []byte(`{"group":"UltraGroup","pools":[{"name":"Gemini","usageTimeline":[{"at":1798299000000,"used":45},{"at":1876543210000,"used":46}]}]}`)
+	if err := checkNoSensitiveJSON(clean, sensitiveMemberReportJSONKeys, sentinelFen); err != nil {
+		t.Fatalf("clean metrics JSON unexpectedly failed: %v", err)
+	}
+
+	// Leaked forbidden keys (top-level or nested) must be caught.
+	for _, payload := range []string{
+		`{"group":"UltraGroup","orders":[{"amount":1}]}`,
+		`{"group":"UltraGroup","pools":[{"name":"Gemini","audit":{"status":"ok"}}]}`,
+		`{"group":"UltraGroup","members":[{"name":"林尘","email":"a@b.c"}]}`,
+		`{"group":"UltraGroup","members":[{"name":"林尘","costFen":100}]}`,
+	} {
+		if err := checkNoSensitiveJSON([]byte(payload), sensitiveMemberReportJSONKeys, sentinelFen); err == nil {
+			t.Fatalf("expected forbidden key error for payload %s", payload)
+		}
+	}
+
+	// Exact sentinel amount as integer or float must be caught.
+	for _, payload := range []string{
+		`{"group":"UltraGroup","pools":[{"amount":87654321}]}`,
+		`{"group":"UltraGroup","pools":[{"amount":87654321.0}]}`,
+	} {
+		if err := checkNoSensitiveJSON([]byte(payload), sensitiveMemberReportJSONKeys, sentinelFen); err == nil {
+			t.Fatalf("expected sentinel amount error for payload %s", payload)
 		}
 	}
 }

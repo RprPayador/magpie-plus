@@ -293,7 +293,6 @@ type familyReport struct {
 	Group         string                 `json:"group"`
 	Now           int64                  `json:"now"`
 	UploadAllowed bool                   `json:"uploadAllowed"`
-	AutoUpgrade   *bool                  `json:"autoUpgrade,omitempty"`
 	Pools         []memberPool           `json:"pools"`
 	Members       []memberRow            `json:"members"`
 	Limits        map[string]memberLimit `json:"limits,omitempty"`
