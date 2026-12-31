@@ -77,6 +77,16 @@ func displayDeviceLabel(deviceID, label string) string {
 	return deviceID
 }
 
+func resolveInviteMaxUses(maxUses int) (int, error) {
+	if maxUses < 0 || maxUses > maxDevicesPerUser {
+		return 0, fmt.Errorf("%w: maxUses must be between 1 and %d", errValidation, maxDevicesPerUser)
+	}
+	if maxUses == 0 {
+		return 1, nil
+	}
+	return maxUses, nil
+}
+
 func resolveInviteTTL(ttlStr string, ttlMinutes int) (time.Duration, bool, error) {
 	ttlStr = strings.TrimSpace(ttlStr)
 	if ttlMinutes < 0 {
@@ -126,6 +136,8 @@ type deviceAccess struct {
 	Label                    string   `json:"label,omitempty"`
 	Exchange                 string   `json:"exchange,omitempty"`
 	Expires                  int64    `json:"expires,omitempty"`
+	MaxUses                  int      `json:"maxUses,omitempty"`
+	Uses                     int      `json:"uses,omitempty"`
 	Upload                   string   `json:"upload,omitempty"`
 	Permit                   Permit   `json:"permit"`
 	History                  bool     `json:"history,omitempty"`
@@ -162,8 +174,26 @@ func (slot deviceAccess) effectivePlatform() string {
 	return effectiveUpdatePlatform(slot.Platform)
 }
 
+func (slot deviceAccess) effectiveMaxUses() int {
+	if slot.MaxUses > 1 {
+		return slot.MaxUses
+	}
+	return 1
+}
+
+func (slot deviceAccess) remainingUses() int {
+	if slot.Revoked || slot.Upload != "" || slot.Exchange == "" {
+		return 0
+	}
+	rem := slot.effectiveMaxUses() - slot.Uses
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
 func (slot deviceAccess) isPending(now time.Time) bool {
-	return !slot.Revoked && slot.Upload == "" && slot.Exchange != "" && now.UnixMilli() < slot.Expires && slot.Permit.active(now)
+	return !slot.Revoked && slot.Upload == "" && slot.Exchange != "" && now.UnixMilli() < slot.Expires && slot.Permit.active(now) && slot.remainingUses() > 0
 }
 
 func (slot deviceAccess) state(now time.Time) string {
@@ -174,6 +204,8 @@ func (slot deviceAccess) state(now time.Time) string {
 		return "active"
 	case slot.isPending(now):
 		return "pending"
+	case slot.Upload == "" && slot.Uses > 0:
+		return "none"
 	case slot.Permit.From != 0:
 		return "expired"
 	default:
@@ -303,6 +335,8 @@ func (record authorization) summaryState(now time.Time) (string, int64) {
 			}
 		case slot.isPending(now):
 			hasPending = true
+		case slot.Upload == "" && slot.Uses > 0:
+			// Partially-used reusable invite whose TTL elapsed; redeemed devices carry state.
 		case slot.Permit.From != 0:
 			hasExpired = true
 		}
@@ -381,6 +415,54 @@ func nextDefaultDeviceLabel(existing []deviceAccess) string {
 	return "设备 " + strconv.Itoa(len(existing)+1)
 }
 
+func nextReusableDeviceLabel(baseLabel string, existing []deviceAccess, skipIdx int) string {
+	used := make(map[string]bool, len(existing))
+	for i, slot := range existing {
+		if i == skipIdx || slot.Revoked {
+			continue
+		}
+		if lbl := strings.TrimSpace(slot.Label); lbl != "" {
+			used[lbl] = true
+		}
+	}
+	base := strings.TrimSpace(baseLabel)
+	if base == "" {
+		for i := 1; i <= len(existing)+maxDevicesPerUser+8; i++ {
+			cand := "设备 " + strconv.Itoa(i)
+			if !used[cand] {
+				return cand
+			}
+		}
+		return "设备 " + strconv.Itoa(len(existing)+1)
+	}
+	if rest, ok := strings.CutPrefix(base, "设备 "); ok {
+		if startN, err := strconv.Atoi(strings.TrimSpace(rest)); err == nil && startN >= 1 {
+			for i := startN; i <= startN+len(existing)+maxDevicesPerUser+8; i++ {
+				cand := "设备 " + strconv.Itoa(i)
+				if !used[cand] {
+					return cand
+				}
+			}
+		}
+	}
+	if !used[base] {
+		return base
+	}
+	baseRunes := []rune(base)
+	for i := 2; i <= len(existing)+maxDevicesPerUser+8; i++ {
+		suffix := " " + strconv.Itoa(i)
+		prefix := base
+		if len(baseRunes)+len([]rune(suffix)) > 40 {
+			prefix = strings.TrimSpace(string(baseRunes[:40-len([]rune(suffix))]))
+		}
+		cand := prefix + suffix
+		if !used[cand] {
+			return cand
+		}
+	}
+	return base
+}
+
 type issueResult struct {
 	Code              string
 	DeviceID          string
@@ -389,6 +471,7 @@ type issueResult struct {
 	ExpiresAt         time.Time
 	ActiveCount       int
 	PendingCount      int
+	MaxUses           int
 	HistoryFrom       int64
 	AllowNativeRemote bool
 }
@@ -599,15 +682,23 @@ func resolveExplicitHistoryFrom(access grant, explicitHistoryFrom int64, now tim
 }
 
 func (srv *Server) previewIssueDevice(id, login string, ttl time.Duration, mode, label string) (issueResult, error) {
-	return srv.previewIssueDeviceWithHistory(id, login, ttl, mode, label, 0, false)
+	return srv.previewIssueDeviceWithOptions(id, login, ttl, mode, label, 0, false, 1)
 }
 
 func (srv *Server) previewIssueDeviceWithHistory(id, login string, ttl time.Duration, mode, label string, explicitHistoryFrom int64, allowNativeRemote bool) (issueResult, error) {
+	return srv.previewIssueDeviceWithOptions(id, login, ttl, mode, label, explicitHistoryFrom, allowNativeRemote, 1)
+}
+
+func (srv *Server) previewIssueDeviceWithOptions(id, login string, ttl time.Duration, mode, label string, explicitHistoryFrom int64, allowNativeRemote bool, maxUses int) (issueResult, error) {
 	if ttl == 0 {
 		ttl = defaultInviteTTL
 	}
 	if ttl < minInviteTTL || ttl > maxInviteTTL {
 		return issueResult{}, fmt.Errorf("%w: invite ttl must be between 5m and 72h", errValidation)
+	}
+	resolvedMaxUses, err := resolveInviteMaxUses(maxUses)
+	if err != nil {
+		return issueResult{}, err
 	}
 	normLabel, err := normalizeDeviceLabel(label)
 	if err != nil {
@@ -643,21 +734,30 @@ func (srv *Server) previewIssueDeviceWithHistory(id, login string, ttl time.Dura
 		ExpiresAt:         now.Add(ttl),
 		ActiveCount:       activeCount,
 		PendingCount:      pendingCount,
+		MaxUses:           resolvedMaxUses,
 		HistoryFrom:       resolvedHistoryFrom,
 		AllowNativeRemote: allowNativeRemote,
 	}, nil
 }
 
 func (srv *Server) issueDevice(id, login string, fullLedger, history bool, ttl time.Duration, mode, label string) (issueResult, error) {
-	return srv.issueDeviceWithHistory(id, login, fullLedger, history, 0, ttl, mode, label, false)
+	return srv.issueDeviceWithOptions(id, login, fullLedger, history, 0, ttl, mode, label, false, 1)
 }
 
 func (srv *Server) issueDeviceWithHistory(id, login string, fullLedger, history bool, explicitHistoryFrom int64, ttl time.Duration, mode, label string, allowNativeRemote bool) (issueResult, error) {
+	return srv.issueDeviceWithOptions(id, login, fullLedger, history, explicitHistoryFrom, ttl, mode, label, allowNativeRemote, 1)
+}
+
+func (srv *Server) issueDeviceWithOptions(id, login string, fullLedger, history bool, explicitHistoryFrom int64, ttl time.Duration, mode, label string, allowNativeRemote bool, maxUses int) (issueResult, error) {
 	if ttl == 0 {
 		ttl = defaultInviteTTL
 	}
 	if ttl < minInviteTTL || ttl > maxInviteTTL {
 		return issueResult{}, fmt.Errorf("%w: invite ttl must be between 5m and 72h", errValidation)
+	}
+	resolvedMaxUses, err := resolveInviteMaxUses(maxUses)
+	if err != nil {
+		return issueResult{}, err
 	}
 	normLabel, err := normalizeDeviceLabel(label)
 	if err != nil {
@@ -705,11 +805,16 @@ func (srv *Server) issueDeviceWithHistory(id, login string, fullLedger, history 
 	code := identityTag(salt, login)[:16]
 	expiresAt := now.Add(ttl)
 	devID := newDeviceID(kept)
+	storedMaxUses := 0
+	if resolvedMaxUses > 1 {
+		storedMaxUses = resolvedMaxUses
+	}
 	newSlot := deviceAccess{
 		DeviceID:            devID,
 		Label:               effectiveLabel,
 		Exchange:            digest(proof),
 		Expires:             expiresAt.UnixMilli(),
+		MaxUses:             storedMaxUses,
 		History:             history,
 		ExplicitHistoryFrom: resolvedHistoryFrom,
 		AllowNativeRemote:   allowNativeRemote,
@@ -744,6 +849,7 @@ func (srv *Server) issueDeviceWithHistory(id, login string, fullLedger, history 
 		ExpiresAt:         expiresAt,
 		ActiveCount:       activeCount,
 		PendingCount:      pendingCount,
+		MaxUses:           resolvedMaxUses,
 		HistoryFrom:       resolvedHistoryFrom,
 		AllowNativeRemote: allowNativeRemote,
 	}, nil
@@ -837,40 +943,91 @@ func (srv *Server) redeem(rw http.ResponseWriter, records map[string]authorizati
 		slots := record.slots()
 		for i := range slots {
 			slot := &slots[i]
-			if slot.Revoked || slot.Exchange != hash || now.UnixMilli() >= slot.Expires || !slot.Permit.active(now) {
+			if slot.Revoked || slot.Upload != "" || slot.Exchange != hash || now.UnixMilli() >= slot.Expires || !slot.Permit.active(now) || slot.remainingUses() <= 0 {
 				continue
 			}
-			key := randomKey()
-			slot.Upload, slot.Exchange, slot.Expires = digest(key), "", 0
-			slot.RedeemedAt = now.UnixMilli()
+			activeCount := record.activeCount(now)
+			if activeCount >= maxDevicesPerUser {
+				rw.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			var person memberSpec
 			if history && !access.viewOnly {
-				var person memberSpec
 				for _, m := range access.group.Members {
 					if m.Name == access.writer {
 						person = m
 						break
 					}
 				}
-				if slot.ExplicitHistoryFrom > 0 {
-					target := max(slot.ExplicitHistoryFrom, slot.Permit.From-weekMS, memberEffectiveUsageSince(access.group, person))
-					if target < slot.Permit.From {
-						slot.Permit.HistoryFrom = target
+			}
+			key := randomKey()
+			if slot.effectiveMaxUses() == 1 {
+				slot.Upload, slot.Exchange, slot.Expires = digest(key), "", 0
+				slot.RedeemedAt = now.UnixMilli()
+				if history && !access.viewOnly {
+					if slot.ExplicitHistoryFrom > 0 {
+						target := max(slot.ExplicitHistoryFrom, slot.Permit.From-weekMS, memberEffectiveUsageSince(access.group, person))
+						if target < slot.Permit.From {
+							slot.Permit.HistoryFrom = target
+						}
+					} else if slot.History {
+						slot.Permit.HistoryFrom = permitHistoryFromMS(access.group, person, slots, i)
 					}
-				} else if slot.History {
-					slot.Permit.HistoryFrom = permitHistoryFromMS(access.group, person, slots, i)
+				}
+				slot.History = false
+				slot.ExplicitHistoryFrom = 0
+				record.setDevices(slots)
+				records[id] = record
+				if srv.storeAccess(records) != nil {
+					rw.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				writeChallengeHeaders(rw, srv.issueChallenge(id, slot.DeviceID, now, true), true)
+				rw.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(rw).Encode(redemption{key, slot.Permit})
+				return
+			}
+
+			// Reusable multi-device invite: mint a brand-new independent active device slot
+			// and keep the invite template alive until uses >= maxUses or active devices hit cap.
+			mintedPermit := slot.Permit
+			mintedPermit.HistoryFrom = 0
+			minted := deviceAccess{
+				DeviceID:          newDeviceID(slots),
+				Label:             nextReusableDeviceLabel(slot.Label, slots, i),
+				Upload:            digest(key),
+				Permit:            mintedPermit,
+				AllowNativeRemote: slot.AllowNativeRemote,
+				IssuedAt:          slot.IssuedAt,
+				RedeemedAt:        now.UnixMilli(),
+			}
+			slots = append(slots, minted)
+			mintedIdx := len(slots) - 1
+			tpl := &slots[i]
+			if history && !access.viewOnly {
+				if tpl.ExplicitHistoryFrom > 0 {
+					target := max(tpl.ExplicitHistoryFrom, slots[mintedIdx].Permit.From-weekMS, memberEffectiveUsageSince(access.group, person))
+					if target < slots[mintedIdx].Permit.From {
+						slots[mintedIdx].Permit.HistoryFrom = target
+					}
+				} else if tpl.History {
+					slots[mintedIdx].Permit.HistoryFrom = permitHistoryFromMS(access.group, person, slots, mintedIdx)
 				}
 			}
-			slot.History = false
-			slot.ExplicitHistoryFrom = 0
+			mintedOut := slots[mintedIdx]
+			tpl.Uses++
+			if tpl.Uses >= tpl.effectiveMaxUses() || activeCount+1 >= maxDevicesPerUser {
+				slots = slices.Delete(slots, i, i+1)
+			}
 			record.setDevices(slots)
 			records[id] = record
 			if srv.storeAccess(records) != nil {
 				rw.WriteHeader(http.StatusInternalServerError)
 				return
 			}
-			writeChallengeHeaders(rw, srv.issueChallenge(id, slot.DeviceID, now, true), true)
+			writeChallengeHeaders(rw, srv.issueChallenge(id, mintedOut.DeviceID, now, true), true)
 			rw.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(rw).Encode(redemption{key, slot.Permit})
+			json.NewEncoder(rw).Encode(redemption{key, mintedOut.Permit})
 			return
 		}
 	}

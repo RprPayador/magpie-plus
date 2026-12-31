@@ -577,6 +577,9 @@ type agentCustomerDevice struct {
 	IssuedAt                 int64                `json:"issuedAt,omitempty"`
 	RedeemedAt               int64                `json:"redeemedAt,omitempty"`
 	ExpiresAt                int64                `json:"expiresAt,omitempty"`
+	MaxUses                  int                  `json:"maxUses,omitempty"`
+	Uses                     *int                 `json:"uses,omitempty"`
+	RemainingUses            *int                 `json:"remainingUses,omitempty"`
 	Until                    int64                `json:"until,omitempty"`
 	USD                      float64              `json:"usd"`
 	TotalTokens              int64                `json:"totalTokens"`
@@ -1010,6 +1013,12 @@ func (snap agentSnapshot) buildCustomerView(idx int, expiringDays int, mask bool
 			}
 			if slot.isActive(snap.now) {
 				dev.Until = slot.Permit.Until
+			} else if slot.isPending(snap.now) {
+				uses := slot.Uses
+				rem := slot.remainingUses()
+				dev.MaxUses = slot.effectiveMaxUses()
+				dev.Uses = &uses
+				dev.RemainingUses = &rem
 			}
 			deviceIndex[slot.DeviceID] = len(devices)
 			devices = append(devices, dev)
@@ -4545,6 +4554,7 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		HistoryFrom       int64  `json:"historyFrom,omitempty"`
 		TTL               string `json:"ttl,omitempty"`
 		TTLMinutes        int    `json:"ttlMinutes,omitempty"`
+		MaxUses           int    `json:"maxUses,omitempty"`
 		Mode              string `json:"mode,omitempty"`
 		ReplaceExisting   bool   `json:"replaceExisting,omitempty"`
 		DeviceLabel       string `json:"deviceLabel,omitempty"`
@@ -4580,12 +4590,19 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 	var ttl time.Duration
 	var requestedMode string
 	var deviceLabel string
+	var maxUses int
 	deviceID := strings.TrimSpace(input.DeviceID)
 	if action == "issue" {
 		var ttlErr error
 		ttl, _, ttlErr = resolveInviteTTL(input.TTL, input.TTLMinutes)
 		if ttlErr != nil {
 			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", strings.TrimPrefix(ttlErr.Error(), errValidation.Error()+": "), nil)
+			return
+		}
+		var maxUsesErr error
+		maxUses, maxUsesErr = resolveInviteMaxUses(input.MaxUses)
+		if maxUsesErr != nil {
+			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", strings.TrimPrefix(maxUsesErr.Error(), errValidation.Error()+": "), nil)
 			return
 		}
 		var modeErr error
@@ -4613,6 +4630,10 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "ttl and ttlMinutes are only supported for action=issue", nil)
 			return
 		}
+		if input.MaxUses != 0 {
+			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "maxUses is only supported for action=issue", nil)
+			return
+		}
 		if strings.TrimSpace(input.Mode) != "" || input.ReplaceExisting || strings.TrimSpace(input.DeviceLabel) != "" {
 			writeAgentError(rw, http.StatusBadRequest, manager.currentRevision(), "validation_error", "mode, replaceExisting, and deviceLabel are only supported for action=issue", nil)
 			return
@@ -4632,7 +4653,7 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 	payloadHash := hashAgentPayload(map[string]any{
 		"action": action, "target": strings.ToLower(target), "backfill7d": backfill,
 		"historyFrom": input.HistoryFrom, "allowNativeRemote": input.AllowNativeRemote,
-		"ttlSeconds": int(ttl / time.Second), "mode": requestedMode,
+		"ttlSeconds": int(ttl / time.Second), "maxUses": maxUses, "mode": requestedMode,
 		"deviceLabel": deviceLabel, "deviceId": deviceID, "expectedRevision": expectedRev,
 	})
 
@@ -4722,7 +4743,7 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 			})
 			return
 		}
-		previewRes, err := manager.service.previewIssueDeviceWithHistory(pid, customer.Email, ttl, requestedMode, deviceLabel, input.HistoryFrom, input.AllowNativeRemote)
+		previewRes, err := manager.service.previewIssueDeviceWithOptions(pid, customer.Email, ttl, requestedMode, deviceLabel, input.HistoryFrom, input.AllowNativeRemote, maxUses)
 		if err != nil {
 			if errors.Is(err, errValidation) {
 				writeAgentError(rw, http.StatusBadRequest, manager.book.Revision, "validation_error", strings.TrimPrefix(err.Error(), errValidation.Error()+": "), nil)
@@ -4747,6 +4768,9 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 			"deviceLabel":        previewRes.Label,
 			"activeDeviceCount":  previewRes.ActiveCount,
 			"pendingDeviceCount": previewRes.PendingCount,
+			"maxUses":            previewRes.MaxUses,
+			"uses":               0,
+			"remainingUses":      previewRes.MaxUses,
 			"expiresAt":          previewRes.ExpiresAt.UnixMilli(),
 			"expiresAtISO":       previewRes.ExpiresAt.UTC().Format(time.RFC3339),
 			"ttlSeconds":         ttlSeconds,
@@ -4763,6 +4787,9 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 			"deviceLabel":        previewRes.Label,
 			"activeDeviceCount":  previewRes.ActiveCount,
 			"pendingDeviceCount": previewRes.PendingCount,
+			"maxUses":            previewRes.MaxUses,
+			"uses":               0,
+			"remainingUses":      previewRes.MaxUses,
 			"expiresAt":          previewRes.ExpiresAt.UnixMilli(),
 			"expiresAtISO":       previewRes.ExpiresAt.UTC().Format(time.RFC3339),
 			"ttlSeconds":         ttlSeconds,
@@ -4813,7 +4840,7 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		return
 	}
 
-	issued, err := manager.service.issueDeviceWithHistory(pid, customer.Email, false, effectiveBackfill, input.HistoryFrom, ttl, requestedMode, deviceLabel, input.AllowNativeRemote)
+	issued, err := manager.service.issueDeviceWithOptions(pid, customer.Email, false, effectiveBackfill, input.HistoryFrom, ttl, requestedMode, deviceLabel, input.AllowNativeRemote, maxUses)
 	if err != nil {
 		if errors.Is(err, errValidation) {
 			writeAgentError(rw, http.StatusBadRequest, manager.book.Revision, "validation_error", strings.TrimPrefix(err.Error(), errValidation.Error()+": "), nil)
@@ -4839,6 +4866,9 @@ func (manager *Managed) handleAgentInvites(rw http.ResponseWriter, req *http.Req
 		"deviceLabel":        issued.Label,
 		"activeDeviceCount":  issued.ActiveCount,
 		"pendingDeviceCount": issued.PendingCount,
+		"maxUses":            issued.MaxUses,
+		"uses":               0,
+		"remainingUses":      issued.MaxUses,
 		"inviteCode":         issued.Code,
 		"expiresAt":          issued.ExpiresAt.UnixMilli(),
 		"expiresAtISO":       issued.ExpiresAt.UTC().Format(time.RFC3339),
@@ -5226,12 +5256,13 @@ func agentSchemaDocument() map[string]any {
 			{
 				"method":  "POST",
 				"path":    "/v1/agent/invites",
-				"summary": "Issue a one-time invite code (up to 5 active/pending devices per member; mode add_device default when active device exists, or replace; optional deviceLabel, custom ttl/ttlMinutes 5m-72h, and 7-day backfill) or revoke a single device (deviceId) or all devices",
+				"summary": "Issue a single-use or reusable multi-device invite code (up to 5 active/pending devices per member; optional maxUses 1-5, mode add_device default when active device exists, or replace; optional deviceLabel, custom ttl/ttlMinutes 5m-72h, and 7-day backfill) or revoke a single device (deviceId) or all devices",
 				"requestBody": map[string]string{
 					"action":            "issue|revoke (default issue)",
 					"customerId":        "string? (or email)",
 					"mode":              "add_device|replace (optional; defaults to add_device when active device exists, replace otherwise)",
 					"replaceExisting":   "bool? (optional alias for mode=replace)",
+					"maxUses":           "int? (action=issue only, 1-5; omit or 0 defaults to 1 single-use; when >1 the same invite code mints an independent deviceId/token/sessionSalt per redeem up to maxUses and the 5-device member cap)",
 					"deviceLabel":       "string? (optional human label for the device, <=40 chars)",
 					"deviceId":          "string? (action=revoke only; omit to revoke all devices of the member)",
 					"backfill7d":        "bool? (换绑已有旧订阅消费的账号时应设置 backfill7d: false 或配合客户 usageSince 截断入组前历史消费)",
